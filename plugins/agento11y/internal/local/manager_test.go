@@ -304,9 +304,15 @@ func TestLocalDaemonLifecycle(t *testing.T) {
 				decodeJSON(t, resp.Body, &result)
 				require.Len(t, result.Results, 1)
 				require.True(t, result.Results[0].Accepted)
-				lines := readLines(t, filepath.Join(dir, ConversationsDir, "conv-drain.jsonl"))
-				require.Len(t, lines, 1)
-				require.Contains(t, lines[0], `"id":"gen-drain"`)
+				reader, err := OpenStorageReadOnly(dir)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, reader.Close()) })
+				detail, err := reader.ConversationDetail("conv-drain")
+				require.NoError(t, err)
+				require.NotNil(t, detail)
+				require.Len(t, detail.Generations, 1)
+				require.Equal(t, "gen-drain", detail.Generations[0].GenerationID)
+				assertConversationDirEmpty(t, reader)
 			}
 			<-stopDone
 			require.NoError(t, stopErr)

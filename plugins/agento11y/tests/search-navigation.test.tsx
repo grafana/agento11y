@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
-import { conversationPath, generationIDFromHash } from '../internal/local/web/src/routing';
+import { conversationPath, generationIDFromHash, highlightTerms } from '../internal/local/web/src/routing';
 import type {
   ConversationDetail,
   ConversationSummary,
@@ -228,6 +228,22 @@ describe('conversation links', () => {
     window.history.replaceState({}, '', path);
     expect(window.location.pathname).toBe(`/conversations/${A}`);
     expect(generationIDFromHash()).toBe(generationID);
+  });
+});
+
+describe('search highlights', () => {
+  it.each([
+    ['stderr ERROR error panic PANIC:', 'err\tpanic: ERR', ['ERR', 'err', 'PANIC:']],
+    ['二err 1err e\u0301err _Error errant ÉrrOR', 'err', ['Err', 'err']],
+    ['panic panicked aab a+b done!!!', 'panic: a+b\u00a0!!!', ['a+b', '!!!']],
+    ['İstanbul ΣΟΣ "café" cafe', 'ist σοσ "CAFÉ"', ['İst', 'ΣΟΣ', '"café"']],
+    ['error err', 'err error', ['error', 'err']],
+    ['🧪report panic:retry', 'rep panic: :retry', ['rep', 'panic:retry']],
+    ['stderr panic', 'err panic:', []],
+  ] as const)('marks literal prefixes in %s', (text, query, expected) => {
+    const { container } = render(<span>{highlightTerms(text, query)}</span>);
+    expect(container.textContent).toBe(text);
+    expect(Array.from(container.querySelectorAll('mark'), (mark) => mark.textContent)).toEqual(expected);
   });
 });
 

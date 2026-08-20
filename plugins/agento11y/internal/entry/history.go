@@ -207,9 +207,8 @@ func runHistoryImport(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	}
 
 	var err error
-	// An unset --since defaults to 90 days. The local store is a linear-scan
-	// JSONL store, and an unbounded first import would make the viewer slow
-	// before the user ever sees it.
+	// An unset --since defaults to 90 days, so a first import does not copy
+	// every turn ever recorded into the local store.
 	if opts.Since, err = parseHistoryBound(f.since, now, now.Add(-history.DefaultSinceWindow)); err != nil {
 		usageError(stderr, "history import", fmt.Sprintf("invalid --since %q: %v", f.since, err))
 		exit(2)

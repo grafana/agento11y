@@ -95,6 +95,76 @@ func TestReplaySourceLatestOutputs(t *testing.T) {
 	}
 }
 
+func migrateReplayStorage(t *testing.T, s *Storage) {
+	t.Helper()
+	db, err := openSQLStore(s.Dir(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	s.sql = db
+	runTestMigration(t, s)
+	require.NoError(t, os.Rename(s.Path(ConversationsDir), s.Path("legacy")))
+}
+
+func TestReplayInputsAcrossMigration(t *testing.T) {
+	s := newStorage(t)
+	scope := replayScope{Days: 7, Before: mustParse(t, "2026-10-11T00:00:00Z")}
+	const part = `{"tool_call":{"name":"Bash","input_json":{"command":"pwd"}}}`
+	const line = `{"generation":{"output":[{"parts":[` + part + `,` + part + `]}]}, "received_at":"2026-10-10T00:00:00Z"}`
+	appendRaw(t, filepath.Join(s.Dir(), ConversationsDir, "a.jsonl"), line+"\r\nnot JSON\n"+line+"\n")
+	appendRaw(t, filepath.Join(s.Dir(), ConversationsDir, "unreadable.jsonl"), "not JSON\n")
+	capture := func() (string, []string) {
+		t.Helper()
+		var keys []string
+		coverage, inputs, err := s.replayInputs(t.Context(), scope, func(call replayOccurrence, key string) error {
+			require.Empty(t, call.Invalid)
+			require.Empty(t, call.Generation)
+			require.Empty(t, call.Request.Context.ConversationID)
+			require.Equal(t, recordVersion([]byte(line)), call.RecordVersion)
+			require.NotContains(t, keys, key)
+			keys = append(keys, key)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, coverage.Unreadable)
+		require.Len(t, keys, 4)
+		return inputs, keys
+	}
+	inputs, keys := capture()
+	migrateReplayStorage(t, s)
+	after, migratedKeys := capture()
+	require.Equal(t, inputs, after)
+	require.Equal(t, keys, migratedKeys)
+}
+
+func TestReplaySourceSQLiteSnapshot(t *testing.T) {
+	s := newSQLiteStorage(t)
+	scope := replayScope{Days: 7, Before: mustParse(t, "2026-10-11T00:00:00Z")}
+	write := func(id, at, input string) {
+		t.Helper()
+		writeGen(t, s, id, id, agento11y.Generation{Output: packRequest("Bash", input).Input.Output}, at)
+	}
+	const older = "2026-10-10T00:00:00Z"
+	write("b", older, `{"command":"echo old"}`)
+	write("a", "2026-10-10T01:00:00Z", `{"command":"pwd"}`)
+	_, before, err := s.replayInputs(t.Context(), scope, nil)
+	require.NoError(t, err)
+	var visited []string
+	_, during, err := s.replayInputs(t.Context(), scope, func(call replayOccurrence, _ string) error {
+		visited = append(visited, call.Conversation)
+		if call.Conversation == "a" {
+			// Both summaries are ready, but replay has not read b's arguments yet.
+			write("b", older, `{"command":"echo new"}`)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "b"}, visited)
+	require.Equal(t, before, during)
+	_, after, err := s.replayInputs(t.Context(), scope, nil)
+	require.NoError(t, err)
+	require.NotEqual(t, before, after)
+}
+
 func TestReplaySourceScope(t *testing.T) {
 	s := newStorage(t)
 	before := mustParse(t, "2026-10-12T10:00:00Z")
@@ -419,6 +489,19 @@ func TestReplaySourceLimits(t *testing.T) {
 		require.Empty(t, s.summaries.inflight)
 		require.Empty(t, s.summaries.entries)
 	})
+	t.Run("cold SQLite summaries read no records", func(t *testing.T) {
+		s := newSQLiteStorage(t)
+		writeGen(t, s, "a", "g", agento11y.Generation{
+			Output: []agento11y.Message{{Parts: []agento11y.Part{replaySourceCall("c", `{"command":"ls"}`)}}},
+		}, "2026-10-10T00:00:00Z")
+		_, err := s.sql.db.Exec(`UPDATE conversation SET raw_bytes = ?`, maxReplayReadBytes+1)
+		require.NoError(t, err)
+		got, err := s.replayScope(t.Context(), scope)
+		require.NoError(t, err)
+		require.Equal(t, 1, got.Calls)
+		_, err = s.scanReplay(t.Context(), scope, func(replayOccurrence) error { return nil })
+		require.ErrorIs(t, err, errReplayLimit, "the run still reads the selected records")
+	})
 	t.Run("cancel while waiting for a cold summary", func(t *testing.T) {
 		s := newStorage(t)
 		writeGen(t, s, "a", "g", agento11y.Generation{}, "2026-10-10T00:00:00Z")
@@ -438,7 +521,7 @@ func TestReplaySourceLimits(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Error("replay waited for a shared decode after its deadline")
 		}
-		_, err := s.summaries.fill(t.Context(), file, flight, nil)
+		_, err := s.summaries.fill(t.Context(), file, flight, nil, decodeFileSummaryContext)
 		require.NoError(t, err)
 	})
 	t.Run("stop mid record", func(t *testing.T) {

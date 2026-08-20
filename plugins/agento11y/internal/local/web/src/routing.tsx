@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { Fragment, useCallback, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { conversationTime } from './formatters';
 import type { ConversationDetail } from './types';
 
@@ -325,28 +325,24 @@ export const IMPORT_REFRESH_DEBOUNCE_MS = 2000;
 // 250ms, so this much slack cannot expire it mid-run.
 export const IMPORT_ACTIVE_TTL_MS = 10_000;
 
-// escapeRegExp escapes the special-meaning characters in a query token
-// before splicing into the alternation regex that drives highlighting.
-// Keeps a literal "a+b" highlighting "a+b" rather than "aab".
-function escapeRegExp(s: string) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// Go's strings.ToLower maps one code point at a time. Lowercasing the whole
+// string would change the width of İ and the final form of Σ.
+function searchLower(text: string) {
+  return text.replace(/./gsu, (char) => char.toLowerCase().slice(0, char.length));
 }
 
-// highlightTerms renders `text` with each whitespace-separated term in
-// `query` wrapped in a `<mark>` carrying the warm-wash style. Tokens
-// are lower-cased and deduped (so "rate rate" doesn't compile a
-// doubled alternation), and the split keeps the original text casing
-// outside the matches.
+// Keep the word boundary in sync with searchWordRune in search.go.
+const searchWord = /[\p{L}\p{N}\p{M}\p{Co}]/u;
+
 export function highlightTerms(text: string | null | undefined, query: string): ReactNode {
   if (!text) return text;
-  const terms = String(query || '')
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (terms.length === 0) return text;
-  const uniq = Array.from(new Set(terms)).map(escapeRegExp);
-  const re = new RegExp(`(${uniq.join('|')})`, 'ig');
-  const parts = String(text).split(re);
+  const unique = new Set(
+    searchLower(query)
+      .split(/\p{White_Space}+/u)
+      .filter(Boolean),
+  );
+  if (unique.size === 0) return text;
+  const terms = Array.from(unique, (term) => ({ term, next: 0 }));
   const wash: CSSProperties = {
     color: 'var(--fg-max)',
     fontWeight: 500,
@@ -355,14 +351,35 @@ export function highlightTerms(text: string | null | undefined, query: string): 
     borderRadius: 2,
     padding: '0 2px',
   };
-  return parts.map((part, i) => {
-    if (!part) return null;
-    return re.test(part) ? (
-      <mark key={i} style={wash}>
-        {part}
-      </mark>
-    ) : (
-      <Fragment key={i}>{part}</Fragment>
+  const lower = searchLower(text);
+  const ranges: { start: number; end: number }[] = [];
+  let previousWord = false;
+  let at = 0;
+  for (const char of lower) {
+    const word = searchWord.test(char);
+    if (!word || !previousWord) {
+      for (const entry of terms) {
+        if (at < entry.next || !lower.startsWith(entry.term, at)) continue;
+        entry.next = at + entry.term.length;
+        const last = ranges.at(-1);
+        if (last && last.end > at) last.end = Math.max(last.end, entry.next);
+        else ranges.push({ start: at, end: entry.next });
+      }
+    }
+    previousWord = word;
+    at += char.length;
+  }
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (const { start, end } of ranges) {
+    parts.push(text.slice(cursor, start));
+    parts.push(
+      <mark key={start} style={wash}>
+        {text.slice(start, end)}
+      </mark>,
     );
-  });
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts;
 }

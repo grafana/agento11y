@@ -225,11 +225,22 @@ func replayTotals() map[string]int {
 // Apply checks the same inputs without evaluating the engines or retaining a second set of rows.
 func (s *Storage) replayInputs(ctx context.Context, scope replayScope, visit func(replayOccurrence, string) error) (replayCoverage, string, error) {
 	var fingerprints []string
+	anonymous := make(map[[2]string]int)
 	coverage, err := s.scanReplay(ctx, scope, func(call replayOccurrence) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		key := replayDigest(call.Conversation, call.Generation, call.Record, call.RecordVersion, call.Ordinal)
+		// JSONL line numbers can differ from SQLite rowids. Only identical
+		// records without a generation ID need a copy number.
+		var copyNumber int
+		if call.Generation == "" {
+			id := [2]string{call.Conversation, call.RecordVersion}
+			if call.Ordinal == 0 {
+				anonymous[id]++
+			}
+			copyNumber = anonymous[id]
+		}
+		key := replayDigest(call.Conversation, call.Generation, call.RecordVersion, copyNumber, call.Ordinal)
 		if call.Invalid != "" {
 			fingerprints = append(fingerprints, replayDigest(key, call.At, call.Invalid))
 		} else {

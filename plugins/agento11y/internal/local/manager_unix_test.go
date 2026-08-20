@@ -13,8 +13,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -23,60 +21,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// TestServe_StampsStoreAfterPublishingStatus covers the order the daemon
-// starts things in: the status file the spawning process waits 5 seconds
-// for appears while the modification-time pass is still reading the store,
-// and the store repairs itself once the pass gets through it.
-//
-// A named pipe among the conversation files holds the pass: opening one
-// for reading returns only once this test opens the write end, so the pass
-// cannot reach the marker until the test lets it.
-func TestServe_StampsStoreAfterPublishingStatus(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "local")
-	storage, err := NewStorage(dir)
-	require.NoError(t, err)
-	activity := time.Now().Add(-90 * 24 * time.Hour).Truncate(time.Second)
-	seedConversation(t, storage, "conv-A", activity)
-	blocker := filepath.Join(dir, ConversationsDir, "conv-blocker.jsonl")
-	require.NoError(t, syscall.Mkfifo(blocker, 0o600))
-
-	logger := testLogger(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	served := make(chan error, 1)
-	go func() { served <- Serve(ctx, dir, 0, logger) }()
-	t.Cleanup(func() {
-		cancel()
-		require.NoError(t, <-served)
-	})
-	t.Cleanup(func() {
-		if w, err := os.OpenFile(blocker, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			_ = w.Close()
-		}
-	})
-
-	require.Eventually(t, func() bool {
-		s, err := IsRunning(dir)
-		return err == nil && s != nil
-	}, 5*time.Second, 20*time.Millisecond, "daemon published its status and serves")
-
-	meta, err := readStoreMeta(dir)
-	require.NoError(t, err)
-	require.False(t, meta.MtimeStamped, "the daemon serves while the pass is still reading")
-
-	w, err := os.OpenFile(blocker, os.O_WRONLY, 0)
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
-
-	require.Eventually(t, func() bool {
-		meta, err := readStoreMeta(dir)
-		return err == nil && meta.MtimeStamped
-	}, 5*time.Second, 20*time.Millisecond, "store marked as stamped")
-
-	info, err := os.Stat(filepath.Join(dir, ConversationsDir, "conv-A.jsonl"))
-	require.NoError(t, err)
-	assert.WithinDuration(t, activity, info.ModTime(), stampTolerance)
-}
 
 func TestStop_EndpointDeadButProcessAlive(t *testing.T) {
 	for _, tc := range []struct {
@@ -246,39 +190,52 @@ func TestStop_WaitsPastTheDrain(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "status file should be removed once the daemon exits")
 }
 
-// testLogger routes a daemon's diagnostics into the test's output, so a
-// failing test reports what the daemon was doing. Call it from the test
-// goroutine: it registers the cleanup that stops the writer, and t.Log
-// panics once the test and its cleanups are done.
-func testLogger(t *testing.T) *log.Logger {
-	w := &testLogWriter{t: t}
-	t.Cleanup(w.stop)
-	return log.New(w, "", 0)
+func TestMigrationRejectsNonRegularFile(t *testing.T) {
+	s, db := newMigrationTestStore(t)
+	path := s.Path(filepath.Join(ConversationsDir, "link.jsonl"))
+	appendMigrationRecord(t, s, "real", "g", map[string]any{"id": "g"})
+	require.NoError(t, os.Symlink("real.jsonl", path))
+	s.sql = db
+	_, err := newStoreMigrator(s).run(t.Context())
+	require.ErrorContains(t, err, "not a regular")
+	require.False(t, s.sqlOnly)
+	detail, err := s.ConversationDetail("link")
+	require.NoError(t, err)
+	require.Nil(t, detail)
+	require.ErrorContains(t, s.AppendGeneration(generationRecord{ConversationID: "link"}), "not a regular")
+	require.Len(t, readLines(t, path), 1)
 }
 
-type testLogWriter struct {
-	t *testing.T
+func TestServePublishesHealthBeforeMigrationCompletes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "local")
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	require.NoError(t, storage.AppendGeneration(generationRecord{
+		ReceivedAt:     "2026-08-20T08:00:00Z",
+		GenerationID:   "g1",
+		ConversationID: "conv-A",
+		Generation:     []byte(`{"id":"g1","conversation_id":"conv-A"}`),
+	}))
 
-	mu      sync.Mutex
-	stopped bool
-}
-
-func (w *testLogWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.stopped {
-		w.t.Log(strings.TrimRight(string(p), "\n"))
+	started := make(chan struct{})
+	rs, err := startServer(t.Context(), dir, 0, log.New(os.Stderr, "", 0), serveOptions{
+		migrate: func(ctx context.Context, s *Storage, _ *eventHub) {
+			m := newStoreMigrator(s)
+			m.afterChunk = func() { close(started); <-ctx.Done() }
+			_, _ = m.run(ctx)
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rs.stop(); require.NoError(t, rs.wait()) })
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("migration did not start")
 	}
-	return len(p), nil
-}
-
-// stop drops later lines. A goroutine the test did not join can still hold
-// the logger, and writing from one after the test ends takes the whole run
-// down.
-func (w *testLogWriter) stop() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.stopped = true
+	status, err := LoadStatus(dir)
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	require.True(t, endpointAlive(*status))
 }
 
 // notADaemon makes the identity check read this test binary's command line for

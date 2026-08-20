@@ -15,8 +15,8 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 )
 
-// fileSummary holds one conversation file's list, token, and tool projections
-// against the size and modification time they were decoded at.
+// fileSummary holds list, token, and tool projections validated by JSONL
+// size and modification time, or by the SQLite conversation revision.
 //
 // Conversation files are append-only: appendJSONL opens with O_APPEND and
 // never O_TRUNC, and nothing in the package rewrites or compacts them. So a
@@ -24,16 +24,17 @@ import (
 // recorded holds the bytes that entry was decoded from, and can be answered
 // without reopening the file.
 type fileSummary struct {
-	size    int64
-	modTime time.Time
+	size     int64
+	modTime  time.Time
+	revision string
 
 	// summary is the list projection. ok is false when the file held no
 	// decodable record, and the list skips such a file.
 	summary ConversationSummary
 	ok      bool
 
-	// points is the token-chart projection: one point per generation that
-	// recorded usage, in file order. first and last are the oldest and the
+	// points includes every generation with a usable timestamp, even if it
+	// recorded no usage. first and last are the oldest and the
 	// newest point timestamp, so a reader can place the whole file against
 	// a requested range without walking the points.
 	points []TokenUsagePoint
@@ -91,21 +92,20 @@ func (e *fileSummary) bounds(since, before time.Time) (first, last time.Time, ok
 	return first, last, ok
 }
 
-// summaryCache holds one fileSummary per conversation file path. An entry
-// is immutable once stored and is replaced whole, so a caller holding one
+// summaryCache holds one fileSummary per JSONL path or SQLite conversation ID.
+// An entry is immutable once stored and is replaced whole, so a caller holding one
 // keeps reading a consistent snapshot while another goroutine refreshes the
 // same path. The mutex guards the maps alone: decoding runs outside it, so
 // a large file cannot block a request that needs a different one.
 type summaryCache struct {
 	// decode reads one file into an entry. Tests replace it to observe
-	// which files a read decoded; a nil value uses decodeFileSummary.
+	// which files a read decoded; a nil value uses the caller's decoder.
 	decode func(conversationFile) (*fileSummary, error)
 
 	mu      sync.Mutex
 	entries map[string]*fileSummary
-	// inflight holds the decode running for a path, so a second caller
-	// waits for it rather than repeating it.
-	inflight map[string]*summaryDecode
+	// A decode failure applies only to the revision that produced it.
+	inflight map[conversationFile]*summaryDecode
 }
 
 // summaryDecode is one decode in progress. entry and err are written
@@ -119,13 +119,13 @@ type summaryDecode struct {
 
 // matches reports whether the entry was decoded from the bytes f names.
 func (e *fileSummary) matches(f conversationFile) bool {
-	return e != nil && e.size == f.size && e.modTime.Equal(f.modTime)
+	return e != nil && e.size == f.size && e.modTime.Equal(f.modTime) && e.revision == f.revision && (!f.sql || e.skipped == f.skipped)
 }
 
 // get returns the entry for f, decoding the file when no entry exists or
 // either validator differs.
 //
-// One decode per path runs at a time. The background warm walks the store
+// One decode per revision runs at a time. The background warm walks the store
 // in the same newest-first order a request does, so without this a request
 // landing partway through a warm would catch up to the file the warm is on
 // and decode every remaining file a second time.
@@ -134,6 +134,12 @@ func (c *summaryCache) get(f conversationFile) (*fileSummary, error) {
 }
 
 func (c *summaryCache) getContext(ctx context.Context, f conversationFile, reserve func() error) (*fileSummary, error) {
+	return c.getWithDecoder(ctx, f, reserve, decodeFileSummaryContext)
+}
+
+// getWithDecoder is getContext with the decoder for f's source. The cache's
+// own decode, which tests set, takes precedence.
+func (c *summaryCache) getWithDecoder(ctx context.Context, f conversationFile, reserve func() error, decode func(context.Context, conversationFile) (*fileSummary, error)) (*fileSummary, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -151,41 +157,41 @@ func (c *summaryCache) getContext(ctx context.Context, f conversationFile, reser
 			if flight.err != nil {
 				return nil, flight.err
 			}
-			if flight.entry.matches(f) {
+			if flight.entry != nil {
 				return flight.entry, nil
 			}
-			// The decode read a different version of the file than this
-			// caller stated. Take the next turn rather than answer from it.
+			// The owner ran out of budget or canceled its request.
 			continue
 		}
-		return c.fill(ctx, f, flight, reserve)
+		return c.fill(ctx, f, flight, reserve, decode)
 	}
 }
 
 // claim resolves one attempt at f under the lock. It returns a valid
-// entry, or the decode already running for the path, or a decode this
+// entry, or the decode already running for this revision, or a decode this
 // caller owns and must run.
 func (c *summaryCache) claim(f conversationFile) (entry *fileSummary, flight *summaryDecode, owned bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if held := c.entries[f.path]; held.matches(f) {
+	key := f.cacheKey()
+	if held := c.entries[key]; held.matches(f) {
 		return held, nil, false
 	}
-	if running, ok := c.inflight[f.path]; ok {
+	if running, ok := c.inflight[f]; ok {
 		return nil, running, false
 	}
 	flight = &summaryDecode{done: make(chan struct{})}
 	if c.inflight == nil {
-		c.inflight = map[string]*summaryDecode{}
+		c.inflight = map[conversationFile]*summaryDecode{}
 	}
-	c.inflight[f.path] = flight
+	c.inflight[f] = flight
 	return nil, flight, true
 }
 
 // fill runs the decode this caller claimed, stores it, and releases the
 // callers waiting on it. A failed decode is not cached, so the next read
 // retries the file and reports the failure itself.
-func (c *summaryCache) fill(ctx context.Context, f conversationFile, flight *summaryDecode, reserve func() error) (*fileSummary, error) {
+func (c *summaryCache) fill(ctx context.Context, f conversationFile, flight *summaryDecode, reserve func() error, decode func(context.Context, conversationFile) (*fileSummary, error)) (*fileSummary, error) {
 	var entry *fileSummary
 	var err error
 	if reserve != nil {
@@ -195,7 +201,7 @@ func (c *summaryCache) fill(ctx context.Context, f conversationFile, flight *sum
 		if c.decode != nil {
 			entry, err = c.decode(f)
 		} else {
-			entry, err = decodeFileSummaryContext(ctx, f)
+			entry, err = decode(ctx, f)
 		}
 		// A waiter's budget and cancellation are independent of this request.
 		if ctx.Err() == nil {
@@ -208,9 +214,9 @@ func (c *summaryCache) fill(ctx context.Context, f conversationFile, flight *sum
 		if c.entries == nil {
 			c.entries = map[string]*fileSummary{}
 		}
-		c.entries[f.path] = entry
+		c.entries[f.cacheKey()] = entry
 	}
-	delete(c.inflight, f.path)
+	delete(c.inflight, f)
 	c.mu.Unlock()
 
 	close(flight.done)
@@ -245,7 +251,7 @@ func (c *summaryCache) prune(files []conversationFile) {
 	}
 	live := make(map[string]struct{}, len(files))
 	for _, f := range files {
-		live[f.path] = struct{}{}
+		live[f.cacheKey()] = struct{}{}
 	}
 	for path := range c.entries {
 		if _, ok := live[path]; !ok {
@@ -258,8 +264,9 @@ func (c *summaryCache) prune(files []conversationFile) {
 // Its timestamp is generationTime: this, rather than completion time or file
 // modification time, decides whether the generation belongs to a request.
 type periodGeneration struct {
-	usage     storedUsage
-	provider  string
+	buckets                                TokenBuckets
+	inputTokens, outputTokens, totalTokens int64
+
 	model     string
 	agent     string
 	workspace string
@@ -294,22 +301,58 @@ type toolUsageCounter struct {
 	inputResultsByID map[string][]toolProbeResult
 }
 
-func (c *toolUsageCounter) addGeneration(gen summaryGeneration, timestamp time.Time) (outputCalls int) {
+// toolEvent is one tool part the counter reads: a result in the request
+// input, or a call or result in the output. The SQLite store keeps these per
+// generation so summaries can be rebuilt without decoding the transcript.
+type toolEvent struct {
+	Output bool   `json:"o,omitempty"`
+	Call   bool   `json:"c,omitempty"`
+	ID     string `json:"i,omitempty"`
+	Name   string `json:"n,omitempty"`
+	Error  bool   `json:"e,omitempty"`
+}
+
+func (e toolEvent) result() toolProbeResult {
+	return toolProbeResult{ToolCallID: e.ID, Name: e.Name, IsError: e.Error}
+}
+
+func toolEvents(gen summaryGeneration) []toolEvent {
+	var events []toolEvent
+	for _, message := range gen.ToolInput {
+		for _, part := range message.Parts {
+			if r := part.ToolResult; r != nil {
+				events = append(events, toolEvent{ID: r.ToolCallID, Name: r.Name, Error: r.IsError})
+			}
+		}
+	}
+	for _, message := range gen.ToolOutput {
+		for _, part := range message.Parts {
+			switch {
+			case part.ToolCall != nil:
+				events = append(events, toolEvent{Output: true, Call: true, ID: part.ToolCall.ID, Name: part.ToolCall.Name})
+			case part.ToolResult != nil:
+				r := part.ToolResult
+				events = append(events, toolEvent{Output: true, ID: r.ToolCallID, Name: r.Name, Error: r.IsError})
+			}
+		}
+	}
+	return events
+}
+
+func (c *toolUsageCounter) addGeneration(events []toolEvent, timestamp time.Time) (outputCalls int) {
 	// Cursor-style results arrive in the next request's input. They must be
 	// observed before Pi-style calls/results emitted in this output.
 	inputByID := map[string][]toolProbeResult{}
-	for _, message := range gen.ToolInput {
-		for _, part := range message.Parts {
-			if part.ToolResult == nil {
-				continue
-			}
-			id := strings.TrimSpace(part.ToolResult.ToolCallID)
-			if id == "" {
-				c.addResult(*part.ToolResult, timestamp)
-				continue
-			}
-			inputByID[id] = append(inputByID[id], *part.ToolResult)
+	for _, event := range events {
+		if event.Output {
+			continue
 		}
+		id := strings.TrimSpace(event.ID)
+		if id == "" {
+			c.addResult(event.result(), timestamp)
+			continue
+		}
+		inputByID[id] = append(inputByID[id], event.result())
 	}
 	if c.inputResultsByID == nil {
 		c.inputResultsByID = map[string][]toolProbeResult{}
@@ -328,15 +371,14 @@ func (c *toolUsageCounter) addGeneration(gen summaryGeneration, timestamp time.T
 	}
 	// Pi can emit a result in output beside its call; preserve part order so
 	// that result pairs to the call immediately before it.
-	for _, message := range gen.ToolOutput {
-		for _, part := range message.Parts {
-			switch {
-			case part.ToolCall != nil:
-				outputCalls++
-				c.addCall(*part.ToolCall, timestamp)
-			case part.ToolResult != nil:
-				c.addResult(*part.ToolResult, timestamp)
-			}
+	for _, event := range events {
+		switch {
+		case !event.Output:
+		case event.Call:
+			outputCalls++
+			c.addCall(toolProbeCall{ID: event.ID, Name: event.Name}, timestamp)
+		default:
+			c.addResult(event.result(), timestamp)
 		}
 	}
 	return outputCalls
@@ -509,121 +551,225 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 	return decodeFileSummaryContext(context.Background(), f)
 }
 
+// capturedAt is the generation's contribution to LastCaptureAt: history
+// imports do not count.
+func capturedAt(gen summaryGeneration) time.Time {
+	if gen.Metadata[history.MetaBackfill] == true {
+		return time.Time{}
+	}
+	return explicitActivity(gen)
+}
+
+// numberedSummary is one generation as the summary decoder sees it. record
+// numbers the generation in its JSONL file, counting non-empty lines before
+// deduplication.
 type numberedSummary struct {
 	summaryRecord
 	record        int
 	fallbackCalls int
 }
 
+func decodeNumberedSummary(line []byte, record int) (numberedSummary, bool) {
+	rec, ok := decodeSummaryRecord(line)
+	r := numberedSummary{summaryRecord: rec, record: record}
+	// The header fallback drops both message trees, even if only the
+	// prompt was malformed. Recover any calls we can still identify.
+	if ok && rec.Generation.ToolOutput == nil && bytes.Contains(line, []byte(`"output"`)) {
+		r.fallbackCalls = replayOutputCount(line)
+	}
+	return r, ok
+}
+
 func decodeFileSummaryContext(ctx context.Context, f conversationFile) (*fileSummary, error) {
-	entry := &fileSummary{size: f.size, modTime: f.modTime}
+	return decodeConversationSummary(f, func(visit func(summaryRow)) (int, error) {
+		var record int
+		decode := func(line []byte) (numberedSummary, bool) {
+			r, ok := decodeNumberedSummary(line, record)
+			record++
+			return r, ok
+		}
+		return scanLatestJSONLBytes(ctx, f.path, f.size, decode, numberedSummary.generationID, func(r numberedSummary) {
+			visit(summaryRowFromRecord(r))
+		})
+	})
+}
+
+// summaryProjection is what a generation adds to its conversation summary
+// beyond the columns of the generation table. SQLite stores it as JSON.
+type summaryProjection struct {
+	Tools  []toolEvent `json:"tools,omitempty"`
+	Paths  []string    `json:"paths,omitempty"`
+	Pushes string      `json:"pushes,omitempty"`
+	// FallbackCalls counts the output calls found after the header fallback.
+	// A negative value marks an output nothing could read.
+	FallbackCalls int `json:"fallback_calls,omitempty"`
+	// Invalid marks a stored record the summary decoder rejects.
+	Invalid bool `json:"invalid,omitempty"`
+}
+
+// summaryRow is one generation as the summary fold sees it. record is the
+// JSONL line number or the SQLite rowid.
+type summaryRow struct {
+	generationStats
+	summaryProjection
+	record    int
+	provider  string
+	timestamp time.Time
+}
+
+func summaryRowFromRecord(r numberedSummary) summaryRow {
+	gen := r.Generation
+	return summaryRow{
+		generationStats:   statsForGeneration(gen, r.ReceivedAt),
+		summaryProjection: projectSummary(r),
+		record:            r.record,
+		provider:          gen.Model.Provider,
+		timestamp:         generationTime(gen, r.ReceivedAt),
+	}
+}
+
+func projectSummary(r numberedSummary) summaryProjection {
+	gen := r.Generation
+	return summaryProjection{
+		Tools:         toolEvents(gen),
+		Paths:         generationToolPaths(gen),
+		Pushes:        gen.Tags[autotag.KeyPushes],
+		FallbackCalls: r.fallbackCalls,
+	}
+}
+
+// The write path folds new rows into the stored totals. Replacements and
+// cold reads fold the same fields in first-seen order.
+type generationStats struct {
+	TokenBuckets
+	InputTokens, OutputTokens, TotalTokens                  int64
+	StartedAt, Activity, CapturedAt                         time.Time
+	Agent, Model, Title, Workspace, Branch, Repo, CallError string
+	IsSubagent                                              bool
+}
+
+func statsForGeneration(gen summaryGeneration, received string) generationStats {
+	usage := gen.Usage.toSDK()
+	return generationStats{
+		TokenBuckets: disjointTokenUsage(usage, gen.Model.Provider),
+		InputTokens:  usage.InputTokens, OutputTokens: usage.OutputTokens,
+		TotalTokens: totalTokensForView(usage, gen.Model.Provider),
+		StartedAt:   gen.StartedAt, Activity: recordActivity(gen, received), CapturedAt: capturedAt(gen),
+		Agent: gen.AgentName, Model: gen.modelName(), Title: gen.title(), CallError: gen.CallError,
+		Workspace: gen.Tags[cwdtag.Key], Branch: gen.Tags["git.branch"], Repo: gen.Tags[autotag.KeyRepo],
+		IsSubagent: strings.Contains(gen.AgentName, "/"),
+	}
+}
+
+type conversationTotals struct {
+	TokenBuckets
+	InputTokens, OutputTokens, TotalTokens int64
+	StartedAt, Activity, LastCaptureAt     time.Time
+	Title, Workspace, Branch, Repo, Status string
+	Calls, Subagents                       int
+}
+
+func (c *conversationTotals) add(row *generationStats, agents, models map[string]struct{}) {
+	c.Calls++
+	c.InputTokens += row.InputTokens
+	c.OutputTokens += row.OutputTokens
+	c.TotalTokens += row.TotalTokens
+	c.TokenBuckets = c.TokenBuckets.plus(row.TokenBuckets)
+	if !row.StartedAt.IsZero() && (c.StartedAt.IsZero() || row.StartedAt.Before(c.StartedAt)) {
+		c.StartedAt = row.StartedAt
+	}
+	if row.Activity.After(c.Activity) {
+		c.Activity = row.Activity
+	}
+	if row.CapturedAt.After(c.LastCaptureAt) {
+		c.LastCaptureAt = row.CapturedAt
+	}
+	if row.Agent != "" {
+		agents[row.Agent] = struct{}{}
+	}
+	if row.Model != "" {
+		models[row.Model] = struct{}{}
+	}
+	if c.Title == "" {
+		c.Title = row.Title
+	}
+	// The conversation list uses the first workspace and branch. Codex
+	// imports can change the working directory between turns.
+	if c.Workspace == "" {
+		c.Workspace = row.Workspace
+	}
+	if c.Branch == "" {
+		c.Branch = row.Branch
+	}
+	if c.Repo == "" {
+		c.Repo = row.Repo
+	}
+	if row.IsSubagent {
+		c.Subagents++
+	}
+	if row.CallError != "" {
+		c.Status = "err"
+	} else if c.Status == "" {
+		c.Status = "ok"
+	}
+}
+
+func (c conversationTotals) summary(id string, agents, models []string, byModel map[string]TokenBuckets) ConversationSummary {
+	return ConversationSummary{
+		ID: id, Agents: agents, Models: models, Title: c.Title, Status: c.Status,
+		Workspace: c.Workspace, Branch: c.Branch, repo: c.Repo, Calls: c.Calls, Subagents: c.Subagents,
+		StartedAt: c.StartedAt, LastActivity: c.Activity, LastCaptureAt: c.LastCaptureAt,
+		InputTokens: c.InputTokens, OutputTokens: c.OutputTokens, TotalTokens: c.TotalTokens,
+		TokenBuckets: c.TokenBuckets, TokenBucketsByModel: byModel,
+	}
+}
+func decodeConversationSummary(f conversationFile, scan func(func(summaryRow)) (int, error)) (*fileSummary, error) {
+	entry := &fileSummary{size: f.size, modTime: f.modTime, revision: f.revision}
 	agents := map[string]struct{}{}
 	models := map[string]struct{}{}
-	var sum ConversationSummary
+	var totals conversationTotals
+	var pushes []sessionPush
+	byModel := make(map[string]TokenBuckets, 1)
 	var tools toolUsageCounter
-	var hasError, seen bool
 
-	var record int
-	decode := func(line []byte) (numberedSummary, bool) {
-		rec, ok := decodeSummaryRecord(line)
-		r := numberedSummary{summaryRecord: rec, record: record}
-		record++
-		// The header fallback drops both message trees, even if only the
-		// prompt was malformed. Recover any calls we can still identify.
-		if ok && rec.Generation.ToolOutput == nil && bytes.Contains(line, []byte(`"output"`)) {
-			r.fallbackCalls = replayOutputCount(line)
-		}
-		return r, ok
-	}
-	skipped, err := scanLatestJSONLBytes(ctx, f.path, f.size, decode, numberedSummary.generationID, func(r numberedSummary) {
-		gen := r.Generation
-		seen = true
-		if sum.ID == "" {
-			sum.ID = r.ConversationID
-		}
-		sum.Calls++
-		usage := gen.Usage.toSDK()
-		sum.InputTokens += usage.InputTokens
-		sum.OutputTokens += usage.OutputTokens
-		sum.TotalTokens += totalTokensForView(usage, gen.Model.Provider)
-		disjoint := disjointTokenUsage(usage, gen.Model.Provider)
-		sum.TokenBuckets = sum.TokenBuckets.plus(disjoint)
-		name := gen.modelName()
-		if sum.TokenBucketsByModel == nil {
-			sum.TokenBucketsByModel = make(map[string]TokenBuckets, 1)
-		}
+	skipped, err := scan(func(r summaryRow) {
+		totals.add(&r.generationStats, agents, models)
 		// The empty key keeps unlabelled usage in the reconciliation total.
-		sum.TokenBucketsByModel[name] = sum.TokenBucketsByModel[name].plus(disjoint)
+		byModel[r.Model] = byModel[r.Model].plus(r.TokenBuckets)
 
-		if !gen.StartedAt.IsZero() && (sum.StartedAt.IsZero() || gen.StartedAt.Before(sum.StartedAt)) {
-			sum.StartedAt = gen.StartedAt
+		timestamp := r.timestamp
+		if r.Pushes != "" {
+			pushes = addPushes(pushes, r.Pushes, timestamp)
+			entry.pushTouches = append(entry.pushTouches, pushTouch{timestamp: timestamp, value: r.Pushes})
 		}
-		when := recordActivity(gen, r.ReceivedAt)
-		if when.After(sum.LastActivity) {
-			sum.LastActivity = when
-		}
-		if gen.Metadata[history.MetaBackfill] != true {
-			if captured := explicitActivity(gen); captured.After(sum.LastCaptureAt) {
-				sum.LastCaptureAt = captured
-			}
-		}
-
-		if gen.AgentName != "" {
-			agents[gen.AgentName] = struct{}{}
-		}
-		if name != "" {
-			models[name] = struct{}{}
-		}
-		if sum.Title == "" && gen.title() != "" {
-			sum.Title = gen.title()
-		}
-		if gen.CallError != "" {
-			hasError = true
-		}
-		// The conversation list uses the first workspace and branch. Codex
-		// imports can change the working directory between turns.
-		if sum.Workspace == "" {
-			sum.Workspace = gen.Tags[cwdtag.Key]
-		}
-		if sum.Branch == "" {
-			sum.Branch = gen.Tags["git.branch"]
-		}
-		if sum.repo == "" {
-			sum.repo = gen.Tags[autotag.KeyRepo]
-		}
-		if strings.Contains(gen.AgentName, "/") {
-			sum.Subagents++
-		}
-
-		timestamp := generationTime(gen, r.ReceivedAt)
-		if value := gen.Tags[autotag.KeyPushes]; value != "" {
-			sum.pushes = addPushes(sum.pushes, value, timestamp)
-			entry.pushTouches = append(entry.pushTouches, pushTouch{timestamp: timestamp, value: value})
-		}
-		calls := tools.addGeneration(gen, timestamp)
-		if r.fallbackCalls < 0 {
+		calls := tools.addGeneration(r.Tools, timestamp)
+		if r.FallbackCalls < 0 {
 			entry.unreadableOutputs++
 		} else {
-			calls += r.fallbackCalls
+			calls += r.FallbackCalls
 		}
 		entry.generations = append(entry.generations, periodGeneration{
-			record:      r.record,
-			outputCalls: calls,
-			usage:       gen.Usage,
-			provider:    gen.Model.Provider,
-			model:       name,
-			agent:       gen.AgentName,
-			workspace:   gen.Tags[cwdtag.Key],
-			startedAt:   gen.StartedAt,
-			timestamp:   timestamp,
-			activity:    when,
-			hasError:    gen.CallError != "",
+			record:       r.record,
+			outputCalls:  calls,
+			buckets:      r.TokenBuckets,
+			inputTokens:  r.InputTokens,
+			outputTokens: r.OutputTokens,
+			totalTokens:  r.TotalTokens,
+			model:        r.Model,
+			agent:        r.Agent,
+			workspace:    r.Workspace,
+			startedAt:    r.StartedAt,
+			timestamp:    timestamp,
+			activity:     r.Activity,
+			hasError:     r.CallError != "",
 		})
-		if paths := generationToolPaths(gen); len(paths) > 0 {
-			entry.languageTouches = append(entry.languageTouches, languageTouch{Timestamp: timestamp, Paths: paths})
+		if len(r.Paths) > 0 {
+			entry.languageTouches = append(entry.languageTouches, languageTouch{Timestamp: timestamp, Paths: r.Paths})
 		}
 
-		if p, ok := tokenUsagePoint(r.summaryRecord); ok {
+		// A point needs a timestamp that bucketing can place.
+		if !timestamp.IsZero() && nanosRepresentable(timestamp) {
+			p := TokenUsagePoint{Timestamp: timestamp, Model: r.Model, Provider: r.provider, Calls: 1, TokenBuckets: r.TokenBuckets}
 			entry.points = append(entry.points, p)
 			if entry.first.IsZero() || p.Timestamp.Before(entry.first) {
 				entry.first = p.Timestamp
@@ -637,40 +783,64 @@ func decodeFileSummaryContext(ctx context.Context, f conversationFile) (*fileSum
 	if err != nil {
 		return nil, err
 	}
-	if !seen {
+	if totals.Calls == 0 {
 		return entry, nil // empty or all-invalid file
 	}
-	sum.Agents = sortedKeys(agents)
-	sum.Models = sortedKeys(models)
-	sum.Status = "ok"
-	if hasError {
-		sum.Status = "err"
-	}
-	if sum.ID == "" {
-		sum.ID = f.id
-	}
-	entry.summary = sum
+	// The file name determines where a reader can open the conversation,
+	// even if an old record names a different conversation in its envelope.
+	entry.summary = totals.summary(f.id, sortedKeys(agents), sortedKeys(models), byModel)
+	entry.summary.pushes = pushes
 	entry.toolOccurrences = tools.occurrences
 	entry.ok = true
 	return entry, nil
 }
 
-// warmSummaries decodes every conversation file into the cache, newest
-// first, so the page the viewer opens on is ready before the older store
-// is. It runs in the background and never on a request path. A request that
-// reaches a file the warm is decoding waits for that one decode, see get.
-//
-// Warming is best effort. A file that fails to decode is left uncached for
-// a later request to retry and report.
-func (s *Storage) warmSummaries(ctx context.Context) {
-	files, err := s.conversationFiles()
+// warmSummaries starts with the newest conversations. Failed decodes stay
+// uncached so the next request can retry them and report the error.
+func (s *Storage) warmSummaries(ctx context.Context) (bool, error) {
+	for {
+		v, err := s.beginRead(ctx)
+		if err != nil {
+			return false, err
+		}
+		files, err := v.queryConversationFiles()
+		v.close()
+		if err != nil {
+			return false, err
+		}
+		sqlReads := v.tx != nil
+		switched := false
+		for _, f := range files {
+			if err := ctx.Err(); err != nil {
+				return sqlReads, err
+			}
+			if sqlReads {
+				s.warmSQLSummary(ctx, f.id)
+				continue
+			}
+			if ready, err := s.sqliteReadsReady(); err != nil {
+				return false, err
+			} else if ready {
+				switched = true
+				break
+			}
+			_, _ = s.summaries.getContext(ctx, f, nil)
+		}
+		if !switched {
+			return sqlReads, ctx.Err()
+		}
+	}
+}
+
+// A transaction across the whole warm would prevent SQLite from recycling
+// its write-ahead log. Read the current revision again in each short transaction.
+func (s *Storage) warmSQLSummary(ctx context.Context, id string) {
+	v, err := s.beginRead(ctx)
 	if err != nil {
 		return
 	}
-	for _, f := range files {
-		if ctx.Err() != nil {
-			return
-		}
-		_, _ = s.summaries.get(f)
+	defer v.close()
+	if f, ok, err := v.conversationFileByID(id); err == nil && ok {
+		_, _ = v.summaryEntryContext(ctx, f, nil)
 	}
 }

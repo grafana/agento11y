@@ -2,7 +2,10 @@ package local
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"log"
+	"os"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -55,15 +58,11 @@ func toolResultMsg(name, content string) agento11y.Message {
 	}
 }
 
-// TestSearchConversations covers the headline behaviours the design
-// handoff and the spec require: matching text/thinking/tool I/O,
-// ranking by total match count, newest-first tiebreak, the AND across
-// terms, case-insensitivity, and empty-query short-circuit.
 func TestSearchConversations(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testSearchConversations)
+}
 
-	// conv-A: one tool result mentioning "rate limit", one prompt
-	// repeating "rate".
+func testSearchConversations(t *testing.T, s *Storage) {
 	writeGenWithMessages(t, s, "conv-A", "g1",
 		[]agento11y.Message{textMsg(agento11y.RoleUser, "Hit the rate limit on the gateway.")},
 		[]agento11y.Message{
@@ -94,33 +93,24 @@ func TestSearchConversations(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, hits, 2, "conv-B mentions only one of the two terms; AND filter drops it")
 
-		// conv-A has 4 matches (2 "rate" + 2 "limit"); conv-C has 2.
 		assert.Equal(t, "conv-A", hits[0].ID)
+		assert.Equal(t, 6, hits[0].MatchCount)
 		assert.Equal(t, "conv-C", hits[1].ID)
-		assert.Greater(t, hits[0].MatchCount, hits[1].MatchCount)
+		assert.Equal(t, 2, hits[1].MatchCount)
 		assert.NotEmpty(t, hits[0].Snippet)
 		assert.Equal(t, "g1", hits[0].GenerationID, "snippet should point at the first matching turn")
 	})
 
 	t.Run("tiebreak prefers newest last_activity", func(t *testing.T) {
-		// Both conversations match "limit" exactly once, so the tie
-		// is broken by last_activity.
-		hits, err := s.SearchConversations(context.Background(), "limit", 0)
+		hits, err := s.SearchConversations(context.Background(), "rate", 0)
 		require.NoError(t, err)
-		require.GreaterOrEqual(t, len(hits), 2)
-		// conv-C (12:00) is newer than conv-A (10:00:05) but conv-A
-		// has more matches; assert conv-C precedes any equally-ranked
-		// older hit.
-		for i := 1; i < len(hits); i++ {
-			if hits[i-1].MatchCount == hits[i].MatchCount {
-				assert.False(t, hits[i-1].LastActivity.Before(hits[i].LastActivity),
-					"hit %d (%s) should not be older than hit %d (%s)",
-					i-1, hits[i-1].LastActivity, i, hits[i].LastActivity)
-			}
-		}
+		require.Len(t, hits, 3)
+		assert.Equal(t, hits[1].MatchCount, hits[2].MatchCount)
+		assert.Equal(t, "conv-C", hits[1].ID)
+		assert.Equal(t, "conv-B", hits[2].ID)
 	})
 
-	t.Run("case-insensitive substring matches", func(t *testing.T) {
+	t.Run("case-insensitive prefix matches", func(t *testing.T) {
 		hits, err := s.SearchConversations(context.Background(), "RATE", 0)
 		require.NoError(t, err)
 		assert.NotEmpty(t, hits)
@@ -166,6 +156,134 @@ func TestSearchConversations(t *testing.T) {
 		assert.Greater(t, hit.Calls, 0)
 		assert.Equal(t, "ok", hit.Status)
 	})
+}
+
+func TestSearchWordPrefixesAcrossGenerations(t *testing.T) {
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		write := func(convID, genID, body string) {
+			t.Helper()
+			writeGenWithMessages(t, s, convID, genID, nil,
+				[]agento11y.Message{textMsg(agento11y.RoleAssistant, body)}, "2026-05-21T10:00:00Z")
+		}
+		padding := strings.Repeat("x", 2*snippetWindow)
+		write("split", "infix", "stderr panic")
+		write("split", "first", "stderr "+padding+" (ERRor)")
+		write("split", "last", "PANIC: panic:retry")
+		write("together", "both", "stderr stderr stderr Error "+padding+" panic:")
+		write("no-colon", "bare", "error panic panic")
+		write("no-prefix", "inside", "stderr panic:")
+
+		hits, err := s.SearchConversations(t.Context(), "panic:\tErr err", 0)
+		require.NoError(t, err)
+		require.Len(t, hits, 2)
+		assert.Equal(t, "split", hits[0].ID)
+		assert.Equal(t, 3, hits[0].MatchCount)
+		assert.Equal(t, "first", hits[0].GenerationID)
+		assert.Contains(t, hits[0].Snippet, "ERRor")
+		assert.NotContains(t, hits[0].Snippet, "stderr")
+		assert.Equal(t, "together", hits[1].ID)
+		assert.Equal(t, 2, hits[1].MatchCount)
+		assert.Contains(t, hits[1].Snippet, "Error", "use the first match in the text, not the first query term")
+		assert.NotContains(t, hits[1].Snippet, "panic:")
+	})
+}
+
+func TestSearchLiteralTerms(t *testing.T) {
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		body := "stderr 二err 1err e\u0301err _Error errant ÉrrOR \"café\" panic panic: a+b aab done!!! İstanbul ΣΟΣ"
+		writeGenWithMessages(t, s, "conv", "gen", nil,
+			[]agento11y.Message{textMsg(agento11y.RoleAssistant, body)}, "2026-05-21T10:00:00Z")
+		for _, tc := range []struct {
+			query string
+			count int
+		}{
+			{"err", 2}, {"Érr", 1}, {"cafe", 0}, {"CAFÉ", 1}, {`"café"`, 1},
+			{"panic:", 1}, {"panic!", 0}, {"!!!", 1}, {"*", 0}, {`"`, 2},
+			{"a+b", 1}, {"a+b !!!", 2}, {"err\u00a0!!!", 3}, {"err café*", 0},
+			{"ist", 1}, {"σοσ", 1}, {"panic: :retry", 0},
+		} {
+			hits, err := s.SearchConversations(t.Context(), tc.query, 0)
+			require.NoError(t, err, tc.query)
+			if tc.count == 0 {
+				assert.Empty(t, hits, tc.query)
+				continue
+			}
+			require.Len(t, hits, 1, tc.query)
+			assert.Equal(t, tc.count, hits[0].MatchCount, tc.query)
+		}
+	})
+}
+
+func TestSearchAfterUnicodeSeparator(t *testing.T) {
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		writeGenWithMessages(t, s, "conv", "gen", nil,
+			[]agento11y.Message{textMsg(agento11y.RoleAssistant, "🧪report panic:retry")}, "2026-05-21T10:00:00Z")
+		hits, err := s.SearchConversations(t.Context(), "rep panic: :retry", 0)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		assert.Equal(t, 3, hits[0].MatchCount)
+		assert.Equal(t, "🧪report panic:retry", hits[0].Snippet)
+	})
+}
+
+func TestSearchReportsSkippedLines(t *testing.T) {
+	s, db := newMigrationTestStore(t)
+	writeGenWithMessages(t, s, "partial", "gen", nil,
+		[]agento11y.Message{textMsg(agento11y.RoleAssistant, "needle")}, "2026-05-21T10:00:00Z")
+	appendRaw(t, s.Path(ConversationsDir+"/partial.jsonl"), "not-json\n")
+	appendRaw(t, s.Path(ConversationsDir+"/unreadable.jsonl"), "not-json\n")
+	var logs strings.Builder
+	s.SetLogger(log.New(&logs, "", 0))
+	check := func() {
+		t.Helper()
+		logs.Reset()
+		hits, err := s.SearchConversations(t.Context(), "needle", 1)
+		require.NoError(t, err)
+		require.Len(t, hits, 1)
+		assert.Equal(t, "local: search: skipped 2 unparseable lines\n", logs.String())
+	}
+	check()
+	s.sql = db
+	runTestMigration(t, s)
+	require.NoError(t, os.Rename(s.Path(ConversationsDir), s.Path("legacy")))
+	check()
+}
+
+func TestSQLiteSearchPropagatesRowErrors(t *testing.T) {
+	db := newSQLiteStorage(t).sql.db
+	for _, tt := range []struct {
+		name            string
+		rowsBeforeError int
+	}{
+		{"before any rows", 0},
+		{"after one row", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			query := func() *sql.Rows {
+				t.Helper()
+				// modernc steps once in QueryContext. Consume a dummy row so even
+				// the first failure reaches the scorer through Next and Err.
+				rows, err := db.QueryContext(t.Context(), `SELECT 0, '', ''
+					UNION ALL SELECT 1, 'conv', 'needle' WHERE ?
+					UNION ALL SELECT 2, 'conv', json_extract('invalid-json', '$')`, tt.rowsBeforeError)
+				require.NoError(t, err)
+				require.True(t, rows.Next())
+				return rows
+			}
+			rows := query()
+			var scanned int
+			for rows.Next() {
+				scanned++
+			}
+			require.NoError(t, rows.Close())
+			require.ErrorContains(t, rows.Err(), "malformed JSON")
+			require.Equal(t, tt.rowsBeforeError, scanned)
+
+			scores, err := scoreSearchRows(query(), []string{"needle"})
+			require.ErrorContains(t, err, "malformed JSON")
+			assert.Nil(t, scores)
+		})
+	}
 }
 
 // TestSearchLastActivityReceivedAtFallback pins the ordering when a
@@ -238,34 +356,45 @@ func TestSearchTerms(t *testing.T) {
 // TestBuildSnippet asserts the snippet preserves casing, surrounds the
 // match with context, and stays bounded under the byte cap.
 func TestBuildSnippet(t *testing.T) {
-	body := "Hit the rate limit on the gateway in production."
-	got := buildSnippet(body, "hit the rate limit on the gateway in production.", "rate")
-	assert.Contains(t, got, "rate", "snippet should contain the matched term with original casing")
+	snippet := func(text, term string) string {
+		t.Helper()
+		var score searchScore
+		var snippet string
+		require.True(t, score.match(text, []string{term}, &snippet))
+		return snippet
+	}
+	got := snippet("Hit the RATE limit on the gateway in production.", "rate")
+	assert.Contains(t, got, "RATE", "snippet should contain the matched term with original casing")
 	assert.LessOrEqual(t, len(got), snippetMaxLen+4, "snippet stays bounded with room for the ellipsis")
+
+	clipped := "stderr " + strings.Repeat("x", snippetWindow-len("err  ")) + " error"
+	got = snippet(clipped, "err")
+	assert.NotContains(t, got, "…err ")
+	assert.Contains(t, got, "error")
 
 	// Big input should not blow the byte cap.
 	huge := strings.Repeat("x", 10_000) + " needle " + strings.Repeat("y", 10_000)
-	got = buildSnippet(huge, huge, "needle")
+	got = snippet(huge, "needle")
 	assert.LessOrEqual(t, len(got), snippetMaxLen+4)
 	assert.Contains(t, got, "needle")
 
 	// Unicode case folding that expands byte length (Ⱥ 2B -> ⱥ 3B) must not
 	// panic or split a UTF-8 rune, and must still locate the match.
 	expanded := strings.Repeat("Ⱥ", 120) + " needle " + strings.Repeat("Ⱥ", 120)
-	got = buildSnippet(expanded, strings.ToLower(expanded), "needle")
+	got = snippet(expanded, "needle")
 	assert.True(t, utf8.ValidString(got), "snippet must stay valid UTF-8")
 	assert.Contains(t, got, "needle")
 
 	// Case folding that shrinks byte length (İ 2B -> i 1B under strings.ToLower)
 	// must stay safe and valid UTF-8.
 	dottedI := strings.Repeat("İ", 120) + " needle " + strings.Repeat("İ", 20)
-	got = buildSnippet(dottedI, strings.ToLower(dottedI), "needle")
+	got = snippet(dottedI, "needle")
 	assert.True(t, utf8.ValidString(got), "snippet must stay valid UTF-8")
 	assert.Contains(t, got, "needle")
 
 	// Multi-byte UTF-8 around both snippet window boundaries must never split a rune.
 	multibyte := strings.Repeat("🚀", 100) + " needle " + strings.Repeat("漢", 100)
-	got = buildSnippet(multibyte, multibyte, "needle")
+	got = snippet(multibyte, "needle")
 	assert.True(t, utf8.ValidString(got), "snippet must stay valid UTF-8")
 	assert.Contains(t, got, "needle")
 }

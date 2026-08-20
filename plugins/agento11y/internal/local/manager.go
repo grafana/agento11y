@@ -458,7 +458,8 @@ type serveOptions struct {
 	// env replaces the process environment for the server's environment
 	// settings when non-nil. It is a resolved environment, as dotenv.Resolve
 	// returns it.
-	env map[string]string
+	env     map[string]string
+	migrate func(context.Context, *Storage, *eventHub)
 }
 
 type runningServer struct {
@@ -503,8 +504,13 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 	if err != nil {
 		return nil, err
 	}
+	if err := storage.openSQL(logger); err != nil {
+		lock.Release()
+		return nil, err
+	}
 	listener, err := listenLocal(port)
 	if err != nil {
+		_ = storage.Close()
 		lock.Release()
 		return nil, fmt.Errorf("listen: %w", err)
 	}
@@ -554,6 +560,7 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 		cancelRequests()
 		srv.Close()
 		_ = listener.Close()
+		_ = storage.Close()
 		lock.Release()
 		return nil, fmt.Errorf("save status: %w", err)
 	}
@@ -562,13 +569,14 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 		logger.Printf("local: serving on %s (dir=%s)", rs.status.Endpoint, dir)
 	}
 
-	// The pass starts only after the status file exists: the process that
-	// spawned this daemon waits 5 seconds for that file, and stamping a large
-	// store takes longer. On the way out the pass stops at the next file, so
-	// waiting for it costs one file scan.
+	// The launcher waits only five seconds for the status file. Copying an
+	// existing store can take much longer.
+	if opts.migrate == nil {
+		opts.migrate = migrateStoreOnStartup
+	}
 	srv.background.Go(func() {
 		storage.PruneGuardLog(time.Now().UTC(), guardLogRetention)
-		repairStoreOnStartup(srv.ctx, storage, srv.hub)
+		opts.migrate(srv.ctx, storage, srv.hub)
 	})
 
 	go func() {
@@ -612,7 +620,7 @@ func (rs *runningServer) wait() error {
 }
 
 func (rs *runningServer) teardown() {
-	// Cancelling both contexts stops the repair pass, the summary warm,
+	// Cancelling both contexts stops the migration pass, the summary warm,
 	// history imports and forward deliveries. Close also closes the event
 	// hub, so open SSE streams return instead of holding the drain open.
 	rs.stop()
@@ -632,6 +640,9 @@ func (rs *runningServer) teardown() {
 	rs.requests.Wait()
 	rs.srv.forward.wait()
 	rs.srv.waitBackground()
+	if err := rs.srv.storage.Close(); err != nil {
+		rs.srv.storage.logf("local: close SQLite store: %v", err)
+	}
 	_ = removeStatusIf(rs.dir, rs.status)
 	rs.lock.Release()
 }

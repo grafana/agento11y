@@ -43,6 +43,27 @@ func cachedReplay(t *testing.T, s *Server, before time.Time, edits map[string]gu
 	return run
 }
 
+func TestReplayApplyAcrossMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{{"unchanged", 204}, {"replaced", 409}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, env := newGuardsServer(t)
+			t.Cleanup(s.Close)
+			at := s.now().Add(-time.Hour)
+			replayFixture(t, s, at, "session", "g", "git reset --hard")
+			apply := reviewedReplay(t, s, guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}})
+			migrateReplayStorage(t, s.storage)
+			if tc.name == "replaced" {
+				replayFixture(t, s, at, "session", "g", "git status")
+			}
+			replayPut(t, s, apply, tc.status)
+			require.Equal(t, tc.status == 204, guardsEnvEnabled(env, nil))
+		})
+	}
+}
+
 func TestReplayComparePHIWithSecretRedaction(t *testing.T) {
 	const mrn = "A1B2C3D4"
 	for _, tc := range []struct {

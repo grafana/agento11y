@@ -85,6 +85,37 @@ func TestLocalSearchAndShow_MissingStateDirStaysAbsent(t *testing.T) {
 	}
 }
 
+func TestLocalQueryWarnsAboutPendingHistory(t *testing.T) {
+	state := t.TempDir()
+	dir := filepath.Join(state, "agento11y", "local")
+	_, receiver, err := local.EnsureHosted(t.Context(), dir, local.HostOptions{ConfigPath: filepath.Join(state, "config.env")})
+	if err != nil || receiver == nil {
+		t.Fatalf("start test receiver: %v", err)
+	}
+	if err := receiver.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	seedLocalConversation(t, state, agento11y.Generation{ID: "gen", ConversationID: "pending", ConversationTitle: "needle"})
+	for _, cmd := range []string{"search", "show"} {
+		t.Run(cmd, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			withExit(t, func() {
+				if cmd == "search" {
+					runLocalSearch([]string{"needle", "--json"}, dir, &stdout, &stderr)
+				} else {
+					runLocalShow([]string{"pending"}, dir, &stdout, &stderr)
+				}
+			})
+			if !strings.Contains(stderr.String(), "local restart") || strings.Contains(stdout.String(), "local restart") {
+				t.Fatalf("expected a warning on stderr only, stdout=%q stderr=%q", stdout.String(), stderr.String())
+			}
+			if _, err := os.Stat(filepath.Join(dir, local.StatusFile)); !os.IsNotExist(err) {
+				t.Fatalf("query started receiver: %v", err)
+			}
+		})
+	}
+}
+
 func TestLocalSearchAndShow_EndToEnd(t *testing.T) {
 	tmp := t.TempDir()
 	stateHome := filepath.Join(tmp, "state")

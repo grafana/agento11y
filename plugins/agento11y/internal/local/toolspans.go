@@ -200,7 +200,7 @@ func (s *Storage) appendToolSpans(records []toolSpanRecord) ([]string, error) {
 	for _, conversationID := range order {
 		name := filepath.Join(ToolSpansDir, conversationID+".jsonl")
 		path := s.Path(name)
-		written, err := appendJSONL(s, name, groups[conversationID], nil)
+		written, err := appendJSONL(s, name, groups[conversationID])
 		if written > 0 || err != nil {
 			s.toolSpans.invalidate(path)
 		}

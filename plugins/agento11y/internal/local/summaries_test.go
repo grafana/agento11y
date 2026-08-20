@@ -81,6 +81,14 @@ func TestSummaryCache(t *testing.T) {
 			wantDecodes: 2,
 		},
 		{
+			name: "a changed source revision is decoded again",
+			change: func(_ *testing.T, _ *Storage, first conversationFile) conversationFile {
+				first.revision = "next"
+				return first
+			},
+			wantDecodes: 2,
+		},
+		{
 			name: "an invalidated entry is decoded again",
 			change: func(t *testing.T, s *Storage, first conversationFile) conversationFile {
 				s.summaries.invalidate(first.path)
@@ -151,7 +159,10 @@ func TestReplayReadsReservedSnapshot(t *testing.T) {
 }
 
 func TestDecodeFileSummaryTokenBucketsByModel(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testSummaryTokenBucketsByModel)
+}
+
+func testSummaryTokenBucketsByModel(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-A", "g1", agento11y.Generation{
 		Model:     agento11y.ModelRef{Name: "model-a"},
 		StartedAt: mustParse(t, "2026-08-03T10:00:00Z"),
@@ -174,8 +185,8 @@ func TestDecodeFileSummaryTokenBucketsByModel(t *testing.T) {
 		}}}},
 	}, "2026-08-03T10:01:01Z")
 
-	entry, err := s.summaries.get(conversationFileFor(t, s, "conv-A"))
-	require.NoError(t, err)
+	entry := loadTestSummaries(t, s)["conv-A"]
+	require.NotNil(t, entry)
 	require.True(t, entry.ok)
 	require.Len(t, entry.summary.TokenBucketsByModel, 2)
 
@@ -321,6 +332,31 @@ func TestSummaryCacheDecodesOncePerFile(t *testing.T) {
 	}
 }
 
+func TestSummaryCacheDoesNotShareInflightErrorsAcrossRevisions(t *testing.T) {
+	var c summaryCache
+	old := conversationFile{sql: true, id: "conv", revision: "old"}
+	next := old
+	next.revision = "new"
+	_, failed, owned := c.claim(old)
+	require.True(t, owned)
+	_, fresh, owned := c.claim(next)
+	require.True(t, owned, "a different revision must not wait on a failing decode")
+	failure := errors.New("bad old record")
+	_, err := c.fill(t.Context(), old, failed, nil, func(context.Context, conversationFile) (*fileSummary, error) {
+		return nil, failure
+	})
+	require.ErrorIs(t, err, failure)
+	_, waiting, owned := c.claim(next)
+	require.False(t, owned)
+	require.Same(t, fresh, waiting)
+	_, err = c.fill(t.Context(), next, fresh, nil, func(_ context.Context, f conversationFile) (*fileSummary, error) {
+		return &fileSummary{revision: f.revision}, nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, waiting.err)
+	assert.True(t, waiting.entry.matches(next))
+}
+
 // TestSummaryCacheDecodesAgainAfterAFailedDecode checks that a failure is
 // not cached and does not wedge the path: the caller waiting on it gets the
 // error, and a later read decodes the file again.
@@ -372,7 +408,8 @@ func TestWarmSummaries(t *testing.T) {
 	}
 
 	decoded := recordDecodes(&s.summaries)
-	s.warmSummaries(context.Background())
+	_, err := s.warmSummaries(context.Background())
+	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-new", "conv-old"}, *decoded,
 		"the newest conversation is warmed first: it is the page the viewer opens on")
 
@@ -418,9 +455,9 @@ func TestWarmStartsOnFirstViewerRead(t *testing.T) {
 	srv.WarmSummariesOnFirstRead()
 	warm := srv.warmStore
 	var warms atomic.Int64
-	srv.warmStore = func() {
+	srv.warmStore = func() (bool, error) {
 		warms.Add(1)
-		warm()
+		return warm()
 	}
 
 	postDiscard(t, srv, "/api/v1/generations:export", "application/json",
@@ -443,6 +480,117 @@ func TestWarmStartsOnFirstViewerRead(t *testing.T) {
 		"the store is warmed once, not once per request")
 }
 
+func TestWarmSwitchesToSQLMidWalk(t *testing.T) {
+	storage, store := newMigrationTestStore(t)
+	for _, id := range []string{"conv-A", "conv-B"} {
+		writeGen(t, storage, id, "g-"+id, agento11y.Generation{
+			Model:     agento11y.ModelRef{Name: "m"},
+			StartedAt: mustParse(t, "2026-08-03T10:00:00Z"),
+		}, "2026-08-03T10:00:01Z")
+	}
+	storage.sql = store
+	var jsonlDecodes int
+	storage.summaries.decode = func(f conversationFile) (*fileSummary, error) {
+		jsonlDecodes++
+		runTestMigration(t, storage)
+		return decodeFileSummary(f)
+	}
+	sqlReads, err := storage.warmSummaries(context.Background())
+	require.NoError(t, err)
+	assert.True(t, sqlReads)
+	assert.Equal(t, 1, jsonlDecodes, "the JSONL walk stops at the switch")
+	assert.Equal(t, 2, cachedSummaryCount(&storage.sqlSummaries))
+	assert.Zero(t, cachedSummaryCount(&storage.summaries))
+}
+
+func TestWarmSummariesRefreshesRevisionBeforeDecode(t *testing.T) {
+	s := newSQLiteStorage(t)
+	const received = "2026-08-03T10:00:00Z"
+	for _, id := range []string{"a", "b"} {
+		writeGen(t, s, id, "g", agento11y.Generation{}, received)
+	}
+	var warmed []conversationFile
+	s.sqlSummaries.decode = func(f conversationFile) (*fileSummary, error) {
+		warmed = append(warmed, f)
+		if f.id == "a" {
+			writeGen(t, s, "b", "g", agento11y.Generation{AgentName: "pi"}, received)
+		}
+		return &fileSummary{revision: f.revision, size: f.size, modTime: f.modTime}, nil
+	}
+	_, err := s.warmSummaries(t.Context())
+	require.NoError(t, err)
+	require.Len(t, warmed, 2)
+	require.Equal(t, "b", warmed[1].id)
+	var revision string
+	require.NoError(t, s.sql.db.QueryRow(`SELECT summary_revision FROM conversation WHERE conv_id='b'`).Scan(&revision))
+	assert.Equal(t, revision, warmed[1].revision)
+}
+
+func TestWarmSummariesCancellation(t *testing.T) {
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		writeGen(t, s, "conv", "g", agento11y.Generation{}, "2026-08-03T10:00:00Z")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		decode := func(conversationFile) (*fileSummary, error) {
+			cancel()
+			return nil, ctx.Err()
+		}
+		s.summaries.decode, s.sqlSummaries.decode = decode, decode
+		_, err := s.warmSummaries(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, cachedSummaryCount(&s.summaries))
+		assert.Zero(t, cachedSummaryCount(&s.sqlSummaries))
+	})
+}
+
+func TestWarmFollowsReadSource(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	writeGen(t, storage, "conv-A", "g-A", agento11y.Generation{
+		Model:     agento11y.ModelRef{Name: "m"},
+		StartedAt: mustParse(t, "2026-08-03T10:00:00Z"),
+		Usage:     agento11y.TokenUsage{InputTokens: 1},
+	}, "2026-08-03T10:00:01Z")
+	srv.WarmSummariesOnFirstRead()
+	warm := srv.warmStore
+	var warms atomic.Int64
+	srv.warmStore = func() (bool, error) {
+		warms.Add(1)
+		return warm()
+	}
+	read := func() {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/conversations", nil))
+		require.Equal(t, http.StatusOK, rr.Code)
+	}
+	warmedFrom := func(source warmSource) func() bool {
+		return func() bool {
+			srv.warmMu.Lock()
+			defer srv.warmMu.Unlock()
+			return !srv.warming && srv.warmed == source
+		}
+	}
+
+	read()
+	require.Eventually(t, warmedFrom(warmJSONL), 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, 1, cachedSummaryCount(&storage.summaries))
+	read()
+	assert.Never(t, func() bool { return warms.Load() > 1 }, 50*time.Millisecond, 5*time.Millisecond,
+		"a second read from the same source does not warm again")
+
+	store, err := openSQLStore(storage.Dir(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	storage.sql = store
+	runTestMigration(t, storage)
+	read()
+	require.Eventually(t, warmedFrom(warmSQL), 2*time.Second, 5*time.Millisecond,
+		"the switch to SQLite reads warms the SQL cache")
+	assert.EqualValues(t, 2, warms.Load())
+	assert.Equal(t, 1, cachedSummaryCount(&storage.sqlSummaries))
+	assert.Zero(t, cachedSummaryCount(&storage.summaries))
+}
+
 // TestWarmSummariesLeavesUndecodableFiles checks the warmer is best effort:
 // a file it cannot read stays uncached, so a later request decodes it and
 // reports the failure rather than inheriting a wrong answer.
@@ -456,9 +604,10 @@ func TestWarmSummariesLeavesUndecodableFiles(t *testing.T) {
 	}, "2026-08-03T10:00:01Z")
 	blockConversationFile(t, s, "conv-A")
 
-	s.warmSummaries(context.Background())
+	_, err := s.warmSummaries(context.Background())
+	require.NoError(t, err)
 	assert.Empty(t, s.summaries.entries)
 
-	_, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
+	_, _, err = s.ListConversations(context.Background(), ConversationListOptions{})
 	assert.Error(t, err, "the unreadable file is reported, not served from a warm entry")
 }
