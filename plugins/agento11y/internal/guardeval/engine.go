@@ -79,12 +79,16 @@ type Engine struct {
 
 // NewRulesEngine compiles one explicit ruleset, with no file on disk. It is how
 // a caller outside this package evaluates a ruleset it holds in memory. logger
-// may be nil.
-func NewRulesEngine(raw []json.RawMessage, logger *log.Logger) *Engine {
+// and classify may be nil.
+func NewRulesEngine(raw []json.RawMessage, logger *log.Logger, classify ShellPolicyClassifier) *Engine {
 	e := newEngine(logger)
-	e.compile(raw)
+	e.compile(raw, classify)
 	return e
 }
+
+// A ShellPolicyClassifier names the shell policy that Bash parsing applies to
+// a decoded rule, or returns "" to keep the rule on regex matching only.
+type ShellPolicyClassifier func(Rule) ShellPolicyProfile
 
 // NewEngine reads and compiles the configured rules file. It never fails: a
 // malformed rule contributes nothing and is reported through Status, so a typo
@@ -129,7 +133,7 @@ func (e *Engine) problem(msg string) {
 // step order matters: decode rule by rule so one malformed object does not stop
 // the rest, drop disabled rules, drop blank and duplicate ids so a naming
 // fault cannot compile twice, then compile.
-func (e *Engine) compile(raw []json.RawMessage) {
+func (e *Engine) compile(raw []json.RawMessage, classify ShellPolicyClassifier) {
 	rules, decodeErrs := DecodeRules(raw)
 	for _, err := range decodeErrs {
 		e.problem(err.Error())
@@ -146,7 +150,7 @@ func (e *Engine) compile(raw []json.RawMessage) {
 		e.problem(err.Error())
 	}
 
-	compiled, errs := compileGuardRules(enabled)
+	compiled, errs := compileGuardRules(enabled, classify)
 	for _, err := range errs {
 		e.problem(err.Error())
 	}
@@ -172,7 +176,7 @@ func compileContents(e *Engine, path string, data []byte) {
 		e.problem(fmt.Sprintf("parse %s: %v (no rules)", path, err))
 		return
 	}
-	e.compile(raw)
+	e.compile(raw, nil)
 }
 
 // userRulesPath is the file the rules are read from: the override, or
@@ -219,10 +223,17 @@ func (e *Engine) Evaluate(req agento11y.HookEvaluateRequest) Response {
 // checked between rules; a cancelled or expired context returns without a
 // completed allow, so a slow ruleset cannot fail-open past a deny.
 func (e *Engine) EvaluateWithTransform(ctx context.Context, req agento11y.HookEvaluateRequest) (Response, *Transform, error) {
+	return e.EvaluateWithShellMetadata(ctx, req, nil)
+}
+
+// EvaluateWithShellMetadata is EvaluateWithTransform for a host that attests
+// the shell dialect of some tool calls. Bash parsing applies only to those
+// calls; see ShellMetadata.
+func (e *Engine) EvaluateWithShellMetadata(ctx context.Context, req agento11y.HookEvaluateRequest, metadata []ShellMetadata) (Response, *Transform, error) {
 	if e == nil {
-		return evaluateWithTransform(ctx, nil, nil, req)
+		return evaluateWithTransform(ctx, nil, nil, req, metadata)
 	}
-	return evaluateWithTransform(ctx, e.rules, e.logger, req)
+	return evaluateWithTransform(ctx, e.rules, e.logger, req, metadata)
 }
 
 // Status reports what the engine compiled. The value is a copy: a caller
