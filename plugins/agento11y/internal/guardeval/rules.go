@@ -71,7 +71,7 @@ type CompiledRule struct {
 	match      []compiledMatch
 	filter     *toolFilter
 	transform  *Transform
-	evaluators []*compiledEvaluator
+	evaluators []compiledEvaluator
 	effect     Effect
 }
 
@@ -197,8 +197,9 @@ func (r *Rule) UnmarshalJSON(data []byte) error {
 // (enabled true, phase postflight, action_on_fail deny), pre-compiles the match
 // globs, tool-filter globs and transform regexes, and sorts by priority then
 // rule_id. A rule that fails to compile is skipped and reported; the remaining
-// rules still enforce.
-func compileGuardRules(raw []Rule) ([]CompiledRule, []error) {
+// rules still enforce. classify, when not nil, selects the rules whose
+// shell_command evaluator also gets Bash parsing.
+func compileGuardRules(raw []Rule, classify ShellPolicyClassifier) ([]CompiledRule, []error) {
 	out := make([]CompiledRule, 0, len(raw))
 	var errs []error
 	for _, r := range raw {
@@ -233,8 +234,12 @@ func compileGuardRules(raw []Rule) ([]CompiledRule, []error) {
 			continue
 		}
 
+		var profile ShellPolicyProfile
+		if classify != nil {
+			profile = classify(r)
+		}
 		var (
-			evaluators []*compiledEvaluator
+			evaluators []compiledEvaluator
 			evalErr    error
 		)
 		for i, spec := range r.Evaluators {
@@ -242,6 +247,9 @@ func compileGuardRules(raw []Rule) ([]CompiledRule, []error) {
 			if err != nil {
 				evalErr = fmt.Errorf("rule %q evaluator[%d]: %w", r.RuleID, i, err)
 				break
+			}
+			if regex, ok := ce.(*regexEvaluator); ok && profile != "" && regex.target == evalTargetShellCommand && regex.reject {
+				ce = &shellPolicyEvaluator{profile: profile, fallback: regex}
 			}
 			if ce != nil {
 				evaluators = append(evaluators, ce)

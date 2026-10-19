@@ -14,13 +14,13 @@ import (
 // test on any per-rule compile error.
 func compileRulesForTest(t *testing.T, raw ...Rule) []CompiledRule {
 	t.Helper()
-	rules, errs := compileGuardRules(raw)
+	rules, errs := compileGuardRules(raw, nil)
 	require.Empty(t, errs)
 	return rules
 }
 
 func evaluateForTest(rules []CompiledRule, logger *log.Logger, req agento11y.HookEvaluateRequest) Response {
-	resp, _, _ := evaluateWithTransform(context.Background(), rules, logger, req)
+	resp, _, _ := evaluateWithTransform(context.Background(), rules, logger, req, nil)
 	return resp
 }
 
@@ -36,7 +36,7 @@ func TestCompileGuardRules_BadInlineRegexSkipsOnlyThatRule(t *testing.T) {
 			Phase:      "postflight",
 			ToolFilter: &ToolFilterConfig{BlockedNames: []string{"Bash"}},
 		},
-	})
+	}, nil)
 	require.Len(t, errs, 1)
 	assert.Contains(t, errs[0].Error(), `rule "bad"`)
 	// The healthy rule still enforces: one uncompilable regex must not disable

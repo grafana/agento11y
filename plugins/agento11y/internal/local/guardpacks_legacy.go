@@ -30,14 +30,15 @@ var (
 	releasedGuardPacks = [][]byte{legacyGuardPacks, releasedGuardPacksV048, releasedGuardPacksV052}
 )
 
-// NewGuardsEngineFromContents upgrades unchanged legacy packs in memory before compilation.
+// NewGuardsEngineFromContents upgrades unchanged legacy packs in memory before compilation
+// and gives unchanged stock shell packs Bash parsing.
 // It does not read or write path; path only identifies file diagnostics.
 func NewGuardsEngineFromContents(path string, data []byte, logger *log.Logger) *guardeval.Engine {
 	raw, err := guardeval.ParseRules(data)
 	if err != nil {
 		return guardeval.NewEngineFromContents(path, data, logger)
 	}
-	return guardeval.NewRulesEngine(upgradeLegacyPackRules(raw), logger)
+	return guardeval.NewRulesEngine(upgradeLegacyPackRules(raw), logger, classifyStockShellPolicy)
 }
 
 func refreshStoredPackRule(rule guardeval.Rule) (guardeval.Rule, error) {

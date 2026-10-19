@@ -18,7 +18,8 @@ import (
 // deny shows up in review as a change to this file. Set UPDATE_GOLDENS=1 to
 // rewrite want; release stays as v0.52 judged it. A command v0.52 denied that
 // the packs now allow fails the test unless its intended note says why, which
-// UPDATE_GOLDENS never writes.
+// UPDATE_GOLDENS never writes. Bash parsing may allow a command a pack's regex
+// denies only when parsed_allow names that pack.
 const shellCorpus = "testdata/shell-corpus.jsonl"
 
 type shellCorpusCase struct {
@@ -27,18 +28,24 @@ type shellCorpusCase struct {
 	Release  []string `json:"release,omitempty"`
 	Want     []string `json:"want,omitempty"`
 	Intended string   `json:"intended,omitempty"`
+	// ParsedAllow lists packs whose regex denies the command and whose Bash
+	// parsing is meant to allow it, such as a quoted mention.
+	ParsedAllow []string `json:"parsed_allow,omitempty"`
 }
 
 func TestShellPackCorpus(t *testing.T) {
 	ids := []string{packGit, packDestructive, packPermissions, packDisk, packFiles}
 	engines := make([]*guardeval.Engine, len(ids))
+	stockEngines := make([]*guardeval.Engine, len(ids))
 	for i, id := range ids {
 		rule, err := packRule(id)
 		require.NoError(t, err)
 		data, err := guardeval.EncodeRules([]guardeval.Rule{rule})
 		require.NoError(t, err)
 		engines[i] = guardeval.NewEngineFromContents("guards.toml", data, nil)
+		stockEngines[i] = NewGuardsEngineFromContents("guards.toml", data, nil)
 		require.Empty(t, engines[i].Status().Errors)
+		require.Empty(t, stockEngines[i].Status().Errors)
 	}
 	data, err := os.ReadFile(shellCorpus)
 	require.NoError(t, err)
@@ -52,11 +59,23 @@ func TestShellPackCorpus(t *testing.T) {
 		require.NoError(t, json.Unmarshal(line, &c))
 		input, err := json.Marshal(map[string]string{"command": c.Command})
 		require.NoError(t, err)
-		var got []string
+		var got, parsedAllow []string
 		for i, id := range ids {
-			if engines[i].Evaluate(packRequest("Bash", string(input))).Action == agento11y.HookActionDeny {
+			req := packRequest("Bash", string(input))
+			legacy := engines[i].Evaluate(req)
+			stock := stockEngines[i].Evaluate(req)
+			require.Equal(t, legacy, stock, "%s without shell metadata: %q", id, c.Command)
+			parsed, _, err := stockEngines[i].EvaluateWithShellMetadata(t.Context(), req, []guardeval.ShellMetadata{{Dialect: "bash"}})
+			require.NoError(t, err)
+			if legacy.Action == agento11y.HookActionDeny {
 				got = append(got, id)
+				if parsed.Action != agento11y.HookActionDeny {
+					parsedAllow = append(parsedAllow, id)
+				}
 			}
+		}
+		if !slices.Equal(parsedAllow, c.ParsedAllow) {
+			t.Errorf("%q: Bash parsing allows %v that regex denies, want %v; parsed_allow lists only intended differences", c.Command, parsedAllow, c.ParsedAllow)
 		}
 		for _, id := range c.Release {
 			if !slices.Contains(got, id) && c.Intended == "" {

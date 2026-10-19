@@ -79,7 +79,7 @@ func TestTransformModeComposition(t *testing.T) {
 				require.NoError(t, err)
 				raw = append(raw, rule)
 			}
-			engine := NewRulesEngine(raw, nil)
+			engine := NewRulesEngine(raw, nil, nil)
 			require.Empty(t, engine.Status().Errors)
 			in := agento11y.HookInput{Output: []agento11y.Message{{Role: "assistant", Parts: []agento11y.Part{{
 				Kind:     agento11y.PartKindToolCall,

@@ -188,7 +188,7 @@ func TestRegexEvaluator_RejectAndTarget(t *testing.T) {
 			ce, err := compileEvaluator(EvaluatorSpec{Kind: "regex", Config: tc.config})
 			require.NoError(t, err)
 			require.NotNil(t, ce)
-			_, passed, explanation := runEvaluator(ce, tc.input)
+			_, passed, explanation := ce.evaluate(tc.input, nil)
 			assert.Equal(t, tc.wantPassed, passed)
 			if tc.wantExplanation != "" {
 				assert.Equal(t, tc.wantExplanation, explanation)
@@ -243,7 +243,7 @@ func TestEngineReportsRemovedTargetAndKeepsOtherRules(t *testing.T) {
 		raw = append(raw, encoded)
 	}
 
-	engine := NewRulesEngine(raw, nil)
+	engine := NewRulesEngine(raw, nil, nil)
 	require.Len(t, engine.Status().Errors, 1)
 	assert.Contains(t, engine.Status().Errors[0], `target "tool_and_prompt" is invalid`)
 	assert.Contains(t, engine.Status().Errors[0], "response, input, system_prompt, tool_arguments, shell_command")
