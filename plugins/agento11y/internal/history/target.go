@@ -16,21 +16,19 @@ import (
 // defaults before exporter construction and ledger selection. To change a
 // resolved destination, construct a new Target instead of editing its fields.
 type Target struct {
-	Endpoint                   string // generation API endpoint; also the Cloud ledger identity
-	OTLPEndpoint               string
-	Protocol                   agento11y.GenerationExportProtocol
-	ContentMode                string
-	TenantID                   string
-	AuthToken                  string
-	EnableExperimentalFeatures *bool
+	Endpoint     string // generation API endpoint; also the Cloud ledger identity
+	OTLPEndpoint string
+	Protocol     agento11y.GenerationExportProtocol
+	ContentMode  string
+	TenantID     string
+	AuthToken    string
 	// Headers replaces ambient headers on both transports when non-nil.
 	// OTLPHeaders overrides just the collector headers when non-nil.
 	Headers     map[string]string
 	OTLPHeaders map[string]string
 	// Lookup and Getenv replace the process environment for the settings a
-	// Target leaves unset, such as AGENTO11Y_PROTOCOL, the experimental
-	// opt-in and OTEL_SERVICE_NAME. Lookup resolves alias families and Getenv
-	// reads exact keys. Nil reads the process environment. The process
+	// Target leaves unset, such as AGENTO11Y_PROTOCOL and OTEL_SERVICE_NAME.
+	// Lookup resolves alias families and Getenv reads exact keys. Nil reads the process environment. The process
 	// environment always supplies the ambient OTLP endpoint that fills an
 	// empty OTLPEndpoint, the ENDPOINT and INSECURE that fill an empty
 	// Endpoint, and the SDK client's own settings, such as USER_ID and TAGS.
@@ -52,9 +50,6 @@ func (t Target) effective() Target {
 func cloneTarget(t Target) Target {
 	t.Headers = maps.Clone(t.Headers)
 	t.OTLPHeaders = maps.Clone(t.OTLPHeaders)
-	if t.EnableExperimentalFeatures != nil {
-		t.EnableExperimentalFeatures = new(*t.EnableExperimentalFeatures)
-	}
 	return t
 }
 
@@ -71,57 +66,40 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 	t := cloneTarget(target)
 	lookupEnv, getenv := t.envReaders()
 	t.OTLPEndpoint = strings.TrimSpace(t.OTLPEndpoint)
+	var err error
+	t.Protocol, err = envconfig.SelectGenerationTransportWith(func(suffix string) (string, string, bool) {
+		if t.Protocol != "" {
+			return string(t.Protocol), "Target.Protocol", true
+		}
+		return lookupEnv(suffix)
+	})
+	if err != nil {
+		return Target{}, err
+	}
 	t.Endpoint = t.endpoint()
 	if t.Endpoint == "" {
 		return Target{}, errors.New("history: no endpoint configured for import (set AGENTO11Y_ENDPOINT or use --local)")
 	}
 	local := envconfig.IsLocalEndpoint(t.Endpoint)
-	requestedProtocol := string(t.Protocol)
-	if requestedProtocol == "" {
-		requestedProtocol, _, _ = lookupEnv("PROTOCOL")
-	}
-	if t.OTLPEndpoint == "" && (local || strings.EqualFold(strings.TrimSpace(requestedProtocol), "otel")) {
-		// HTTP backfills must not add old usage to ambient Cloud metrics.
-		// ProbeConfig freezes insecure settings and signal suffixes as provider setup does.
-		if _, traces, ok := otel.ProbeConfig(); ok {
+	// Only OTel backfills look up an OTLP route: an HTTP backfill must not add
+	// old usage to ambient Cloud metrics. A caller-supplied route is kept.
+	if t.OTLPEndpoint == "" && t.Protocol == agento11y.GenerationExportProtocolOTel {
+		if local {
+			// Derive locally before consulting ambient Cloud settings: a local
+			// backfill must never inherit their collector or authorization.
+			t.OTLPEndpoint = strings.TrimRight(t.Endpoint, "/") + "/otlp"
+		} else if _, traces, ok := otel.ProbeConfig(); ok {
+			// Freeze insecure settings and signal suffixes as provider setup does.
 			t.OTLPEndpoint = strings.TrimSuffix(traces.URL, "/v1/traces")
 		}
-	}
-	if local && strings.TrimSpace(target.OTLPEndpoint) == "" &&
-		(t.OTLPEndpoint != "" || strings.EqualFold(strings.TrimSpace(requestedProtocol), "otel")) {
-		// An ambient Cloud collector must never receive a local backfill.
-		t.OTLPEndpoint = strings.TrimRight(t.Endpoint, "/") + "/otlp"
 	}
 	if local && t.OTLPEndpoint != "" && !envconfig.IsLocalEndpoint(t.OTLPEndpoint) {
 		return Target{}, errors.New("history: local imports require a loopback OTLP endpoint")
 	}
-	if t.EnableExperimentalFeatures == nil {
-		t.EnableExperimentalFeatures = new(envconfig.ParseBool(getenv(agento11y.EnvEnableExperimentalFeatures)))
-	}
-	look := func(suffix string) (string, string, bool) {
-		switch suffix {
-		case "PROTOCOL":
-			if t.Protocol != "" {
-				return string(t.Protocol), "Target.Protocol", true
-			}
-		case "OTEL_EXPORTER_OTLP_ENDPOINT":
-			return t.OTLPEndpoint, "Target.OTLPEndpoint", t.OTLPEndpoint != ""
+	if t.Protocol == agento11y.GenerationExportProtocolOTel {
+		if err := envconfig.ValidateGenerationOTLPEndpoint(t.OTLPEndpoint); err != nil {
+			return Target{}, err
 		}
-		return lookupEnv(suffix)
-	}
-	exact := func(key string) string {
-		if key == agento11y.EnvEnableExperimentalFeatures {
-			if *t.EnableExperimentalFeatures {
-				return "true"
-			}
-			return "false"
-		}
-		return ""
-	}
-	var err error
-	t.Protocol, err = envconfig.ResolveGenerationTransportWith(look, exact)
-	if err != nil {
-		return Target{}, err
 	}
 	if strings.TrimSpace(t.TenantID) == "" {
 		t.TenantID, _, _ = lookupEnv("AUTH_TENANT_ID")

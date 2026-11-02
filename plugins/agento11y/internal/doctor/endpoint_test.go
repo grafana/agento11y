@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 )
 
@@ -32,10 +33,19 @@ func TestGenerationOrdinaryCollector(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			env := map[string]string{"AGENTO11Y_PROTOCOL": "otel", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": "true", "OTEL_EXPORTER_OTLP_ENDPOINT": srv.URL, "AGENTO11Y_LOCAL": "false"}
+			env := map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": srv.URL, "AGENTO11Y_LOCAL": "false"}
 			r := Collect(t.Context(), Options{}, Params{OSEnv: env})
-			if r.Conversations.Health != HealthOK || traces != 1 || generations != 0 || r.Conversations.LocalCapability != nil {
+			if r.Conversations.Protocol != "otel" || r.Conversations.Health != HealthOK || traces != 1 || generations != 0 || r.Conversations.LocalCapability != nil {
 				t.Fatalf("conversations=%+v traces=%d other=%d", r.Conversations, traces, generations)
+			}
+			if r.Config.Health != HealthOK || r.Config.GenerationProtocol != (envValue{}) || r.Config.ExperimentalEnabled {
+				t.Fatalf("default config = %+v", r.Config)
+			}
+			messages := strings.Join(r.Conversations.Messages, " ")
+			for _, want := range []string{"generation storage is not verified", "Pi and OpenCode live plugins keep HTTP generation export"} {
+				if !strings.Contains(messages, want) {
+					t.Fatalf("default transport diagnostic missing %q: %s", want, messages)
+				}
 			}
 		})
 	}
@@ -50,7 +60,7 @@ func TestGenerationEffectiveLocalNotCloud(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	env := map[string]string{"AGENTO11Y_PROTOCOL": "otel", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": "true", "AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT": strings.Replace(srv.URL, "http://", "https://", 1) + "/otlp", "AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE": "true", "AGENTO11Y_AUTH_TENANT_ID": "tenant", "AGENTO11Y_OTEL_AUTH_TOKEN": "test-token"}
+	env := map[string]string{"AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT": strings.Replace(srv.URL, "http://", "https://", 1) + "/otlp", "AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE": "true", "AGENTO11Y_AUTH_TENANT_ID": "tenant", "AGENTO11Y_OTEL_AUTH_TOKEN": "test-token"}
 	r := Collect(t.Context(), Options{}, Params{OSEnv: env})
 	if r.Conversations.Health != HealthOK || r.Conversations.LocalCapability == nil || !r.Conversations.LocalCapability.OK {
 		t.Fatalf("conversations=%+v", r.Conversations)
@@ -64,13 +74,14 @@ func TestGenerationEffectiveLocalNotCloud(t *testing.T) {
 }
 
 func TestGenerationManagedLocalDestination(t *testing.T) {
-	for _, source := range []string{"shell", "config.env"} {
+	for _, source := range []string{"shell", "config.env", "login"} {
 		for _, tc := range []struct {
-			name           string
-			optIn, capable bool
-			want           Health
+			name                    string
+			optIn, capable, stopped bool
+			want                    Health
 		}{
-			{"capable", true, true, HealthOK}, {"old daemon", true, false, HealthError}, {"missing opt-in", false, true, HealthError},
+			{"capable", true, true, false, HealthOK}, {"old daemon", false, false, false, HealthError}, {"experimental disabled", false, true, false, HealthOK},
+			{"stopped daemon", false, true, true, HealthOK},
 		} {
 			t.Run(source+"/"+tc.name, func(t *testing.T) {
 				isolateEnv(t)
@@ -99,8 +110,20 @@ func TestGenerationManagedLocalDestination(t *testing.T) {
 				if err := local.SaveStatus(local.StateDir(), local.Status{PID: os.Getpid(), Endpoint: srv.URL}); err != nil {
 					t.Fatal(err)
 				}
-				env := map[string]string{"AGENTO11Y_LOCAL": "true", "AGENTO11Y_LOCAL_FORWARD": "false", "AGENTO11Y_PROTOCOL": "otel", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": fmt.Sprint(tc.optIn)}
-				if source == "config.env" {
+				wantCalls := 1
+				if tc.stopped {
+					srv.Close()
+					wantCalls = 0
+				}
+				env := map[string]string{"AGENTO11Y_LOCAL": "true", "AGENTO11Y_LOCAL_FORWARD": "false", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": fmt.Sprint(tc.optIn)}
+				if source == "login" {
+					// What Local-only login writes: no protocol and no OTLP endpoint.
+					env = envconfig.ExpandAliases(map[string]string{
+						envconfig.LegacyKey("LOCAL"): "true", envconfig.LegacyKey("LOCAL_FORWARD"): "false",
+						envconfig.LegacyKey(envconfig.AutoTagsSuffix): "true",
+					})
+				}
+				if source != "shell" {
 					var b strings.Builder
 					for k, v := range env {
 						fmt.Fprintf(&b, "%s=%s\n", k, v)
@@ -109,17 +132,17 @@ func TestGenerationManagedLocalDestination(t *testing.T) {
 					env = nil
 				}
 				r := Collect(context.Background(), Options{}, Params{OSEnv: env})
-				if r.Conversations.Health != tc.want || r.Config.Health != HealthOK && tc.optIn {
+				if r.Conversations.Health != tc.want || r.Config.Health != HealthOK {
 					t.Fatalf("conversations=%+v config=%+v", r.Conversations, r.Config)
 				}
 				if tc.want == HealthOK {
-					if r.exitCode() != 0 || health != 1 || traces != 1 || r.Conversations.Endpoint.Value != srv.URL+"/otlp" {
-						t.Fatalf("exit=%d health=%d traces=%d conversations=%+v", r.exitCode(), health, traces, r.Conversations)
+					if r.exitCode() != 0 || health != wantCalls || traces != wantCalls || r.Conversations.Endpoint.Value != srv.URL+"/otlp" || needsSetup(r) || !r.localCaptureConfigured {
+						t.Fatalf("exit=%d health=%d traces=%d needsSetup=%v localCapture=%v conversations=%+v", r.exitCode(), health, traces, needsSetup(r), r.localCaptureConfigured, r.Conversations)
 					}
 				} else if traces != 0 || r.exitCode() != 1 {
 					t.Fatalf("exit=%d traces=%d", r.exitCode(), traces)
 				}
-				if tc.optIn && !tc.capable && (health != 1 || !strings.Contains(strings.Join(r.Conversations.Messages, " "), "restart")) {
+				if !tc.capable && (health != 1 || !strings.Contains(strings.Join(r.Conversations.Messages, " "), "restart")) {
 					t.Fatalf("old daemon not rejected: health=%d section=%+v", health, r.Conversations)
 				}
 				if r.cloudReady() || r.exitCodeFor(Options{RequireCloud: true}) != 1 {
@@ -127,5 +150,69 @@ func TestGenerationManagedLocalDestination(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// With LOCAL_FORWARD on, hooks still send generations to the daemon, which
+// relays them to the Cloud collector. Doctor checks both.
+func TestGenerationForwardingChecksDaemon(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		capable, stopped bool
+		want             Health
+		wantCloud        int
+	}{
+		{name: "capable daemon", capable: true, want: HealthOK, wantCloud: 1},
+		{name: "old daemon", want: HealthError},
+		{name: "stopped daemon", stopped: true, want: HealthOK, wantCloud: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateEnv(t)
+			stubSeams(t)
+			daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/healthz" {
+					t.Errorf("daemon got %s; doctor must only check its capability", r.URL.Path)
+				}
+				if r.Header.Get("Authorization") != "" {
+					t.Error("daemon check sent Cloud authorization")
+				}
+				if tc.capable {
+					_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+				} else {
+					_, _ = io.WriteString(w, `{"status":"ok"}`)
+				}
+			}))
+			defer daemon.Close()
+			if err := local.SaveStatus(local.StateDir(), local.Status{PID: os.Getpid(), Endpoint: daemon.URL}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stopped {
+				daemon.Close()
+			}
+			var cloud int
+			collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/cloud/v1/traces" {
+					cloud++
+				}
+			}))
+			defer collector.Close()
+			env := map[string]string{
+				"AGENTO11Y_LOCAL": "true", "AGENTO11Y_LOCAL_FORWARD": "true",
+				"AGENTO11Y_ENDPOINT": "https://api.example.invalid", "AGENTO11Y_AUTH_TENANT_ID": "tenant", "AGENTO11Y_AUTH_TOKEN": "test-token",
+				// Not /otlp: a loopback /otlp route reads as a daemon.
+				"AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT": collector.URL + "/cloud",
+			}
+			r := Collect(context.Background(), Options{}, Params{OSEnv: env})
+			messages := strings.Join(r.Conversations.Messages, " ")
+			if r.Conversations.Health != tc.want || cloud != tc.wantCloud {
+				t.Fatalf("health=%q cloud probes=%d messages=%s", r.Conversations.Health, cloud, messages)
+			}
+			if !tc.capable && !tc.stopped && !strings.Contains(messages, "restart") {
+				t.Fatalf("old daemon not reported: %s", messages)
+			}
+			if tc.stopped && !strings.Contains(messages, "local daemon is not running") {
+				t.Fatalf("stopped daemon not reported: %s", messages)
+			}
+		})
 	}
 }

@@ -14,7 +14,7 @@ These modes configure Grafana SDKs and plugins, not third-party OpenTelemetry in
 | `full` | Export all content: generation messages, thinking, system prompts, tool arguments and results, embedding input texts. |
 | `no_tool_content` | Export full generation content. Omit tool-execution arguments and results unless the caller uses the legacy `IncludeContent` opt-in. Matches the pre-`ContentCaptureMode` SDK default. |
 | `metadata_only` | For gRPC/HTTP, preserve structure (message roles, part kinds, tool names, media kind/MIME metadata, model, token usage, timing, IDs) and strip text, tool arguments, tool results, media URLs/data URLs, thinking, system prompts, conversation titles, raw artifacts, tool descriptions, tool input schemas, and detailed error messages. |
-| `full_with_metadata_spans` | Send full content over gRPC/HTTP generation ingest, but omit content fields from OTel spans. With experimental OTel generation export, the SDK upgrades this mode to `full`. |
+| `full_with_metadata_spans` | Send full content over gRPC/HTTP generation ingest, but omit content fields from OTel spans. With OTel generation export (the `agento11y` CLI default; an experimental opt-in in the SDKs), this mode is upgraded to `full`. |
 
 `default` is never written into telemetry. It is the placeholder for "inherit"; the SDK resolves it to one of the four concrete modes before exporting anything.
 
@@ -27,7 +27,7 @@ These modes configure Grafana SDKs and plugins, not third-party OpenTelemetry in
 | `metadata_only` | Structure only. Messages, tool args/results, media URLs/data URLs, thinking, system prompts, conversation titles, artifacts, error text removed. | Content attributes omitted. | Arguments and results omitted. | Input texts omitted. |
 | `full_with_metadata_spans` | Full content. | Content attributes omitted (`agento11y.conversation.title` and related fields). | Arguments and results omitted. Equivalent to `metadata_only` for tool spans because there is no separate gRPC export for tool executions. | Input texts omitted. Equivalent to `metadata_only` for embedding spans for the same reason. |
 
-The matrix above describes gRPC/HTTP generation export with companion spans. Experimental OTel generation export differs as described below.
+The matrix above describes gRPC/HTTP generation export with companion spans. OTel generation export differs as described below.
 
 Embedding input text capture is gated by both the effective capture mode and `EmbeddingCapture.CaptureInput` / `embeddingCapture.captureInput`. Setting the flag does not bypass `metadata_only` or `full_with_metadata_spans`.
 
@@ -76,11 +76,11 @@ Skill names remain under metric retention even in reduced modes; use stable, non
 See [client metrics](./tool-call-vs-tool-execution.md#client-metrics) for applicability and cardinality.
 The local forwarder also strips the three private attributes from spans and span events in reduced modes.
 
-### Experimental OTel generation export
+### OTel generation export
 
 This SDK/launcher transport option is separate from ingestion of third-party OpenTelemetry GenAI spans. You do not need to enable it to use an existing framework's OTel instrumentation.
 
-OTel generation export sends generations as spans. See the [CLI guide](../../plugins/agento11y/README.md#experimental-otel-generation-export) for setup and supported agents.
+OTel generation export sends generations as spans. See the [CLI guide](../../plugins/agento11y/README.md#generation-transport) for setup and supported agents.
 
 | Selected mode | OTel generation export |
 | --- | --- |
@@ -97,7 +97,7 @@ No capture mode strips user-provided `metadata` or `tags` on a generation, tool 
 
 Capture modes decide *which fields ship*, not what's inside them. To sanitize the fields that do ship (e.g. strip secrets out of assistant text under `full`), use the pre-ingest redactor: `GenerationSanitizer` in Go, `generationSanitizer` in JS/TS, the equivalent in Python.
 
-`full_with_metadata_spans` only protects spans, subject to the Go/Python experimental OTel resolution caveat above. Generation content still flows through the SDK's generation export channel. Use `metadata_only` if you also want the ingest channel to receive no content.
+`full_with_metadata_spans` only protects spans, subject to the OTel resolution caveat above. Generation content still flows through the SDK's generation export channel. Use `metadata_only` if you also want the ingest channel to receive no content.
 
 JS and Java completed debug history is disabled by default (`debugBufferSize: 0`).
 Opt in programmatically with `new Agento11yClient({ debugBufferSize: 64 })` in JS or `new Agento11yClientConfig().setDebugBufferSize(64)` in Java.
