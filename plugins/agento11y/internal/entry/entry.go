@@ -57,6 +57,7 @@ import (
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agentinstall"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/agy"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex"
 	codexconfig "github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/config"
@@ -193,6 +194,7 @@ var agents = map[string]agentHook{
 	"copilot":     copilot.Hook,
 	"cursor":      cursor.Hook,
 	"vibe":        vibe.Hook,
+	"agy":         agy.Hook,
 	"kiro":        kiro.Hook,
 }
 
@@ -207,6 +209,7 @@ var launchers = map[string]agentLauncher{
 	"opencode": opencode.Launch,
 	"pi":       pi.Launch,
 	"vibe":     vibe.Launch,
+	"agy":      agy.Launch,
 	"kiro":     kiro.Launch,
 }
 
@@ -355,7 +358,7 @@ var (
 // runAgentInstall. a set rather than a chain of comparisons keeps run under the
 // gocyclo limit.
 var agentInstallers = map[string]bool{
-	"kiro": true, "claude": true, "copilot": true, "opencode": true, "pi": true, "chatgpt": true,
+	"agy": true, "kiro": true, "claude": true, "copilot": true, "opencode": true, "pi": true, "chatgpt": true,
 }
 
 // Main is the entrypoint shared by cmd/agento11y and cmd/sigil.
@@ -429,7 +432,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		return
 	}
 
-	if handleKiroUninstall(args, stderr) {
+	if handleWorkspaceUninstall(args, stderr) {
 		return
 	}
 
@@ -1033,6 +1036,8 @@ func runAgentInstall(agent string, args []string, stdout, stderr io.Writer) {
 	switch agent {
 	case "claude":
 		changed, err = claudeInstall(context.Background(), writer)
+	case "agy":
+		changed, err = agy.Install()
 	case "kiro":
 		changed, err = kiroInstall()
 	case "copilot":
@@ -1669,17 +1674,21 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 	}
 }
 
-// handleKiroUninstall routes removal before the launcher can forward the verb.
-func handleKiroUninstall(args []string, stderr io.Writer) bool {
-	if len(args) < 2 || args[0] != "kiro" || args[1] != "uninstall" {
+// handleWorkspaceUninstall routes removal before the launcher can forward the verb.
+func handleWorkspaceUninstall(args []string, stderr io.Writer) bool {
+	if len(args) < 2 || (args[0] != "kiro" && args[0] != "agy") || args[1] != "uninstall" {
 		return false
 	}
 	if len(args) != 2 {
-		usageError(stderr, "kiro uninstall", "unexpected arguments")
+		usageError(stderr, args[0]+" uninstall", "unexpected arguments")
 		exit(2)
 		return true
 	}
-	if err := kiroUninstall(); err != nil {
+	uninstall := kiroUninstall
+	if args[0] == "agy" {
+		uninstall = agy.Uninstall
+	}
+	if err := uninstall(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
 		exit(1)
 	}
