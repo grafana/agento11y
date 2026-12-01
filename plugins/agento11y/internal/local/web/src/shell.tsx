@@ -202,7 +202,7 @@ function Wordmark() {
             color: 'var(--fg-max)',
           }}
         >
-          agento11y:
+          agento11y
         </span>{' '}
         <span style={{ fontSize: 13, color: 'var(--fg2)' }}>Grafana Coding Agent Observability</span>
       </span>
