@@ -473,7 +473,8 @@ function NavTab({ label, href, active, onClick }: NavTabProps) {
             position: 'absolute',
             left: 0,
             right: 0,
-            bottom: 0,
+            // Just under the vertically centered label, not at the header's bottom edge.
+            top: 'calc(50% + 14px)',
             height: 2,
             background: 'var(--brandVertical)',
             borderRadius: 1,
