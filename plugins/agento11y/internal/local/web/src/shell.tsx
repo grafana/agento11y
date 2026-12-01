@@ -181,7 +181,7 @@ function Wordmark() {
     <div
       style={{
         display: 'flex',
-        alignItems: 'center',
+        alignItems: 'flex-start',
         gap: 9,
         userSelect: 'none',
       }}
@@ -199,7 +199,8 @@ function Wordmark() {
             display: 'block',
             fontSize: 17,
             fontWeight: 600,
-            lineHeight: 1.2,
+            // Matches the 22px logo so the title sits level with it.
+            lineHeight: '22px',
             letterSpacing: '-0.01em',
             color: 'var(--fg-max)',
           }}
