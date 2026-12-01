@@ -198,7 +198,7 @@ function Wordmark() {
           whiteSpace: 'nowrap',
         }}
       >
-        Grafana Agent Observability
+        agento11y: Coding Agent Observability
       </span>
     </div>
   );
