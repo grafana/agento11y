@@ -197,7 +197,7 @@ function Wordmark() {
         <span
           style={{
             display: 'block',
-            fontSize: 15,
+            fontSize: 17,
             fontWeight: 600,
             lineHeight: 1.2,
             letterSpacing: '-0.01em',
