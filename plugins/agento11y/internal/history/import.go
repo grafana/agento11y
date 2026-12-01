@@ -281,6 +281,13 @@ func RunImport(ctx context.Context, opts ImportOptions) (ImportResult, error) {
 			}
 			return result, err
 		}
+		var live map[int]bool
+		if opts.Agent == AgentAgy && !opts.Force {
+			live, err = agyLiveSteps(sess.SessionID, target)
+			if err != nil {
+				return result, err
+			}
+		}
 		turns := 0
 		for gen, err := range imp.Turns(ctx, sess) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -305,7 +312,7 @@ func RunImport(ctx context.Context, opts ImportOptions) (ImportResult, error) {
 			fillSource(&gen, opts.Agent, sess)
 			disambiguateCollidedConversation(&gen, collided, sess)
 			id := gen.Source.Identity()
-			if !ledger.ShouldImport(id, opts.Force) {
+			if live[gen.Source.TurnIndex] || !ledger.ShouldImport(id, opts.Force) {
 				result.Skipped++
 				continue
 			}

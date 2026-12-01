@@ -9,23 +9,25 @@ import (
 	"io"
 	"log"
 	"os"
-
-	"strconv"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/agy/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/tags"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/useragent"
 )
 
 type hookEvent struct {
+	Model        string   `json:"modelName"`
+	Invocation   int      `json:"invocationNum"`
 	StepIndex    int      `json:"stepIdx"`
 	Tool         toolCall `json:"toolCall"`
 	Error        string   `json:"error"`
@@ -37,17 +39,7 @@ type hookEvent struct {
 	Reason       string   `json:"terminationReason"`
 }
 
-type step struct {
-	Index   int        `json:"step_index"`
-	Type    string     `json:"type"`
-	Model   string     `json:"model"`
-	Created time.Time  `json:"created_at"`
-	Content string     `json:"content"`
-	Fresh   int64      `json:"input_tokens"`
-	Cached  int64      `json:"cache_read_tokens"`
-	Output  int64      `json:"output_tokens"`
-	Calls   []toolCall `json:"tool_calls"`
-}
+type step = transcript.Step[toolCall]
 type toolCall struct {
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
@@ -174,6 +166,14 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 				return err
 			}
 			state.Last = s.Index
+			dest := history.AgyLiveDestination()
+			if state.Exported == nil {
+				state.Exported = map[string]map[int]bool{}
+			}
+			if state.Exported[dest] == nil {
+				state.Exported[dest] = map[int]bool{}
+			}
+			state.Exported[dest][s.Index] = true
 			for idx := range state.Tools {
 				if i+1 == len(calls) || idx < calls[i+1].Index {
 					delete(state.Tools, idx)
@@ -188,22 +188,15 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 }
 
 func mapStep(e hookEvent, s step, first bool, end time.Time, reason string, mode agento11y.ContentCaptureMode, redactPrompt bool) (agento11y.GenerationStart, agento11y.Generation) {
-	provider := mapperutil.InferProvider(s.Model)
-	if provider == "" {
-		provider = "unknown"
-	}
 	version := envconfig.ResolveAgentVersion("")
 	start := agento11y.GenerationStart{
-		ID:             mapperutil.DeterministicID("agy", e.Conversation, strconv.Itoa(s.Index)),
+		ID:             transcript.GenerationID(e.Conversation, s.Index),
 		ConversationID: e.Conversation, AgentName: envconfig.ResolveAgentName("agy"), AgentVersion: version, EffectiveVersion: version,
-		Model: agento11y.ModelRef{Provider: provider, Name: s.Model}, Mode: agento11y.GenerationModeSync,
+		Model: s.ModelRef(), Mode: agento11y.GenerationModeSync,
 		OperationName: "generateText", StartedAt: s.Created, ContentCapture: mode,
 		Tags: tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD}),
 	}
-	gen := agento11y.Generation{CompletedAt: end, StopReason: reason, Usage: agento11y.TokenUsage{
-		InputTokens: s.Fresh + s.Cached, CacheReadInputTokens: s.Cached, OutputTokens: s.Output,
-		InputSemantics: agento11y.TokenInputSemanticsInclusive,
-	}}
+	gen := agento11y.Generation{CompletedAt: end, StopReason: reason, Usage: s.Usage()}
 	payload := mapperutil.NormalizePayloadContentMode(mode)
 	r := redact.New()
 	if first && payload != agento11y.ContentCaptureModeMetadataOnly && e.Prompt != "" {

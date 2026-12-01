@@ -212,7 +212,7 @@ rules in the Reference.
 | OpenCode | `agento11y opencode` | installs `@grafana/agento11y-opencode`; OpenCode 1.3.13 to 1.x or 2.0.22 to 2.x, other releases are refused; OpenCode 2 sessions get `--standalone` so a private server inherits launcher settings |
 | pi | `agento11y pi` | installs `@grafana/agento11y-pi` |
 | Vibe | `agento11y vibe` | shared Go binary via `hooks.toml` |
-| Google Antigravity CLI | `agento11y agy` | workspace hooks and CLI transcript |
+| Google Antigravity CLI | `agento11y agy` | workspace capture, prompt and tool guards, history import |
 | Kiro CLI 3 (experimental) | `agento11y kiro -- chat` | current workspace hooks; prompts/tools only, no assistant text, model usage, cost, or guards |
 
 After the first `agento11y codex` launch, open `/hooks` inside Codex and trust
@@ -469,7 +469,7 @@ For an offline dry run, use `agento11y guards test 'rm -rf ~/.ssh'`. It does not
 ### History import
 
 Until an import runs, the viewer and Grafana Cloud hold only sessions captured after installation.
-`agento11y history import` backfills sessions `claude-code`, `codex`, `cursor`, `opencode`, or `pi` already wrote to disk. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
+`agento11y history import` backfills sessions `agy`, `claude-code`, `codex`, `cursor`, `opencode`, or `pi` already wrote to disk. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
 An import sends generations and backdated trace spans but no metrics, so dashboards built on the `gen_ai.client.*` metrics leave imported history out.
 
 ```sh

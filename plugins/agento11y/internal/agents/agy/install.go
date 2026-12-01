@@ -29,8 +29,10 @@ type commandHook struct {
 }
 
 type hookGroup struct {
-	Stop        []commandHook `json:"Stop"`
-	PostToolUse []toolMatcher `json:"PostToolUse"`
+	PreInvocation []commandHook `json:"PreInvocation,omitempty"`
+	PreToolUse    []toolMatcher `json:"PreToolUse,omitempty"`
+	Stop          []commandHook `json:"Stop"`
+	PostToolUse   []toolMatcher `json:"PostToolUse"`
 }
 type toolMatcher struct {
 	Matcher string        `json:"matcher"`
@@ -39,8 +41,12 @@ type toolMatcher struct {
 
 func desired() (hookGroup, error) {
 	command, err := execpath.HookCommand("agy hook")
-	hooks := []commandHook{{Type: "command", Command: command, Timeout: 30}}
-	return hookGroup{Stop: hooks, PostToolUse: []toolMatcher{{Matcher: ".*", Hooks: hooks}}}, err
+	handlers := func(cmd string) []commandHook { return []commandHook{{Type: "command", Command: cmd, Timeout: 30}} }
+	tools := func(cmd string) []toolMatcher { return []toolMatcher{{Matcher: ".*", Hooks: handlers(cmd)}} }
+	return hookGroup{
+		PreInvocation: handlers(command + " PreInvocation"), PreToolUse: tools(command + " PreToolUse"),
+		Stop: handlers(command), PostToolUse: tools(command),
+	}, err
 }
 
 func matches(raw json.RawMessage, want hookGroup) bool {
@@ -69,10 +75,14 @@ func update(remove bool) (bool, error) {
 		}
 		raw, exists := (*groups)[group]
 		if exists {
-			if !matches(raw, want) {
+			legacy := want
+			legacy.PreInvocation = nil
+			legacy.PreToolUse = nil
+			current := matches(raw, want)
+			if !current && !matches(raw, legacy) {
 				return fmt.Errorf("customised %s group in %s", group, path)
 			}
-			if !remove {
+			if !remove && current {
 				return nil
 			}
 		} else if remove {

@@ -36,6 +36,7 @@ type AgentID string
 // their importer files so callers can name them without importing the agent
 // package and triggering its init.
 const (
+	AgentAgy        AgentID = "agy"
 	AgentClaudeCode AgentID = "claude-code"
 	AgentCodex      AgentID = "codex"
 	AgentCursor     AgentID = "cursor"

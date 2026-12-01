@@ -6,14 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/agy/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
-	"github.com/grafana/agento11y/plugins/agento11y/internal/xdg"
 )
 
 // PostToolUse identifies the transcript step containing the result. Only
@@ -28,12 +27,13 @@ type execution struct {
 }
 
 type session struct {
+	transcript.LiveReceipts
 	Last  int
 	Tools map[int]execution `json:",omitempty"`
 }
 
 func updateSession(id string, change func(*session, string) error) error {
-	path := filepath.Join(xdg.AppStateRoot(), "agy", xdg.SafeComponent(id)+".json")
+	path := transcript.StatePath(id)
 	return fragmentstore.WithFileLock(path, func() error {
 		state, _, err := fragmentstore.ReadJSON[session](path)
 		if err != nil {

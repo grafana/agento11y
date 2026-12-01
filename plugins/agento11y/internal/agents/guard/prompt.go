@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"reflect"
 	"strings"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -53,6 +54,8 @@ type PromptInput struct {
 
 // PromptResult is a host-independent prompt guard result.
 type PromptResult struct {
+	// Changed is true when the guard returned a replacement for the submitted prompt.
+	Changed bool
 	// Action is allow or deny.
 	Action agento11y.HookAction
 	// Reason explains a denial and is always set when Action is deny.
@@ -74,7 +77,7 @@ func (r PromptResult) Blocked() bool {
 // all messages and roles, so history could match assistant text or overflow
 // the judge prompt.
 //
-// Transform results are ignored because these hosts cannot rewrite prompts.
+// Changed lets a host that cannot replace a prompt stop a transformed request.
 func EvaluatePrompt(ctx context.Context, cfg envconfig.GuardsConfig, in PromptInput, logger *log.Logger) PromptResult {
 	if !cfg.Enabled {
 		return PromptResult{Action: agento11y.HookActionAllow}
@@ -159,7 +162,8 @@ func EvaluatePrompt(ctx context.Context, cfg envconfig.GuardsConfig, in PromptIn
 
 	deniedErr := agento11y.HookDeniedFromResponse(resp)
 	if deniedErr == nil {
-		return PromptResult{Action: agento11y.HookActionAllow}
+		changed := resp != nil && resp.TransformedInput != nil && resp.TransformedInput.Messages != nil && !reflect.DeepEqual(resp.TransformedInput.Messages, req.Input.Messages)
+		return PromptResult{Action: agento11y.HookActionAllow, Changed: changed}
 	}
 
 	var ruleReason string
