@@ -191,14 +191,24 @@ function Wordmark() {
         className="viewer-wordmark-text"
         style={{
           fontFamily: 'var(--fontFamily)',
-          fontSize: 15,
-          fontWeight: 600,
-          letterSpacing: '-0.01em',
-          color: 'var(--fg-max)',
           whiteSpace: 'nowrap',
         }}
       >
-        agento11y: Coding Agent Observability
+        <span
+          style={{
+            display: 'block',
+            fontSize: 15,
+            fontWeight: 600,
+            lineHeight: 1.2,
+            letterSpacing: '-0.01em',
+            color: 'var(--fg-max)',
+          }}
+        >
+          agento11y
+        </span>
+        <span style={{ display: 'block', fontSize: 11, lineHeight: 1.3, color: 'var(--fg2)' }}>
+          Grafana Coding Agent Observability
+        </span>
       </span>
     </div>
   );
