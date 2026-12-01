@@ -181,7 +181,7 @@ function Wordmark() {
     <div
       style={{
         display: 'flex',
-        alignItems: 'flex-start',
+        alignItems: 'center',
         gap: 9,
         userSelect: 'none',
       }}
@@ -196,20 +196,15 @@ function Wordmark() {
       >
         <span
           style={{
-            display: 'block',
             fontSize: 17,
             fontWeight: 600,
-            // Matches the 22px logo so the title sits level with it.
-            lineHeight: '22px',
             letterSpacing: '-0.01em',
             color: 'var(--fg-max)',
           }}
         >
-          agento11y
-        </span>
-        <span style={{ display: 'block', fontSize: 11, lineHeight: 1.3, color: 'var(--fg2)' }}>
-          Grafana Coding Agent Observability
-        </span>
+          agento11y:
+        </span>{' '}
+        <span style={{ fontSize: 13, color: 'var(--fg2)' }}>Grafana Coding Agent Observability</span>
       </span>
     </div>
   );
