@@ -282,12 +282,14 @@ export function maximumEstimatedTokenRate(prices: ModelPrices | null | undefined
   return maximum;
 }
 
-// Cursor hosted Grok SKUs are `cursor-grok-4.6-high-fast` or, on current
-// composers, `grok-4.7-high`. models.dev (and the Cloud catalog) key the
-// same model as `grok-4.6` / `grok-4.7`. Keep this suffix list in sync with
-// canonicalizeCursorModel in the cursor mapper. Longest overlapping
-// suffixes first. Bare `-fast` is omitted: xAI ships models named grok-*-fast.
-const CURSOR_GROK_EFFORT_SUFFIXES: string[] = [
+// Cursor appends an effort tier to model slugs (`cursor-grok-4.6-high-fast`,
+// `gpt-6.2-sol-medium`, `gemini-4-neon-high`). models.dev (and the Cloud
+// catalog) key the same models as `grok-4.6` / `gpt-6.2-sol` /
+// `gemini-4-neon`. Keep this list and canonicalizePriceModel in sync with
+// canonicalizeCursorModel in the cursor mapper. Longest overlapping suffixes
+// first. Bare `-fast` is omitted: vendors ship models named grok-*-fast and
+// claude-*-fast.
+const CURSOR_EFFORT_SUFFIXES: string[] = [
   '-xhigh-fast',
   '-extra-high-fast',
   '-high-fast',
@@ -300,24 +302,21 @@ const CURSOR_GROK_EFFORT_SUFFIXES: string[] = [
   '-low',
 ];
 
+// Only hosted Grok SKUs carry the `cursor-` prefix. The effort tier is kept
+// when what precedes it has no version digit, because catalog ids such as
+// mistral-medium end in a tier word.
 export function canonicalizePriceModel(model: string | null | undefined): string {
-  const trimmed = (model || '').trim();
-  if (!trimmed) return trimmed;
-  const lower = trimmed.toLowerCase();
+  let name = (model || '').trim();
+  let lower = name.toLowerCase();
   const prefix = 'cursor-';
-  let rest = trimmed;
-  let restLower = lower;
-  if (lower.startsWith(prefix)) {
-    rest = trimmed.slice(prefix.length);
-    restLower = lower.slice(prefix.length);
+  if (lower.startsWith(prefix) && lower.slice(prefix.length).includes('grok')) {
+    name = name.slice(prefix.length);
+    lower = lower.slice(prefix.length);
   }
-  if (!restLower.includes('grok')) return trimmed;
-  for (const suffix of CURSOR_GROK_EFFORT_SUFFIXES) {
-    if (restLower.endsWith(suffix)) {
-      return rest.slice(0, rest.length - suffix.length);
-    }
-  }
-  return rest;
+  const suffix = CURSOR_EFFORT_SUFFIXES.find((s) => lower.endsWith(s));
+  if (!suffix) return name;
+  const base = name.slice(0, name.length - suffix.length);
+  return /\d/.test(base) ? base : name;
 }
 
 export function liveModelCost(
