@@ -736,10 +736,11 @@ func agentCaseTurns(name, provider string) []modelTurn {
 		rejected := modelResponse{status: http.StatusBadRequest, message: "terminal-fixture-error"}
 		responses := []modelResponse{rejected}
 		if provider == "anthropic" {
-			// Claude Code 2.1.310 answers an HTTP 400 with three compatibility resends:
-			// without thinking.display, then without deferred tool loading, then without
-			// thinking.display again. CLAUDE_CODE_MAX_RETRIES=0 does not stop them.
-			responses = []modelResponse{rejected, rejected, rejected, rejected}
+			// Claude Code 2.1.332 answers an HTTP 400 with five compatibility resends:
+			// without the thinking-token-count beta, then also without thinking.display,
+			// then without deferred tool loading, then the same two steps again.
+			// CLAUDE_CODE_MAX_RETRIES=0 does not stop them.
+			responses = []modelResponse{rejected, rejected, rejected, rejected, rejected, rejected}
 		}
 		return []modelTurn{{prompt: "Answer the terminal-error-prompt-marker question", responses: responses}}
 	}
