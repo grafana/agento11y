@@ -1177,3 +1177,76 @@ func TestStopExportsUsageRecordTotalsFromTranscript(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyTranscriptUsageFallsBackPerField(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	// The usage record reports output only; input must still come from the
+	// assistant.message instead of being dropped.
+	snap := transcript.Snapshot{
+		InputTokens:  i64(8),
+		OutputTokens: i64(2),
+		Usage:        &transcript.Usage{OutputTokens: i64(20)},
+	}
+	var f fragment.Fragment
+	applyTranscriptUsage(&f, snap)
+	if f.TokenUsage.InputTokens == nil || *f.TokenUsage.InputTokens != 8 || *f.TokenUsage.OutputTokens != 20 {
+		t.Fatalf("per-field fallback broken: %+v", f.TokenUsage)
+	}
+}
+
+func TestShouldPreferTranscriptSnapshotPrefersMoreUsage(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	base := transcript.Snapshot{AssistantText: "a", MessageID: "m"}
+	less, more := base, base
+	less.Usage = &transcript.Usage{InputTokens: i64(100)}
+	more.Usage = &transcript.Usage{InputTokens: i64(100), OutputTokens: i64(30)}
+	if !shouldPreferTranscriptSnapshot(less, true, more) {
+		t.Fatal("a read with more usage must win")
+	}
+	if shouldPreferTranscriptSnapshot(more, true, less) {
+		t.Fatal("a read with less usage must not replace one with more")
+	}
+}
+
+func TestStopPicksUpUsageRecordWrittenAfterAssistantMessage(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
+	logger := log.New(io.Discard, "", 0)
+
+	transcriptPath := filepath.Join(t.TempDir(), "events.jsonl")
+	head := "" +
+		"{\"type\":\"session.start\",\"data\":{\"sessionId\":\"sess\",\"copilotVersion\":\"1.0.48\"}}\n" +
+		"{\"type\":\"user.message\",\"data\":{\"content\":\"hello\",\"interactionId\":\"int-1\"}}\n" +
+		"{\"type\":\"assistant.message\",\"data\":{\"messageId\":\"msg-1\",\"model\":\"gpt-5.4\",\"content\":\"assistant answer\",\"interactionId\":\"int-1\"}}\n"
+	if err := os.WriteFile(transcriptPath, []byte(head), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The usage record lands shortly after the assistant text, as Copilot writes it.
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		defer func() { _ = f.Close() }()
+		_, _ = f.WriteString("{\"id\":\"u1\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":321,\"outputTokens\":17}}}\n")
+	}()
+
+	var gotBody string
+	server := newAcceptedGenerationServer(t, func(body string) { gotBody = body })
+	defer server.Close()
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+
+	UserPromptSubmit(Payload{HookEventNameJSON: "UserPromptSubmit", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:01Z"`), Prompt: "hello"}, cfg, logger)
+	Stop(Payload{HookEventNameJSON: "Stop", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:04Z"`), StopReasonJSON: "end_turn", TranscriptPathJSON: transcriptPath}, cfg, logger)
+
+	for _, want := range []string{`"input_tokens":"321"`, `"output_tokens":"17"`} {
+		if !strings.Contains(gotBody, want) {
+			t.Fatalf("export body missing %q: %s", want, gotBody)
+		}
+	}
+}
