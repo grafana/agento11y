@@ -9,9 +9,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from agento11y import (
     Client,
     ClientConfig,
+    ContentCaptureMode,
     EnqueueError,
     GenerationExportConfig,
     ValidationError,
@@ -387,6 +389,141 @@ def test_enqueue_workflow_step_rejects_oversized_payload() -> None:
     assert exporter.wf_batches == []
 
 
+def _raising_resolver(_metadata: dict[str, Any] | None) -> ContentCaptureMode:
+    raise RuntimeError("resolver failed")
+
+
+def _enqueue_and_export(client: Client, exporter: _RecordingExporter, step: WorkflowStep) -> WorkflowStep:
+    try:
+        client.enqueue_workflow_step(step)
+        client.flush()
+    finally:
+        client.shutdown()
+    return exporter.wf_batches[0][0]
+
+
+@pytest.mark.parametrize(
+    ("content_capture", "resolver", "want_stripped"),
+    [
+        (ContentCaptureMode.DEFAULT, None, False),
+        (ContentCaptureMode.FULL, None, False),
+        (ContentCaptureMode.NO_TOOL_CONTENT, None, False),
+        (ContentCaptureMode.FULL_WITH_METADATA_SPANS, None, False),
+        (ContentCaptureMode.METADATA_ONLY, None, True),
+        # The resolver reads the step's own metadata.
+        (
+            ContentCaptureMode.FULL,
+            lambda metadata: ContentCaptureMode.METADATA_ONLY if metadata.get("sensitive") else ContentCaptureMode.FULL,
+            True,
+        ),
+        (ContentCaptureMode.METADATA_ONLY, lambda _metadata: ContentCaptureMode.FULL, False),
+        # A failing resolver fails closed.
+        (ContentCaptureMode.FULL, _raising_resolver, True),
+    ],
+)
+def test_enqueue_workflow_step_honors_content_capture_mode(content_capture, resolver, want_stripped) -> None:
+    exporter = _RecordingExporter()
+    client = Client(
+        ClientConfig(
+            content_capture=content_capture,
+            content_capture_resolver=resolver,
+            generation_export=GenerationExportConfig(batch_size=10, flush_interval=timedelta(0)),
+            generation_exporter=exporter,
+        )
+    )
+
+    step = _enqueue_and_export(
+        client,
+        exporter,
+        WorkflowStep(
+            id="wfs_a",
+            conversation_id="c1",
+            step_name="agent",
+            input_state={"messages": [{"role": "user", "content": "hello"}]},
+            output_state={"messages": [{"role": "assistant", "content": "hi"}]},
+            error="429 Too Many Requests",
+            tags={"env": "test"},
+            metadata={"sensitive": True},
+            linked_generation_ids=["gen_a"],
+            parent_step_ids=["wfs_root"],
+        ),
+    )
+
+    if want_stripped:
+        assert step.input_state == {}
+        assert step.output_state == {}
+        assert step.error == "rate_limit"
+    else:
+        assert step.input_state == {"messages": [{"role": "user", "content": "hello"}]}
+        assert step.output_state == {"messages": [{"role": "assistant", "content": "hi"}]}
+        assert step.error == "429 Too Many Requests"
+    # Structure survives in every mode.
+    assert step.step_name == "agent"
+    assert step.tags == {"env": "test"}
+    assert step.metadata == {"sensitive": True}
+    assert step.linked_generation_ids == ["gen_a"]
+    assert step.parent_step_ids == ["wfs_root"]
+
+
+@pytest.mark.parametrize(
+    ("error", "want"),
+    [
+        ("", ""),
+        ("upstream returned 503 for prompt 'hello'", "server_error"),
+        ("request timeout while summarizing 'hello'", "timeout"),
+        ("node failed on prompt 'hello'", "sdk_error"),
+    ],
+)
+def test_metadata_only_workflow_step_keeps_error_category(error, want) -> None:
+    exporter = _RecordingExporter()
+    client = Client(
+        ClientConfig(
+            content_capture=ContentCaptureMode.METADATA_ONLY,
+            generation_export=GenerationExportConfig(batch_size=10, flush_interval=timedelta(0)),
+            generation_exporter=exporter,
+        )
+    )
+
+    step = _enqueue_and_export(
+        client, exporter, WorkflowStep(id="wfs_a", conversation_id="c1", step_name="agent", error=error)
+    )
+
+    assert step.error == want
+
+
+def test_metadata_only_strips_state_captured_by_framework_handler() -> None:
+    # Steps built by a framework handler follow the client's capture mode.
+    exporter = _RecordingExporter()
+    client = Client(
+        ClientConfig(
+            content_capture=ContentCaptureMode.METADATA_ONLY,
+            generation_export=GenerationExportConfig(batch_size=10, flush_interval=timedelta(0)),
+            generation_exporter=exporter,
+        )
+    )
+    handler = Agento11yFrameworkHandlerBase(client=client, framework_name="langgraph", capture_workflow_steps=True)
+    root, node = uuid4(), uuid4()
+
+    try:
+        handler._on_chain_start(serialized=None, run_id=root, parent_run_id=None)
+        handler._on_chain_start(
+            serialized={"name": "agent"},
+            run_id=node,
+            parent_run_id=root,
+            inputs={"messages": [{"role": "user", "content": "hello"}]},
+        )
+        handler._on_chain_end(run_id=node, outputs={"messages": [{"role": "assistant", "content": "hi"}]})
+        handler._on_chain_end(run_id=root, outputs={})
+        client.flush()
+    finally:
+        client.shutdown()
+
+    step = exporter.wf_batches[0][0]
+    assert step.step_name == "agent"
+    assert step.input_state == {}
+    assert step.output_state == {}
+
+
 def test_noop_exporter_accepts_workflow_steps() -> None:
     exporter = NoopGenerationExporter()
     response = exporter.export_workflow_steps(
@@ -515,6 +652,57 @@ def test_concurrent_graph_roots_are_isolated() -> None:
     assert len(client.workflow_steps) == 2
     for step in client.workflow_steps:
         assert step.parent_step_ids == []
+
+
+def _thread_kwargs(thread_id: str | None) -> dict[str, Any] | None:
+    # LangGraph copies the thread_id into the metadata of every run, the root included.
+    return {"metadata": {"thread_id": thread_id}} if thread_id is not None else None
+
+
+@pytest.mark.parametrize(
+    ("second_thread_id", "handler_conversation_id", "expected"),
+    [
+        pytest.param("customer-b", "", "customer-b", id="own_thread_id"),
+        pytest.param(None, "", "synthetic", id="no_thread_id"),
+        pytest.param(None, "tenant-default", "tenant-default", id="handler_default"),
+    ],
+)
+def test_graph_root_does_not_take_the_conversation_of_another_active_root(
+    second_thread_id: str | None, handler_conversation_id: str, expected: str
+) -> None:
+    client = _CollectingClient()
+    handler = Agento11yFrameworkHandlerBase(
+        client=client,  # type: ignore[arg-type]
+        framework_name="langgraph",
+        capture_workflow_steps=True,
+        conversation_id=handler_conversation_id,
+    )
+    first_root, first_step, second_root, second_step = uuid4(), uuid4(), uuid4(), uuid4()
+
+    def start_step(name: str, run_id, root, thread_id: str | None) -> None:
+        handler._on_chain_start(
+            serialized={"name": name}, run_id=run_id, parent_run_id=root, callback_kwargs=_thread_kwargs(thread_id)
+        )
+
+    handler._on_chain_start(
+        serialized=None, run_id=first_root, parent_run_id=None, callback_kwargs=_thread_kwargs("customer-a")
+    )
+    start_step("first", first_step, first_root, "customer-a")
+    # The second root starts while the first one is inside its step. The handler cannot
+    # tell whether the first run started it, so it does not join that run.
+    handler._on_chain_start(
+        serialized=None, run_id=second_root, parent_run_id=None, callback_kwargs=_thread_kwargs(second_thread_id)
+    )
+    start_step("second", second_step, second_root, second_thread_id)
+    for run_id in (first_step, second_step, first_root, second_root):
+        handler._on_chain_end(run_id=run_id, outputs={})
+
+    conversations = {step.step_name: step.conversation_id for step in client.workflow_steps}
+    assert conversations["first"] == "customer-a"
+    if expected == "synthetic":
+        assert conversations["second"].startswith("agento11y:framework:langgraph:")
+    else:
+        assert conversations["second"] == expected
 
 
 def test_graph_state_is_cleaned_up_after_root_ends() -> None:

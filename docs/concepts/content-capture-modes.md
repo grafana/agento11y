@@ -1,8 +1,10 @@
 # Content Capture Modes
 
-Content capture decides which fields the agento11y SDK includes in exported generations and OTel span attributes. Use it to exclude prompts, tool I/O, and model responses from destinations that should not receive them.
+Content capture decides which fields the agento11y SDK includes in exported generations, workflow steps, and OTel span attributes. Use it to exclude prompts, tool I/O, and model responses from destinations that should not receive them.
 
 Each SDK README links here for language-specific examples.
+
+These modes configure Grafana SDKs and plugins, not third-party OpenTelemetry instrumentation. For the [OpenTelemetry ingestion path](./otel-setup.md#send-conversations-through-opentelemetry), configure content capture and redaction in your instrumentation before export. Prompts and responses must be present in GenAI span attributes to populate conversation content. Metrics or OTLP logs alone are not a substitute.
 
 ## Modes
 
@@ -28,6 +30,17 @@ Each SDK README links here for language-specific examples.
 The matrix above describes gRPC/HTTP generation export with companion spans. Experimental OTel generation export differs as described below.
 
 Embedding input text capture is gated by both the effective capture mode and `EmbeddingCapture.CaptureInput` / `embeddingCapture.captureInput`. Setting the flag does not bypass `metadata_only` or `full_with_metadata_spans`.
+
+### Workflow steps
+
+Go, Python, and JS export workflow steps through their own gRPC/HTTP ingest channel. Java and .NET have no workflow-step API.
+
+| Mode | Workflow step export |
+| --- | --- |
+| `full`, `no_tool_content`, `full_with_metadata_spans` | `input_state`, `output_state`, and `error` are exported as given. |
+| `metadata_only` | `input_state` and `output_state` are removed. A non-empty `error` is replaced by its category, such as `rate_limit`, `timeout`, or `sdk_error`. Step name, IDs, linked generations, parent steps, timing, tags, and metadata are kept. |
+
+A framework adapter step, such as a LangGraph node captured with `capture_workflow_steps=True`, carries the graph state, which usually includes the conversation messages and tool results. `no_tool_content` does not remove tool results from that state. Use `metadata_only` to keep the state out of the ingest channel. The generation sanitizer does not run on workflow steps.
 
 ### Skill and process attribute privacy
 
@@ -65,6 +78,8 @@ The local forwarder also strips the three private attributes from spans and span
 
 ### Experimental OTel generation export
 
+This SDK/launcher transport option is separate from ingestion of third-party OpenTelemetry GenAI spans. You do not need to enable it to use an existing framework's OTel instrumentation.
+
 OTel generation export sends generations as spans. See the [CLI guide](../../plugins/agento11y/README.md#experimental-otel-generation-export) for setup and supported agents.
 
 | Selected mode | OTel generation export |
@@ -78,7 +93,7 @@ Local capture stays full. Only `AGENTO11Y_CONTENT_CAPTURE_MODE=full` forwards fu
 
 ## Caveats
 
-No capture mode strips user-provided `metadata` or `tags` on a generation or tool execution. SDK-internal metadata keys that carry content (e.g. `call_error`, `agento11y.conversation.title`) are stripped along with the matching content. Keep sensitive content out of `metadata` and `tags` when using `metadata_only` or `full_with_metadata_spans`.
+No capture mode strips user-provided `metadata` or `tags` on a generation, tool execution, or workflow step. SDK-internal metadata keys that carry content (e.g. `call_error`, `agento11y.conversation.title`) are stripped along with the matching content. Keep sensitive content out of `metadata` and `tags` when using `metadata_only` or `full_with_metadata_spans`.
 
 Capture modes decide *which fields ship*, not what's inside them. To sanitize the fields that do ship (e.g. strip secrets out of assistant text under `full`), use the pre-ingest redactor: `GenerationSanitizer` in Go, `generationSanitizer` in JS/TS, the equivalent in Python.
 
@@ -121,6 +136,10 @@ Tool executions:
 Embeddings:
 
 - All SDKs: resolver return value > client-level setting, then the embedding input-capture flag gates whether input texts can be attached to spans.
+
+Workflow steps:
+
+- Go, Python, and JS: resolver return value > client-level setting. The resolver receives the step's `metadata`. Go passes it a background context, because `EnqueueWorkflowStep` takes none. Python does not read `with_content_capture_mode(...)` for workflow steps.
 
 A resolver return value of `default` defers to the next layer. Resolver exceptions are caught and treated as `metadata_only` (fail-closed).
 
@@ -175,14 +194,14 @@ Every plugin applies the same tier per content field as the SDKs' generation san
 | User prompt | 1 + 2 | Where a human pastes a `.env` file, a config block or a command line. |
 | System prompt | 1 + 2 | Assembled content: tool definitions, environment dumps, pasted config. |
 | Tool arguments, tool results | 1 + 2 | Structured data, on the generation and on the span. |
-| Tool descriptions and encoded schemas (JS sanitizer only) | 1 + 2 | Copied definitions, including schema member names and key/value pairs. |
+| Tool descriptions and encoded schemas (JS sanitizer and OpenCode 2 plugin only) | 1 + 2 | Copied definitions, including schema member names and key/value pairs. |
 | Assistant text, thinking | 1 | Model prose. |
 | Conversation title | 1 | The agent's own session title when it has one (Claude Code's, for example), else the first prompt, truncated. |
 | Error messages | 1 | Sentences. |
 
 Tier 2 on a prompt has a real cost: `sort key: name` is exported as `sort key: [REDACTED:env-secret-value]`, because the heuristic cannot tell that `key:` is part of a sentence. Turn prompt redaction off with `AGENTO11Y_REDACT_INPUT_MESSAGES=false` if the prompt text matters more than the coverage. Tier 2 is kept off prose for that reason, and a secret a model repeats in prose is still caught by tier 1 as long as it has a known format.
 
-The JS sanitizer validates tool schema JSON before and after redacting the complete encoded string. It omits invalid schema bodies instead of restoring raw content. It preserves executable host definitions and follows the configured email policy. Go, Python, and .NET sanitizers still lack equivalent tool-definition redaction. Pi omits offered-tool bodies regardless of this SDK capability.
+The JS sanitizer validates tool schema JSON before and after redacting the complete encoded string. It omits invalid schema bodies instead of restoring raw content. It preserves executable host definitions and follows the configured email policy. Go, Python, and .NET sanitizers still lack equivalent tool-definition redaction. Pi omits offered-tool bodies regardless of this SDK capability. The OpenCode plugin exports offered-tool bodies on OpenCode 2 only, outside `metadata_only`. It redacts each description. It redacts each schema twice: first every string value as plain text, then the encoded schema. It omits a schema that is not valid JSON after redaction.
 
 On a tool payload that decodes as JSON, the shared `agento11y` binary also redacts a value under a secret-looking key (`authorization`, `cookie`, `client_secret`), which the tier 2 key list does not cover. The SDK-based OpenCode, Pi, and Hermes sanitizers do not: they redact the encoded JSON as text, so they catch only the key names in the tier 2 patterns.
 

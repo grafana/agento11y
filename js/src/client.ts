@@ -24,6 +24,7 @@ import {
   shouldIncludeToolContent,
   stampContentCaptureMetadata,
   stripContent,
+  stripWorkflowStepContent,
 } from './content_capture.js';
 import {
   agentNameFromContext,
@@ -323,7 +324,11 @@ export class Agento11yClient {
     }
   }
 
-  /** Enqueues a workflow execution node for export. */
+  /**
+   * Enqueues a workflow execution node for export. Under `metadata_only` the
+   * step is exported without its input and output state, and a non-empty
+   * error is replaced by its category.
+   */
   enqueueWorkflowStep(step: WorkflowStep): void {
     this.assertOpen();
     // Validate the raw input before defaulting timestamps, matching Go and
@@ -767,6 +772,12 @@ export class Agento11yClient {
     normalized.startedAt = new Date(startedAt);
     normalized.completedAt = new Date(normalized.completedAt ?? normalized.startedAt);
     normalized.tags = mergeStringRecords(this.config.tags, normalized.tags);
+    // Workflow steps gate on client config + resolver only, like embeddings.
+    const resolverMode = callContentCaptureResolver(this.config.contentCaptureResolver, normalized.metadata);
+    const mode = resolveClientContentCaptureMode(resolveContentCaptureMode(resolverMode, this.config.contentCapture));
+    if (mode === 'metadata_only') {
+      stripWorkflowStepContent(normalized, errorCategoryFromError(normalized.error, true));
+    }
     return normalized;
   }
 
@@ -1595,7 +1606,7 @@ export class Agento11yClient {
 class GenerationRecorderImpl implements GenerationRecorder {
   private readonly seed: GenerationStart;
   private readonly startedAt: Date;
-  private readonly mode: GenerationMode;
+  private mode: GenerationMode;
   private readonly span: Span;
   private readonly contentCaptureMode: ContentCaptureMode;
   private ended = false;
@@ -1684,6 +1695,24 @@ class GenerationRecorderImpl implements GenerationRecorder {
       return;
     }
     this.firstTokenAt = new Date(firstTokenAt);
+  }
+
+  /**
+   * Switches a generation started as SYNC to STREAM. Framework handlers call
+   * this on the first streamed token when the start callback did not say the
+   * call streams (e.g. LangChain `.stream()` on a default chat model).
+   */
+  internalUpgradeToStream(): void {
+    if (this.ended || this.mode === 'STREAM') {
+      return;
+    }
+    this.mode = 'STREAM';
+    this.seed.mode = 'STREAM';
+    if (this.seed.operationName === defaultOperationNameForMode('SYNC')) {
+      this.seed.operationName = defaultOperationNameForMode('STREAM');
+      this.span.updateName(generationSpanName(this.seed.operationName, this.seed.model.name));
+      this.span.setAttribute(spanAttrOperationName, this.seed.operationName);
+    }
   }
 
   setCacheDiagnostics(missReason: string, opts?: { missedInputTokens?: number; previousMessageId?: string }): void {

@@ -19,9 +19,30 @@ from agento11y_openai_agents import (
     create_agento11y_openai_agents_handler,
     with_agento11y_openai_agents_hooks,
 )
-from agents import RunHooks
+from agents import (
+    Agent,
+    Model,
+    ModelResponse,
+    ModelSettings,
+    OpenAIChatCompletionsModel,
+    RunConfig,
+    RunHooks,
+    Runner,
+    Usage,
+)
 from agents.run_context import AgentHookContext, RunContextWrapper
 from agents.tool_context import ToolContext
+from openai import AsyncOpenAI
+from openai.types.chat import ChatCompletionChunk
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseTextDeltaEvent,
+)
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -456,7 +477,7 @@ def test_overlapping_calls_of_same_tool_close_with_their_own_results(end_order, 
             asyncio.run(run())
         starts = handler.on_tool_start.call_args_list
         assert starts[0].kwargs["run_id"] != starts[1].kwargs["run_id"]
-        parent = handler.on_llm_start.call_args if active_llm else handler.on_chain_start.call_args
+        parent = handler.on_chat_model_start.call_args if active_llm else handler.on_chain_start.call_args
         assert all(start.kwargs["parent_run_id"] == parent.kwargs["run_id"] for start in starts)
         for end, index in zip(handler.on_tool_end.call_args_list, end_order, strict=True):
             assert end.kwargs["run_id"] == starts[index].kwargs["run_id"]
@@ -608,7 +629,7 @@ def test_parallel_runs_of_same_agent_tool_keep_their_own_lineage(end_order, pare
         for end, index in zip(handler.on_chain_end.call_args_list[:2], end_order, strict=True):
             assert end.kwargs["run_id"] == child_ids[index]
             assert end.args == ({"output": f"result-{index}"},)
-        llm_starts = handler.on_llm_start.call_args_list
+        llm_starts = handler.on_chat_model_start.call_args_list
         assert [start.kwargs["parent_run_id"] for start in llm_starts[:2]] == child_ids
         inner_starts = tool_starts[2:] if parent_tool else tool_starts
         for start, llm_start in zip(inner_starts, llm_starts[:2], strict=True):
@@ -755,8 +776,8 @@ def test_callbacks_without_tool_state_keep_legacy_correlation(shared_usage) -> N
     asyncio.run(run())
     agent_id = handler.on_chain_start.call_args.kwargs["run_id"]
     assert handler.on_chain_end.call_args.kwargs["run_id"] == agent_id
-    assert handler.on_llm_start.call_args.kwargs["parent_run_id"] == agent_id
-    assert handler.on_llm_end.call_args.kwargs["run_id"] == handler.on_llm_start.call_args.kwargs["run_id"]
+    assert handler.on_chat_model_start.call_args.kwargs["parent_run_id"] == agent_id
+    assert handler.on_llm_end.call_args.kwargs["run_id"] == handler.on_chat_model_start.call_args.kwargs["run_id"]
     assert handler.on_tool_start.call_args.kwargs["parent_run_id"] == agent_id
     assert handler.on_tool_end.call_args.kwargs["run_id"] == handler.on_tool_start.call_args.kwargs["run_id"]
     assert not hooks._agent_run_stacks
@@ -774,5 +795,563 @@ def test_agento11y_openai_agents_handler_explicitly_has_no_embedding_lifecycle()
         assert not hasattr(handler, "on_embedding_start")
         assert not hasattr(handler, "on_embedding_end")
         assert not hasattr(handler, "on_embedding_error")
+    finally:
+        client.shutdown()
+
+
+def test_tool_calls_and_results_map_to_parts_and_tool_spans_carry_call_ids() -> None:
+    from agents.items import ModelResponse
+    from agents.usage import Usage
+    from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
+
+    exporter = _CapturingExporter()
+    span_exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    client = _new_client(exporter, tracer=provider.get_tracer("tool-calls-test"))
+    hooks = Agento11yOpenAIAgentsRunHooks(agento11y_handler=Agento11yOpenAIAgentsHandler(client=client))
+    context = RunContextWrapper(context=None)
+    agent = SimpleNamespace(name="weather", model="gpt-4o-mini")
+    tools = [SimpleNamespace(name="get_weather"), SimpleNamespace(name="get_time")]
+    calls = [
+        ResponseFunctionToolCall(
+            type="function_call", id=f"fc_{i}", call_id=f"call_{i}", name=tool.name, arguments='{"city":"Paris"}'
+        )
+        for i, tool in enumerate(tools)
+    ]
+    user = {"role": "user", "content": "Weather and time in Paris?"}
+    first = ModelResponse(output=list(calls), usage=Usage(), response_id="resp_1")
+    final_message = ResponseOutputMessage(
+        type="message",
+        id="msg_1",
+        role="assistant",
+        status="completed",
+        content=[ResponseOutputText(type="output_text", text="Sunny, 14:05.", annotations=[])],
+    )
+    second = ModelResponse(output=[final_message], usage=Usage(), response_id="resp_2")
+    results = [
+        {"type": "function_call_output", "call_id": "call_0", "output": "Sunny"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "14:05"},
+    ]
+
+    async def run() -> None:
+        await hooks.on_agent_start(_agent_hook_context(context), agent)
+        await hooks.on_llm_start(context, agent, "Use the tools.", [user])
+        await hooks.on_llm_end(context, agent, first)
+        for call, tool, result in zip(calls, tools, results, strict=True):
+            tool_context = ToolContext.from_agent_context(
+                context, tool_call_id=call.call_id, tool_name=tool.name, tool_arguments=call.arguments
+            )
+            await hooks.on_tool_start(tool_context, agent, tool)
+            await hooks.on_tool_end(tool_context, agent, tool, result["output"])
+        history = [user, *(call.model_dump() for call in calls), *results]
+        await hooks.on_llm_start(context, agent, "Use the tools.", history)
+        await hooks.on_llm_end(context, agent, second)
+        await hooks.on_agent_end(_agent_hook_context(context), agent, "Sunny, 14:05.")
+
+    try:
+        with with_content_capture_mode(ContentCaptureMode.FULL):
+            asyncio.run(run())
+        client.flush()
+        generations = [generation for request in exporter.requests for generation in request.generations]
+        assert len(generations) == 2
+
+        first_gen, second_gen = generations
+        assert first_gen.system_prompt == "Use the tools."
+        output_calls = [part.tool_call for message in first_gen.output for part in message.parts if part.tool_call]
+        assert [(call.id, call.name, json.loads(call.input_json)) for call in output_calls] == [
+            ("call_0", "get_weather", {"city": "Paris"}),
+            ("call_1", "get_time", {"city": "Paris"}),
+        ]
+
+        input_calls = [part.tool_call.id for message in second_gen.input for part in message.parts if part.tool_call]
+        input_results = [
+            (part.tool_result.tool_call_id, part.tool_result.name, part.tool_result.content)
+            for message in second_gen.input
+            for part in message.parts
+            if part.tool_result
+        ]
+        assert input_calls == ["call_0", "call_1"]
+        assert input_results == [("call_0", "get_weather", "Sunny"), ("call_1", "get_time", "14:05")]
+        assert [part.text for message in second_gen.output for part in message.parts] == ["Sunny, 14:05."]
+
+        tool_spans = [
+            span
+            for span in span_exporter.get_finished_spans()
+            if span.attributes.get("gen_ai.operation.name") == "execute_tool"
+        ]
+        assert sorted(span.attributes.get("gen_ai.tool.call.id") for span in tool_spans) == ["call_0", "call_1"]
+    finally:
+        client.shutdown()
+        provider.shutdown()
+
+
+def test_function_call_without_name_is_dropped_instead_of_failing_generation() -> None:
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    hooks = Agento11yOpenAIAgentsRunHooks(agento11y_handler=Agento11yOpenAIAgentsHandler(client=client))
+    context = RunContextWrapper(context=None)
+    agent = SimpleNamespace(name="weather", model="gpt-4o-mini")
+    output = [
+        {"type": "function_call", "call_id": "call_0", "name": "", "arguments": "{}"},
+        {"type": "function_call", "call_id": "call_1", "name": "get_time", "arguments": "{}"},
+    ]
+
+    async def run() -> None:
+        await hooks.on_agent_start(_agent_hook_context(context), agent)
+        await hooks.on_llm_start(context, agent, None, [{"role": "user", "content": "time?"}])
+        await hooks.on_llm_end(context, agent, {"output": output})
+        await hooks.on_agent_end(_agent_hook_context(context), agent, "")
+
+    try:
+        with with_content_capture_mode(ContentCaptureMode.FULL):
+            asyncio.run(run())
+        client.flush()
+        generation = exporter.requests[0].generations[0]
+        names = [part.tool_call.name for message in generation.output for part in message.parts if part.tool_call]
+        assert names == ["get_time"]
+    finally:
+        client.shutdown()
+
+
+class _FakeModelObject:
+    """Stands in for an openai-agents `Model` such as `LitellmModel`, whose str() is its repr."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+
+@pytest.mark.parametrize(
+    ("model", "response", "expected_model", "expected_provider"),
+    [
+        (_FakeModelObject("anthropic/claude-haiku-5-5"), {}, "claude-haiku-5-5", "anthropic"),
+        (_FakeModelObject("claude-haiku-5-5"), {}, "claude-haiku-5-5", "anthropic"),
+        (_FakeModelObject("openai/gpt-4o-mini"), {}, "gpt-4o-mini", "openai"),
+        (
+            _FakeModelObject("anthropic/claude-haiku-5-5"),
+            {"model": "claude-haiku-5-5-20261001"},
+            "claude-haiku-5-5-20261001",
+            "anthropic",
+        ),
+        ("anthropic/claude-haiku-5-5", {}, "claude-haiku-5-5", "anthropic"),
+        ("gpt-4o-mini", {}, "gpt-4o-mini", "openai"),
+        # An unknown prefix is part of the model id, not a provider.
+        (_FakeModelObject("meta-llama/Llama-3.1-8B"), {}, "meta-llama/Llama-3.1-8B", "custom"),
+        # Multi-vendor serving platforms keep the whole id and are not attributed to the vendor.
+        (_FakeModelObject("azure/gpt-4o"), {}, "azure/gpt-4o", "custom"),
+        (_FakeModelObject("vertex_ai/claude-sonnet-4-5"), {}, "vertex_ai/claude-sonnet-4-5", "custom"),
+        ("vertex_ai/gemini-2.5-pro", {}, "vertex_ai/gemini-2.5-pro", "custom"),
+        (
+            _FakeModelObject("huggingface/meta-llama/Llama-3.1-8B"),
+            {},
+            "huggingface/meta-llama/Llama-3.1-8B",
+            "custom",
+        ),
+    ],
+)
+def test_model_objects_and_provider_prefixes_resolve_model_and_provider(
+    model, response, expected_model, expected_provider
+) -> None:
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    handler = Agento11yOpenAIAgentsHandler(client=client)
+    hooks = Agento11yOpenAIAgentsRunHooks(agento11y_handler=handler)
+    context = SimpleNamespace(context={"conversation_id": "conv-model"})
+    agent = SimpleNamespace(name="assistant", model=model)
+
+    async def run() -> None:
+        await hooks.on_agent_start(context, agent)
+        await hooks.on_llm_start(context, agent, None, ["hi"])
+        await hooks.on_llm_end(context, agent, {"output": [{"content": "Hello."}], **response})
+        await hooks.on_agent_end(context, agent, "Hello.")
+
+    asyncio.run(run())
+    client.flush()
+    client.shutdown()
+
+    generation = exporter.requests[0].generations[0]
+    assert generation.model.provider == expected_provider
+    assert generation.response_model == expected_model
+    if not response:
+        assert generation.model.name == expected_model
+
+
+class _StreamingFakeModel(Model):
+    def __init__(self) -> None:
+        self.stream_calls = 0
+        self.sync_calls = 0
+
+    @staticmethod
+    def _output() -> list:
+        return [
+            ResponseOutputMessage.model_construct(
+                id="msg_1",
+                type="message",
+                role="assistant",
+                status="completed",
+                content=[ResponseOutputText.model_construct(type="output_text", text="Red, blue.", annotations=[])],
+            )
+        ]
+
+    async def get_response(self, *args, **kwargs) -> ModelResponse:
+        self.sync_calls += 1
+        return ModelResponse(output=self._output(), usage=Usage(), response_id="resp_1")
+
+    async def stream_response(self, *args, **kwargs):
+        self.stream_calls += 1
+        for index, delta in enumerate(("Red", ", blue.")):
+            await asyncio.sleep(0.01)
+            yield ResponseTextDeltaEvent.model_construct(
+                type="response.output_text.delta",
+                delta=delta,
+                item_id="msg_1",
+                output_index=0,
+                content_index=0,
+                sequence_number=index,
+            )
+        yield ResponseCompletedEvent.model_construct(
+            type="response.completed",
+            sequence_number=2,
+            response=Response.model_construct(id="resp_1", output=self._output(), usage=None),
+        )
+
+
+def _ttft_count(reader: InMemoryMetricReader) -> int:
+    data = reader.get_metrics_data()
+    return sum(
+        point.count
+        for resource in (data.resource_metrics if data else [])
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "gen_ai.client.time_to_first_token"
+        for point in metric.data.data_points
+    )
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_runner_run_streamed_records_stream_mode_and_ttft(streamed) -> None:
+    exporter = _CapturingExporter()
+    reader = InMemoryMetricReader()
+    client = Client(
+        ClientConfig(
+            meter_provider=MeterProvider(metric_readers=[reader]),
+            generation_export=GenerationExportConfig(batch_size=10, flush_interval=timedelta(seconds=60)),
+            generation_exporter=exporter,
+        )
+    )
+    model = _StreamingFakeModel()
+    agent = Agent(name="assistant", instructions="Answer briefly.", model=model)
+    run_config = RunConfig(tracing_disabled=True)
+    options = with_agento11y_openai_agents_hooks(None, client=client)
+
+    async def run() -> object:
+        if not streamed:
+            return await Runner.run(agent, "colors?", run_config=run_config, **options)
+        result = Runner.run_streamed(agent, "colors?", run_config=run_config, **options)
+        async for _ in result.stream_events():
+            pass
+        return result
+
+    try:
+        result = asyncio.run(run())
+        assert result.final_output == "Red, blue."
+        assert (model.stream_calls, model.sync_calls) == ((1, 0) if streamed else (0, 1))
+        client.flush()
+        generation = exporter.requests[0].generations[0]
+        assert generation.mode.value == ("STREAM" if streamed else "SYNC")
+        assert _ttft_count(reader) == (1 if streamed else 0)
+        assert not options["hooks"]._streamed_llm_runs
+    finally:
+        client.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("agent_model", "run_options", "response", "expected_model"),
+    [
+        (None, {"run_config": SimpleNamespace(model="gpt-4o-mini")}, {}, "gpt-4o-mini"),
+        ("gpt-4o", {"run_config": SimpleNamespace(model="gpt-4o-mini")}, {}, "gpt-4o-mini"),
+        (None, {"run_config": SimpleNamespace(model=_FakeModelObject("openai/gpt-4o-mini"))}, {}, "gpt-4o-mini"),
+        (None, {"run_config": SimpleNamespace(model=None)}, {}, "gpt-4.1-mini"),
+        (None, {}, {}, "gpt-4.1-mini"),
+        (None, {}, {"model": "gpt-4o-mini-2024-07-18"}, "gpt-4o-mini-2024-07-18"),
+    ],
+)
+def test_agent_without_model_records_run_config_or_default_model(
+    monkeypatch, agent_model, run_options, response, expected_model
+) -> None:
+    monkeypatch.setenv("OPENAI_DEFAULT_MODEL", "gpt-4.1-mini")
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    hooks = with_agento11y_openai_agents_hooks(run_options, client=client)["hooks"]
+    context = SimpleNamespace(context={"conversation_id": "conv-default-model"})
+    agent = SimpleNamespace(name="assistant", model=agent_model)
+
+    async def run() -> None:
+        await hooks.on_agent_start(context, agent)
+        await hooks.on_llm_start(context, agent, None, ["hi"])
+        await hooks.on_llm_end(context, agent, {"output": [{"content": "Hello."}], **response})
+        await hooks.on_agent_end(context, agent, "Hello.")
+
+    asyncio.run(run())
+    client.flush()
+    client.shutdown()
+
+    generation = exporter.requests[0].generations[0]
+    assert generation.model.provider == "openai"
+    assert generation.response_model == expected_model
+    if not response:
+        assert generation.model.name == expected_model
+
+
+def test_run_config_model_with_serving_prefix_keeps_custom_provider() -> None:
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    run_options = {"run_config": SimpleNamespace(model="azure/gpt-4o")}
+    hooks = with_agento11y_openai_agents_hooks(run_options, client=client)["hooks"]
+    context = SimpleNamespace(context={"conversation_id": "conv-azure"})
+    agent = SimpleNamespace(name="assistant", model=None)
+
+    async def run() -> None:
+        await hooks.on_agent_start(context, agent)
+        await hooks.on_llm_start(context, agent, None, ["hi"])
+        await hooks.on_llm_end(context, agent, {"output": [{"content": "Hello."}]})
+        await hooks.on_agent_end(context, agent, "Hello.")
+
+    asyncio.run(run())
+    client.flush()
+    client.shutdown()
+
+    generation = exporter.requests[0].generations[0]
+    assert generation.model.provider == "custom"
+    assert generation.model.name == "azure/gpt-4o"
+
+
+class _FakeModelProvider:
+    def __init__(self, model: Model) -> None:
+        self.model = model
+        self.requested: list[str | None] = []
+
+    def get_model(self, model_name: str | None) -> Model:
+        self.requested.append(model_name)
+        return self.model
+
+
+def test_run_config_passed_to_runner_is_recorded_per_run() -> None:
+    # Hooks created without a RunConfig and reused across runs must record each run's own
+    # RunConfig model, including run_sync and run_streamed, not a snapshot or the SDK default.
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    provider = _FakeModelProvider(_StreamingFakeModel())
+    hooks = with_agento11y_openai_agents_hooks(None, client=client)["hooks"]
+    agent = Agent(name="assistant", instructions="Be brief.")
+
+    def config(name: str) -> RunConfig:
+        return RunConfig(model=name, model_provider=provider, tracing_disabled=True)
+
+    try:
+
+        async def run_async() -> None:
+            await Runner.run(agent, "hi", hooks=hooks, run_config=config("gpt-4o-mini"))
+            streamed = Runner.run_streamed(agent, "hi", hooks=hooks, run_config=config("gpt-4o"))
+            async for _ in streamed.stream_events():
+                pass
+
+        asyncio.run(run_async())
+        Runner.run_sync(agent, "hi", hooks=hooks, run_config=config("gpt-4.1-nano"))
+        client.flush()
+
+        generations = [g for request in exporter.requests for g in request.generations]
+        assert [(g.model.name, g.model.provider, g.mode.value) for g in generations] == [
+            ("gpt-4o-mini", "openai", "SYNC"),
+            ("gpt-4o", "openai", "STREAM"),
+            ("gpt-4.1-nano", "openai", "SYNC"),
+        ]
+        assert provider.requested == ["gpt-4o-mini", "gpt-4o", "gpt-4.1-nano"]
+    finally:
+        client.shutdown()
+
+
+def _weather_tools() -> list:
+    from agents import function_tool
+
+    @function_tool
+    def get_weather(city: str) -> str:
+        """Get the current weather for a city."""
+        return f"Sunny in {city}"
+
+    @function_tool
+    def get_time(city: str) -> str:
+        """Get the local time in a city."""
+        return f"14:05 in {city}"
+
+    return [get_weather, get_time]
+
+
+class _ToolCallingFakeModel(Model):
+    """Returns two function calls, then a final message (Responses API items)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get_response(self, *args, **kwargs) -> ModelResponse:
+        from openai.types.responses import ResponseFunctionToolCall
+
+        self.calls += 1
+        if self.calls == 1:
+            output = [
+                ResponseFunctionToolCall(
+                    type="function_call", id=f"fc_{i}", call_id=f"call_{i}", name=name, arguments='{"city":"Paris"}'
+                )
+                for i, name in enumerate(("get_weather", "get_time"))
+            ]
+        else:
+            output = _StreamingFakeModel._output()
+        return ModelResponse(output=output, usage=Usage(), response_id=f"resp_{self.calls}")
+
+    def stream_response(self, *args, **kwargs):  # pragma: no cover - not used
+        raise NotImplementedError
+
+
+class _FakeChatCompletions:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def create(self, **kwargs):
+        from openai.types.chat import ChatCompletion
+
+        self.calls += 1
+        if self.calls == 1:
+            message = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": '{"city":"Paris"}'}}
+                    for i, name in enumerate(("get_weather", "get_time"))
+                ],
+            }
+            finish_reason = "tool_calls"
+        else:
+            message = {"role": "assistant", "content": "Red, blue."}
+            finish_reason = "stop"
+        return ChatCompletion.model_validate(
+            {
+                "id": f"chatcmpl_{self.calls}",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o-mini",
+                "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+            }
+        )
+
+
+def _chat_completions_model() -> Model:
+    from agents import OpenAIChatCompletionsModel
+
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=_FakeChatCompletions()), base_url="https://api.openai.com/v1"
+    )
+    return OpenAIChatCompletionsModel(model="gpt-4o-mini", openai_client=fake_client)
+
+
+@pytest.mark.parametrize("model_factory", [_ToolCallingFakeModel, _chat_completions_model], ids=["responses", "chat"])
+def test_generations_record_agent_tool_definitions_and_stop_reason(model_factory) -> None:
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    agent = Agent(name="assistant", instructions="Use the tools.", model=model_factory(), tools=_weather_tools())
+    options = with_agento11y_openai_agents_hooks(None, client=client)
+
+    try:
+        result = asyncio.run(
+            Runner.run(agent, "Weather in Paris?", run_config=RunConfig(tracing_disabled=True), **options)
+        )
+        assert result.final_output == "Red, blue."
+        client.flush()
+        generations = [g for request in exporter.requests for g in request.generations]
+        assert [g.stop_reason for g in generations] == ["tool_calls", "stop"]
+        for generation in generations:
+            assert [(t.name, t.type) for t in generation.tools] == [
+                ("get_weather", "function"),
+                ("get_time", "function"),
+            ]
+            assert generation.tools[0].description == "Get the current weather for a city."
+            schema = json.loads(generation.tools[0].input_schema_json)
+            assert schema["properties"]["city"]["type"] == "string"
+            assert schema["required"] == ["city"]
+    finally:
+        client.shutdown()
+
+
+def test_hosted_tools_record_their_api_tool_kind_as_type() -> None:
+    from agento11y_openai_agents import _tool_definitions
+    from agents import FileSearchTool, WebSearchTool
+
+    agent = Agent(name="assistant", tools=[WebSearchTool(), FileSearchTool(vector_store_ids=["vs_1"])])
+    definitions = _tool_definitions(agent)
+    assert [(d.name, d.type, d.input_schema_json) for d in definitions] == [
+        ("web_search", "web_search", b""),
+        ("file_search", "file_search", b""),
+    ]
+
+
+def _chat_chunk(delta: dict, *, finish_reason: str | None = None, usage: dict | None = None) -> ChatCompletionChunk:
+    return ChatCompletionChunk.model_validate(
+        {
+            "id": "chatcmpl_1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}] if delta is not None else [],
+            "usage": usage,
+        }
+    )
+
+
+@pytest.mark.parametrize("include_usage", [True, None])
+def test_run_streamed_chat_completions_records_usage_from_final_chunk(include_usage) -> None:
+    # OpenAIChatCompletionsModel only asks for stream usage (stream_options.include_usage) from
+    # api.openai.com by default; other OpenAI-compatible endpoints need ModelSettings(include_usage=True).
+    openai_client = AsyncOpenAI(api_key="test", base_url="http://localhost:1/v1")
+    sent: dict = {}
+
+    async def create(**kwargs):
+        sent.update(kwargs)
+        wants_usage = isinstance(kwargs.get("stream_options"), dict) and kwargs["stream_options"].get("include_usage")
+
+        async def chunks():
+            yield _chat_chunk({"role": "assistant", "content": "Four."})
+            yield _chat_chunk({}, finish_reason="stop")
+            if wants_usage:
+                yield _chat_chunk(None, usage={"prompt_tokens": 24, "completion_tokens": 7, "total_tokens": 31})
+
+        return chunks()
+
+    openai_client.chat.completions.create = create  # type: ignore[method-assign]
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    agent = Agent(
+        name="assistant",
+        instructions="Answer briefly.",
+        model=OpenAIChatCompletionsModel("gpt-4o-mini", openai_client),
+        model_settings=ModelSettings(include_usage=include_usage),
+    )
+    options = with_agento11y_openai_agents_hooks(None, client=client)
+
+    async def run() -> None:
+        result = Runner.run_streamed(agent, "2+2?", run_config=RunConfig(tracing_disabled=True), **options)
+        async for _ in result.stream_events():
+            pass
+
+    try:
+        asyncio.run(run())
+        client.flush()
+        generation = exporter.requests[0].generations[0]
+        assert generation.mode.value == "STREAM"
+        assert sent["stream"] is True
+        if include_usage:
+            assert sent["stream_options"] == {"include_usage": True}
+            assert (generation.usage.input_tokens, generation.usage.output_tokens) == (24, 7)
+        else:
+            assert not isinstance(sent.get("stream_options"), dict)
+            assert (generation.usage.input_tokens, generation.usage.output_tokens) == (0, 0)
     finally:
         client.shutdown()

@@ -4,7 +4,7 @@ You are a coding agent. The user wants help with [Grafana Agent observability](h
 
 There are two distinct things this file covers. Pick the path that matches the request before doing anything else.
 
-- Path A, [Monitor a coding agent](#path-a-monitor-a-coding-agent): the user wants telemetry from Claude Code, Codex, Copilot CLI, Cursor, OpenCode, Pi, Vibe, or experimental Kiro CLI sent to Grafana Agent observability. They are not changing application code.
+- Path A, [Monitor a coding agent](#path-a-monitor-a-coding-agent): the user wants telemetry from Claude Code, Codex, Copilot CLI, Cursor, OpenCode, Pi, Vibe, Google Antigravity CLI, or experimental Kiro CLI sent to Grafana Agent observability. They are not changing application code.
 - Path B, [Instrument an LLM app or agent](#path-b-instrument-an-llm-app-or-agent): the user wants their own code (an app, agent, framework pipeline) to send generations to Grafana Agent observability.
 
 If you cannot tell, ask one clarifying question and stop.
@@ -85,6 +85,7 @@ A binary older than that command prints `agento11y: unknown agent "skills"` and 
 | [Cursor](https://cursor.com) | [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) | Shared `agento11y` Go binary via hooks |
 | [OpenCode](https://opencode.ai) | [`plugins/opencode/`](https://github.com/grafana/agento11y/tree/main/plugins/opencode) | Independent npm package `@grafana/agento11y-opencode`, installed by `agento11y opencode`; supports OpenCode 1.3.13 to 1.x and 2.0.22 to 2.x |
 | [Pi](https://github.com/earendil-works/pi) | [`plugins/pi/`](https://github.com/grafana/agento11y/tree/main/plugins/pi) | Independent npm package `@grafana/agento11y-pi` |
+| Google Antigravity CLI | [`plugins/agy/`](https://github.com/grafana/agento11y/tree/main/plugins/agy) | Workspace capture, prompt and tool guards, and history import |
 | [Kiro CLI 3 (experimental)](https://kiro.dev/cli/) | [`plugins/kiro/`](https://github.com/grafana/agento11y/tree/main/plugins/kiro) | Workspace hooks; prompts/tools only, no assistant text, model usage, or cost |
 | [Vibe](https://github.com/mistralai/mistral-vibe) | [`plugins/vibe/`](https://github.com/grafana/agento11y/tree/main/plugins/vibe) | Shared `agento11y` Go binary via `hooks.toml` |
 | [Hermes](https://github.com/NousResearch/hermes-agent) | [`plugins/hermes/`](https://github.com/grafana/agento11y/tree/main/plugins/hermes) | Independent Python package `agento11y-hermes`; use its separate setup guide |
@@ -100,7 +101,7 @@ Install the `agento11y` binary (renamed from `sigil`; the old name still works b
 
 The script installs to `~/.local/bin`; `go install` puts the binary in `go env GOPATH`/bin (or `GOBIN`). Make sure that directory is on your `PATH`.
 
-Launch your agent with `agento11y <agent>`, where `<agent>` is `claude`, `codex`, `copilot`, `opencode`, `pi`, `vibe`, or `kiro`. A first launch asks where sessions go, with two options: **Local only**, and **Grafana Cloud**. **Local only** needs no Cloud credentials, starts the local receiver, and does not forward sessions. **Grafana Cloud** continues to the credential questions. Its interactive preferences include **Local web UI**. The question starts on **Yes** by default and remembers an earlier answer. **Yes** keeps a full local copy and forwards a Cloud copy. **No** sends directly to Cloud without a local copy. The launcher asks nothing when local mode is already on (`--local` or `AGENTO11Y_LOCAL=true`) or when stdin is not a terminal. The same destination and local web UI choices are available on every supported platform.
+Launch your agent with `agento11y <agent>`, where `<agent>` is `agy`, `claude`, `codex`, `copilot`, `opencode`, `pi`, `vibe`, or `kiro`. A first launch asks where sessions go, with two options: **Local only**, and **Grafana Cloud**. **Local only** needs no Cloud credentials, starts the local receiver, and does not forward sessions. **Grafana Cloud** continues to the credential questions. Its interactive preferences include **Local web UI**. The question starts on **Yes** by default and remembers an earlier answer. **Yes** keeps a full local copy and forwards a Cloud copy. **No** sends directly to Cloud without a local copy. The launcher asks nothing when local mode is already on (`--local` or `AGENTO11Y_LOCAL=true`) or when stdin is not a terminal. The same destination and local web UI choices are available on every supported platform.
 
 Cursor has no launcher because it is a GUI app. After installing the binary, wire its hooks once with `agento11y cursor install`. The command merges into `~/.cursor/hooks.json`, and asks the same first-run destination question under the same conditions. **Local only** there takes effect on the next Cursor hook, because the install does not start the receiver itself. `agento11y cursor uninstall` removes the hooks. See [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) for details.
 
@@ -125,6 +126,8 @@ To re-enter credentials later, run `agento11y login`. It asks where sessions go 
 
 ## Experimental OTel generation export
 
+This launcher transport option is separate from ingestion of third-party OpenTelemetry GenAI spans. Framework OTel instrumentation does not need this option.
+
 HTTP remains the default. To export generations as OpenTelemetry (OTel) spans, set these values in the environment or `~/.config/agento11y/config.env`:
 
 ```dotenv
@@ -134,7 +137,7 @@ AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true
 
 Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and OTLP authentication. Use an endpoint that supports Agent Observability generation ingestion.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
+OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
@@ -223,7 +226,7 @@ Exits: `0` for completed allow, including warnings or transforms; `1` for comple
 
 ## History import
 
-`agento11y history import opencode` supports v1 and released v2 databases. Use `--dry-run` to preview without exporting. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations before importing into local storage or Cloud.
+Use `agento11y history import agy` for Google Antigravity CLI transcripts. `agento11y history import opencode` supports v1 and released v2 databases. Use `--dry-run` to preview without exporting. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations before importing into local storage or Cloud.
 
 ## Content capture
 
@@ -231,7 +234,7 @@ Coding-agent plugins default to `metadata_only`: model, tokens, tool names, reco
 
 Accepted values depend on the plugin surface:
 
-- Claude Code, Codex, Copilot, Cursor, Vibe, Kiro (shared `agento11y` binary), OpenCode (`@grafana/agento11y-opencode`), and Pi (`@grafana/agento11y-pi`): `full`, `no_tool_content`, `metadata_only`, `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only`.
+- Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, Kiro (shared `agento11y` binary), OpenCode (`@grafana/agento11y-opencode`), and Pi (`@grafana/agento11y-pi`): `full`, `no_tool_content`, `metadata_only`, `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only`.
 
 Unknown values fall back to `metadata_only` with a warning. Capture modes choose which fields ship, not whether the shipped fields are scrubbed.
 
@@ -252,6 +255,23 @@ When a plugin ships content, it redacts known secret formats first, using the sa
 # Path B: Instrument an LLM app or agent
 
 You are acting as a coding agent inside the user's repository. Your goal is to add or improve Grafana Agent observability instrumentation with minimal, safe changes.
+
+## Choose OpenTelemetry or the Grafana SDK
+
+Agent Observability accepts compatible OpenTelemetry GenAI spans. The Grafana SDK is not required to populate conversations, prompts, responses, tool calls, or token usage. Metrics alone do not carry conversation content.
+
+Before adding an SDK, check whether the application already emits compatible GenAI spans. Follow [Instrument agents with OpenTelemetry](https://grafana.com/docs/grafana-cloud/observe-and-act/agent-observability/get-started/opentelemetry/):
+
+- Configure a tracer provider and exporter with the stack's OTLP connection details and `traces:write` permission.
+- Opt in with `agento11y.record=true` on the resource or span. Preserve existing resource attributes. A span-level `false` excludes that span.
+- Include `gen_ai.operation.name` (`chat`, `generate_content`, `text_completion`, or `invoke_agent`), `gen_ai.provider.name`, and `gen_ai.request.model`.
+- Capture `gen_ai.input.messages` and `gen_ai.output.messages` as span attributes in the OTel GenAI message format. Content sent only as OTLP logs does not populate conversations.
+- Reuse `gen_ai.conversation.id` across calls in one conversation; without it, grouping falls back to the trace. Set `gen_ai.agent.name` on inference spans.
+- Preserve attributes through collectors and check sampling. Redact sensitive content before export.
+
+Do not add a second generation exporter for calls already recorded through this path. A framework's OTel exporter is not proof of compatibility; verify its actual span attributes and content. A missing Grafana framework adapter does not mean OTel is unsupported.
+
+Use the Grafana SDK for its provider/framework integrations, manual recorders, hooks, or experiment APIs as needed. The SDK configuration and examples below describe that path, not prerequisites for third-party OpenTelemetry ingestion.
 
 ## Environment
 
@@ -314,7 +334,7 @@ Capture modes do not strip `tags`/`metadata`/`user_id`; do not put secrets there
 ## Mission
 
 1. Find AI generation and tool/agent execution paths in the user's code.
-2. Add agento11y instrumentation using the local language SDK where possible.
+2. Reuse compatible OpenTelemetry instrumentation when present, or add the local Grafana language SDK. Avoid duplicate generation recording.
 3. Preserve behavior and keep diffs small.
 4. Add or update tests for changed instrumentation behavior.
 5. Explain what was instrumented and why.
@@ -333,17 +353,19 @@ Return:
 
 ## Agent Observability architecture and ingest model (must follow)
 
-- Agent Observability uses generation-first ingest:
+- Compatible third-party GenAI spans reach Agent Observability through the Grafana Cloud OTLP endpoint; no custom generation-export call is required.
+- The Grafana SDK's direct generation-export path uses:
   - gRPC: `agento11y.v1.GenerationIngestService.ExportGenerations`
-  - HTTP parity: `POST /api/v1/generations:export`
-- Traces/metrics go through OTel collector/Alloy or direct OTLP, **not** through Agent Observability ingest.
+  - HTTP parity: `POST /api/v1/generations:export` (use HTTP for Grafana Cloud).
+- Send application traces and metrics through Alloy, an OTel Collector, or the Cloud OTLP endpoint. Do not send OTLP payloads to the SDK's generation-export HTTP endpoint.
+- Generation cost is calculated at ingest from reported usage and the applicable model price, independently of client token metrics. Client metrics still supply metrics-backed latency and tool panels.
 - Required generation modes:
   - non-stream: `SYNC`
   - stream: `STREAM`
 - Raw provider artifacts are default OFF and only enabled for explicit debug opt-in.
 - Set stable `agent_name` and `agent_version` on generations and framework handlers. `agent_version` is optional for generation ingest, but it is required for version-level Performance charts because Agent Observability joins Prometheus metrics by the SDK-emitted `gen_ai.agent.version` label.
 
-## OTel setup (required)
+## OTel provider setup for the Grafana SDK
 
 The agento11y SDK internally emits OTel spans and metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`, `gen_ai.client.time_to_first_token`, `gen_ai.client.tool_calls_per_operation`). **Without a configured TracerProvider and MeterProvider these go to the default no-op and are silently lost.**
 
@@ -401,14 +423,18 @@ defer mp.Shutdown(ctx)
 #### JS/TS
 ```typescript
 import { metrics } from '@opentelemetry/api';
+import { resourceFromAttributes } from '@opentelemetry/resources';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http';
 
-const tp = new NodeTracerProvider({ resource });
-tp.addSpanProcessor(new BatchSpanProcessor(new OTLPTraceExporter()));
+const resource = resourceFromAttributes({ 'service.name': 'my-app' });
+const tp = new NodeTracerProvider({
+  resource,
+  spanProcessors: [new BatchSpanProcessor(new OTLPTraceExporter())],
+});
 tp.register();
 
 const mp = new MeterProvider({
@@ -580,7 +606,7 @@ trace_id / span_id     — OTel correlation
 There are two layers:
 
 - **Manual SDK API** — available in Go (`EnqueueWorkflowStep`), JS/TS (`enqueueWorkflowStep`), and Python (`enqueue_workflow_step`). Use it when forwarding pre-built workflow steps or instrumenting custom execution graphs directly. You create step IDs, parent edges, timestamps, input/output state, and linked generation IDs yourself. (Java and .NET do not expose a workflow-step API.)
-- **Framework adapter (auto-capture)** — **Python only.** Use the adapter when one exists, such as `Agento11yLangGraphHandler` for LangGraph. The adapter creates workflow steps automatically from framework callbacks. Go and JS have no framework-level auto-capture for workflow steps; use the manual API above.
+- **Framework adapter (auto-capture)** — **Python and JS/TS.** Use the adapter when one exists, such as `Agento11yLangGraphHandler` for LangGraph. The adapter creates workflow steps automatically from framework callbacks. Go has no framework-level auto-capture for workflow steps; use the manual API above.
 
 Do not use both paths for the same LangGraph node, or you will record duplicate workflow steps.
 
@@ -628,6 +654,22 @@ result = graph.invoke(
     {"prompt": "Investigate elevated API latency.", "answer": ""},
     config={"callbacks": [handler]},
 )
+```
+
+In JS/TS, the LangGraph and LangChain handlers take `captureWorkflowSteps: true`:
+
+```typescript
+import { Agento11yLangGraphHandler } from '@grafana/agento11y/langgraph';
+
+const handler = new Agento11yLangGraphHandler(client, {
+  agentName: 'my-pipeline',
+  agentVersion: '1.0.0',
+  captureWorkflowSteps: true,
+});
+const result = await graph.invoke(
+  { prompt: 'Investigate elevated API latency.', answer: '' },
+  { callbacks: [handler] },
+);
 ```
 
 ### Workflow step vs generation: decision table

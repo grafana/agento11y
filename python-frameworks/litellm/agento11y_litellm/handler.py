@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import logging
+import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -826,6 +830,161 @@ def _extract_detailed_usage(response_obj: Any, slo: dict[str, Any]) -> TokenUsag
     return usage
 
 
+_DRAIN_TIMEOUT_SECONDS = 10.0
+
+
+def _drain_sync_executor(timeout: float) -> None:
+    """Waits until every task already submitted to LiteLLM's logging pool has finished.
+
+    Recent LiteLLM uses a ``BoundedLoggingThreadPoolExecutor`` whose
+    ``_pending_slots`` semaphore holds one slot per queued or running task, so
+    the pool is idle once every slot is free again. Waiting on that count
+    starts no threads. Older LiteLLM uses a plain ``ThreadPoolExecutor``; there
+    the fallback is a barrier task per worker.
+    """
+    try:
+        from litellm import utils as litellm_utils
+    except Exception:  # noqa: BLE001
+        return
+    executor = getattr(litellm_utils, "executor", None)
+    if executor is None:
+        return
+    slots = getattr(executor, "_pending_slots", None)
+    capacity = getattr(executor, "_max_pending_tasks", None)
+    if isinstance(slots, threading.Semaphore) and isinstance(capacity, int):
+        _wait_for_free_slots(slots, capacity, timeout)
+        return
+    _drain_with_barrier(executor, timeout)
+
+
+def _wait_for_free_slots(slots: threading.Semaphore, capacity: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    delay = 0.001
+    while getattr(slots, "_value", capacity) < capacity:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning("agento11y: timed out waiting for LiteLLM logging callbacks")
+            return
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 0.05)
+
+
+def _drain_with_barrier(executor: Any, timeout: float) -> None:
+    workers = getattr(executor, "_max_workers", 0)
+    if workers <= 0:
+        return
+    barrier = threading.Barrier(workers + 1, timeout=timeout)
+
+    def _wait() -> None:
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass
+
+    try:
+        futures = [executor.submit(_wait) for _ in range(workers)]
+    except RuntimeError:  # executor already shut down
+        return
+    if any(f.cancelled() for f in futures):
+        barrier.abort()
+        logger.warning("agento11y: LiteLLM logging backlog is full; not waiting for pending callbacks")
+        return
+    try:
+        barrier.wait()
+    except threading.BrokenBarrierError:
+        logger.warning("agento11y: timed out waiting for LiteLLM logging callbacks")
+
+
+def _async_logging_worker() -> Any:
+    try:
+        from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+    except Exception:  # noqa: BLE001
+        return None
+    return GLOBAL_LOGGING_WORKER
+
+
+async def _drain_spawned_enqueues(timeout: float) -> None:
+    """Waits for LiteLLM's tasks that have yet to put a callback on the worker queue.
+
+    ``acompletion`` spawns a task that enqueues the success callback later, so
+    the queue can still be empty right after the call returns.
+    """
+    try:
+        from litellm.responses.streaming_iterator import drain_logging_tasks
+    except Exception:  # noqa: BLE001
+        await asyncio.sleep(0)
+        return
+    try:
+        await drain_logging_tasks(timeout)
+    except Exception:  # noqa: BLE001
+        logger.warning("agento11y: failed waiting for LiteLLM logging tasks", exc_info=True)
+
+
+async def _drain_async_worker(timeout: float) -> None:
+    await _drain_spawned_enqueues(timeout)
+    worker = _async_logging_worker()
+    flush = getattr(worker, "flush", None)
+    if flush is None:
+        return
+    try:
+        await asyncio.wait_for(flush(), timeout)
+    except asyncio.TimeoutError:
+        logger.warning("agento11y: timed out waiting for LiteLLM async logging callbacks")
+    except Exception:  # noqa: BLE001
+        logger.warning("agento11y: failed flushing LiteLLM's async logging worker", exc_info=True)
+
+
+def _reject_running_loop() -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise RuntimeError("agento11y: inside a running event loop, use aflush() or ashutdown()")
+
+
+def drain_litellm_callbacks(timeout: float = _DRAIN_TIMEOUT_SECONDS) -> None:
+    """Runs every LiteLLM logging callback that is still pending, outside an event loop."""
+    _reject_running_loop()
+    # Async completions can submit sync callbacks too, so drain the queue first.
+    if getattr(_async_logging_worker(), "_queue", None) is not None:
+        asyncio.run(_drain_async_worker(timeout))
+    _drain_sync_executor(timeout)
+
+
+async def adrain_litellm_callbacks(timeout: float = _DRAIN_TIMEOUT_SECONDS) -> None:
+    """Async form of :func:`drain_litellm_callbacks`."""
+    await _drain_async_worker(timeout)
+    await asyncio.to_thread(_drain_sync_executor, timeout)
+
+
+# Set while the logger's own flush/shutdown calls the client, which has already drained.
+_ALREADY_DRAINED: contextvars.ContextVar[bool] = contextvars.ContextVar("agento11y_litellm_drained", default=False)
+
+
+def _call_drained(fn: Callable[[], None]) -> None:
+    token = _ALREADY_DRAINED.set(True)
+    try:
+        fn()
+    finally:
+        _ALREADY_DRAINED.reset(token)
+
+
+def _drain_before_client_flush() -> None:
+    """Pre-flush hook, so ``client.flush()`` and ``client.shutdown()`` wait for LiteLLM too.
+
+    Inside a running event loop the async queue cannot be drained without
+    awaiting, so only the thread pool is waited for; use :meth:`aflush` there.
+    """
+    if _ALREADY_DRAINED.get():
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        drain_litellm_callbacks()
+        return
+    _drain_sync_executor(_DRAIN_TIMEOUT_SECONDS)
+
+
 class Agento11yLiteLLMLogger(CustomLogger):
     """LiteLLM callback logger that exports generations to Agent Observability.
 
@@ -858,6 +1017,50 @@ class Agento11yLiteLLMLogger(CustomLogger):
         self._conversation_id = conversation_id
         self._extra_tags = dict(extra_tags) if extra_tags else {}
         self._extra_metadata = dict(extra_metadata) if extra_metadata else {}
+        add_pre_flush_hook = getattr(client, "add_pre_flush_hook", None)
+        if callable(add_pre_flush_hook):
+            add_pre_flush_hook(_drain_before_client_flush)
+
+    def flush(self, timeout: float = _DRAIN_TIMEOUT_SECONDS) -> None:
+        """Waits for LiteLLM's pending callbacks, then flushes the client.
+
+        LiteLLM does not call loggers inline: ``completion`` hands the success
+        callback to a thread pool and ``acompletion`` to a queue that drains on
+        the event loop or at exit. ``client.flush()`` waits for them as well,
+        except LiteLLM's async queue inside a running event loop; there, use
+        :meth:`aflush`.
+        """
+        _reject_running_loop()  # wrong API: leave the client open for aflush/ashutdown
+        try:
+            drain_litellm_callbacks(timeout)
+        finally:
+            _call_drained(self._client.flush)
+
+    def shutdown(self, timeout: float = _DRAIN_TIMEOUT_SECONDS) -> None:
+        """Waits for LiteLLM's pending callbacks, then shuts the client down.
+
+        ``client.shutdown()`` waits for the same callbacks, except LiteLLM's
+        async queue inside a running event loop; there, use :meth:`ashutdown`.
+        """
+        _reject_running_loop()  # wrong API: leave the client open for aflush/ashutdown
+        try:
+            drain_litellm_callbacks(timeout)
+        finally:
+            _call_drained(self._client.shutdown)
+
+    async def aflush(self, timeout: float = _DRAIN_TIMEOUT_SECONDS) -> None:
+        """Async form of :meth:`flush`, for use inside a running event loop."""
+        try:
+            await adrain_litellm_callbacks(timeout)
+        finally:
+            _call_drained(self._client.flush)
+
+    async def ashutdown(self, timeout: float = _DRAIN_TIMEOUT_SECONDS) -> None:
+        """Async form of :meth:`shutdown`, for use inside a running event loop."""
+        try:
+            await adrain_litellm_callbacks(timeout)
+        finally:
+            _call_drained(self._client.shutdown)
 
     def log_success_event(self, kwargs: dict, response_obj: Any, start_time: datetime, end_time: datetime) -> None:
         self._log_event(kwargs, response_obj, start_time, end_time, is_failure=False)
@@ -907,22 +1110,31 @@ class Agento11yLiteLLMLogger(CustomLogger):
         return _first_metadata_value(_metadata_sources(kwargs), ("agent_version",)) or self._agent_version
 
     def _resolve_conversation_id(self, kwargs: dict[str, Any], slo: dict[str, Any]) -> str:
-        """Resolve conversation_id from per-request metadata, falling back to static.
+        """Resolve conversation_id, most explicit source first.
 
-        Checks metadata keys first (conversation_id, session_id, thread_id),
-        then LiteLLM's built-in session tracking fields (litellm_session_id,
-        litellm_trace_id) in both metadata and litellm_params, and last the
-        logged payload's own ``trace_id``.
+        1. Per-request metadata keys (conversation_id, session_id, thread_id).
+        2. LiteLLM's ``litellm_session_id``, which the caller always sets.
+        3. The logger's own ``conversation_id`` argument.
+        4. LiteLLM's ``litellm_trace_id``, then the logged payload's ``trace_id``.
 
-        The payload is the only place ``/v1/messages`` carries the trace id: that
-        route leaves ``litellm_params`` without one, so before this fallback its
-        generations exported with an empty conversation id, which leaves them out
-        of every conversation and out of conversation search. Where both are set
-        they hold the same id, so the fallback never regroups another route.
+        LiteLLM generates a trace id for every call, so ranking it above the
+        logger's ``conversation_id`` made that argument a no-op. The payload is
+        the only place ``/v1/messages`` carries the trace id, which is why it is
+        still the last fallback: without it those generations export with an
+        empty conversation id.
         """
         litellm_params = kwargs.get("litellm_params") or {}
-        resolved = _resolve_conversation_id_from(litellm_params, _metadata_sources_from(litellm_params))
-        return resolved or str(slo.get("trace_id") or "") or self._conversation_id
+        sources = _metadata_sources_from(litellm_params)
+        explicit = _first_metadata_value(sources, _CONVERSATION_ID_METADATA_KEYS) or _first_metadata_value(
+            sources, ("litellm_session_id",)
+        )
+        if not explicit and litellm_params.get("litellm_session_id"):
+            explicit = str(litellm_params["litellm_session_id"])
+        if explicit:
+            return explicit
+        if self._conversation_id:
+            return self._conversation_id
+        return _resolve_conversation_id_from(litellm_params, sources) or str(slo.get("trace_id") or "")
 
     def _record_generation(
         self,

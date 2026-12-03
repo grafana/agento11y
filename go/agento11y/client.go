@@ -332,7 +332,12 @@ var (
 //go:fix inline
 func BoolPtr(b bool) *bool { return new(b) }
 
-// DefaultConfig returns a production-ready baseline configuration.
+// DefaultConfig returns the schema defaults with no env applied: gRPC export
+// to localhost:4317 with no auth.
+//
+// Every field it sets counts as explicit, so NewClient(DefaultConfig()) ignores
+// AGENTO11Y_* env vars. To read env, pass Config{} (or a Config with only the
+// fields you set) to NewClient, or start from ConfigFromEnv().
 func DefaultConfig() Config {
 	return Config{
 		GenerationExport: GenerationExportConfig{
@@ -483,7 +488,9 @@ type telemetryInstruments struct {
 // NewClient creates a Client, applying defaults for empty config values.
 //
 // Resolution order: explicit fields on the supplied Config win, then canonical
-// SIGIL_* env vars, then DefaultConfig values. Env reading is automatic.
+// AGENTO11Y_* env vars (SIGIL_* fallback), then DefaultConfig values. Env
+// fills only zero-valued fields, so pass Config{} rather than DefaultConfig()
+// when env should apply.
 //
 // Malformed env values are logged and skipped; other valid env values still
 // apply. Use ConfigFromEnv() if strict validation is required.
@@ -662,6 +669,9 @@ func (c *Client) StartStreamingGeneration(ctx context.Context, start GenerationS
 
 // EnqueueWorkflowStep enqueues a workflow execution node for export.
 //
+// Under ContentCaptureModeMetadataOnly the step is exported without its
+// input and output state, and a non-empty error is replaced by its category.
+//
 // The otel export protocol has no workflow-step encoding. In that mode
 // EnqueueWorkflowStep drops the step and returns ErrWorkflowStepEnqueueFailed.
 func (c *Client) EnqueueWorkflowStep(step WorkflowStep) error {
@@ -684,6 +694,12 @@ func (c *Client) EnqueueWorkflowStep(step WorkflowStep) error {
 	}
 	if len(c.config.Tags) > 0 {
 		normalized.Tags = mergeTags(c.config.Tags, normalized.Tags)
+	}
+	// Workflow steps gate on client config + resolver only, like embeddings.
+	// EnqueueWorkflowStep takes no context, so the resolver gets a background one.
+	resolverMode := callContentCaptureResolver(context.Background(), c.config.ContentCaptureResolver, normalized.Metadata)
+	if resolveClientContentCaptureMode(resolveContentCaptureMode(resolverMode, c.config.ContentCapture)) == ContentCaptureModeMetadataOnly {
+		stripWorkflowStepContent(&normalized)
 	}
 	if c.otelExportEnabled() {
 		// Nothing that uses otel mode emits workflow steps today.

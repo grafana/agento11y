@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"reflect"
 	"strings"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -53,6 +54,8 @@ type PromptInput struct {
 
 // PromptResult is a host-independent prompt guard result.
 type PromptResult struct {
+	// Changed is true when the guard returned a replacement for the submitted prompt.
+	Changed bool
 	// Action is allow or deny.
 	Action agento11y.HookAction
 	// Reason explains a denial and is always set when Action is deny.
@@ -74,7 +77,7 @@ func (r PromptResult) Blocked() bool {
 // all messages and roles, so history could match assistant text or overflow
 // the judge prompt.
 //
-// Transform results are ignored because these hosts cannot rewrite prompts.
+// Changed lets a host that cannot replace a prompt stop a transformed request.
 func EvaluatePrompt(ctx context.Context, cfg envconfig.GuardsConfig, in PromptInput, logger *log.Logger) PromptResult {
 	if !cfg.Enabled {
 		return PromptResult{Action: agento11y.HookActionAllow}
@@ -143,6 +146,8 @@ func EvaluatePrompt(ctx context.Context, cfg envconfig.GuardsConfig, in PromptIn
 		}
 	}
 
+	// Only a replacement that differs from the prompt counts as a change.
+	changed := resp != nil && resp.TransformedInput != nil && resp.TransformedInput.Messages != nil && !reflect.DeepEqual(resp.TransformedInput.Messages, req.Input.Messages)
 	if resp != nil && logger != nil {
 		logger.Printf(
 			"guard: prompt: endpoint=%q action=%q rule_id=%q reason=%q",
@@ -151,15 +156,16 @@ func EvaluatePrompt(ctx context.Context, cfg envconfig.GuardsConfig, in PromptIn
 			resp.RuleID,
 			resp.Reason,
 		)
-		// These hosts cannot apply prompt transforms, so log dropped transforms.
-		if resp.TransformedInput != nil && len(resp.TransformedInput.Messages) > 0 {
-			logger.Printf("guard: prompt: transform dropped: this host cannot replace a submitted message")
+		// These hosts cannot apply prompt transforms. Antigravity blocks the
+		// prompt instead, and the others submit it unchanged.
+		if changed {
+			logger.Printf("guard: prompt: transform not applied: this host cannot replace a submitted message")
 		}
 	}
 
 	deniedErr := agento11y.HookDeniedFromResponse(resp)
 	if deniedErr == nil {
-		return PromptResult{Action: agento11y.HookActionAllow}
+		return PromptResult{Action: agento11y.HookActionAllow, Changed: changed}
 	}
 
 	var ruleReason string

@@ -2,6 +2,8 @@
 
 `agento11y` records normalized LLM generation and tool-execution telemetry. It exports normalized generations to Agent Observability ingest and uses your OpenTelemetry tracer/meter setup for traces and metrics.
 
+Already emitting OpenTelemetry GenAI spans? Agent Observability can ingest compatible spans, including conversation content, without this SDK. Refer to [Choose an instrumentation path](../docs/concepts/otel-setup.md#choose-an-instrumentation-path). The SDK setup below describes direct generation export and companion telemetry.
+
 Use this package when you want:
 
 - A provider-agnostic generation record (same schema for OpenAI, Anthropic, Gemini, or custom adapters).
@@ -356,7 +358,7 @@ metrics.set_meter_provider(MeterProvider())
 
 The providers above have no exporters attached, so nothing leaves the process. See
 [OpenTelemetry Setup](../docs/concepts/otel-setup.md) for the full wiring, including the OTLP
-exporters, and why analytics stays empty when this step is skipped.
+exporters, and which companion traces and client-metrics panels need them. Generation-derived cost does not require client token metrics.
 
 ## Streaming Generation
 
@@ -783,6 +785,7 @@ client = Client(cfg)
 - Always call `shutdown()` during process teardown to avoid dropped telemetry.
 - `recorder.set_call_error(exc)` marks provider-call failures on the generation payload and span status.
 - `recorder.err()` is for local SDK runtime errors only (validation, queue full, payload too large, shutdown).
+- `recorder.discard()` ends a generation or tool recorder without recording it: nothing is exported and no metric is recorded. Use it instead of `end()` for a call that turned out not to happen, such as a model request a framework skipped.
 
 ## SDK metrics
 

@@ -302,6 +302,19 @@ def _strip_content(generation: Generation, error_category: str) -> None:
         tool.input_schema_json = b""
 
 
+def _strip_workflow_step_content(step: WorkflowStep) -> None:
+    """Strips the content a workflow step carries under METADATA_ONLY.
+
+    The input and output state hold application data, such as graph messages,
+    and the error text can quote them. The error keeps its category so a failed
+    step still reads as failed. IDs, links, timing, tags, and metadata stay.
+    """
+    step.input_state = {}
+    step.output_state = {}
+    if step.error != "":
+        step.error = _error_category_from_exception(step.error, fallback_sdk=True)
+
+
 def _strip_message_content(message: Message) -> None:
     """Strips all content from message parts (text, thinking, tool call input, tool result)."""
     for part in message.parts:
@@ -373,6 +386,8 @@ class Client:
 
         self._shutdown_lock = threading.Lock()
         self._shutting_down = False
+        self._pre_flush_hooks: list[Callable[[], None]] = []
+        self._pre_flush_hooks_lock = threading.Lock()
         self._closed = False
 
         self._otel_handler = None
@@ -955,15 +970,42 @@ class Client:
 
         if self._shutting_down:
             raise ClientShutdownError("agento11y: client is shutting down")
+        self._run_pre_flush_hooks()
         self._flush_internal(report_background_errors=True)
+
+    def add_pre_flush_hook(self, hook: Callable[[], None]) -> None:
+        """Registers a callable that :meth:`flush` and :meth:`shutdown` run first.
+
+        For adapters whose framework records generations later, on its own
+        threads or queues: the hook waits for that pending work, so a flush or
+        shutdown straight after a call still exports its generation. The client
+        stays open while hooks run. Registering the same hook twice has no
+        effect, and a hook that raises is logged and skipped.
+        """
+
+        with self._pre_flush_hooks_lock:
+            if hook not in self._pre_flush_hooks:
+                self._pre_flush_hooks.append(hook)
+
+    def _run_pre_flush_hooks(self) -> None:
+        with self._pre_flush_hooks_lock:
+            hooks = list(self._pre_flush_hooks)
+        for hook in hooks:
+            try:
+                hook()
+            except Exception as exc:  # noqa: BLE001
+                self._log_warn("agento11y pre-flush hook failed", exc)
 
     def shutdown(self) -> None:
         """Flushes pending data and shuts down exporters with native export.
 
-        OTel attempts a trace flush and closes the SDK client without flushing
-        metrics or shutting down application providers.
+        Hooks from :meth:`add_pre_flush_hook` run before the client stops
+        accepting generations. OTel attempts a trace flush and closes the SDK
+        client without flushing metrics or shutting down application providers.
         """
 
+        if not self._closed and not self._shutting_down:
+            self._run_pre_flush_hooks()
         with self._shutdown_lock:
             if self._closed:
                 return
@@ -1141,6 +1183,10 @@ class Client:
         queued. This matches the Go and JS SDKs, so an identical input produces
         an identical exported step across languages.
 
+        Under ``ContentCaptureMode.METADATA_ONLY`` the step is exported without
+        its ``input_state`` and ``output_state``, and a non-empty ``error`` is
+        replaced by its category.
+
         For framework-driven capture prefer a framework adapter (LangGraph,
         LangChain), which additionally handles step IDs, identity inheritance,
         and ``linked_generation_ids`` for nested generations.
@@ -1168,6 +1214,17 @@ class Client:
             merged: dict[str, str] = dict(self._config.tags)
             merged.update(normalized.tags)
             normalized.tags = merged
+        # Workflow steps gate on client config + resolver only, like
+        # embeddings: Go's EnqueueWorkflowStep takes no context, so
+        # ``with_content_capture_mode`` is not consulted here either.
+        resolver_mode = _call_content_capture_resolver(
+            self._config.content_capture_resolver, normalized.metadata, self._config.logger
+        )
+        step_mode = _resolve_client_content_capture_mode(
+            _resolve_content_capture_mode(resolver_mode, self._config.content_capture)
+        )
+        if step_mode == ContentCaptureMode.METADATA_ONLY:
+            _strip_workflow_step_content(normalized)
 
         max_payload_bytes = self._config.generation_export.payload_max_bytes
         if max_payload_bytes > 0:
@@ -1909,6 +1966,30 @@ class GenerationRecorder:
         finally:
             _pop_capture_mode(id(self))
 
+    def discard(self) -> None:
+        """Ends the recorder without recording a generation.
+
+        For a call that turned out not to be one, such as a model request a framework skipped:
+        no generation is exported or validated and no metric is recorded. The span ends with OK
+        status; with OTel export it carries ``agento11y.record`` ``false``. Safe to call multiple
+        times, and `end()` does nothing after it.
+        """
+
+        with self._lock:
+            if self._ended:
+                return
+            self._ended = True
+
+        try:
+            if self._otel_invocation is not None:
+                self._otel_invocation.attributes["agento11y.record"] = "false"
+                self._finish_otel_invocation()
+            else:
+                self.span.set_status(Status(StatusCode.OK))
+                self.span.end(end_time=_datetime_to_ns(_to_utc(self.client._now())))
+        finally:
+            _pop_capture_mode(id(self))
+
     def _finish_otel_invocation(self, error_type: str = "", message: str = "") -> None:
         if self._otel_finished:
             return
@@ -2411,6 +2492,22 @@ class ToolExecutionRecorder:
         with self._lock:
             self._final_error = final_error
 
+    def discard(self) -> None:
+        """Ends the execute_tool span without recording the execution.
+
+        For a tool call that did not run to a result, such as one a framework skipped or deferred:
+        no arguments, result, error, or metric is recorded. The span ends with OK status. Safe to
+        call multiple times, and `end()` does nothing after it.
+        """
+
+        with self._lock:
+            if self._ended:
+                return
+            self._ended = True
+
+        self.span.set_status(Status(StatusCode.OK))
+        self.span.end(end_time=_datetime_to_ns(_to_utc(self.client._now())))
+
     def err(self) -> Exception | None:
         """Returns execute_tool finalization error after `end()`."""
 
@@ -2434,6 +2531,9 @@ class NoopToolExecutionRecorder:
         return
 
     def end(self) -> None:
+        return
+
+    def discard(self) -> None:
         return
 
     def err(self) -> Exception | None:

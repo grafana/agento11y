@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextvars
 import inspect
 import json
 from typing import Any
 from uuid import UUID, uuid4
 
-from agento11y import Client
+from agento11y import Client, Message, MessageRole, Part, PartKind, ToolCall, ToolDefinition, ToolResult
 
 from .handler import Agento11yAsyncOpenAIAgentsHandler, Agento11yOpenAIAgentsHandler
 
@@ -66,14 +67,53 @@ class Agento11yOpenAIAgentsRunHooks(RunHooks):
         *,
         agento11y_handler: Agento11yOpenAIAgentsHandler | Agento11yAsyncOpenAIAgentsHandler,
         delegate: Any | None = None,
+        run_config: Any | None = None,
     ) -> None:
         self._agento11y_handler = agento11y_handler
         self._delegate = delegate
+        self._run_config = run_config
         self._agent_run_stacks: dict[int, list[tuple[int, UUID]]] = {}
         self._llm_run_stacks: dict[tuple[int, int], list[UUID]] = {}
         self._tool_run_stacks: dict[tuple[int, int, str | None], list[UUID]] = {}
         self._agent_runs_by_usage: dict[int, list[UUID]] = {}
         self._tool_runs_by_usage: dict[tuple[int, int], dict[UUID, bool]] = {}
+        # Run context keys of Runner.run_streamed runs, mapped to the LLM call
+        # currently streaming in that run (None between calls).
+        self._streamed_llm_runs: dict[int, UUID | None] = {}
+        _install_run_streamed_patch()
+
+    def _effective_run_config(self) -> Any | None:
+        """RunConfig of the run in progress, else the one given when the hooks were created."""
+        current = _current_run_config.get()
+        return current if current is not None else self._run_config
+
+    def _register_streamed_result(self, result: Any) -> None:
+        """Mark a RunResultStreaming's run as streamed and observe its raw model deltas."""
+        context = getattr(result, "context_wrapper", None)
+        queue = getattr(result, "_event_queue", None)
+        put_nowait = getattr(queue, "put_nowait", None)
+        if context is None or put_nowait is None:
+            return
+        context_key = _run_context_key(context)
+        self._streamed_llm_runs[context_key] = None
+
+        def observed_put_nowait(item: Any) -> None:
+            put_nowait(item)
+            if _read(item, "type") == "raw_response_event":
+                self._on_raw_stream_event(context_key, _read(item, "data"))
+            elif type(item).__name__ == "QueueCompleteSentinel":
+                self._streamed_llm_runs.pop(context_key, None)
+
+        queue.put_nowait = observed_put_nowait
+
+    def _on_raw_stream_event(self, context_key: int, event: Any) -> None:
+        run_id = self._streamed_llm_runs.get(context_key)
+        event_type = _as_string(_read(event, "type"))
+        delta = _read(event, "delta")
+        if run_id is None or not event_type.endswith(".delta") or not isinstance(delta, str) or delta == "":
+            return
+        # Both handler flavors share the synchronous base implementation.
+        self._agento11y_handler._on_llm_new_token(token=delta, run_id=run_id)
 
     async def on_agent_start(self, context: Any, agent: Any) -> None:
         await _invoke_delegate(self._delegate, "on_agent_start", context, agent)
@@ -175,19 +215,27 @@ class Agento11yOpenAIAgentsRunHooks(RunHooks):
 
         parent_run_id = self._agent_run_id(context, agent)
 
-        model_name = _model_name(agent)
+        model_provider, model_name = _model_ref(agent, self._effective_run_config())
         invocation_params: dict[str, Any] = {}
         if model_name != "":
             invocation_params["model"] = model_name
+        if model_provider != "":
+            invocation_params["provider"] = model_provider
+        tools = _tool_definitions(agent)
+        if tools:
+            invocation_params["tools"] = tools
+        if context_key in self._streamed_llm_runs:
+            invocation_params["stream"] = True
+            self._streamed_llm_runs[context_key] = run_id
         serialized = {"name": _agent_name(agent)}
         if model_name != "":
             serialized["kwargs"] = {"model": model_name}
 
         await _invoke_handler(
             self._agento11y_handler,
-            "on_llm_start",
+            "on_chat_model_start",
             serialized,
-            _input_prompts(system_prompt, input_items),
+            [_input_messages(system_prompt, input_items)],
             run_id=run_id,
             parent_run_id=parent_run_id,
             invocation_params=invocation_params,
@@ -199,11 +247,13 @@ class Agento11yOpenAIAgentsRunHooks(RunHooks):
         llm_key = (_run_context_key(context), id(agent))
         llm_stack = self._llm_run_stacks.get(llm_key, [])
         run_id = llm_stack.pop() if llm_stack else None
+        if run_id is not None and self._streamed_llm_runs.get(llm_key[0]) == run_id:
+            self._streamed_llm_runs[llm_key[0]] = None
         if run_id is not None:
             await _invoke_handler(
                 self._agento11y_handler,
                 "on_llm_end",
-                _build_llm_end_response(response, model_name=_model_name(agent)),
+                _build_llm_end_response(response, model_name=_model_ref(agent, self._effective_run_config())[1]),
                 run_id=run_id,
             )
         if not llm_stack:
@@ -242,6 +292,7 @@ class Agento11yOpenAIAgentsRunHooks(RunHooks):
             metadata=_context_metadata(context),
             run_name=tool_name,
             inputs=tool_input,
+            tool_call_id=_as_string(_read(context, "tool_call_id")),
         )
 
     async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
@@ -271,16 +322,24 @@ def create_agento11y_openai_agents_hooks(
     *,
     client: Client,
     existing_hooks: Any | None = None,
+    run_config: Any | None = None,
     async_handler: bool = False,
     **handler_kwargs: Any,
 ) -> Agento11yOpenAIAgentsRunHooks:
-    """Create a RunHooks instance wired to agento11y instrumentation."""
+    """Create a RunHooks instance wired to agento11y instrumentation.
+
+    Pass the run's `RunConfig` so agents without their own `model` record the model it selects.
+    """
     agento11y_handler = create_agento11y_openai_agents_handler(
         client=client,
         async_handler=async_handler,
         **handler_kwargs,
     )
-    return Agento11yOpenAIAgentsRunHooks(agento11y_handler=agento11y_handler, delegate=existing_hooks)
+    return Agento11yOpenAIAgentsRunHooks(
+        agento11y_handler=agento11y_handler,
+        delegate=existing_hooks,
+        run_config=run_config,
+    )
 
 
 def with_agento11y_openai_agents_hooks(
@@ -304,10 +363,95 @@ def with_agento11y_openai_agents_hooks(
     merged["hooks"] = create_agento11y_openai_agents_hooks(
         client=client,
         existing_hooks=existing,
+        run_config=merged.get("run_config"),
         async_handler=async_handler,
         **handler_kwargs,
     )
     return merged
+
+
+# RunConfig passed to the Runner call in progress. RunHooks callbacks don't receive it,
+# so the runner patch below records it for the duration of each run.
+_current_run_config: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "agento11y_openai_agents_run_config", default=None
+)
+
+_run_streamed_patched = False
+
+
+def _install_run_streamed_patch() -> None:
+    """Let our RunHooks see each run's RunConfig and tell Runner.run_streamed runs apart.
+
+    RunHooks callbacks receive neither. Runner.run, run_sync and run_streamed are wrapped to
+    expose `run_config` through a context variable for that run (tasks the runner starts copy
+    it), and run_streamed results are registered with our hooks to record STREAM and TTFT.
+    """
+    global _run_streamed_patched
+    if _run_streamed_patched:
+        return
+    _run_streamed_patched = True
+    try:
+        from agents.run import AgentRunner
+    except Exception:  # pragma: no cover - openai-agents missing or reshaped
+        return
+
+    def bound_arguments(original: Any, self: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return dict(inspect.signature(original).bind(self, *args, **kwargs).arguments)
+        except (TypeError, ValueError):  # pragma: no cover - original validates the call itself
+            return dict(kwargs)
+
+    def option(arguments: dict[str, Any], name: str) -> Any:
+        if name in arguments:
+            return arguments[name]
+        extra = arguments.get("kwargs")
+        return extra.get(name) if isinstance(extra, dict) else None
+
+    original_run = getattr(AgentRunner, "run", None)
+    if original_run is not None:
+
+        async def run(self: Any, *args: Any, **kwargs: Any) -> Any:
+            token = _current_run_config.set(option(bound_arguments(original_run, self, args, kwargs), "run_config"))
+            try:
+                return await original_run(self, *args, **kwargs)
+            finally:
+                _current_run_config.reset(token)
+
+        run.__wrapped__ = original_run  # type: ignore[attr-defined]
+        AgentRunner.run = run  # type: ignore[method-assign]
+
+    original_run_sync = getattr(AgentRunner, "run_sync", None)
+    if original_run_sync is not None:
+
+        def run_sync(self: Any, *args: Any, **kwargs: Any) -> Any:
+            arguments = bound_arguments(original_run_sync, self, args, kwargs)
+            token = _current_run_config.set(option(arguments, "run_config"))
+            try:
+                return original_run_sync(self, *args, **kwargs)
+            finally:
+                _current_run_config.reset(token)
+
+        run_sync.__wrapped__ = original_run_sync  # type: ignore[attr-defined]
+        AgentRunner.run_sync = run_sync  # type: ignore[method-assign]
+
+    original_streamed = getattr(AgentRunner, "run_streamed", None)
+    if original_streamed is not None:
+
+        def run_streamed(self: Any, *args: Any, **kwargs: Any) -> Any:
+            arguments = bound_arguments(original_streamed, self, args, kwargs)
+            # The runner starts its background task inside this call, so the task copies the value.
+            token = _current_run_config.set(option(arguments, "run_config"))
+            try:
+                result = original_streamed(self, *args, **kwargs)
+            finally:
+                _current_run_config.reset(token)
+            hooks = option(arguments, "hooks")
+            if isinstance(hooks, Agento11yOpenAIAgentsRunHooks):
+                hooks._register_streamed_result(result)
+            return result
+
+        run_streamed.__wrapped__ = original_streamed  # type: ignore[attr-defined]
+        AgentRunner.run_streamed = run_streamed  # type: ignore[method-assign]
 
 
 async def _invoke_handler(handler: Any, method_name: str, *args: Any, **kwargs: Any) -> None:
@@ -336,18 +480,60 @@ def _agent_name(agent: Any) -> str:
     return "openai_agent"
 
 
-def _model_name(agent: Any) -> str:
-    model = _read(agent, "model")
-    candidates = (
-        _as_string(model),
-        _as_string(_read(model, "model")),
-        _as_string(_read(model, "model_name")),
-        _as_string(_read(model, "name")),
-    )
-    for candidate in candidates:
-        if candidate != "":
-            return candidate
-    return ""
+def _model_ref(agent: Any, run_config: Any | None = None) -> tuple[str, str]:
+    """Return (provider, model) for the model the runner uses, as a string or a `Model` object.
+
+    Mirrors the SDK: `RunConfig.model` overrides the agent's model, and an agent with
+    neither falls back to the SDK default model.
+    """
+    model = _read(run_config, "model") if run_config is not None else None
+    if model is None or model == "":
+        model = _read(agent, "model")
+    if model is None or model == "":
+        model = _sdk_default_model()
+    if isinstance(model, str):
+        raw = model.strip()
+    else:
+        # `Model` objects such as LitellmModel carry the id on an attribute; their
+        # str() is only the object repr.
+        raw = _first_non_empty(
+            _as_string(_read(model, "model")),
+            _as_string(_read(model, "model_name")),
+        )
+    return _split_provider_prefix(raw)
+
+
+# LiteLLM provider prefixes that name a provider agento11y records directly.
+# Serving platforms that host several vendors' models (``vertex_ai``, ``azure``,
+# ``openrouter``, ...) are left alone so their generations are not attributed to
+# whichever vendor the stripped model name resembles. Matches the google-adk adapter.
+_LITELLM_PROVIDER_PREFIXES = {
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "gemini": "gemini",
+    "bedrock": "bedrock",
+}
+
+
+def _sdk_default_model() -> str:
+    try:
+        from agents.models import get_default_model
+    except Exception:  # pragma: no cover - older openai-agents without default_models
+        return ""
+    try:
+        return _as_string(get_default_model())
+    except Exception:  # pragma: no cover - defensive: env-driven lookup failed
+        return ""
+
+
+def _split_provider_prefix(model: str) -> tuple[str, str]:
+    """Split LiteLLM-style ids like ``anthropic/claude-haiku-5-5`` into (provider, model)."""
+    prefix, sep, rest = model.partition("/")
+    provider = _LITELLM_PROVIDER_PREFIXES.get(prefix.strip().lower(), "")
+    rest = rest.strip()
+    if sep == "" or provider == "" or rest == "":
+        return "", model
+    return provider, rest
 
 
 def _tool_name(tool: Any) -> str:
@@ -358,15 +544,146 @@ def _tool_name(tool: Any) -> str:
     return "framework_tool"
 
 
-def _input_prompts(system_prompt: str | None, input_items: list[Any]) -> list[str]:
-    prompts: list[str] = []
+def _tool_definitions(agent: Any) -> list[ToolDefinition]:
+    """Definitions of the agent's own tools, as the model sees them.
+
+    Reads `Agent.tools` rather than `get_all_tools()` so recording never triggers MCP
+    listing calls; MCP server tools and handoffs are not included.
+    """
+    tools = _read(agent, "tools")
+    if not isinstance(tools, (list, tuple)):
+        return []
+    definitions: list[ToolDefinition] = []
+    for tool in tools:
+        name = _as_string(_read(tool, "name"))
+        if name == "":
+            continue
+        schema = _read(tool, "params_json_schema")
+        definitions.append(
+            ToolDefinition(
+                name=name,
+                description=_as_string(_read(tool, "description")),
+                # Function tools carry a parameter schema. Hosted tools (WebSearchTool, ...)
+                # don't, and their name is the API tool kind (web_search, file_search, ...).
+                type="function" if isinstance(schema, dict) else _as_string(_read(tool, "type")) or name,
+                input_schema_json=_json_bytes(schema) if isinstance(schema, dict) else b"",
+            )
+        )
+    return definitions
+
+
+def _json_bytes(value: Any) -> bytes:
+    try:
+        return json.dumps(value, default=str, sort_keys=True).encode("utf-8")
+    except Exception:
+        return b""
+
+
+# Output items that end the turn so the runner can execute a client-side tool.
+_CLIENT_TOOL_CALL_TYPES = {
+    "function_call",
+    "custom_tool_call",
+    "computer_call",
+    "local_shell_call",
+    "shell_call",
+    "apply_patch_call",
+}
+
+
+def _stop_reason(response: Any) -> str:
+    """Derive the finish reason from a ModelResponse's output items.
+
+    ModelResponse drops the provider's finish reason, but every model the SDK ships
+    (Responses, Chat Completions, LiteLLM) converts it into output items: tool calls
+    mean `tool_calls`, a completed assistant message means `stop`. An incomplete
+    message has no recoverable cause, so it records nothing.
+    """
+    output = _read(response, "output")
+    if not isinstance(output, list):
+        return ""
+    if any(_read(item, "type") in _CLIENT_TOOL_CALL_TYPES for item in output):
+        return "tool_calls"
+    statuses = [_as_string(_read(item, "status")) for item in output if _read(item, "type") == "message"]
+    if statuses and all(status in ("", "completed") for status in statuses):
+        return "stop"
+    return ""
+
+
+def _input_messages(system_prompt: str | None, input_items: list[Any]) -> list[Any]:
+    messages: list[Any] = []
     if isinstance(system_prompt, str) and system_prompt.strip() != "":
-        prompts.append(system_prompt.strip())
-    for item in input_items:
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    tool_names = {
+        _as_string(_read(item, "call_id")): _as_string(_read(item, "name"))
+        for item in input_items
+        if _read(item, "type") == "function_call"
+    }
+    messages.extend(_map_response_items(input_items, tool_names=tool_names, default_role=MessageRole.USER))
+    return messages
+
+
+def _map_response_items(items: list[Any], *, tool_names: dict[str, str], default_role: MessageRole) -> list[Any]:
+    """Map Responses API items (messages, function calls, call outputs) to messages.
+
+    Consecutive function calls are grouped into one assistant message, matching
+    how the model emitted them in a single turn.
+    """
+    messages: list[Any] = []
+    for item in items:
+        item_type = _read(item, "type")
+        if item_type == "function_call":
+            name = _as_string(_read(item, "name"))
+            if name == "":
+                # validate_generation requires a tool call name; drop the part rather
+                # than fail the whole generation.
+                continue
+            part = Part(
+                kind=PartKind.TOOL_CALL,
+                tool_call=ToolCall(
+                    id=_as_string(_read(item, "call_id")),
+                    name=name,
+                    input_json=_as_string(_read(item, "arguments")).encode("utf-8"),
+                ),
+            )
+            last = messages[-1] if messages else None
+            if (
+                isinstance(last, Message)
+                and last.role is MessageRole.ASSISTANT
+                and all(existing.kind is PartKind.TOOL_CALL for existing in last.parts)
+            ):
+                last.parts.append(part)
+            else:
+                messages.append(Message(role=MessageRole.ASSISTANT, parts=[part]))
+            continue
+        if item_type == "function_call_output":
+            call_id = _as_string(_read(item, "call_id"))
+            output = _read(item, "output")
+            messages.append(
+                Message(
+                    role=MessageRole.TOOL,
+                    parts=[
+                        Part(
+                            kind=PartKind.TOOL_RESULT,
+                            tool_result=ToolResult(
+                                tool_call_id=call_id,
+                                name=tool_names.get(call_id, ""),
+                                content=output if isinstance(output, str) else _tool_input_string(output),
+                            ),
+                        )
+                    ],
+                )
+            )
+            continue
         text = _message_text(item)
-        if text != "":
-            prompts.append(text)
-    return prompts or [""]
+        if text == "":
+            continue
+        role = _as_string(_read(item, "role")).lower()
+        if role in ("system", "developer"):
+            messages.append({"role": "system", "content": text})
+            continue
+        mapped_role = {"assistant": MessageRole.ASSISTANT, "user": MessageRole.USER}.get(role, default_role)
+        messages.append(Message(role=mapped_role, parts=[Part(kind=PartKind.TEXT, text=text)]))
+    return messages
 
 
 def _message_text(value: Any) -> str:
@@ -449,16 +766,24 @@ def _context_metadata(context: Any) -> dict[str, Any]:
 def _build_llm_end_response(response: Any, *, model_name: str) -> dict[str, Any]:
     text = _extract_openai_agents_output_text(response)
     llm_output: dict[str, Any] = {}
-    resolved_model_name = _first_non_empty(model_name, _as_string(_read(response, "model")))
+    # The model the provider reports beats the configured alias.
+    resolved_model_name = _first_non_empty(_as_string(_read(response, "model")), model_name)
     if resolved_model_name != "":
         llm_output["model_name"] = resolved_model_name
 
     usage = _usage_payload(_read(response, "usage"))
     if usage is not None:
         llm_output["token_usage"] = usage
+    stop_reason = _stop_reason(response)
+    if stop_reason != "":
+        llm_output["finish_reason"] = stop_reason
 
     payload: dict[str, Any] = {"llm_output": llm_output}
-    if text != "":
+    output = _read(response, "output")
+    if isinstance(output, list) and any(_read(item, "type") == "function_call" for item in output):
+        messages = _map_response_items(output, tool_names={}, default_role=MessageRole.ASSISTANT)
+        payload["generations"] = [[{"message": message} for message in messages]]
+    elif text != "":
         payload["generations"] = [[{"text": text}]]
     return payload
 

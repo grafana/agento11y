@@ -86,6 +86,17 @@ This enables the **Workflow** tab in the conversation detail view, showing node 
 duration, input/output state, and which LLM generations ran inside each node. The **Dependencies**
 tab remains available for the generation-level DAG built from `parent_generation_ids`.
 
+The state usually includes the conversation messages. A client with
+`content_capture=ContentCaptureMode.METADATA_ONLY` exports the steps without their state. See
+[content capture modes](../../docs/concepts/content-capture-modes.md#workflow-steps).
+
+Each top-level invocation keeps its own conversation (see
+[Conversation grouping](#conversation-grouping)), also when several run at the same time on one
+handler. A graph that a node invokes directly is a child run and shares the node's conversation. A
+graph that starts outside the node's callback config, for example in its own thread, is a new
+top-level invocation. Pass it the same `thread_id` or `conversation_id` to keep it in the outer
+conversation.
+
 Always set `conversation_title` to a short human-readable label — it appears as the conversation
 name in the Agent Observability UI. Without it, the title falls back to an opaque auto-generated ID.
 
@@ -148,6 +159,15 @@ handler = Agento11yLangGraphHandler(
 ```
 
 Without any of these, each run becomes its own conversation.
+
+With the default callback span capture (`capture_workflow_steps=False`), model and
+tool spans follow the chain's callback parent IDs, including when there is no
+active application span. Separate invocations start separate traces; a stable
+conversation ID or checkpoint thread ID groups turns. Use a shared application
+span if multiple invocations should belong to one trace. Workflow-step capture
+is a separate mode and does not create these chain spans.
+Tool execution spans carry `gen_ai.tool.call.id` when LangGraph supplies it.
+Streaming content blocks and completed `AIMessageChunk` outputs are supported.
 
 ## Persistent thread example (LangGraph checkpointer)
 

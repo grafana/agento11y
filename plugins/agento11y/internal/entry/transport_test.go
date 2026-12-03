@@ -21,7 +21,7 @@ import (
 )
 
 func TestRun_LauncherGenerationTransport(t *testing.T) {
-	for _, agent := range []string{"claude", "codex", "copilot", "vibe", "kiro", "pi", "opencode"} {
+	for _, agent := range []string{"claude", "codex", "copilot", "vibe", "agy", "kiro", "pi", "opencode"} {
 		for _, tt := range []struct {
 			name, protocol, optIn, collector, wantError string
 			credentials, legacy, localMode, fromFile    bool
@@ -115,7 +115,7 @@ func TestRun_LauncherGenerationTransport(t *testing.T) {
 }
 
 func TestRun_LocalLauncherRequiresGenerationCapability(t *testing.T) {
-	for _, agent := range []string{"claude", "codex", "copilot", "vibe", "kiro"} {
+	for _, agent := range []string{"claude", "codex", "copilot", "vibe", "agy", "kiro"} {
 		for _, tt := range []struct {
 			name, protocol string
 			capable        bool
