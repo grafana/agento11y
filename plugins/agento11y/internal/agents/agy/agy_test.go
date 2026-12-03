@@ -117,12 +117,18 @@ func TestInstallFollowsAMovedBinary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
 			useExecutable(t, tc.from)
-			_, err := Install()
+			from, err := execpath.HookCommand("agy hook")
+			require.NoError(t, err)
+			_, err = Install()
 			require.NoError(t, err)
 			useExecutable(t, tc.to)
+			to, err := execpath.HookCommand("agy hook")
+			require.NoError(t, err)
 			changed, err := Install()
 			require.NoError(t, err)
-			require.True(t, changed)
+			// Windows hooks name the binary without its directory, so there
+			// only a rename changes the group.
+			require.Equal(t, from != to, changed)
 			installed, _, err := Status(t.Context())
 			require.NoError(t, err)
 			require.True(t, installed)
