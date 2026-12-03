@@ -38,9 +38,14 @@ For a Grafana Cloud setup walkthrough (where to find the endpoint URL, instance 
 The snippet below configures the SDK explicitly. As an alternative, set `AGENTO11Y_*` environment variables and call `new Agento11yClient()` with no arguments — refer to the [environment variables](#environment-variables) section.
 
 ```csharp
+using System.ClientModel;
 using Grafana.Agento11y;
 using Grafana.Agento11y.OpenAI;
 using OpenAI.Responses;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
+
+#pragma warning disable OPENAI001
 
 var agento11y = new Agento11yClient(new Agento11yClientConfig
 {
@@ -77,8 +82,7 @@ using var meterProvider = OpenTelemetry.Sdk.CreateMeterProviderBuilder()
     .Build();
 
 var openAI = new ResponsesClient(
-    "gpt-5",
-    Environment.GetEnvironmentVariable("OPENAI_API_KEY")!
+    new ApiKeyCredential(Environment.GetEnvironmentVariable("OPENAI_API_KEY")!)
 );
 
 var inputItems = new List<ResponseItem>
@@ -88,6 +92,7 @@ var inputItems = new List<ResponseItem>
 
 var requestOptions = new CreateResponseOptions
 {
+    Model = "gpt-5",
     Instructions = "You are concise.",
     MaxOutputTokenCount = 320,
 };
