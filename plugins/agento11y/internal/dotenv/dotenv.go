@@ -55,6 +55,21 @@ func HasCredentials() bool {
 		envconfig.Getenv("AUTH_TOKEN") != ""
 }
 
+// HasExportCredentials reports whether generation export has the credentials
+// for its selected auth mode: an endpoint and tenant, plus a token unless the
+// mode is tenant or none (or unset). Every agent shares this rule.
+func HasExportCredentials() bool {
+	return envconfig.Getenv("ENDPOINT") != "" && envconfig.Getenv("AUTH_TENANT_ID") != "" &&
+		(envconfig.Getenv("AUTH_TOKEN") != "" || AllowsTenantOnlyAuthMode(envconfig.Getenv("AUTH_MODE")))
+}
+
+// AllowsTenantOnlyAuthMode reports whether the auth mode can export without a
+// token.
+func AllowsTenantOnlyAuthMode(mode string) bool {
+	mode = strings.TrimSpace(mode)
+	return mode == "" || strings.EqualFold(mode, "tenant") || strings.EqualFold(mode, "none")
+}
+
 // ApplyEnv loads the dotenv file (see FilePath) and merges it into the
 // process environment. Supported alias families resolve source-first,
 // spelling-second:

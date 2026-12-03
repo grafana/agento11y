@@ -66,7 +66,7 @@ func sendTurn(ctx context.Context, sessionID string, t turn, mode agento11y.Cont
 	if protocol == agento11y.GenerationExportProtocolHTTP {
 		envconfig.ApplyLocalAuthPlaceholders()
 	}
-	if protocol == agento11y.GenerationExportProtocolHTTP && !dotenv.HasCredentials() {
+	if protocol == agento11y.GenerationExportProtocolHTTP && !dotenv.HasExportCredentials() {
 		return fmt.Errorf("capture not configured; run agento11y login")
 	}
 	providers := emit.SetupOTel(ctx, sessionID, logger)

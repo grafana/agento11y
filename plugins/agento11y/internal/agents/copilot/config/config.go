@@ -40,7 +40,7 @@ func (c Config) Agent() string {
 // HasCredentials reports whether the canonical SIGIL_* credentials are
 // populated. Delegates to the shared dotenv helper for parity across agents.
 func HasCredentials() bool {
-	return dotenv.HasCredentials()
+	return dotenv.HasExportCredentials()
 }
 
 // Load returns the copilot-local subset of config from OS env. Call
