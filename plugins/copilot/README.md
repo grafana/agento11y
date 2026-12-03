@@ -190,7 +190,7 @@ When the documented Copilot hook payloads provide it, the plugin exports:
 - user prompt text
 - assistant response text from the local Copilot transcript when available
 - model, Copilot CLI version, reasoning effort, and request/message identifiers from the local Copilot transcript when available
-- output token counts from the local Copilot transcript when available
+- input, output, cache and reasoning token counts from the transcript's `session.usage_record` events (Copilot CLI 1.0.94 and later), otherwise output token counts from the local Copilot transcript when available
 - tool names and tool call order
 - tool arguments and results when `AGENTO11Y_CONTENT_CAPTURE_MODE=full`
 - tool status from `PostToolUse` and `PostToolUseFailure`
@@ -226,7 +226,7 @@ field and the `AGENTO11Y_DEBUG` log line (`dispatch: event=… surface=…`).
 ## Limitations / Known Gaps
 
 - The current documented Copilot hook payloads still do not carry final assistant response text, model, or usage directly. This plugin recovers those fields from the local Copilot CLI `events.jsonl` transcript on `agentStop`.
-- Current observed Copilot CLI transcripts expose assistant text, model, request ids, message ids, native turn ids, reasoning effort, and output token counts. They do not appear to expose input token counts, cache token counts, or reasoning token counts for completed turns, so usage and cost can still be partial.
+- Copilot CLI 1.0.94 and later writes one `session.usage_record` per model call to the transcript. The plugin sums the records of the turn's own agent and exports the input count as including cache reads and writes, which is how Copilot reports it. Older CLI builds expose output token counts only, so usage and cost can still be partial there. Token counts in VS Code transcripts are not verified.
 - Copilot does not document a stable native turn ID in these hook payloads. This plugin creates a local monotonic turn ID per session and hashes it into the Agent Observability generation id.
 - Subagent hooks do not currently expose enough durable identity to synthesize separate child generations safely, so subagent activity is exported as parent-turn metadata only.
 - This package targets the local Copilot CLI and Copilot Chat in VS Code via the shared `~/.copilot/hooks/agento11y.json`. Copilot cloud agent uses repository-level `.github/hooks/*.json` instead, and GitHub documents cloud-agent outbound network access as restricted by the firewall by default.
@@ -242,5 +242,5 @@ field and the `AGENTO11Y_DEBUG` log line (`dispatch: event=… surface=…`).
 | No latency/tool charts in Agent Observability | Set `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` so the plugin can emit traces and metrics. |
 | Prompt or tool content is missing | Check `AGENTO11Y_CONTENT_CAPTURE_MODE`. The default is `metadata_only`. |
 | Assistant response text is missing | Check that `agentStop` included a readable `transcriptPath` and that the local `events.jsonl` transcript still exists under `~/.copilot/session-state/<session-id>/`. |
-| Model or output tokens are still missing | The local Copilot transcript for that turn did not include those fields. This plugin can only export the fields Copilot recorded locally. |
+| Model or tokens are still missing | The local Copilot transcript for that turn did not include those fields. Input, cache and reasoning tokens need Copilot CLI 1.0.94 or later, which writes `session.usage_record` events; older CLI builds record output tokens only. This plugin can only export the fields Copilot recorded locally. |
 | Cloud agent cannot reach Agent Observability | Expected unless your admin allows the agento11y endpoint through the cloud-agent firewall. This plugin is documented for Copilot CLI first. |

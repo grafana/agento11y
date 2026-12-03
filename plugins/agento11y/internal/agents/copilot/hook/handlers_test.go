@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1102,151 +1103,203 @@ func TestSkillCompletionIdentity(t *testing.T) {
 	}
 }
 
-func TestApplyTranscriptUsagePrefersRecordsAndKeepsPayloadCounts(t *testing.T) {
+func TestApplyTranscriptUsage(t *testing.T) {
 	i64 := func(v int64) *int64 { return &v }
-	snap := transcript.Snapshot{
-		InputTokens:  i64(1),
-		OutputTokens: i64(2),
-		Usage: &transcript.Usage{
-			InputTokens: i64(100), OutputTokens: i64(20), CacheReadTokens: i64(60),
-			CacheWriteTokens: i64(10), ReasoningTokens: i64(4),
+	records := &transcript.Usage{
+		InputTokens: i64(100), OutputTokens: i64(20), CacheReadTokens: i64(60),
+		CacheWriteTokens: i64(10), ReasoningTokens: i64(4),
+	}
+	tests := []struct {
+		name    string
+		payload fragment.TokenUsage
+		snap    transcript.Snapshot
+		want    fragment.TokenUsage
+	}{
+		{
+			name: "usage records win over the assistant.message",
+			snap: transcript.Snapshot{InputTokens: i64(1), OutputTokens: i64(2), Usage: records},
+			want: fragment.TokenUsage{
+				InputTokens: i64(100), OutputTokens: i64(20), CacheReadInputTokens: i64(60),
+				CacheWriteInputTokens: i64(10), ReasoningTokens: i64(4), InputIncludesCache: true,
+			},
+		},
+		{
+			name:    "payload output is kept",
+			payload: fragment.TokenUsage{OutputTokens: i64(99)},
+			snap:    transcript.Snapshot{Usage: records},
+			want: fragment.TokenUsage{
+				InputTokens: i64(100), OutputTokens: i64(99), CacheReadInputTokens: i64(60),
+				CacheWriteInputTokens: i64(10), ReasoningTokens: i64(4), InputIncludesCache: true,
+			},
+		},
+		{
+			name:    "payload input is not marked as including cache",
+			payload: fragment.TokenUsage{InputTokens: i64(7)},
+			snap:    transcript.Snapshot{Usage: records},
+			want: fragment.TokenUsage{
+				InputTokens: i64(7), OutputTokens: i64(20), CacheReadInputTokens: i64(60),
+				CacheWriteInputTokens: i64(10), ReasoningTokens: i64(4),
+			},
+		},
+		{
+			name: "assistant.message fallback without usage records",
+			snap: transcript.Snapshot{InputTokens: i64(8), OutputTokens: i64(2)},
+			want: fragment.TokenUsage{InputTokens: i64(8), OutputTokens: i64(2)},
+		},
+		{
+			name: "input falls back to the assistant.message when records omit it",
+			snap: transcript.Snapshot{InputTokens: i64(8), OutputTokens: i64(2), Usage: &transcript.Usage{OutputTokens: i64(20)}},
+			want: fragment.TokenUsage{InputTokens: i64(8), OutputTokens: i64(20)},
 		},
 	}
-
-	var f fragment.Fragment
-	applyTranscriptUsage(&f, snap)
-	got := f.TokenUsage
-	if *got.InputTokens != 100 || *got.OutputTokens != 20 || *got.CacheReadInputTokens != 60 ||
-		*got.CacheWriteInputTokens != 10 || *got.ReasoningTokens != 4 {
-		t.Fatalf("usage records not applied: %+v", got)
-	}
-
-	f = fragment.Fragment{}
-	f.TokenUsage.OutputTokens = i64(99)
-	applyTranscriptUsage(&f, snap)
-	if *f.TokenUsage.OutputTokens != 99 || *f.TokenUsage.InputTokens != 100 {
-		t.Fatalf("payload count replaced: %+v", f.TokenUsage)
-	}
-
-	f = fragment.Fragment{}
-	applyTranscriptUsage(&f, transcript.Snapshot{InputTokens: i64(8), OutputTokens: i64(2)})
-	if *f.TokenUsage.InputTokens != 8 || *f.TokenUsage.OutputTokens != 2 || f.TokenUsage.CacheReadInputTokens != nil {
-		t.Fatalf("assistant.message fallback broken: %+v", f.TokenUsage)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fragment.Fragment{TokenUsage: tc.payload}
+			applyTranscriptUsage(&f, tc.snap)
+			assert.Equal(t, tc.want, f.TokenUsage)
+		})
 	}
 }
 
-func TestStopExportsUsageRecordTotalsFromTranscript(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
-	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
-	logger := log.New(io.Discard, "", 0)
-
-	transcriptPath := filepath.Join(t.TempDir(), "events.jsonl")
-	transcript := "" +
-		"{\"type\":\"session.start\",\"data\":{\"sessionId\":\"sess\",\"copilotVersion\":\"1.0.48\"}}\n" +
-		"{\"type\":\"user.message\",\"data\":{\"content\":\"hello\",\"interactionId\":\"int-1\"}}\n" +
-		"{\"id\":\"u1\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":100,\"outputTokens\":7,\"cacheReadTokens\":60,\"cacheWriteTokens\":10,\"reasoningTokens\":2}}}\n" +
-		"{\"type\":\"assistant.message\",\"data\":{\"messageId\":\"msg-1\",\"model\":\"gpt-5.4\",\"content\":\"assistant answer\",\"interactionId\":\"int-1\",\"turnId\":\"4\",\"outputTokens\":12}}\n" +
-		"{\"id\":\"u2\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":200,\"outputTokens\":12,\"cacheReadTokens\":120,\"cacheWriteTokens\":0,\"reasoningTokens\":3}}}\n" +
-		"{\"id\":\"u2\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":200,\"outputTokens\":12,\"cacheReadTokens\":120,\"cacheWriteTokens\":0,\"reasoningTokens\":3}}}\n"
-	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o600); err != nil {
-		t.Fatalf("write transcript: %v", err)
-	}
-
-	var gotBody string
-	server := newAcceptedGenerationServer(t, func(body string) { gotBody = body })
-	defer server.Close()
-
-	t.Setenv("SIGIL_ENDPOINT", server.URL)
-	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
-	t.Setenv("SIGIL_AUTH_TOKEN", "token")
-	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
-
-	UserPromptSubmit(Payload{HookEventNameJSON: "UserPromptSubmit", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:01Z"`), Prompt: "hello"}, cfg, logger)
-	Stop(Payload{HookEventNameJSON: "Stop", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:04Z"`), StopReasonJSON: "end_turn", TranscriptPathJSON: transcriptPath}, cfg, logger)
-
-	for _, want := range []string{
-		`"input_tokens":"300"`,
-		`"output_tokens":"19"`,
-		`"cache_read_input_tokens":"180"`,
-		`"cache_write_input_tokens":"10"`,
-		`"reasoning_tokens":"5"`,
-	} {
-		if !strings.Contains(gotBody, want) {
-			t.Fatalf("export body missing %q: %s", want, gotBody)
+func TestStopWaitsForAgentStopMarker(t *testing.T) {
+	const (
+		start     = `{"id":"e0","type":"session.start","data":{"sessionId":"sess","copilotVersion":"1.0.120"}}` + "\n"
+		rootUser  = `{"id":"e1","type":"user.message","data":{"content":"hello","interactionId":"i1"}}` + "\n"
+		rootTool  = `{"id":"e3","type":"assistant.message","data":{"messageId":"m1","model":"gpt-5.4","content":"working on it","interactionId":"i1"}}` + "\n"
+		rootReply = `{"id":"e5","type":"assistant.message","data":{"messageId":"m2","model":"gpt-5.4","content":"done","interactionId":"i1"}}` + "\n"
+		rootEmpty = `{"id":"e5","type":"assistant.message","data":{"messageId":"m2","model":"gpt-5.4","content":"","interactionId":"i1"}}` + "\n"
+		rootEnd   = `{"id":"e6","type":"assistant.turn_end","data":{"turnId":"1"}}` + "\n"
+		rootStop  = `{"id":"e7","type":"hook.start","data":{"hookInvocationId":"h1","hookType":"agentStop"}}` + "\n"
+		subUser   = `{"id":"s1","agentId":"sub-1","type":"user.message","data":{"content":"inspect files","interactionId":"i1"}}` + "\n"
+		subReply  = `{"id":"s3","agentId":"sub-1","type":"assistant.message","data":{"messageId":"m3","model":"gpt-5.4","content":"sub answer","interactionId":"i1"}}` + "\n"
+		subStop   = `{"id":"s4","agentId":"sub-1","type":"hook.start","data":{"hookInvocationId":"h2","hookType":"agentStop"}}` + "\n"
+	)
+	record := func(id, agentID string, input, output int) string {
+		envelope := ""
+		if agentID != "" {
+			envelope = `"agentId":"` + agentID + `",`
 		}
+		return `{"id":"` + id + `",` + envelope + `"type":"session.usage_record","data":{"usage":{"inputTokens":` +
+			strconv.Itoa(input) + `,"outputTokens":` + strconv.Itoa(output) + `,"accounting":{"usageId":"` + id + `"}}}}` + "\n"
 	}
-}
 
-func TestApplyTranscriptUsageFallsBackPerField(t *testing.T) {
-	i64 := func(v int64) *int64 { return &v }
-	// The usage record reports output only; input must still come from the
-	// assistant.message instead of being dropped.
-	snap := transcript.Snapshot{
-		InputTokens:  i64(8),
-		OutputTokens: i64(2),
-		Usage:        &transcript.Usage{OutputTokens: i64(20)},
+	tests := []struct {
+		name      string
+		sessionID string
+		agentID   string
+		prompt    string
+		initial   string
+		// later is appended after the first read, as Copilot flushes the end
+		// of the turn after the agentStop hook starts.
+		later     string
+		wantReads int
+		want      []string
+		notWant   []string
+	}{
+		{
+			name:      "later model call written after the first read",
+			sessionID: "sess",
+			prompt:    "hello",
+			initial:   start + rootUser + record("u1", "", 100, 10) + rootTool,
+			later:     record("u2", "", 200, 20) + rootReply + rootEnd + rootStop,
+			wantReads: 2,
+			want:      []string{`"input_tokens":"300"`, `"output_tokens":"30"`},
+		},
+		{
+			name:      "final message without text keeps the later records",
+			sessionID: "sess",
+			prompt:    "hello",
+			initial:   start + rootUser + record("u1", "", 100, 10) + rootTool,
+			later:     record("u2", "", 200, 20) + rootEmpty + rootEnd + rootStop,
+			wantReads: 2,
+			want:      []string{`"input_tokens":"300"`, `"output_tokens":"30"`},
+		},
+		{
+			name:      "records and marker already on disk",
+			sessionID: "sess",
+			prompt:    "hello",
+			initial: start + rootUser +
+				`{"id":"u1","type":"session.usage_record","data":{"usage":{"inputTokens":100,"outputTokens":7,"cacheReadTokens":60,"cacheWriteTokens":10,"reasoningTokens":2}}}` + "\n" +
+				rootTool +
+				`{"id":"u2","type":"session.usage_record","data":{"usage":{"inputTokens":200,"outputTokens":12,"cacheReadTokens":120,"cacheWriteTokens":0,"reasoningTokens":3}}}` + "\n" +
+				`{"id":"u2","type":"session.usage_record","data":{"usage":{"inputTokens":200,"outputTokens":12,"cacheReadTokens":120,"cacheWriteTokens":0,"reasoningTokens":3}}}` + "\n" +
+				rootReply + rootEnd + rootStop,
+			wantReads: 1,
+			want: []string{
+				`"input_tokens":"300"`,
+				`"output_tokens":"19"`,
+				`"cache_read_input_tokens":"180"`,
+				`"cache_write_input_tokens":"10"`,
+				`"reasoning_tokens":"5"`,
+				`"input_semantics":"TOKEN_INPUT_SEMANTICS_INCLUSIVE"`,
+			},
+		},
+		{
+			name:      "sub-agent stop counts only its own records",
+			sessionID: "sub-1",
+			agentID:   "sub-1",
+			prompt:    "inspect files",
+			initial: start + rootUser + record("u1", "", 100, 10) + rootTool +
+				subUser + record("u3", "sub-1", 50, 5) + subReply + subStop +
+				record("u2", "", 200, 20),
+			later:     rootReply + rootEnd + rootStop,
+			wantReads: 1,
+			want:      []string{`"input_tokens":"50"`, `"output_tokens":"5"`},
+		},
+		{
+			name:      "no usage records stops at the first read with text",
+			sessionID: "sess",
+			prompt:    "hello",
+			initial:   start + rootUser + rootReply,
+			later:     rootEnd + rootStop,
+			wantReads: 1,
+			notWant:   []string{`"input_tokens"`},
+		},
 	}
-	var f fragment.Fragment
-	applyTranscriptUsage(&f, snap)
-	if f.TokenUsage.InputTokens == nil || *f.TokenUsage.InputTokens != 8 || *f.TokenUsage.OutputTokens != 20 {
-		t.Fatalf("per-field fallback broken: %+v", f.TokenUsage)
-	}
-}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+			t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
+			logger := log.New(io.Discard, "", 0)
 
-func TestShouldPreferTranscriptSnapshotPrefersMoreUsage(t *testing.T) {
-	i64 := func(v int64) *int64 { return &v }
-	base := transcript.Snapshot{AssistantText: "a", MessageID: "m"}
-	less, more := base, base
-	less.Usage = &transcript.Usage{InputTokens: i64(100)}
-	more.Usage = &transcript.Usage{InputTokens: i64(100), OutputTokens: i64(30)}
-	if !shouldPreferTranscriptSnapshot(less, true, more) {
-		t.Fatal("a read with more usage must win")
-	}
-	if shouldPreferTranscriptSnapshot(more, true, less) {
-		t.Fatal("a read with less usage must not replace one with more")
-	}
-}
+			transcriptPath := filepath.Join(t.TempDir(), "events.jsonl")
+			require.NoError(t, os.WriteFile(transcriptPath, []byte(tc.initial), 0o600))
+			reads := 0
+			orig := readAssistantTurn
+			t.Cleanup(func() { readAssistantTurn = orig })
+			readAssistantTurn = func(path string, hint transcript.ReadHint) (transcript.Snapshot, bool, error) {
+				reads++
+				snap, ok, err := orig(path, hint)
+				if reads == 1 {
+					f, openErr := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+					require.NoError(t, openErr)
+					_, writeErr := f.WriteString(tc.later)
+					require.NoError(t, writeErr)
+					require.NoError(t, f.Close())
+				}
+				return snap, ok, err
+			}
 
-func TestStopPicksUpUsageRecordWrittenAfterAssistantMessage(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
-	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
-	logger := log.New(io.Discard, "", 0)
+			var gotBody string
+			server := newAcceptedGenerationServer(t, func(body string) { gotBody = body })
+			defer server.Close()
+			t.Setenv("SIGIL_ENDPOINT", server.URL)
+			t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+			t.Setenv("SIGIL_AUTH_TOKEN", "token")
+			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
 
-	transcriptPath := filepath.Join(t.TempDir(), "events.jsonl")
-	head := "" +
-		"{\"type\":\"session.start\",\"data\":{\"sessionId\":\"sess\",\"copilotVersion\":\"1.0.48\"}}\n" +
-		"{\"type\":\"user.message\",\"data\":{\"content\":\"hello\",\"interactionId\":\"int-1\"}}\n" +
-		"{\"type\":\"assistant.message\",\"data\":{\"messageId\":\"msg-1\",\"model\":\"gpt-5.4\",\"content\":\"assistant answer\",\"interactionId\":\"int-1\"}}\n"
-	if err := os.WriteFile(transcriptPath, []byte(head), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// The usage record lands shortly after the assistant text, as Copilot writes it.
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o600)
-		if err != nil {
-			return
-		}
-		defer func() { _ = f.Close() }()
-		_, _ = f.WriteString("{\"id\":\"u1\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":321,\"outputTokens\":17}}}\n")
-	}()
+			UserPromptSubmit(Payload{HookEventNameJSON: "UserPromptSubmit", SessionIDJSON: tc.sessionID, AgentIDJS: tc.agentID, Timestamp: []byte(`"2026-05-18T12:00:01Z"`), Prompt: tc.prompt}, cfg, logger)
+			Stop(Payload{HookEventNameJSON: "Stop", SessionIDJSON: tc.sessionID, AgentIDJS: tc.agentID, Timestamp: []byte(`"2026-05-18T12:00:04Z"`), StopReasonJSON: "end_turn", TranscriptPathJSON: transcriptPath}, cfg, logger)
 
-	var gotBody string
-	server := newAcceptedGenerationServer(t, func(body string) { gotBody = body })
-	defer server.Close()
-	t.Setenv("SIGIL_ENDPOINT", server.URL)
-	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
-	t.Setenv("SIGIL_AUTH_TOKEN", "token")
-	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
-
-	UserPromptSubmit(Payload{HookEventNameJSON: "UserPromptSubmit", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:01Z"`), Prompt: "hello"}, cfg, logger)
-	Stop(Payload{HookEventNameJSON: "Stop", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:04Z"`), StopReasonJSON: "end_turn", TranscriptPathJSON: transcriptPath}, cfg, logger)
-
-	for _, want := range []string{`"input_tokens":"321"`, `"output_tokens":"17"`} {
-		if !strings.Contains(gotBody, want) {
-			t.Fatalf("export body missing %q: %s", want, gotBody)
-		}
+			assert.Equal(t, tc.wantReads, reads)
+			require.NotEmpty(t, gotBody)
+			for _, want := range tc.want {
+				assert.Contains(t, gotBody, want)
+			}
+			for _, notWant := range tc.notWant {
+				assert.NotContains(t, gotBody, notWant)
+			}
+		})
 	}
 }

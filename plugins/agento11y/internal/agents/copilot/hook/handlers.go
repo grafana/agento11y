@@ -34,16 +34,12 @@ const (
 	stopExportTimeout       = 20 * time.Second
 	transcriptRetryWindow   = 1500 * time.Millisecond
 	transcriptRetryInterval = 100 * time.Millisecond
-	// transcriptUsageGrace is how long enrichment keeps reading after the
-	// assistant text appears, waiting for session.usage_record events that
-	// Copilot writes after the final assistant.message. Versions that write no
-	// usage records pay this once per turn.
-	transcriptUsageGrace = 300 * time.Millisecond
 )
 
 var (
-	loadFragment   = fragment.LoadTolerant
-	deleteFragment = fragment.Delete
+	loadFragment      = fragment.LoadTolerant
+	deleteFragment    = fragment.Delete
+	readAssistantTurn = transcript.ReadAssistantTurn
 )
 
 func SessionStart(p Payload, cfg config.Config, logger *log.Logger) {
@@ -513,7 +509,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		clearActiveTurn = true
 		return
 	}
-	enrichFromTranscript(frag, logger)
+	enrichFromTranscript(frag, p.AgentID(), logger)
 
 	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
 	defer cancel()
@@ -645,7 +641,7 @@ func applyPayloadUsage(f *fragment.Fragment, p Payload) {
 	}
 }
 
-func enrichFromTranscript(f *fragment.Fragment, logger *log.Logger) {
+func enrichFromTranscript(f *fragment.Fragment, agentID string, logger *log.Logger) {
 	if f == nil || strings.TrimSpace(f.TranscriptPath) == "" {
 		return
 	}
@@ -656,36 +652,30 @@ func enrichFromTranscript(f *fragment.Fragment, logger *log.Logger) {
 
 	deadline := time.Now().Add(transcriptRetryWindow)
 	var (
-		best      transcript.Snapshot
-		have      bool
-		lastErr   error
-		textSeen  time.Time
-		lastUsage int64 = -1
+		best    transcript.Snapshot
+		last    transcript.Snapshot
+		have    bool
+		lastErr error
 	)
 	for {
-		snap, ok, err := transcript.ReadAssistantTurn(f.TranscriptPath, transcript.ReadHint{
+		snap, ok, err := readAssistantTurn(f.TranscriptPath, transcript.ReadHint{
 			UserPrompt:     f.Prompt,
 			UserPromptHash: f.PromptHash,
+			AgentID:        agentID,
 		})
 		if err != nil {
 			lastErr = err
 		} else if ok {
+			last = snap
 			if shouldPreferTranscriptSnapshot(best, have, snap) {
 				best = snap
 				have = true
 			}
-			if strings.TrimSpace(best.AssistantText) != "" {
-				if textSeen.IsZero() {
-					textSeen = time.Now()
-				}
-				// Usage totals are stable once two reads in a row agree; without
-				// any usage record, give up after the grace period.
-				total := usageTotal(best.Usage)
-				stable := best.Usage != nil && total == lastUsage
-				lastUsage = total
-				if stable || time.Since(textSeen) >= transcriptUsageGrace {
-					break
-				}
+			// Copilot builds that write usage records also persist the agentStop
+			// hook.start after the turn's last record; it is flushed 100-250 ms
+			// after the hook starts.
+			if strings.TrimSpace(best.AssistantText) != "" && (!snap.HasUsageRecords || snap.TurnEnded) {
+				break
 			}
 		}
 		if time.Now().After(deadline) {
@@ -698,6 +688,9 @@ func enrichFromTranscript(f *fragment.Fragment, logger *log.Logger) {
 			logger.Printf("stop: transcript enrich: %v", lastErr)
 		}
 		return
+	}
+	if last.HasUsageRecords && !last.TurnEnded {
+		logger.Print("stop: transcript enrich: agentStop marker not written before the deadline; usage may be incomplete")
 	}
 	if f.AgentVersion == "" {
 		f.AgentVersion = best.CopilotVersion
@@ -726,6 +719,10 @@ func enrichFromTranscript(f *fragment.Fragment, logger *log.Logger) {
 	if strings.TrimSpace(f.Prompt) == "" && strings.TrimSpace(best.UserPrompt) != "" {
 		f.Prompt = best.UserPrompt
 	}
+	// best keeps the last message with text, which can precede the turn's last
+	// records; every read totals the same append-only window, so the latest
+	// read holds the most usage.
+	best.Usage = last.Usage
 	applyTranscriptUsage(f, best)
 }
 
@@ -749,6 +746,9 @@ func applyTranscriptUsage(f *fragment.Fragment, snap transcript.Snapshot) {
 			}
 		}
 	}
+	if f.TokenUsage.InputTokens == nil && u.InputTokens != nil {
+		f.TokenUsage.InputIncludesCache = true
+	}
 	// A usage record can omit a field the assistant.message carried, so each
 	// count falls back on its own rather than all or nothing.
 	fill(&f.TokenUsage.InputTokens, u.InputTokens, snap.InputTokens)
@@ -756,20 +756,6 @@ func applyTranscriptUsage(f *fragment.Fragment, snap transcript.Snapshot) {
 	fill(&f.TokenUsage.CacheReadInputTokens, u.CacheReadTokens)
 	fill(&f.TokenUsage.CacheWriteInputTokens, u.CacheWriteTokens)
 	fill(&f.TokenUsage.ReasoningTokens, u.ReasoningTokens)
-}
-
-// usageTotal sums the counts of u, or returns 0 for nil.
-func usageTotal(u *transcript.Usage) int64 {
-	if u == nil {
-		return 0
-	}
-	var total int64
-	for _, v := range []*int64{u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens, u.ReasoningTokens} {
-		if v != nil {
-			total += *v
-		}
-	}
-	return total
 }
 
 func shouldPreferTranscriptSnapshot(current transcript.Snapshot, haveCurrent bool, next transcript.Snapshot) bool {
@@ -783,10 +769,6 @@ func shouldPreferTranscriptSnapshot(current transcript.Snapshot, haveCurrent boo
 	}
 	if nextHasText && currentHasText && strings.TrimSpace(next.MessageID) != "" && next.MessageID != current.MessageID {
 		return true
-	}
-	// More usage in the same turn means a later read saw more model calls.
-	if cu, nu := usageTotal(current.Usage), usageTotal(next.Usage); cu != nu {
-		return nu > cu
 	}
 	currentTokens := int64(0)
 	if current.OutputTokens != nil {

@@ -197,6 +197,9 @@ func Map(in Inputs) Mapped {
 		Tags:        mapperutil.Clone(tags),
 		Metadata:    mapperutil.Clone(metadata),
 	}
+	if frag.TokenUsage.InputIncludesCache {
+		gen.Usage.InputSemantics = agento11y.TokenInputSemanticsInclusive
+	}
 
 	return Mapped{Start: start, Generation: gen, CallError: callErr}
 }

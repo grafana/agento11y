@@ -325,3 +325,25 @@ func TestInferProvider(t *testing.T) {
 		})
 	}
 }
+
+func TestMapUsageInputSemantics(t *testing.T) {
+	tests := []struct {
+		name               string
+		inputIncludesCache bool
+		want               agento11y.TokenInputSemantics
+	}{
+		{name: "input from usage records", inputIncludesCache: true, want: agento11y.TokenInputSemanticsInclusive},
+		{name: "input from elsewhere", want: agento11y.TokenInputSemanticsUnspecified},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			frag := basicFragment()
+			input := int64(100)
+			frag.TokenUsage = fragment.TokenUsage{InputTokens: &input, InputIncludesCache: tc.inputIncludesCache}
+			got := Map(Inputs{Fragment: frag, ContentCapture: agento11y.ContentCaptureModeMetadataOnly, Now: fixedTime})
+			if got.Generation.Usage.InputSemantics != tc.want {
+				t.Fatalf("InputSemantics = %v, want %v", got.Generation.Usage.InputSemantics, tc.want)
+			}
+		})
+	}
+}

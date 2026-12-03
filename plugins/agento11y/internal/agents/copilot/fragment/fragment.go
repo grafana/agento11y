@@ -54,6 +54,9 @@ type TokenUsage struct {
 	CacheReadInputTokens  *int64 `json:"cacheReadInputTokens,omitempty"`
 	CacheWriteInputTokens *int64 `json:"cacheWriteInputTokens,omitempty"`
 	ReasoningTokens       *int64 `json:"reasoningTokens,omitempty"`
+	// InputIncludesCache reports that InputTokens came from Copilot usage
+	// records, which count cache reads and writes inside input.
+	InputIncludesCache bool `json:"inputIncludesCache,omitempty"`
 }
 
 type Session struct {
