@@ -51,7 +51,7 @@ _PYDANTIC_CONTROL_FLOW: tuple[type[BaseException], ...] = (
 )
 
 _DEFAULT_RUN_NAME = "pydantic_ai_agent"
-_V1_REASONING_DETAILS = ("reasoning_tokens", "thoughts_tokens")
+_REASONING_DETAILS_KEYS = ("reasoning_tokens", "thoughts_tokens")
 _CONVERSATION_KEYS = ("conversation_id", "session_id", "thread_id")
 _DEPS_CONVERSATION_ATTRIBUTES = (
     ("conversation_id", "conversationId"),
@@ -172,8 +172,8 @@ class Agento11yPydanticAICapability(AbstractCapability[Any]):
     async def on_model_request_error(
         self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
     ) -> ModelResponse:
-        # Pydantic AI 2.x opens a streamed request inside wrap_model_request only when a capability
-        # overrides this hook. Without the override a stream that fails to open reaches
+        # From Pydantic AI 2.64, a streamed request opens inside wrap_model_request only when a
+        # capability overrides this hook. Without the override a stream that fails to open reaches
         # wrap_model_request as a cancellation, and the generation loses the provider's error.
         raise error
 
@@ -259,7 +259,7 @@ def _run_name(ctx: RunContext[Any]) -> str:
 
 
 def _conversation_metadata(ctx: RunContext[Any]) -> dict[str, str]:
-    """The ids that place a run in a conversation: the caller's own from deps, then run metadata, else the run's."""
+    """The ids that place a run in a conversation. For one key, deps win over run metadata."""
     metadata: dict[str, str] = {}
 
     if ctx.deps is not None:
@@ -275,7 +275,7 @@ def _conversation_metadata(ctx: RunContext[Any]) -> dict[str, str]:
                 metadata.setdefault(key, value)
 
     if not any(key in metadata for key in _CONVERSATION_KEYS):
-        # A run has a conversation id from Pydantic AI 1.107 at the latest; 1.86 has only the run's own id.
+        # RunContext has conversation_id from Pydantic AI 1.89; earlier releases have only the run id.
         conversation_id = _identifier(getattr(ctx, "conversation_id", None))
         run_id = _identifier(ctx.run_id)
         if conversation_id:
@@ -290,8 +290,9 @@ def _is_streamed(request_context: ModelRequestContext, handler: WrapModelRequest
     streaming = getattr(request_context, "streaming", None)
     if streaming is not None:
         return streaming
-    # Pydantic AI 1.x has no such field. Its only sign of a streamed request, before the first
-    # stream event, is the `pydantic_ai._agent_graph` closure that serves it.
+    # Pydantic AI before 2.14 has no such field. Its only sign of a streamed request, before the
+    # first stream event, is the `pydantic_ai._agent_graph` closure that serves it. When a
+    # capability is composed inside this one, Pydantic AI wraps that closure and this check misses the stream.
     return getattr(handler, "__name__", "") == "_streaming_handler"
 
 
@@ -384,14 +385,14 @@ def _token_usage(usage: RequestUsage) -> dict[str, Any]:
 
 
 def _reasoning_tokens(usage: RequestUsage) -> int:
-    # Pydantic AI 2.x has a field for reasoning tokens. 1.x leaves the count in `details`, under
-    # the key its model class writes: OpenAI and xAI, then Google and Gemini.
+    # RequestUsage has output_reasoning_tokens from Pydantic AI 2.58. Earlier releases leave the
+    # count in `details`: OpenAI and xAI models write `reasoning_tokens`, and Google and 1.x Gemini
+    # models write `thoughts_tokens`.
     reported = getattr(usage, "output_reasoning_tokens", 0)
-    return reported or next((usage.details[key] for key in _V1_REASONING_DETAILS if usage.details.get(key)), 0)
+    return reported or next((usage.details[key] for key in _REASONING_DETAILS_KEYS if usage.details.get(key)), 0)
 
 
 def _read(value: Any, key: str) -> Any:
-    """Read a key of the caller's deps, which may be a mapping or any object."""
     if isinstance(value, dict):
         return value.get(key)
     return getattr(value, key, None)

@@ -1982,8 +1982,12 @@ class GenerationRecorder:
 
         try:
             if self._otel_invocation is not None:
-                self._otel_invocation.attributes["agento11y.record"] = "false"
-                self._finish_otel_invocation()
+                # InferenceInvocation.stop() would record the duration metric for a call
+                # that did not happen. util-genai started this span on the SDK clock, not client._now().
+                self._otel_finished = True
+                self.span.set_attribute("agento11y.record", "false")
+                self.span.set_status(Status(StatusCode.OK))
+                self.span.end()
             else:
                 self.span.set_status(Status(StatusCode.OK))
                 self.span.end(end_time=_datetime_to_ns(_to_utc(self.client._now())))
