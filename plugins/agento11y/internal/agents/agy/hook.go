@@ -115,63 +115,74 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 		return err
 	}
 	defer f.Close()
-	return updateSession(e.Conversation, func(state *session, path string) error {
-		calls, err := latestCalls(f, state.Tools)
-		if err != nil || len(calls) == 0 {
+	// The lock is held only to read a snapshot and to record each confirmed
+	// step. Exporting under it would block PostToolUse in other processes,
+	// which wait 2s, and a killed export would leave the lock behind.
+	var snap session
+	if err := updateSession(e.Conversation, func(state *session, _ string) error {
+		snap = *state
+		return nil
+	}); err != nil {
+		return err
+	}
+	calls, err := latestCalls(f, snap.Tools)
+	if err != nil || len(calls) == 0 {
+		return err
+	}
+	if calls[len(calls)-1].Index <= snap.Last {
+		return nil
+	}
+	mode := envconfig.ResolveContentMode(logger)
+	protocol, err := envconfig.ResolveGenerationTransport()
+	if err != nil {
+		return err
+	}
+	if protocol == agento11y.GenerationExportProtocolHTTP {
+		envconfig.ApplyLocalAuthPlaceholders()
+		if !dotenv.HasCredentials() {
+			return errors.New("capture not configured; run agento11y login")
+		}
+	}
+	providers := emit.SetupOTel(ctx, e.Conversation, logger)
+	if providers != nil {
+		defer shutdown(providers.Shutdown)
+	}
+	client, err := emit.NewClient(emit.ClientOptions{
+		InstrumentationName: "agento11y.agy", ContentCapture: mode, Providers: providers,
+		Logger: logger, UserAgent: useragent.For("agy"), Tags: autotag.FromEnv(autotag.Inputs{Cwd: e.CWD}, logger),
+	})
+	if err != nil {
+		return err
+	}
+	defer shutdown(client.Shutdown)
+	dest := history.AgyLiveDestination()
+	for i, s := range calls {
+		if s.Index <= snap.Last {
+			continue
+		}
+		end := time.Now().UTC()
+		reason := e.Reason
+		if i+1 < len(calls) {
+			end = calls[i+1].Created
+			reason = ""
+		}
+		start, gen := mapStep(e, s, i == 0, end, reason, mode, envconfig.ResolveRedactInput(logger))
+		if i > 0 {
+			gen.Input = toolResults(calls[i-1].Calls, mode)
+		}
+		var callErr error
+		if reason == "ERROR" {
+			callErr = errors.New("Antigravity turn failed")
+		}
+		if err := emit.Record(ctx, client, start, gen, callErr, func(parent context.Context) { emitExecutions(parent, client, start, s.Calls, mode) }); err != nil {
 			return err
 		}
-		if calls[len(calls)-1].Index <= state.Last {
-			return nil
-		}
-		mode := envconfig.ResolveContentMode(logger)
-		protocol, err := envconfig.ResolveGenerationTransport()
-		if err != nil {
+		if err := client.Flush(ctx); err != nil {
 			return err
 		}
-		if protocol == agento11y.GenerationExportProtocolHTTP {
-			envconfig.ApplyLocalAuthPlaceholders()
-			if !dotenv.HasCredentials() {
-				return errors.New("capture not configured; run agento11y login")
-			}
-		}
-		providers := emit.SetupOTel(ctx, e.Conversation, logger)
-		if providers != nil {
-			defer shutdown(providers.Shutdown)
-		}
-		client, err := emit.NewClient(emit.ClientOptions{
-			InstrumentationName: "agento11y.agy", ContentCapture: mode, Providers: providers,
-			Logger: logger, UserAgent: useragent.For("agy"), Tags: autotag.FromEnv(autotag.Inputs{Cwd: e.CWD}, logger),
-		})
-		if err != nil {
-			return err
-		}
-		defer shutdown(client.Shutdown)
-		for i, s := range calls {
-			if s.Index <= state.Last {
-				continue
-			}
-			end := time.Now().UTC()
-			reason := e.Reason
-			if i+1 < len(calls) {
-				end = calls[i+1].Created
-				reason = ""
-			}
-			start, gen := mapStep(e, s, i == 0, end, reason, mode, envconfig.ResolveRedactInput(logger))
-			if i > 0 {
-				gen.Input = toolResults(calls[i-1].Calls, mode)
-			}
-			var callErr error
-			if reason == "ERROR" {
-				callErr = errors.New("Antigravity turn failed")
-			}
-			if err := emit.Record(ctx, client, start, gen, callErr, func(parent context.Context) { emitExecutions(parent, client, start, s.Calls, mode) }); err != nil {
-				return err
-			}
-			if err := client.Flush(ctx); err != nil {
-				return err
-			}
-			state.Last = s.Index
-			dest := history.AgyLiveDestination()
+		last := i+1 == len(calls)
+		if err := updateSession(e.Conversation, func(state *session, path string) error {
+			state.Last = max(state.Last, s.Index)
 			if state.Exported == nil {
 				state.Exported = map[string]map[int]bool{}
 			}
@@ -180,18 +191,19 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 			}
 			state.Exported[dest][s.Index] = true
 			// Keep this step's tool results until the next step, whose input
-			// they are, is confirmed.
-			for idx := range state.Tools {
-				if i+1 == len(calls) || idx < s.Index {
+			// they are, is confirmed. Records written since the snapshot
+			// belong to a later turn and stay.
+			for idx := range snap.Tools {
+				if last || idx < s.Index {
 					delete(state.Tools, idx)
 				}
 			}
-			if err := fragmentstore.WriteJSON(path, state); err != nil {
-				return err
-			}
+			return fragmentstore.WriteJSON(path, state)
+		}); err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // shutdown gets its own deadline, so an export that used up the hook's

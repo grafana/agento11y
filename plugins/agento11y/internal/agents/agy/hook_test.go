@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/agy/transcript"
@@ -27,6 +28,9 @@ type exportServer struct {
 	mu     sync.Mutex
 	got    []map[string]any
 	reject map[string]int
+	// before runs once, ahead of the first response.
+	before func()
+	once   sync.Once
 }
 
 func (s *exportServer) generations() []map[string]any {
@@ -47,6 +51,9 @@ func captureEnv(t *testing.T, reject map[string]int) *exportServer {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
+		}
+		if s.before != nil {
+			s.once.Do(s.before)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -182,4 +189,30 @@ func TestMapStepNeverEndsBeforeStart(t *testing.T) {
 	start, gen := mapStep(hookEvent{Conversation: "c"}, calls[1], false, calls[0].Created, "", agento11y.ContentCaptureModeFull, false)
 	require.False(t, gen.CompletedAt.Before(start.StartedAt))
 	require.Equal(t, "gemini-test", gen.ResponseModel)
+}
+
+// A PostToolUse that arrives while Stop is exporting neither waits for the
+// export nor loses its record when the export finishes.
+func TestPostToolUseIsNotBlockedByAnExport(t *testing.T) {
+	const id = "conversation"
+	srv := captureEnv(t, nil)
+	later := map[string]any{"hookEventName": "PostToolUse", "conversationId": id, "stepIdx": 9, "toolCall": map[string]any{"id": "native-later", "name": "read_file", "args": map[string]any{"Path": "c"}}}
+	srv.before = func() {
+		done := make(chan struct{})
+		go func() { fireHook(t, later); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("PostToolUse waited for the export")
+		}
+	}
+	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(twoToolTurn), 0o600))
+	fireHook(t, map[string]any{"hookEventName": "PostToolUse", "conversationId": id, "stepIdx": 2, "toolCall": map[string]any{"id": "native-a", "name": "read_file", "args": map[string]any{"Path": "a"}}})
+	fireHook(t, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path, "terminationReason": "NO_TOOL_CALL"})
+	require.Len(t, srv.generations(), 3)
+	state, _, err := fragmentstore.ReadJSON[session](transcript.StatePath(id))
+	require.NoError(t, err)
+	require.Contains(t, state.Tools, 9, "the later record was pruned")
+	require.NotContains(t, state.Tools, 2)
 }
