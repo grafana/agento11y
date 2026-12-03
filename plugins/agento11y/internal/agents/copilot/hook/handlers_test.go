@@ -1134,3 +1134,46 @@ func TestApplyTranscriptUsagePrefersRecordsAndKeepsPayloadCounts(t *testing.T) {
 		t.Fatalf("assistant.message fallback broken: %+v", f.TokenUsage)
 	}
 }
+
+func TestStopExportsUsageRecordTotalsFromTranscript(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
+	logger := log.New(io.Discard, "", 0)
+
+	transcriptPath := filepath.Join(t.TempDir(), "events.jsonl")
+	transcript := "" +
+		"{\"type\":\"session.start\",\"data\":{\"sessionId\":\"sess\",\"copilotVersion\":\"1.0.48\"}}\n" +
+		"{\"type\":\"user.message\",\"data\":{\"content\":\"hello\",\"interactionId\":\"int-1\"}}\n" +
+		"{\"id\":\"u1\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":100,\"outputTokens\":7,\"cacheReadTokens\":60,\"cacheWriteTokens\":10,\"reasoningTokens\":2}}}\n" +
+		"{\"type\":\"assistant.message\",\"data\":{\"messageId\":\"msg-1\",\"model\":\"gpt-5.4\",\"content\":\"assistant answer\",\"interactionId\":\"int-1\",\"turnId\":\"4\",\"outputTokens\":12}}\n" +
+		"{\"id\":\"u2\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":200,\"outputTokens\":12,\"cacheReadTokens\":120,\"cacheWriteTokens\":0,\"reasoningTokens\":3}}}\n" +
+		"{\"id\":\"u2\",\"type\":\"session.usage_record\",\"data\":{\"usage\":{\"inputTokens\":200,\"outputTokens\":12,\"cacheReadTokens\":120,\"cacheWriteTokens\":0,\"reasoningTokens\":3}}}\n"
+	if err := os.WriteFile(transcriptPath, []byte(transcript), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	var gotBody string
+	server := newAcceptedGenerationServer(t, func(body string) { gotBody = body })
+	defer server.Close()
+
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+
+	UserPromptSubmit(Payload{HookEventNameJSON: "UserPromptSubmit", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:01Z"`), Prompt: "hello"}, cfg, logger)
+	Stop(Payload{HookEventNameJSON: "Stop", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:04Z"`), StopReasonJSON: "end_turn", TranscriptPathJSON: transcriptPath}, cfg, logger)
+
+	for _, want := range []string{
+		`"input_tokens":"300"`,
+		`"output_tokens":"19"`,
+		`"cache_read_input_tokens":"180"`,
+		`"cache_write_input_tokens":"10"`,
+		`"reasoning_tokens":"5"`,
+	} {
+		if !strings.Contains(gotBody, want) {
+			t.Fatalf("export body missing %q: %s", want, gotBody)
+		}
+	}
+}
