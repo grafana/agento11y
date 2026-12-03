@@ -36,6 +36,7 @@ type AgentID string
 // their importer files so callers can name them without importing the agent
 // package and triggering its init.
 const (
+	AgentAgy        AgentID = "agy"
 	AgentClaudeCode AgentID = "claude-code"
 	AgentCodex      AgentID = "codex"
 	AgentCursor     AgentID = "cursor"
@@ -54,6 +55,10 @@ type SourceRef struct {
 	TurnIndex    int    // 0-based position within the session
 	TurnID       string // native turn or message ID when the agent provides one
 	TurnIDStable bool   // TurnID stays stable when earlier turns change
+	// SharedGenerationID, when set, is the ID live capture gives the same turn.
+	// It is dropped when the session ID collides, as only the source-scoped
+	// hash then keeps the turns apart.
+	SharedGenerationID string
 }
 
 // SessionPreview is the metadata-only view of a discovered session. It is what

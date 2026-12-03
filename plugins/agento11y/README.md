@@ -4,7 +4,7 @@
   <img src="../../.github/img/agento11y.gif" alt="agento11y capturing a coding agent session" width="80%" />
 </p>
 
-Monitor the coding agents you already use — Cursor, Claude Code, Codex, Copilot CLI, OpenCode, Pi, Vibe, experimental Kiro CLI, and others. Observe usage, cost, tokens, and tools across all of them in one place. Keep sessions on your machine with the local Agent Observability app, or send them to [Grafana Agent Observability](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/).
+Monitor the coding agents you already use — Cursor, Claude Code, Codex, Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity CLI, experimental Kiro CLI, and others. Observe usage, cost, tokens, and tools across all of them in one place. Keep sessions on your machine with the local Agent Observability app, or send them to [Grafana Agent Observability](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/).
 
 ## Quick start
 
@@ -81,6 +81,7 @@ agento11y claude
 | [OpenCode](https://opencode.ai) | `agento11y opencode` |
 | [Pi](https://github.com/earendil-works/pi) | `agento11y pi` |
 | [Vibe](https://github.com/mistralai/vibe) | `agento11y vibe` |
+| [Google Antigravity CLI](../agy/README.md) | `agento11y agy` |
 | [Kiro CLI 3 (experimental)](../kiro/README.md) | `agento11y kiro -- chat` |
 
 Cursor has no launcher. Run `agento11y cursor install` once, then start Cursor normally. Remove its hooks with `agento11y cursor uninstall`. See also [`cursor/README.md`](../cursor/README.md).
@@ -298,7 +299,7 @@ Errors take precedence over allow or deny. When some rules compile, their partia
 
 The local Agent Observability app starts empty: it only has sessions captured after you installed agento11y. To backfill earlier sessions, prefer the app — a banner on the Sessions page, or Settings → History. Imports run in the background with live progress; you can cancel them, and a cancelled run keeps what it already imported.
 
-You can also use the CLI. Supported agents are `claude-code`, `codex`, `cursor`, `opencode`, and `pi`. Use `auto` to discover and select sessions across all of them in one import:
+You can also use the CLI. Supported agents are `agy`, `claude-code`, `codex`, `cursor`, `opencode`, and `pi`. Use `auto` to discover and select sessions across all of them in one import:
 
 ```sh
 # Discover history from every supported agent, choose sessions once, then import.
@@ -316,6 +317,7 @@ agento11y history import claude-code
 
 Imported sessions are thinner than live capture — host logs omit fields that live hooks see:
 
+- **agy** reads Antigravity CLI transcripts. Each model invocation retains its model, token usage and tool calls. Tool execution spans require live capture.
 - **pi** — reads `$PI_CODING_AGENT_DIR/sessions` (default `~/.pi/agent/sessions`). One generation per assistant turn. Missing vs live: compaction/branch-summary generations, system prompt and request controls, full tool schemas, and `git.branch`. Forks import only the fork's own turns; subagent logs are skipped.
 - **cursor** — reads agent-transcript JSONL under `~/.cursor/projects/…/agent-transcripts/` and the older `store.db` under `~/.cursor/chats/…`. Missing vs live: token usage/cost (turns are marked approximate), reliable timestamps on `store.db` sessions, models on transcripts, and tool results on transcripts. Cursor formats can change without notice.
 - **opencode**: Reads `opencode*.db` under `$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`).
@@ -362,7 +364,7 @@ AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true
 
 Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and OTLP authentication. Use an endpoint that supports Agent Observability generation ingestion.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
+OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 

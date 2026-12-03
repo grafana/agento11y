@@ -8,9 +8,7 @@ import (
 	"strings"
 )
 
-// genIDPrefix prefixes every imported generation ID so a backfilled generation
-// is distinguishable from a live one at a glance and can never collide with a
-// live ID, which uses a different scheme.
+// genIDPrefix identifies historical turns for agents with separate live and import IDs.
 const genIDPrefix = "histgen"
 
 // hashFields joins parts with NUL so ("a","bc") and ("ab","c") cannot collide.
@@ -23,6 +21,9 @@ func hashFields(parts ...string) string {
 // same source turn always yields the same ID, and that stability is what makes
 // export idempotent across runs.
 func (r SourceRef) GenerationID() string {
+	if r.SharedGenerationID != "" {
+		return r.SharedGenerationID
+	}
 	return genIDPrefix + "-" + r.identityHash()[:24]
 }
 

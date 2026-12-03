@@ -1,0 +1,218 @@
+package agy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/agy/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
+	"github.com/stretchr/testify/require"
+)
+
+// exportServer accepts generation exports and can reject a generation a set
+// number of times, so a test can make one step of a turn fail to flush.
+type exportServer struct {
+	mu     sync.Mutex
+	got    []map[string]any
+	reject map[string]int
+	// before runs once, ahead of the first response.
+	before func()
+	once   sync.Once
+}
+
+func (s *exportServer) generations() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]map[string]any(nil), s.got...)
+}
+
+func captureEnv(t *testing.T, reject map[string]int) *exportServer {
+	t.Helper()
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	s := &exportServer{reject: reject}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Generations []map[string]any `json:"generations"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+		}
+		if s.before != nil {
+			s.once.Do(s.before)
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var results []map[string]any
+		for _, g := range req.Generations {
+			id, _ := g["id"].(string)
+			if s.reject[id] > 0 {
+				s.reject[id]--
+				results = append(results, map[string]any{"generation_id": id, "accepted": false, "error": "offline"})
+				continue
+			}
+			s.got = append(s.got, g)
+			results = append(results, map[string]any{"generation_id": id, "accepted": true})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AGENTO11Y_ENDPOINT", srv.URL)
+	t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "test")
+	t.Setenv("AGENTO11Y_AUTH_TOKEN", "test")
+	t.Setenv("AGENTO11Y_CONTENT_CAPTURE_MODE", "full")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	return s
+}
+
+func fireHook(t *testing.T, event map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(event)
+	require.NoError(t, err)
+	var out bytes.Buffer
+	require.NoError(t, Hook(context.Background(), bytes.NewReader(raw), &out, log.New(io.Discard, "", 0)))
+	require.Equal(t, "{}\n", out.String())
+}
+
+func field(g map[string]any, names ...string) any {
+	for _, n := range names {
+		if v, ok := g[n]; ok {
+			return v
+		}
+	}
+	return nil
+}
+
+func encoded(t *testing.T, v any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+const twoToolTurn = `{"type":"USER_INPUT","step_index":0,"created_at":"2026-01-01T00:00:00Z"}
+{"type":"PLANNER_RESPONSE","step_index":1,"model":"gemini-test","created_at":"2026-01-01T00:00:01Z","input_tokens":1,"output_tokens":1,"tool_calls":[{"name":"read_file","args":{"Path":"a"}}]}
+{"type":"GENERIC","step_index":2,"created_at":"2026-01-01T00:00:02Z","content":"contents of a"}
+{"type":"PLANNER_RESPONSE","step_index":3,"model":"gemini-test","created_at":"2026-01-01T00:00:03Z","input_tokens":1,"output_tokens":1,"tool_calls":[{"name":"read_file","args":{"Path":"b"}}]}
+{"type":"GENERIC","step_index":4,"created_at":"2026-01-01T00:00:04Z","content":"contents of b"}
+{"type":"PLANNER_RESPONSE","step_index":5,"model":"gemini-test","created_at":"2026-01-01T00:00:05Z","input_tokens":1,"output_tokens":1,"content":"done"}
+`
+
+// A step that fails to flush is exported on the next Stop with the tool
+// results of the step before it, and a repeated Stop exports nothing.
+func TestHookRetriesAPartialFlushWithToolResults(t *testing.T) {
+	const id = "conversation"
+	srv := captureEnv(t, map[string]int{transcript.GenerationID(id, 3): 1})
+	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(twoToolTurn), 0o600))
+	fireHook(t, map[string]any{"hookEventName": "PostToolUse", "conversationId": id, "stepIdx": 2, "toolCall": map[string]any{"id": "native-a", "name": "read_file", "args": map[string]any{"Path": "a"}}})
+	fireHook(t, map[string]any{"hookEventName": "PostToolUse", "conversationId": id, "stepIdx": 4, "toolCall": map[string]any{"id": "native-b", "name": "read_file", "args": map[string]any{"Path": "b"}}})
+	stop := map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path, "terminationReason": "NO_TOOL_CALL", "lastUserInput": "hello"}
+
+	fireHook(t, stop)
+	got := srv.generations()
+	require.Len(t, got, 1, "the rejected step must not be confirmed")
+	require.Equal(t, transcript.GenerationID(id, 1), got[0]["id"])
+
+	fireHook(t, stop)
+	got = srv.generations()
+	require.Len(t, got, 3)
+	retried := got[1]
+	require.Equal(t, transcript.GenerationID(id, 3), retried["id"])
+	require.Contains(t, encoded(t, retried["input"]), "native-a", "the retried step lost the previous step's tool result")
+	require.Contains(t, encoded(t, retried["output"]), "native-b")
+	require.Contains(t, encoded(t, got[2]["input"]), "native-b")
+	for _, g := range got {
+		require.Equal(t, "gemini-test", field(g, "responseModel", "response_model"))
+	}
+
+	fireHook(t, stop)
+	require.Len(t, srv.generations(), 3, "a repeated Stop exported again")
+	state, _, err := fragmentstore.ReadJSON[session](transcript.StatePath(id))
+	require.NoError(t, err)
+	require.Empty(t, state.Tools, "confirmed tool records were kept")
+}
+
+// A corrupt state file must not stop capture for the conversation for good.
+func TestHookRecoversFromCorruptState(t *testing.T) {
+	const id = "conversation"
+	srv := captureEnv(t, nil)
+	statePath := transcript.StatePath(id)
+	require.NoError(t, os.MkdirAll(filepath.Dir(statePath), 0o700))
+	require.NoError(t, os.WriteFile(statePath, []byte("{torn"), 0o600))
+	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(twoToolTurn), 0o600))
+	fireHook(t, map[string]any{"hookEventName": "PostToolUse", "conversationId": id, "stepIdx": 2, "toolCall": map[string]any{"id": "native-a", "name": "read_file", "args": map[string]any{"Path": "a"}}})
+	fireHook(t, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path, "terminationReason": "NO_TOOL_CALL"})
+	require.Len(t, srv.generations(), 3)
+}
+
+// Blank lines are skipped, and steps or tool calls without a usable name do
+// not fail the whole turn.
+func TestLatestCallsToleratesBlankLinesAndNames(t *testing.T) {
+	rows := strings.Join([]string{
+		`{"type":"USER_INPUT","step_index":0}`,
+		``,
+		`{"type":"PLANNER_RESPONSE","step_index":1,"model":"  ","created_at":"2026-01-01T00:00:01Z"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":2,"model":"gemini-test","created_at":"2026-01-01T00:00:02Z","tool_calls":[{"name":"  "},{"name":"read_file","args":{"Path":"a"}}]}`,
+		`   `,
+	}, "\n")
+	calls, err := latestCalls(strings.NewReader(rows), nil)
+	require.NoError(t, err)
+	require.Len(t, calls, 1)
+	_, gen := mapStep(hookEvent{Conversation: "c"}, calls[0], false, calls[0].Created, "", agento11y.ContentCaptureModeFull, false)
+	require.Len(t, gen.Output, 1)
+	require.Len(t, gen.Output[0].Parts, 1)
+	require.Equal(t, "read_file", gen.Output[0].Parts[0].ToolCall.Name)
+}
+
+// A clock behind the step's own timestamp must not end a generation before it
+// starts, which OTel ingest would drop.
+func TestMapStepNeverEndsBeforeStart(t *testing.T) {
+	calls, err := latestCalls(strings.NewReader(twoToolTurn), nil)
+	require.NoError(t, err)
+	start, gen := mapStep(hookEvent{Conversation: "c"}, calls[1], false, calls[0].Created, "", agento11y.ContentCaptureModeFull, false)
+	require.False(t, gen.CompletedAt.Before(start.StartedAt))
+	require.Equal(t, "gemini-test", gen.ResponseModel)
+}
+
+// A PostToolUse that arrives while Stop is exporting neither waits for the
+// export nor loses its record when the export finishes.
+func TestPostToolUseIsNotBlockedByAnExport(t *testing.T) {
+	const id = "conversation"
+	srv := captureEnv(t, nil)
+	later := map[string]any{"hookEventName": "PostToolUse", "conversationId": id, "stepIdx": 9, "toolCall": map[string]any{"id": "native-later", "name": "read_file", "args": map[string]any{"Path": "c"}}}
+	srv.before = func() {
+		done := make(chan struct{})
+		go func() { fireHook(t, later); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("PostToolUse waited for the export")
+		}
+	}
+	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(twoToolTurn), 0o600))
+	fireHook(t, map[string]any{"hookEventName": "PostToolUse", "conversationId": id, "stepIdx": 2, "toolCall": map[string]any{"id": "native-a", "name": "read_file", "args": map[string]any{"Path": "a"}}})
+	fireHook(t, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path, "terminationReason": "NO_TOOL_CALL"})
+	require.Len(t, srv.generations(), 3)
+	state, _, err := fragmentstore.ReadJSON[session](transcript.StatePath(id))
+	require.NoError(t, err)
+	require.Contains(t, state.Tools, 9, "the later record was pruned")
+	require.NotContains(t, state.Tools, 2)
+}

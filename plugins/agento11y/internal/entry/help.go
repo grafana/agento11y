@@ -61,7 +61,7 @@ func publicHelpPages() map[string]clihelp.Page {
 	for _, name := range launcherNames {
 		add(name, "Configure capture and launch "+name+". Arguments after -- belong to the host agent.", "[flags] [-- args...]")
 	}
-	for _, name := range []string{"claude", "copilot", "opencode", "pi", "kiro"} {
+	for _, name := range []string{"claude", "copilot", "opencode", "pi", "kiro", "agy"} {
 		add(name+" install", "Install the "+name+" integration without launching it or prompting.", "[--json]")
 	}
 	for _, spec := range history.Specs() {
@@ -92,10 +92,12 @@ func publicHelpPages() map[string]clihelp.Page {
 	children("skills", "Commands", "list", "show", "get")
 	children("claude eval", "Commands", "import")
 	children("harbor", "Commands", "run", "export")
-	for _, name := range []string{"claude", "copilot", "opencode", "pi", "kiro"} {
+	for _, name := range []string{"claude", "copilot", "opencode", "pi", "kiro", "agy"} {
 		children(name, "Commands", "install")
 	}
 	children("claude", "Experiments", "eval")
+	add("agy uninstall", "Remove the agento11y hook group from this workspace.", "")
+	children("agy", "Removal", "uninstall")
 	add("kiro uninstall", "Remove agento11y hooks from the current workspace.", "")
 	children("kiro", "Removal", "uninstall")
 	pageKiro := pages["kiro"]
@@ -167,7 +169,7 @@ func helpFlags(path string) *flag.FlagSet {
 		return historyHelpFlags()
 	case path == "claude eval import":
 		return claudeEvalHelpFlags()
-	case path == "kiro install" || path == "claude install" || path == "copilot install" || path == "opencode install" || path == "pi install" || path == "chatgpt install":
+	case path == "agy install" || path == "kiro install" || path == "claude install" || path == "copilot install" || path == "opencode install" || path == "pi install" || path == "chatgpt install":
 		fs, _ := newJSONFlags(path)
 		return fs
 	default:

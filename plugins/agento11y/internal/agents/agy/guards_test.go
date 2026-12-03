@@ -1,0 +1,212 @@
+package agy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNativeGuardVerdicts(t *testing.T) {
+	const tool = `{"hookEventName":"PreToolUse","conversationId":"s","toolCall":{"id":"t","name":"run_command","args":{"CommandLine":"echo original","WaitMsBeforeAsync":1}}}`
+	const prompt = `{"hookEventName":"PreInvocation","lastUserInput":"original"}`
+	const rewrite = `{"action":"allow","transformed_input":{"output":[{"role":"assistant","parts":[{"kind":"tool_call","tool_call":{"id":"t","name":"run_command","input_json":{"command":"echo masked","WaitMsBeforeAsync":1}}}]}]}}`
+	for _, tc := range []struct{ name, event, input, reply, want string }{
+		{"native pass", "PreToolUse", tool, `{"action":"allow"}`, ""},
+		{"rewrite", "PreToolUse", tool, rewrite, `"overwrite":{"CommandLine":"echo masked","WaitMsBeforeAsync":1}`},
+		{"shallow merge cannot delete", "PreToolUse", tool, strings.Replace(rewrite, `,"WaitMsBeforeAsync":1`, "", 1), `"decision":"deny"`},
+		{"block tool", "PreToolUse", tool, `{"action":"deny","reason":"rule matched"}`, `"decision":"deny"`},
+		{"block prompt", "PreInvocation", prompt, `{"action":"deny","reason":"rule matched"}`, `"terminationBehavior":"terminate"`},
+		{"changed prompt", "PreInvocation", prompt, `{"action":"allow","transformed_input":{"messages":[{"role":"user","parts":[{"kind":"text","text":"masked"}]}]}}`, `"terminationBehavior":"terminate"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.event == "PreToolUse" {
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					if body["phase"] != "postflight" {
+						t.Errorf("phase %v", body["phase"])
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer srv.Close()
+			t.Setenv("AGENTO11Y_ENDPOINT", srv.URL)
+			t.Setenv("AGENTO11Y_GUARDS_ENABLED", "true")
+			t.Setenv("AGENTO11Y_GUARDS_FAIL_OPEN", "false")
+			var out bytes.Buffer
+			require.NoError(t, Guard(context.Background(), tc.event, strings.NewReader(tc.input), &out, log.New(io.Discard, "", 0)))
+			if tc.want == "" {
+				require.Empty(t, out.String())
+			} else {
+				require.Contains(t, out.String(), tc.want)
+			}
+			if tc.name == "rewrite" {
+				require.Contains(t, out.String(), `"decision":"ask"`)
+			}
+		})
+	}
+}
+
+func TestGuardFailureModes(t *testing.T) {
+	envconfig.PinAliasEnvBlank(t)
+	for _, tc := range []struct{ name, enabled, open, want string }{
+		{"disabled", "false", "false", ""},
+		{"unconfigured fail open", "true", "true", ""},
+		{"unconfigured fail closed", "true", "false", "deny"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENTO11Y_GUARDS_ENABLED", tc.enabled)
+			t.Setenv("AGENTO11Y_GUARDS_FAIL_OPEN", tc.open)
+			var out bytes.Buffer
+			e := `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"marker"}}}`
+			require.NoError(t, Guard(t.Context(), "PreToolUse", strings.NewReader(e), &out, log.New(io.Discard, "", 0)))
+			if tc.want == "" {
+				require.Empty(t, out.String())
+			} else {
+				var v map[string]any
+				require.NoError(t, json.Unmarshal(out.Bytes(), &v))
+				require.Equal(t, tc.want, v["decision"])
+			}
+		})
+	}
+}
+
+func guardServer(t *testing.T, reply string) (*[]string, func()) {
+	t.Helper()
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Setenv("AGENTO11Y_ENDPOINT", srv.URL)
+	t.Setenv("AGENTO11Y_GUARDS_ENABLED", "true")
+	t.Setenv("AGENTO11Y_GUARDS_FAIL_OPEN", "false")
+	return &bodies, srv.Close
+}
+
+func runGuard(t *testing.T, event, input string) map[string]any {
+	t.Helper()
+	var out bytes.Buffer
+	require.NoError(t, Guard(t.Context(), event, strings.NewReader(input), &out, log.New(io.Discard, "", 0)))
+	if out.Len() == 0 {
+		return nil
+	}
+	var v map[string]any
+	require.NoError(t, json.Unmarshal(out.Bytes(), &v))
+	return v
+}
+
+func promptDenial(t *testing.T, v map[string]any) string {
+	t.Helper()
+	require.Equal(t, "terminate", v["terminationBehavior"])
+	steps, ok := v["injectSteps"].([]any)
+	require.True(t, ok)
+	require.Len(t, steps, 1)
+	msg := steps[0].(map[string]any)["errorMessage"].(map[string]any)["userMessage"]
+	require.IsType(t, "", msg)
+	return msg.(string)
+}
+
+func TestGuardResponsesAndRequests(t *testing.T) {
+	const tool = `{"hookEventName":"PreToolUse","conversationId":"s","toolCall":{"id":"t","name":"run_command","args":{"CommandLine":"echo original","WaitMsBeforeAsync":1}}}`
+	t.Run("tool deny carries the reason and the shell field is translated", func(t *testing.T) {
+		envconfig.PinAliasEnvBlank(t)
+		bodies, done := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
+		defer done()
+		v := runGuard(t, "PreToolUse", tool)
+		require.Equal(t, "deny", v["decision"])
+		require.Contains(t, v["reason"], "rule matched")
+		require.Len(t, *bodies, 1)
+		require.Contains(t, (*bodies)[0], `"command":"echo original"`)
+		require.NotContains(t, (*bodies)[0], "CommandLine")
+	})
+	t.Run("prompt deny carries the reason", func(t *testing.T) {
+		envconfig.PinAliasEnvBlank(t)
+		_, done := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
+		defer done()
+		v := runGuard(t, "PreInvocation", `{"hookEventName":"PreInvocation","lastUserInput":"original"}`)
+		require.Contains(t, promptDenial(t, v), "rule matched")
+	})
+	t.Run("later invocations of a turn are not checked", func(t *testing.T) {
+		envconfig.PinAliasEnvBlank(t)
+		bodies, done := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
+		defer done()
+		require.Nil(t, runGuard(t, "PreInvocation", `{"hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"original"}`))
+		require.Empty(t, *bodies)
+	})
+	t.Run("ambiguous shell arguments are denied", func(t *testing.T) {
+		envconfig.PinAliasEnvBlank(t)
+		bodies, done := guardServer(t, `{"action":"allow"}`)
+		defer done()
+		v := runGuard(t, "PreToolUse", `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"ls","command":"rm -rf /"}}}`)
+		require.Equal(t, "deny", v["decision"])
+		require.Contains(t, v["reason"], "Ambiguous")
+		require.Empty(t, *bodies)
+	})
+	for _, name := range []string{"", "   "} {
+		t.Run("tool without a name fails closed: "+strconv.Quote(name), func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			_, done := guardServer(t, `{"action":"allow"}`)
+			defer done()
+			v := runGuard(t, "PreToolUse", `{"hookEventName":"PreToolUse","toolCall":{"name":`+strconv.Quote(name)+`}}`)
+			require.Equal(t, "deny", v["decision"])
+		})
+	}
+}
+
+func TestGuardMalformedInput(t *testing.T) {
+	for _, tc := range []struct{ name, event, input string }{
+		{"truncated tool", "PreToolUse", `{"hookEventName":"PreToolUse"`},
+		{"truncated prompt", "PreInvocation", `{`},
+		{"mismatched event", "PreInvocation", `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			_, done := guardServer(t, `{"action":"allow"}`)
+			defer done()
+			v := runGuard(t, tc.event, tc.input)
+			if tc.event == "PreInvocation" {
+				promptDenial(t, v)
+			} else {
+				require.Equal(t, "deny", v["decision"])
+			}
+			t.Setenv("AGENTO11Y_GUARDS_FAIL_OPEN", "true")
+			require.Nil(t, runGuard(t, tc.event, tc.input))
+		})
+	}
+}
+
+func TestPromptGuardFailureModes(t *testing.T) {
+	envconfig.PinAliasEnvBlank(t)
+	const prompt = `{"hookEventName":"PreInvocation","lastUserInput":"original"}`
+	t.Setenv("AGENTO11Y_GUARDS_ENABLED", "true")
+	t.Setenv("AGENTO11Y_GUARDS_FAIL_OPEN", "false")
+	promptDenial(t, runGuard(t, "PreInvocation", prompt))
+	t.Setenv("AGENTO11Y_GUARDS_FAIL_OPEN", "true")
+	require.Nil(t, runGuard(t, "PreInvocation", prompt))
+}
+
+// The configured guard timeout is honoured up to the 30 second hook timeout.
+func TestGuardTimeoutFollowsConfig(t *testing.T) {
+	require.Equal(t, 2*time.Second, guardTimeout(envconfig.GuardsConfig{TimeoutMs: 1500}))
+	require.Equal(t, 25500*time.Millisecond, guardTimeout(envconfig.GuardsConfig{TimeoutMs: 25000}))
+	require.Equal(t, maxGuardTimeout, guardTimeout(envconfig.GuardsConfig{TimeoutMs: 60000}))
+	require.Less(t, maxGuardTimeout, 30*time.Second)
+}

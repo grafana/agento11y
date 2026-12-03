@@ -325,3 +325,33 @@ func TestWritePromptBlock(t *testing.T) {
 	// nil writer must not panic.
 	WritePromptBlock(nil, "x")
 }
+
+// Changed reports only a replacement that differs from the submitted prompt,
+// and only a real replacement is logged as dropped.
+func TestEvaluatePromptReportsARealChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, transformed string
+		changed           bool
+	}{
+		{"different text", "[REDACTED]", true},
+		{"same text", "hello", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"action":"allow","transformed_input":{"messages":[{"role":"user","parts":[{"kind":"text","text":"`+tc.transformed+`"}]}]}}`)
+			}))
+			defer server.Close()
+			t.Setenv("AGENTO11Y_ENDPOINT", server.URL)
+			var logs bytes.Buffer
+			res := EvaluatePrompt(t.Context(), envconfig.GuardsConfig{Enabled: true, TimeoutMs: 1500, FailOpen: false}, PromptInput{Prompt: "hello"}, log.New(&logs, "", 0))
+			if res.Action != agento11y.HookActionAllow || res.Changed != tc.changed {
+				t.Fatalf("result = %+v, want allow with Changed=%v", res, tc.changed)
+			}
+			if strings.Contains(logs.String(), "transform") != tc.changed {
+				t.Fatalf("transform log = %q, want logged=%v", logs.String(), tc.changed)
+			}
+		})
+	}
+}
