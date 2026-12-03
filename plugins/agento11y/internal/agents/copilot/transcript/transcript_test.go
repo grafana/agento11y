@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -283,5 +284,73 @@ func TestReadAssistantTurnVSCodeFormatNoInteractionID(t *testing.T) {
 	}
 	if got.UserPrompt != prompt {
 		t.Fatalf("UserPrompt = %q", got.UserPrompt)
+	}
+}
+
+func usageRecord(id string, in, out, cr, cw, reasoning int) string {
+	return fmt.Sprintf(`{"id":%q,"type":"session.usage_record","data":{"usage":{"inputTokens":%d,"outputTokens":%d,"cacheReadTokens":%d,"cacheWriteTokens":%d,"reasoningTokens":%d}}}`+"\n", id, in, out, cr, cw, reasoning)
+}
+
+func TestReadAssistantTurnSumsUsageRecordsPerTurn(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	contents := "" +
+		`{"type":"session.start","data":{"sessionId":"s"}}` + "\n" +
+		`{"type":"user.message","data":{"content":"first","interactionId":"i1"}}` + "\n" +
+		`{"type":"assistant.message","data":{"messageId":"m1","model":"gpt-5.4","content":"a1","interactionId":"i1","outputTokens":5}}` + "\n" +
+		usageRecord("u1", 100, 5, 40, 10, 0) +
+		`{"type":"user.message","data":{"content":"second","interactionId":"i2"}}` + "\n" +
+		// Two model calls in one turn; the second record is written after the
+		// final assistant.message and is a duplicate of u3 in the file.
+		usageRecord("u2", 200, 20, 80, 0, 7) +
+		`{"type":"assistant.message","data":{"messageId":"m2","model":"gpt-5.4","content":"a2","interactionId":"i2","outputTokens":9}}` + "\n" +
+		usageRecord("u3", 300, 30, 120, 5, 3) +
+		usageRecord("u3", 300, 30, 120, 5, 3)
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	check := func(t *testing.T, hint ReadHint, want [5]int64) {
+		t.Helper()
+		// Reading twice mimics a hook retry and must give the same totals.
+		for i := 0; i < 2; i++ {
+			got, ok, err := ReadAssistantTurn(path, hint)
+			if err != nil || !ok {
+				t.Fatalf("ReadAssistantTurn ok=%v err=%v", ok, err)
+			}
+			if got.Usage == nil {
+				t.Fatal("Usage = nil")
+			}
+			have := [5]int64{*got.Usage.InputTokens, *got.Usage.OutputTokens, *got.Usage.CacheReadTokens, *got.Usage.CacheWriteTokens, *got.Usage.ReasoningTokens}
+			if have != want {
+				t.Fatalf("read %d: usage = %v, want %v", i, have, want)
+			}
+		}
+	}
+	t.Run("latest turn", func(t *testing.T) {
+		check(t, ReadHint{}, [5]int64{500, 50, 200, 5, 10})
+	})
+	t.Run("first turn by prompt", func(t *testing.T) {
+		check(t, ReadHint{UserPrompt: "first"}, [5]int64{100, 5, 40, 10, 0})
+	})
+}
+
+func TestReadLatestAssistantTurnWithoutUsageRecordHasNilUsage(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	contents := `{"type":"user.message","data":{"content":"hi","interactionId":"i"}}` + "\n" +
+		`{"type":"assistant.message","data":{"messageId":"m","content":"a","interactionId":"i","inputTokens":8,"outputTokens":2}}` + "\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := ReadLatestAssistantTurn(path)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if got.Usage != nil {
+		t.Fatalf("Usage = %+v, want nil", got.Usage)
+	}
+	if got.InputTokens == nil || *got.InputTokens != 8 {
+		t.Fatalf("InputTokens = %v", got.InputTokens)
 	}
 }

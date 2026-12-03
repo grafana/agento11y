@@ -1101,3 +1101,36 @@ func TestSkillCompletionIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyTranscriptUsagePrefersRecordsAndKeepsPayloadCounts(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	snap := transcript.Snapshot{
+		InputTokens:  i64(1),
+		OutputTokens: i64(2),
+		Usage: &transcript.Usage{
+			InputTokens: i64(100), OutputTokens: i64(20), CacheReadTokens: i64(60),
+			CacheWriteTokens: i64(10), ReasoningTokens: i64(4),
+		},
+	}
+
+	var f fragment.Fragment
+	applyTranscriptUsage(&f, snap)
+	got := f.TokenUsage
+	if *got.InputTokens != 100 || *got.OutputTokens != 20 || *got.CacheReadInputTokens != 60 ||
+		*got.CacheWriteInputTokens != 10 || *got.ReasoningTokens != 4 {
+		t.Fatalf("usage records not applied: %+v", got)
+	}
+
+	f = fragment.Fragment{}
+	f.TokenUsage.OutputTokens = i64(99)
+	applyTranscriptUsage(&f, snap)
+	if *f.TokenUsage.OutputTokens != 99 || *f.TokenUsage.InputTokens != 100 {
+		t.Fatalf("payload count replaced: %+v", f.TokenUsage)
+	}
+
+	f = fragment.Fragment{}
+	applyTranscriptUsage(&f, transcript.Snapshot{InputTokens: i64(8), OutputTokens: i64(2)})
+	if *f.TokenUsage.InputTokens != 8 || *f.TokenUsage.OutputTokens != 2 || f.TokenUsage.CacheReadInputTokens != nil {
+		t.Fatalf("assistant.message fallback broken: %+v", f.TokenUsage)
+	}
+}

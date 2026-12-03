@@ -709,12 +709,28 @@ func enrichFromTranscript(f *fragment.Fragment, logger *log.Logger) {
 	if strings.TrimSpace(f.Prompt) == "" && strings.TrimSpace(best.UserPrompt) != "" {
 		f.Prompt = best.UserPrompt
 	}
-	if f.TokenUsage.InputTokens == nil && best.InputTokens != nil {
-		f.TokenUsage.InputTokens = best.InputTokens
+	applyTranscriptUsage(f, best)
+}
+
+// applyTranscriptUsage fills the token counts the hook payload left empty.
+// Usage records total every model call of the turn, so they win over the one
+// assistant.message the snapshot kept, which only knows its own call. A count
+// the payload already supplied is never replaced.
+func applyTranscriptUsage(f *fragment.Fragment, snap transcript.Snapshot) {
+	u := snap.Usage
+	if u == nil {
+		u = &transcript.Usage{InputTokens: snap.InputTokens, OutputTokens: snap.OutputTokens}
 	}
-	if f.TokenUsage.OutputTokens == nil && best.OutputTokens != nil {
-		f.TokenUsage.OutputTokens = best.OutputTokens
+	fill := func(dst **int64, v *int64) {
+		if *dst == nil && v != nil {
+			*dst = v
+		}
 	}
+	fill(&f.TokenUsage.InputTokens, u.InputTokens)
+	fill(&f.TokenUsage.OutputTokens, u.OutputTokens)
+	fill(&f.TokenUsage.CacheReadInputTokens, u.CacheReadTokens)
+	fill(&f.TokenUsage.CacheWriteInputTokens, u.CacheWriteTokens)
+	fill(&f.TokenUsage.ReasoningTokens, u.ReasoningTokens)
 }
 
 func shouldPreferTranscriptSnapshot(current transcript.Snapshot, haveCurrent bool, next transcript.Snapshot) bool {
