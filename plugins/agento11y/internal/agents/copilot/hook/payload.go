@@ -14,6 +14,10 @@ type Payload struct {
 	SessionIDJSON string `json:"session_id,omitempty"`
 	SessionIDJS   string `json:"sessionId,omitempty"`
 
+	// AgentID is set when the hook fires inside a sub-agent.
+	AgentIDJSON string `json:"agent_id,omitempty"`
+	AgentIDJS   string `json:"agentId,omitempty"`
+
 	CWD string `json:"cwd,omitempty"`
 
 	SourceValue string `json:"source,omitempty"`
@@ -94,6 +98,10 @@ func (p Payload) EventName() string {
 
 func (p Payload) SessionID() string {
 	return firstNonEmpty(p.SessionIDJSON, p.SessionIDJS)
+}
+
+func (p Payload) AgentID() string {
+	return firstNonEmpty(p.AgentIDJSON, p.AgentIDJS)
 }
 
 func (p Payload) Source() string {

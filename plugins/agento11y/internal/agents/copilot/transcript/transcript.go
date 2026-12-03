@@ -28,17 +28,94 @@ type Snapshot struct {
 	InputTokens     *int64
 	OutputTokens    *int64
 	UserPrompt      string
+	// Usage totals the session.usage_record events of the agent that
+	// ReadHint.AgentID selects, from the turn's user.message to that agent's
+	// next one. It is nil when the turn has none.
+	Usage *Usage
+	// HasUsageRecords reports a session.usage_record anywhere in the file, for
+	// any agent.
+	HasUsageRecords bool
+	// TurnEnded reports that agent's agentStop hook.start in the turn's window.
+	TurnEnded bool
+}
+
+// Usage is the token usage Copilot reports in session.usage_record events,
+// summed over the model calls of one turn. Values are passed through as
+// reported: Copilot's InputTokens already includes the cache read and write
+// tokens, so it is not adjusted here.
+type Usage struct {
+	InputTokens      *int64
+	OutputTokens     *int64
+	CacheReadTokens  *int64
+	CacheWriteTokens *int64
+	ReasoningTokens  *int64
+}
+
+func (u *Usage) add(d usageData) {
+	u.InputTokens = addTokens(u.InputTokens, d.InputTokens)
+	u.OutputTokens = addTokens(u.OutputTokens, d.OutputTokens)
+	u.CacheReadTokens = addTokens(u.CacheReadTokens, d.CacheReadTokens)
+	u.CacheWriteTokens = addTokens(u.CacheWriteTokens, d.CacheWriteTokens)
+	u.ReasoningTokens = addTokens(u.ReasoningTokens, d.ReasoningTokens)
+}
+
+// addTokens adds v to total, keeping total nil while no record has reported
+// the field so an absent count stays distinct from zero.
+func addTokens(total, v *int64) *int64 {
+	if v == nil {
+		return total
+	}
+	sum := *v
+	if total != nil {
+		sum += *total
+	}
+	return &sum
 }
 
 type ReadHint struct {
 	TurnID         string
 	UserPrompt     string
 	UserPromptHash string
+	// AgentID selects the sub-agent whose events are read; empty selects the
+	// root agent.
+	AgentID string
 }
 
 type line struct {
-	Type string          `json:"type"`
-	Data json.RawMessage `json:"data"`
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	AgentID string          `json:"agentId"`
+	Data    json.RawMessage `json:"data"`
+}
+
+type usageData struct {
+	InputTokens      *int64 `json:"inputTokens"`
+	OutputTokens     *int64 `json:"outputTokens"`
+	CacheReadTokens  *int64 `json:"cacheReadTokens"`
+	CacheWriteTokens *int64 `json:"cacheWriteTokens"`
+	ReasoningTokens  *int64 `json:"reasoningTokens"`
+	Accounting       struct {
+		SourceSessionID string `json:"sourceSessionId"`
+		Sequence        int64  `json:"sequence"`
+		UsageID         string `json:"usageId"`
+	} `json:"accounting"`
+}
+
+// dedupeKey identifies one model call. usageId is the provider's API call id,
+// which a provider can reuse, so the per-session accounting sequence wins.
+func (d usageData) dedupeKey(envelopeID string) string {
+	if src := strings.TrimSpace(d.Accounting.SourceSessionID); src != "" && d.Accounting.Sequence > 0 {
+		return fmt.Sprintf("%s:%d", src, d.Accounting.Sequence)
+	}
+	return firstNonEmpty(d.Accounting.UsageID, envelopeID)
+}
+
+type hookStartData struct {
+	HookType string `json:"hookType"`
+}
+
+type usageRecordData struct {
+	Usage usageData `json:"usage"`
 }
 
 type sessionStartData struct {
@@ -102,6 +179,18 @@ func readTranscriptSnapshot(path string, hint ReadHint) (Snapshot, bool, error) 
 		hintInteractionID string
 		matched           Snapshot
 		matchedOK         bool
+		// window numbers each user.message; usage_record events belong to the
+		// window they fall in. Reading the whole file on every call keeps the
+		// totals idempotent across hook retries, and seenUsage drops an event
+		// that appears twice.
+		window          int
+		usageByWindow   = map[int]*Usage{}
+		seenUsage       = map[string]bool{}
+		endedWindows    = map[int]bool{}
+		hasUsageRecords bool
+		agentID         = strings.TrimSpace(hint.AgentID)
+		snapWindow      int
+		matchedWindow   int
 	)
 
 	err := scanJSONLines(path, func(raw []byte) error {
@@ -110,13 +199,26 @@ func readTranscriptSnapshot(path string, hint ReadHint) (Snapshot, bool, error) 
 			return nil
 		}
 		switch item.Type {
+		case "session.usage_record":
+			hasUsageRecords = true
 		case "session.start":
+			// The file holds one session.start, written for the root agent, and
+			// every agent's snapshot reports its version.
 			var data sessionStartData
 			if err := json.Unmarshal(item.Data, &data); err != nil {
 				return nil
 			}
 			sessionID = strings.TrimSpace(data.SessionID)
 			copilotVersion = strings.TrimSpace(data.CopilotVersion)
+			return nil
+		}
+		// Sub-agent events share the parent file under an envelope agentId, and
+		// Copilot runs the hooks inside a sub-agent with that agentId, so each
+		// read covers one agent.
+		if strings.TrimSpace(item.AgentID) != agentID {
+			return nil
+		}
+		switch item.Type {
 		case "session.model_change":
 			var data sessionModelChangeData
 			if err := json.Unmarshal(item.Data, &data); err != nil {
@@ -139,10 +241,36 @@ func readTranscriptSnapshot(path string, hint ReadHint) (Snapshot, bool, error) 
 				promptByInteraction[interactionID] = prompt
 			}
 			lastUserPrompt = prompt
+			window++
 			if matchesHintUserMessage(hintPrompt, hintPromptHash, prompt) {
 				hintInteractionID = interactionID
 				matched = Snapshot{}
 				matchedOK = false
+			}
+		case "session.usage_record":
+			var data usageRecordData
+			if err := json.Unmarshal(item.Data, &data); err != nil {
+				return nil
+			}
+			// Copilot can write the same call's record again under a new
+			// envelope id.
+			if id := data.Usage.dedupeKey(item.ID); id != "" {
+				if seenUsage[id] {
+					return nil
+				}
+				seenUsage[id] = true
+			}
+			if usageByWindow[window] == nil {
+				usageByWindow[window] = &Usage{}
+			}
+			usageByWindow[window].add(data.Usage)
+		case "hook.start":
+			var data hookStartData
+			if err := json.Unmarshal(item.Data, &data); err != nil {
+				return nil
+			}
+			if strings.TrimSpace(data.HookType) == "agentStop" {
+				endedWindows[window] = true
 			}
 		case "assistant.message":
 			var data assistantMessageData
@@ -168,9 +296,11 @@ func readTranscriptSnapshot(path string, hint ReadHint) (Snapshot, bool, error) 
 				UserPrompt:      firstNonEmpty(promptByInteraction[interactionID], lastUserPrompt),
 			}
 			snap = candidate
+			snapWindow = window
 			ok = true
 			if matchesHintPromptCandidate(hintPrompt, hintPromptHash, hintInteractionID, candidate) {
 				matched = candidate
+				matchedWindow = window
 				matchedOK = true
 			}
 		}
@@ -182,6 +312,7 @@ func readTranscriptSnapshot(path string, hint ReadHint) (Snapshot, bool, error) 
 	if hintPrompt != "" || hintPromptHash != "" {
 		if matchedOK {
 			snap = matched
+			snapWindow = matchedWindow
 			ok = true
 		} else {
 			return Snapshot{}, false, nil
@@ -190,6 +321,9 @@ func readTranscriptSnapshot(path string, hint ReadHint) (Snapshot, bool, error) 
 	if !ok {
 		return Snapshot{}, false, nil
 	}
+	snap.Usage = usageByWindow[snapWindow]
+	snap.HasUsageRecords = hasUsageRecords
+	snap.TurnEnded = endedWindows[snapWindow]
 	if snap.Model == "" {
 		snap.Model = lastModel
 	}
