@@ -146,6 +146,8 @@ func EvaluatePrompt(ctx context.Context, cfg envconfig.GuardsConfig, in PromptIn
 		}
 	}
 
+	// Only a replacement that differs from the prompt counts as a change.
+	changed := resp != nil && resp.TransformedInput != nil && resp.TransformedInput.Messages != nil && !reflect.DeepEqual(resp.TransformedInput.Messages, req.Input.Messages)
 	if resp != nil && logger != nil {
 		logger.Printf(
 			"guard: prompt: endpoint=%q action=%q rule_id=%q reason=%q",
@@ -154,15 +156,15 @@ func EvaluatePrompt(ctx context.Context, cfg envconfig.GuardsConfig, in PromptIn
 			resp.RuleID,
 			resp.Reason,
 		)
-		// These hosts cannot apply prompt transforms, so log dropped transforms.
-		if resp.TransformedInput != nil && len(resp.TransformedInput.Messages) > 0 {
-			logger.Printf("guard: prompt: transform dropped: this host cannot replace a submitted message")
+		// These hosts cannot apply prompt transforms. Antigravity blocks the
+		// prompt instead, and the others submit it unchanged.
+		if changed {
+			logger.Printf("guard: prompt: transform not applied: this host cannot replace a submitted message")
 		}
 	}
 
 	deniedErr := agento11y.HookDeniedFromResponse(resp)
 	if deniedErr == nil {
-		changed := resp != nil && resp.TransformedInput != nil && resp.TransformedInput.Messages != nil && !reflect.DeepEqual(resp.TransformedInput.Messages, req.Input.Messages)
 		return PromptResult{Action: agento11y.HookActionAllow, Changed: changed}
 	}
 

@@ -4,6 +4,7 @@ package transcript
 import (
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -24,14 +25,18 @@ type Step[T any] struct {
 }
 
 func (s Step[T]) Usage() agento11y.TokenUsage {
+	if s.Fresh == 0 && s.Cached == 0 && s.Output == 0 {
+		return agento11y.TokenUsage{}
+	}
 	return agento11y.TokenUsage{InputTokens: s.Fresh + s.Cached, CacheReadInputTokens: s.Cached, OutputTokens: s.Output, InputSemantics: agento11y.TokenInputSemanticsInclusive}
 }
 func (s Step[T]) ModelRef() agento11y.ModelRef {
-	provider := mapperutil.InferProvider(s.Model)
+	name := strings.TrimSpace(s.Model)
+	provider := mapperutil.InferProvider(name)
 	if provider == "" {
 		provider = "unknown"
 	}
-	return agento11y.ModelRef{Provider: provider, Name: s.Model}
+	return agento11y.ModelRef{Provider: provider, Name: name}
 }
 func GenerationID(id string, idx int) string {
 	return mapperutil.DeterministicID("agy", id, strconv.Itoa(idx))

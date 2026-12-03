@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/execpath"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,4 +97,52 @@ func TestCustomHookIsPreserved(t *testing.T) {
 	require.NoError(t, err)
 
 	require.JSONEq(t, cfg, string(raw))
+}
+
+func useExecutable(t *testing.T, path string) {
+	t.Helper()
+	old := execpath.Executable
+	execpath.Executable = func() (string, error) { return path, nil }
+	t.Cleanup(func() { execpath.Executable = old })
+}
+
+// Moving the binary, or switching from sigil to agento11y, must not strand the
+// hook group: install points it at the current binary and uninstall removes it.
+func TestInstallFollowsAMovedBinary(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{"renamed", "/opt/homebrew/bin/sigil", "/opt/homebrew/bin/agento11y"},
+		{"moved", "/usr/local/bin/agento11y", "/home/me/bin/agento11y"},
+		{"quoted path", "/Users/me/My Tools/agento11y", "/opt/homebrew/bin/agento11y"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			useExecutable(t, tc.from)
+			_, err := Install()
+			require.NoError(t, err)
+			useExecutable(t, tc.to)
+			changed, err := Install()
+			require.NoError(t, err)
+			require.True(t, changed)
+			installed, _, err := Status(t.Context())
+			require.NoError(t, err)
+			require.True(t, installed)
+			useExecutable(t, tc.from)
+			require.NoError(t, Uninstall())
+			raw, err := os.ReadFile(hooksPath())
+			require.NoError(t, err)
+			require.JSONEq(t, "{}", string(raw))
+		})
+	}
+}
+
+func TestUninstallLeavesACleanWorkspaceAlone(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, Uninstall())
+	_, err := os.Stat(".agents")
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestNoTokensReportNoUsage(t *testing.T) {
+	require.Equal(t, agento11y.TokenUsage{}, step{}.Usage())
+	require.Equal(t, agento11y.TokenInputSemanticsInclusive, step{Output: 1}.Usage().InputSemantics)
 }

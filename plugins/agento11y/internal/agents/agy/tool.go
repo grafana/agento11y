@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -35,8 +36,9 @@ type session struct {
 func updateSession(id string, change func(*session, string) error) error {
 	path := transcript.StatePath(id)
 	return fragmentstore.WithFileLock(path, func() error {
-		state, _, err := fragmentstore.ReadJSON[session](path)
-		if err != nil {
+		// A corrupt file is replaced rather than blocking every later hook.
+		state, corrupt, err := fragmentstore.ReadJSON[session](path)
+		if err != nil && !corrupt {
 			return err
 		}
 		if state == nil {
@@ -47,7 +49,11 @@ func updateSession(id string, change func(*session, string) error) error {
 }
 
 func digest(args json.RawMessage) [32]byte {
-	// The transcript and hook can serialise object keys in different orders.
+	// The transcript and hook can serialise object keys in different orders,
+	// and can omit arguments, send null or send an empty object.
+	if trimmed := bytes.TrimSpace(args); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		args = []byte("{}")
+	}
 	var values any
 	decoder := json.NewDecoder(bytes.NewReader(args))
 	decoder.UseNumber()
@@ -59,7 +65,7 @@ func digest(args json.RawMessage) [32]byte {
 }
 
 func rememberTool(e hookEvent) error {
-	if e.Tool.ID == "" || e.Tool.Name == "" {
+	if e.Tool.ID == "" || strings.TrimSpace(e.Tool.Name) == "" {
 		return nil
 	}
 	return updateSession(e.Conversation, func(state *session, path string) error {
@@ -114,11 +120,17 @@ func emitExecutions(ctx context.Context, client *agento11y.Client, start agento1
 		if rec == nil {
 			continue
 		}
+		// A result step without created_at, or a clock that ran backwards,
+		// must not start the span after it ends.
+		startedAt := rec.Start
+		if startedAt.IsZero() || startedAt.After(rec.End) {
+			startedAt = rec.End
+		}
 		_, span := client.StartToolExecution(ctx, agento11y.ToolExecutionStart{
 			ToolName: c.Name, ToolType: "function", ToolCallID: rec.ID,
 			ConversationID: start.ConversationID, AgentName: start.AgentName, AgentVersion: start.AgentVersion,
 			RequestModel: start.Model.Name, RequestProvider: start.Model.Provider,
-			StartedAt: rec.Start, ContentCapture: mode,
+			StartedAt: startedAt, ContentCapture: mode,
 		})
 		result := agento11y.ToolExecutionEnd{CompletedAt: rec.End}
 		if mapperutil.NormalizePayloadContentMode(mode) == agento11y.ContentCaptureModeFull {

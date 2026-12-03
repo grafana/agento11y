@@ -283,9 +283,12 @@ func RunImport(ctx context.Context, opts ImportOptions) (ImportResult, error) {
 		}
 		var live map[int]bool
 		if opts.Agent == AgentAgy && !opts.Force {
-			live, err = agyLiveSteps(sess.SessionID, target)
-			if err != nil {
-				return result, err
+			// One unreadable receipt file must not stop the rest of the import.
+			// Without it the ledger still skips turns imported before.
+			if live, err = agyLiveSteps(sess.SessionID, target); err != nil {
+				live = nil
+				result.Warnings = appendWarning(result.Warnings,
+					fmt.Sprintf("session %s: live capture receipts: %v", sessionLabel(sess), err))
 			}
 		}
 		turns := 0
@@ -435,6 +438,7 @@ func disambiguateCollidedConversation(gen *HistoricalGeneration, collided map[co
 	if !collided[k] {
 		return
 	}
+	gen.Source.SharedGenerationID = ""
 	gen.Gen.ConversationID = "histconv-" + hashFields(
 		string(gen.Source.Agent), conversationID, sess.SourcePath,
 	)[:24]

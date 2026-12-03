@@ -8,7 +8,7 @@ agento11y agy --local
 agento11y agy -- --print 'Summarise this project'
 ```
 
-Use `agento11y agy install --json` to configure capture without starting a session. Once installed, the hooks also run when you start `agy` directly in that workspace. Antigravity must trust the workspace and allow hooks. Run `agento11y doctor` there to check the installation, or `agento11y agy uninstall` to remove the group. Both install and uninstall preserve other hook groups. If you move the binary, remove the group with the original binary before reinstalling.
+Use `agento11y agy install --json` to configure capture without starting a session. Once installed, the hooks also run when you start `agy` directly in that workspace. Antigravity must trust the workspace and allow hooks. Run `agento11y doctor` there to check the installation, or `agento11y agy uninstall` to remove the group. Both install and uninstall preserve other hook groups. Install points the group at the current binary after you move it or switch from `sigil`. A group you have edited is left alone.
 
 ## Captured data
 

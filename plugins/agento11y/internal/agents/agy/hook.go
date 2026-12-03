@@ -2,6 +2,7 @@ package agy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -55,6 +57,9 @@ func latestCalls(r io.Reader, observed map[int]execution) ([]step, error) {
 	var calls []step
 	active := false
 	for scan.Scan() {
+		if len(bytes.TrimSpace(scan.Bytes())) == 0 {
+			continue
+		}
 		var item step
 		if err := json.Unmarshal(scan.Bytes(), &item); err != nil {
 			return nil, err
@@ -64,7 +69,7 @@ func latestCalls(r io.Reader, observed map[int]execution) ([]step, error) {
 			active = true
 			calls = nil
 		case "PLANNER_RESPONSE":
-			if active && item.Model != "" && !item.Created.IsZero() {
+			if active && strings.TrimSpace(item.Model) != "" && !item.Created.IsZero() {
 				calls = append(calls, item)
 			}
 		default:
@@ -131,7 +136,7 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 		}
 		providers := emit.SetupOTel(ctx, e.Conversation, logger)
 		if providers != nil {
-			defer func() { _ = providers.Shutdown(ctx) }()
+			defer shutdown(providers.Shutdown)
 		}
 		client, err := emit.NewClient(emit.ClientOptions{
 			InstrumentationName: "agento11y.agy", ContentCapture: mode, Providers: providers,
@@ -140,7 +145,7 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 		if err != nil {
 			return err
 		}
-		defer func() { _ = client.Shutdown(ctx) }()
+		defer shutdown(client.Shutdown)
 		for i, s := range calls {
 			if s.Index <= state.Last {
 				continue
@@ -174,8 +179,10 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 				state.Exported[dest] = map[int]bool{}
 			}
 			state.Exported[dest][s.Index] = true
+			// Keep this step's tool results until the next step, whose input
+			// they are, is confirmed.
 			for idx := range state.Tools {
-				if i+1 == len(calls) || idx < calls[i+1].Index {
+				if i+1 == len(calls) || idx < s.Index {
 					delete(state.Tools, idx)
 				}
 			}
@@ -187,6 +194,15 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 	})
 }
 
+// shutdown gets its own deadline, so an export that used up the hook's
+// deadline still flushes the spans and metrics of confirmed steps. 22s of
+// export plus two 3s shutdowns stays inside the 30 second hook timeout.
+func shutdown(fn func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = fn(ctx)
+}
+
 func mapStep(e hookEvent, s step, first bool, end time.Time, reason string, mode agento11y.ContentCaptureMode, redactPrompt bool) (agento11y.GenerationStart, agento11y.Generation) {
 	version := envconfig.ResolveAgentVersion("")
 	start := agento11y.GenerationStart{
@@ -196,7 +212,10 @@ func mapStep(e hookEvent, s step, first bool, end time.Time, reason string, mode
 		OperationName: "generateText", StartedAt: s.Created, ContentCapture: mode,
 		Tags: tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD}),
 	}
-	gen := agento11y.Generation{CompletedAt: end, StopReason: reason, Usage: s.Usage()}
+	if end.Before(s.Created) {
+		end = s.Created
+	}
+	gen := agento11y.Generation{ResponseModel: strings.TrimSpace(s.Model), CompletedAt: end, StopReason: reason, Usage: s.Usage()}
 	payload := mapperutil.NormalizePayloadContentMode(mode)
 	r := redact.New()
 	if first && payload != agento11y.ContentCaptureModeMetadataOnly && e.Prompt != "" {
@@ -211,6 +230,10 @@ func mapStep(e hookEvent, s step, first bool, end time.Time, reason string, mode
 		parts = append(parts, agento11y.TextPart(r.AssistantText(s.Content)))
 	}
 	for i, call := range s.Calls {
+		// A nameless call fails validation and would drop the whole turn.
+		if strings.TrimSpace(call.Name) == "" {
+			continue
+		}
 		tc := agento11y.ToolCall{ID: fmt.Sprintf("%s-tool-%d", start.ID, i+1), Name: call.Name}
 		if call.execution != nil {
 			tc.ID = call.execution.ID

@@ -6,8 +6,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/agy/transcript"
 )
 
 // genIDPrefix identifies historical turns for agents with separate live and import IDs.
@@ -23,8 +21,8 @@ func hashFields(parts ...string) string {
 // same source turn always yields the same ID, and that stability is what makes
 // export idempotent across runs.
 func (r SourceRef) GenerationID() string {
-	if r.Agent == AgentAgy {
-		return transcript.GenerationID(r.SessionID, r.TurnIndex)
+	if r.SharedGenerationID != "" {
+		return r.SharedGenerationID
 	}
 	return genIDPrefix + "-" + r.identityHash()[:24]
 }

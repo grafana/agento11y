@@ -5,12 +5,23 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/guard"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 )
+
+// maxGuardTimeout leaves the process time to answer within the 30 second
+// Antigravity hook timeout.
+const maxGuardTimeout = 28 * time.Second
+
+// guardTimeout gives the guard request its configured timeout plus time to
+// connect, as the other hook-based hosts do.
+func guardTimeout(cfg envconfig.GuardsConfig) time.Duration {
+	return min(time.Duration(cfg.TimeoutMs)*time.Millisecond+500*time.Millisecond, maxGuardTimeout)
+}
 
 // Guard handles the event named by the installed hook command. This also lets
 // fail-closed installations block malformed input before an event can be decoded.
@@ -27,7 +38,7 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 		}
 		return deny(out, event, "agento11y could not read the Antigravity guard event")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, guardTimeout(cfg))
 	defer cancel()
 	name, version := envconfig.ResolveAgentName("agy"), envconfig.ResolveAgentVersion("")
 	provider := mapperutil.InferProvider(e.Model)
@@ -47,7 +58,7 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 		}
 		return nil
 	}
-	if e.Tool.Name == "" && !cfg.FailOpen {
+	if strings.TrimSpace(e.Tool.Name) == "" && !cfg.FailOpen {
 		return deny(out, event, "agento11y received a tool call without a name")
 	}
 	// The shared shell guard packs evaluate the command field. Antigravity

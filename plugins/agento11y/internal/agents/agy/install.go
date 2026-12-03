@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/execpath"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
@@ -49,6 +52,50 @@ func desired() (hookGroup, error) {
 	}, err
 }
 
+// owned recognises a group this integration wrote, for any binary path and
+// with or without the guard hooks, and refuses a group someone has edited.
+func owned(raw json.RawMessage) bool {
+	var got hookGroup
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&got) != nil {
+		return false
+	}
+	ours := func(hooks []commandHook, suffix string) bool {
+		return len(hooks) == 1 && hooks[0].Type == "command" && hooks[0].Timeout == 30 && ourCommand(hooks[0].Command, suffix)
+	}
+	tools := func(m []toolMatcher, suffix string) bool {
+		return len(m) == 1 && m[0].Matcher == ".*" && ours(m[0].Hooks, suffix)
+	}
+	if !ours(got.Stop, "agy hook") || !tools(got.PostToolUse, "agy hook") {
+		return false
+	}
+	if got.PreInvocation == nil && got.PreToolUse == nil {
+		return true // installed before guards were added
+	}
+	return ours(got.PreInvocation, "agy hook PreInvocation") && tools(got.PreToolUse, "agy hook PreToolUse")
+}
+
+// ourCommand accepts "<binary> <suffix>" when the binary is one path, bare or
+// quoted as execpath.Quote quotes it, that names agento11y or sigil.
+func ourCommand(command, suffix string) bool {
+	bin, ok := strings.CutSuffix(command, " "+suffix)
+	if !ok || bin == "" {
+		return false
+	}
+	if len(bin) >= 2 && bin[0] == '\'' && bin[len(bin)-1] == '\'' {
+		inner := bin[1 : len(bin)-1]
+		if strings.Contains(strings.ReplaceAll(inner, `'\''`, ""), "'") {
+			return false
+		}
+		bin = strings.ReplaceAll(inner, `'\''`, "'")
+	} else if strings.ContainsAny(bin, " \t'\";&|$`<>()") {
+		return false
+	}
+	name := strings.TrimSuffix(filepath.Base(bin), ".exe")
+	return name == "agento11y" || name == "sigil"
+}
+
 func matches(raw json.RawMessage, want hookGroup) bool {
 	var got hookGroup
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -61,6 +108,12 @@ func update(remove bool) (bool, error) {
 	want, err := desired()
 	if err != nil {
 		return false, err
+	}
+	if remove {
+		// Uninstalling from a workspace without hooks must not create .agents.
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
 	}
 	changed := false
 	err = fragmentstore.WithFileLock(path, func() error {
@@ -75,11 +128,8 @@ func update(remove bool) (bool, error) {
 		}
 		raw, exists := (*groups)[group]
 		if exists {
-			legacy := want
-			legacy.PreInvocation = nil
-			legacy.PreToolUse = nil
 			current := matches(raw, want)
-			if !current && !matches(raw, legacy) {
+			if !current && !owned(raw) {
 				return fmt.Errorf("customised %s group in %s", group, path)
 			}
 			if !remove && current {
