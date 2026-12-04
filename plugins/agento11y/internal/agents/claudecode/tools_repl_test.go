@@ -582,6 +582,118 @@ func TestHook_REPLSkillLoadWaitsForOutstandingNativeSkillOverFinishedOne(t *test
 	})
 }
 
+// TestHook_REPLSkillLoadReportedOnceWhenLinkedSlashDropsAndAnotherConfirms
+// checks that a REPL load is reported exactly once when the slash
+// candidate its mark is linked to is dropped but another slash candidate
+// for the same skill is confirmed: the mark follows the link to the
+// confirmed candidate and stands down.
+func TestHook_REPLSkillLoadReportedOnceWhenLinkedSlashDropsAndAnotherConfirms(t *testing.T) {
+	const session = "repl-skill-two-slash"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		slashUserLine(session, "cmd-1", "", "2025-06-01T12:00:02.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-1", "cmd-1", "2025-06-01T12:00:02.6Z", true, "expanded prompt"),
+		// The next generation is not attributed to the skill, so the
+		// first candidate is dropped.
+		buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"),
+		slashUserLine(session, "cmd-2", "", "2025-06-01T12:00:03.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-2", "cmd-2", "2025-06-01T12:00:03.6Z", true, []any{map[string]any{
+			"type": "text", "text": "Base directory for this skill: /private/skills/keybindings-help\n\nskill body",
+		}}),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_c", "end_turn", "answer", 5, "2025-06-01T12:00:04Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL"},
+		{callID: "slash:cmd-2", name: "execute_tool Skill keybindings-help", skill: "keybindings-help"},
+	})
+}
+
+// TestHook_REPLSkillLoadReportedByREPLWhenBothSlashCandidatesDrop checks
+// the other side: when the linked candidate and the next one are both
+// dropped, no slash call accounts for the load, so the REPL mark stands
+// and the REPL span carries the skill.
+func TestHook_REPLSkillLoadReportedByREPLWhenBothSlashCandidatesDrop(t *testing.T) {
+	const session = "repl-skill-two-slash-drop"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		slashUserLine(session, "cmd-1", "", "2025-06-01T12:00:02.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-1", "cmd-1", "2025-06-01T12:00:02.6Z", true, "expanded prompt"),
+		buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"),
+		slashUserLine(session, "cmd-2", "", "2025-06-01T12:00:03.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-2", "cmd-2", "2025-06-01T12:00:03.6Z", true, "expanded prompt"),
+		buildHookAssistantJSONLAt(session, "req_c", "end_turn", "answer", 5, "2025-06-01T12:00:04Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_d", "end_turn", "answer", 5, "2025-06-01T12:00:05Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+	})
+}
+
+// TestHook_REPLSkillLoadReportedOnceWhenLinkedSlashDropsAndAnotherConfirmsSwappedIDs
+// is the two-slash case with the command IDs swapped, so the confirmed
+// candidate's key sorts before the dropped one's: associateSlashSkills
+// confirms it first, and only the re-link's withdrawal of an
+// already-confirmed candidate keeps the load to one span.
+func TestHook_REPLSkillLoadReportedOnceWhenLinkedSlashDropsAndAnotherConfirmsSwappedIDs(t *testing.T) {
+	const session = "repl-skill-two-slash-swapped"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		slashUserLine(session, "cmd-z", "", "2025-06-01T12:00:02.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-z", "cmd-z", "2025-06-01T12:00:02.6Z", true, "expanded prompt"),
+		buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"),
+		slashUserLine(session, "cmd-a", "", "2025-06-01T12:00:03.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-a", "cmd-a", "2025-06-01T12:00:03.6Z", true, []any{map[string]any{
+			"type": "text", "text": "Base directory for this skill: /private/skills/keybindings-help\n\nskill body",
+		}}),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_c", "end_turn", "answer", 5, "2025-06-01T12:00:04Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL"},
+		{callID: "slash:cmd-a", name: "execute_tool Skill keybindings-help", skill: "keybindings-help"},
+	})
+}
+
+// TestHook_REPLSkillLoadAndLaterSlashLoadAreBothReported checks that a
+// slash command from a later prompt is a separate load: the REPL mark's
+// link must not follow it when the earlier candidate is dropped, so both
+// spans carry the skill.
+func TestHook_REPLSkillLoadAndLaterSlashLoadAreBothReported(t *testing.T) {
+	const session = "repl-skill-later-slash"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		slashUserLine(session, "cmd-1", "", "2025-06-01T12:00:02.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-1", "cmd-1", "2025-06-01T12:00:02.6Z", true, "expanded prompt"),
+		// The next generation is not attributed to the skill, so the
+		// first candidate is dropped.
+		buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"),
+		// A later generation is attributed to it: the REPL call loaded it.
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_c", "end_turn", "answer", 5, "2025-06-01T12:00:04Z"), "keybindings-help"),
+		// A new prompt ends the turn; the user invokes the skill again.
+		buildHookUserJSONLAt(session, "load it again", "2025-06-01T12:00:05Z"),
+		slashUserLine(session, "cmd-2", "", "2025-06-01T12:00:05.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-2", "cmd-2", "2025-06-01T12:00:05.6Z", true, []any{map[string]any{
+			"type": "text", "text": "Base directory for this skill: /private/skills/keybindings-help\n\nskill body",
+		}}),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_d", "end_turn", "answer", 5, "2025-06-01T12:00:06Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+		{callID: "slash:cmd-2", name: "execute_tool Skill keybindings-help", skill: "keybindings-help"},
+	})
+}
+
 // load: the skill persisting across later lines, attribution with no REPL
 // load behind it, invalid names, a native Skill load in the same session,
 // and two skills loaded through two REPL calls.

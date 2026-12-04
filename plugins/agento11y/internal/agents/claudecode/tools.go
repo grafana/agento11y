@@ -282,13 +282,7 @@ func dropUnexpandedSlashSkills(st *state.Session, path, scope string, line trans
 			continue
 		}
 		delete(st.Tools.Pending, key)
-		// A REPL mark linked to the dropped candidate stands; only the
-		// link is cleared.
-		for _, other := range st.Tools.Pending {
-			if other.PreemptedBy == key {
-				other.PreemptedBy = ""
-			}
-		}
+		relinkPreemptedMarks(st, key, p)
 	}
 }
 
@@ -346,6 +340,66 @@ func forgetAttributionAtPrompt(st *state.Session, scope string, line transcript.
 	delete(st.Tools.Attributions, toolKey(line.SessionID, scope, ""))
 }
 
+// relinkPreemptedMarks moves a REPL mark linked to a dropped slash
+// candidate onto the next candidate that could still account for the same
+// load, or clears the link when none remains. The mark itself stands
+// either way: the dropped candidate never accounted for the load. Without
+// the re-link, a second slash candidate confirmed later would report the
+// load a second time while the REPL span kept it too. The next candidate
+// follows the same rule as the original link: same session, scope, path
+// and skill name, with its expansion after the REPL call's result (or no
+// result yet), nearest first — and its command record must precede the
+// attribution line that made the mark, so a command from a later prompt
+// (a separate load) never takes the link. A candidate already confirmed
+// accounts for the load now, so the mark is withdrawn at once instead of
+// linked to it.
+func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.PendingTool) {
+	for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+		other := st.Tools.Pending[k]
+		if other.Name != "REPL" || other.PreemptedBy != droppedKey || other.Result == nil {
+			continue
+		}
+		best := ""
+		var bestEnd int64
+		bestHasEnd := false
+		for _, ck := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+			cand := st.Tools.Pending[ck]
+			if ck == droppedKey || !cand.Slash || cand.SkillName != other.AttributedSkill ||
+				cand.SessionID != dropped.SessionID || cand.Scope != dropped.Scope || cand.Path != dropped.Path {
+				continue
+			}
+			if cand.Result != nil && cand.Result.End <= other.Result.End {
+				continue
+			}
+			// Only a candidate whose command record precedes the
+			// attribution line that made the mark can be the load the
+			// mark refers to: a command from a later prompt is a
+			// separate load.
+			if cand.Call == nil || other.AttributedAt != 0 && cand.Call.Start >= other.AttributedAt {
+				continue
+			}
+			if best == "" || cand.Result != nil && (!bestHasEnd || cand.Result.End < bestEnd) {
+				best = ck
+				bestEnd, bestHasEnd = 0, false
+				if cand.Result != nil {
+					bestEnd, bestHasEnd = cand.Result.End, true
+				}
+			}
+		}
+		// A candidate already confirmed accounts for the load now: the
+		// mark stands down at once instead of waiting for a
+		// confirmation that already ran.
+		if best != "" {
+			if cand := st.Tools.Pending[best]; cand != nil && cand.Parent.ID != "" {
+				other.AttributedSkill = ""
+				other.PreemptedBy = ""
+				continue
+			}
+		}
+		other.PreemptedBy = best
+	}
+}
+
 // markREPLSkillLoad records a skill load that happened inside a REPL script.
 // When Claude Code exposes the model's tools through the single REPL tool, a
 // load is a tools.Skill call inside a script, so the transcript holds no Skill
@@ -361,11 +415,12 @@ func forgetAttributionAtPrompt(st *state.Session, scope string, line transcript.
 // associateSlashSkills parents it, and a candidate dropped there would
 // otherwise leave the load unreported with the stored attribution blocking
 // any later mark. The mark records the candidate it pre-empted, and when
-// that candidate is confirmed only the linked mark is withdrawn. The link
-// goes only to a candidate whose expansion came after this REPL call's
-// result (or has no result yet): a candidate from an earlier turn is a
-// separate load and keeps the mark. The same after-the-REPL rule applies
-// to a native Skill call deferring the mark.
+// that candidate is confirmed only the linked mark is withdrawn; when it
+// is dropped the mark is re-linked to the next candidate that could still
+// account for the load. The link goes only to a candidate whose expansion
+// came after this REPL call's result (or has no result yet): a candidate
+// from an earlier turn is a separate load and keeps the mark. The same
+// after-the-REPL rule applies to a native Skill call deferring the mark.
 func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Line) {
 	// A line with no attributionSkill carries no signal, and it must not
 	// clear the stored value: Claude Code writes assistant lines of its
@@ -429,6 +484,7 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 		return
 	}
 	candidate.AttributedSkill = name
+	candidate.AttributedAt = line.StartOffset
 	// Link the mark to the slash candidate it pre-empted, if any: only a
 	// candidate whose expansion came after this REPL call's result can be
 	// the load this attribution refers to. A candidate from an earlier
@@ -544,13 +600,7 @@ func associateSlashSkills(st *state.Session, path string, sources map[int]transc
 		attributed, ok := skillidentity.Validate(sources[first].AttributionSkill)
 		if !p.SkillBody && (!ok || attributed != p.SkillName) {
 			delete(st.Tools.Pending, key)
-			// The dropped candidate never accounted for the load, so a
-			// REPL mark linked to it stands; only the link is cleared.
-			for _, other := range st.Tools.Pending {
-				if other.PreemptedBy == key {
-					other.PreemptedBy = ""
-				}
-			}
+			relinkPreemptedMarks(st, key, p)
 			continue
 		}
 		p.Parent = toolParentFor(gens[first])

@@ -78,6 +78,11 @@ type PendingTool struct {
 	// is confirmed, the mark stands down; when it is dropped, the mark
 	// stands. A mark made with no such candidate has no link.
 	PreemptedBy string `json:"preempted_by,omitempty"`
+	// AttributedAt is the byte offset of the attribution line that made
+	// this mark. A slash candidate may only be linked to the mark when
+	// its command record precedes this offset: a command from a later
+	// prompt is a separate load.
+	AttributedAt int64 `json:"attributed_at,omitempty"`
 }
 
 // ToolSpawn survives a late acknowledgement until mapping and child association finish.
