@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildBuiltinTags, effectiveTags } from "./tags.js";
+import { buildBuiltinTags, buildGuardTags, effectiveTags } from "./tags.js";
 
-describe("buildBuiltinTags", () => {
+describe("buildGuardTags", () => {
   it("uses generation-equivalent tag precedence for guards", () => {
     expect(
       effectiveTags(
@@ -21,8 +21,8 @@ describe("buildBuiltinTags", () => {
   });
   const cases: {
     name: string;
-    in: Parameters<typeof buildBuiltinTags>[0];
-    want: ReturnType<typeof buildBuiltinTags>;
+    in: Parameters<typeof buildGuardTags>[0];
+    want: ReturnType<typeof buildGuardTags>;
   }[] = [
     {
       name: "both keys populated",
@@ -52,7 +52,7 @@ describe("buildBuiltinTags", () => {
   ];
 
   it.each(cases)("$name", ({ in: input, want }) => {
-    expect(buildBuiltinTags(input)).toEqual(want);
+    expect(buildGuardTags(input)).toEqual(want);
   });
 });
 
@@ -79,7 +79,7 @@ describe("buildBuiltinTags capture modes", () => {
     ).toBeUndefined();
   });
 
-  it("keeps cwd when no mode is given, as a guard request does", () => {
-    expect(buildBuiltinTags({ cwd: "/repo" })).toEqual({ cwd: "/repo" });
+  it("guard tags keep cwd, because a guard rule can match tags.cwd", () => {
+    expect(buildGuardTags({ cwd: "/repo" })).toEqual({ cwd: "/repo" });
   });
 });

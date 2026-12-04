@@ -60,7 +60,7 @@ import {
 } from "./sessionOrigin.js";
 import { type SkillIdentity, snapshotSkills } from "./skills.js";
 import { guardCompaction, guardTreeSummary } from "./summaryGuards.js";
-import { buildBuiltinTags, effectiveTags } from "./tags.js";
+import { buildBuiltinTags, buildGuardTags, effectiveTags } from "./tags.js";
 import {
   createTelemetryProviders,
   type TelemetryProviders,
@@ -570,7 +570,7 @@ export default function (pi: ExtensionAPI) {
             conversationId: readSessionId(ctx.sessionManager),
             tags: effectiveTags(
               config,
-              buildBuiltinTags({
+              buildGuardTags({
                 cwd: ctx.cwd,
                 gitBranch: resolveGitBranch(ctx.cwd),
               }),
@@ -648,7 +648,7 @@ export default function (pi: ExtensionAPI) {
       input: event.input as Record<string, unknown>,
       tags: effectiveTags(
         config,
-        buildBuiltinTags({
+        buildGuardTags({
           cwd: ctx.cwd,
           gitBranch: resolveGitBranch(ctx.cwd),
         }),
@@ -922,7 +922,7 @@ export default function (pi: ExtensionAPI) {
       model: currentGuardModel(ctx.model),
       conversationId: readSessionId(ctx.sessionManager),
       tags: effectiveTags(config, {
-        ...buildBuiltinTags({
+        ...buildGuardTags({
           cwd: ctx.cwd,
           gitBranch: resolveGitBranch(ctx.cwd),
         }),

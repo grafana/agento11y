@@ -19,30 +19,50 @@ export function effectiveTags(
   return { ...config.autoTags, ...config.configuredTags, ...builtins };
 }
 
-export interface BuiltinTagInputs {
+export interface GuardTagInputs {
   cwd?: string;
   gitBranch?: string;
+}
+
+export interface BuiltinTagInputs extends GuardTagInputs {
   /**
    * The mode the generation is exported with. `metadata_only`, and `default`,
    * which the plugin's config resolves to `metadata_only`, leave out `cwd`:
    * the absolute path usually holds the OS account name. A local session
    * records with full capture, and the agento11y daemon drops `cwd` from the
-   * copy it forwards.
-   * A guard request leaves it unset and keeps `cwd`, because a guard rule
-   * can match on `tags.cwd`.
+   * reduced copy it forwards in every mode but `full`.
    */
-  contentCapture?: ContentCaptureMode;
+  contentCapture: ContentCaptureMode;
 }
 
+// Built-in tags for an exported generation.
 export function buildBuiltinTags(
   in_: BuiltinTagInputs,
 ): Record<string, string> | undefined {
+  return buildTags(
+    keepsCwd(in_.contentCapture) ? in_.cwd : undefined,
+    in_.gitBranch,
+  );
+}
+
+// Built-in tags for a guard request. They keep `cwd` in every mode: a guard
+// rule can match on `tags.cwd`, and a guard request is not an export.
+export function buildGuardTags(
+  in_: GuardTagInputs,
+): Record<string, string> | undefined {
+  return buildTags(in_.cwd, in_.gitBranch);
+}
+
+function buildTags(
+  cwd: string | undefined,
+  gitBranch: string | undefined,
+): Record<string, string> | undefined {
   const out: Record<string, string> = {};
-  if (in_.gitBranch) {
-    out["git.branch"] = in_.gitBranch;
+  if (gitBranch) {
+    out["git.branch"] = gitBranch;
   }
-  if (in_.cwd && keepsCwd(in_.contentCapture)) {
-    out.cwd = in_.cwd;
+  if (cwd) {
+    out.cwd = cwd;
   }
   if (Object.keys(out).length === 0) {
     return undefined;
@@ -52,8 +72,7 @@ export function buildBuiltinTags(
 
 // `metadata_only` keeps the working directory on the machine. `default` is
 // treated the same way: config.ts already resolves it to `metadata_only`, and
-// a caller that passes it unresolved must not export the path either. An
-// unset mode, as a guard request passes, keeps it.
-function keepsCwd(mode: ContentCaptureMode | undefined): boolean {
+// a caller that passes it unresolved must not export the path either.
+function keepsCwd(mode: ContentCaptureMode): boolean {
   return mode !== "metadata_only" && mode !== "default";
 }
