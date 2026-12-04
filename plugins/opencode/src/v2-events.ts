@@ -282,6 +282,7 @@ export function createNativeCapture({
         cwd: directory,
         gitBranch: resolveGitBranch(directory),
         isSubagent: assistant.subagent,
+        contentCapture: config.contentCapture,
       }),
       metadata: assistant.lineage,
       // observeToolDefinitions keeps no offered set under metadata_only.
@@ -376,6 +377,7 @@ export function createNativeCapture({
           cwd: directory,
           gitBranch: resolveGitBranch(directory),
           isSubagent: session.parentSession !== undefined,
+          contentCapture: config.contentCapture,
         }),
         ...mapped.seed.tags,
       },

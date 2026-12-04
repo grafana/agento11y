@@ -314,9 +314,12 @@ describe("native v2 capture: real SDK golden and OTLP", () => {
       operation_name: "generateText",
       mode: "GENERATION_MODE_SYNC",
       model: { provider: "anthropic", name: nativeFixture.model.id },
+      // metadata_only leaves the working directory on the machine.
       tags: {
         "opencode.call_kind": "compaction",
-        cwd: nativeFixture.location.directory,
+        ...(contentCapture === "metadata_only"
+          ? {}
+          : { cwd: nativeFixture.location.directory }),
       },
       input: [],
       started_at: new Date(terminal.created).toISOString(),
@@ -347,7 +350,11 @@ describe("native v2 capture: real SDK golden and OTLP", () => {
     );
     expect(turn.conversation_id).toBe(nativeFixture.sessionID);
     expect(turn.agent_name).toBe("opencode:build");
-    expect(turn.tags).toEqual({ cwd: nativeFixture.location.directory });
+    expect(turn.tags ?? {}).toEqual(
+      contentCapture === "metadata_only"
+        ? {}
+        : { cwd: nativeFixture.location.directory },
+    );
     expect(turn.model).toEqual({
       provider: "anthropic",
       name: nativeFixture.model.id,

@@ -1,3 +1,5 @@
+import type { ContentCaptureMode } from "@grafana/agento11y";
+
 // Build per-generation built-in tags for the opencode plugin.
 //
 // Mirrors the Go side in plugins/agento11y/internal/agents/cursor/tags/tags.go
@@ -11,6 +13,13 @@ export interface BuiltinTagInputs {
   cwd?: string;
   gitBranch?: string;
   isSubagent?: boolean;
+  /**
+   * The mode the generation is exported with. `metadata_only`, and `default`,
+   * which exports as `metadata_only`, leave out `cwd`: the absolute path
+   * usually holds the OS account name. A local session records with full
+   * capture, and the agento11y daemon drops `cwd` from the copy it forwards.
+   */
+  contentCapture: ContentCaptureMode;
 }
 
 export function buildBuiltinTags(
@@ -20,7 +29,7 @@ export function buildBuiltinTags(
   if (in_.gitBranch) {
     out["git.branch"] = in_.gitBranch;
   }
-  if (in_.cwd) {
+  if (in_.cwd && keepsCwd(in_.contentCapture)) {
     out.cwd = in_.cwd;
   }
   if (in_.isSubagent) {
@@ -30,4 +39,10 @@ export function buildBuiltinTags(
     return undefined;
   }
   return out;
+}
+
+// `metadata_only` keeps the working directory on the machine, and so does
+// `default`, which exports as `metadata_only`.
+function keepsCwd(mode: ContentCaptureMode | undefined): boolean {
+  return mode !== "metadata_only" && mode !== "default";
 }

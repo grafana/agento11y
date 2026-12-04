@@ -927,13 +927,14 @@ async function recordAssistantMessage(
 
   const agentVersion = config.agentVersion || hostVersion;
   // `git.branch` is resolved per turn so a mid-session checkout shows up on
-  // the next generation. These are sent regardless of content capture mode:
-  // they are low-cardinality session metadata, not message content, matching
-  // claude-code/cursor.
+  // the next generation. The branch is sent in every capture mode; `cwd` is
+  // left out under metadata_only, as claude-code and cursor do, because the
+  // path usually holds the OS account name.
   const builtinTags = buildBuiltinTags({
     cwd: projectDir,
     gitBranch: resolveGitBranch(projectDir),
     isSubagent: parentSessionByChildSession.has(assistantMsg.sessionID),
+    contentCapture: config.contentCapture,
   });
   const conversationId = resolveExportedConversationId(assistantMsg.sessionID);
   const reparented = conversationId !== assistantMsg.sessionID;
