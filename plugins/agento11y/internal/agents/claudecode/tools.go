@@ -88,6 +88,9 @@ func initToolState(st *state.Session, parent string, children []string) {
 	if st.Tools.Pending == nil {
 		st.Tools.Pending = map[string]*state.PendingTool{}
 	}
+	if st.Tools.Attributions == nil {
+		st.Tools.Attributions = map[string]string{}
+	}
 	if st.Tools.Spawns == nil {
 		st.Tools.Spawns = map[string]*state.ToolSpawn{}
 	}
@@ -218,6 +221,7 @@ func observeTools(st *state.Session, path string, raw []transcript.Line, pos int
 					st.Tools.Spawns[toolKey(line.SessionID, scope, block.ID)] = &state.ToolSpawn{Path: path, Background: input.Background}
 				}
 			}
+			markREPLSkillLoad(st, path, scope, line)
 		case "user":
 			var msg transcript.UserMessage
 			if json.Unmarshal(line.Message, &msg) != nil {
@@ -311,6 +315,48 @@ func observeSlashSkill(st *state.Session, path, scope string, line transcript.Li
 		Name: "Skill", SkillName: skill, Call: &source, Slash: true,
 	}
 	return true
+}
+
+// markREPLSkillLoad records a skill load that happened inside a REPL script.
+// When Claude Code exposes the model's tools through the single REPL tool, a
+// load is a tools.Skill call inside a script, so the transcript holds no Skill
+// tool_use: the only record is attributionSkill appearing on the assistant
+// lines after the REPL result. When that attribution changes to a new valid
+// name, the newest unmarked REPL call whose result precedes the line is the
+// load, and its own span carries the skill name. A name a native Skill call
+// (or a slash candidate) already accounts for is left to that call, so one
+// load is never reported twice.
+func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Line) {
+	if st.Tools.Attributions == nil {
+		st.Tools.Attributions = map[string]string{}
+	}
+	key := toolKey(line.SessionID, scope, "")
+	if line.AttributionSkill == st.Tools.Attributions[key] {
+		return
+	}
+	st.Tools.Attributions[key] = line.AttributionSkill
+	name, ok := skillidentity.Validate(line.AttributionSkill)
+	if !ok {
+		return
+	}
+	var candidate *state.PendingTool
+	for _, p := range st.Tools.Pending {
+		if p.SessionID != line.SessionID || p.Scope != scope || p.Path != path || p.Call == nil {
+			continue
+		}
+		if p.Name == "Skill" && p.SkillName == name {
+			return
+		}
+		if p.Name != "REPL" || p.AttributedSkill != "" || p.Result == nil || p.Result.End > line.StartOffset {
+			continue
+		}
+		if candidate == nil || p.Call.Start > candidate.Call.Start {
+			candidate = p
+		}
+	}
+	if candidate != nil {
+		candidate.AttributedSkill = name
+	}
 }
 
 // toolParentFor copies the generation fields a tool span inherits.
@@ -694,6 +740,11 @@ func emitPendingTools(ctx context.Context, clients *recordClients, st *state.Ses
 		if p.Name == "Skill" && p.SkillName != "" {
 			start.ExecutionKind = agento11y.ToolExecutionKindLoadSkill
 			start.SkillName = p.SkillName
+		} else if p.AttributedSkill != "" {
+			// A REPL script that loaded a skill: the load counts on the
+			// REPL call's own span, which keeps the REPL tool name.
+			start.ExecutionKind = agento11y.ToolExecutionKindLoadSkill
+			start.SkillName = p.AttributedSkill
 		}
 		end := agento11y.ToolExecutionEnd{CompletedAt: endAt}
 		if mode != agento11y.ContentCaptureModeMetadataOnly {
