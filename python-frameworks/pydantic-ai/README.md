@@ -68,9 +68,10 @@ A run's conversation is the first of:
 1. `conversation_id` / `session_id` from `ctx.deps` or `ctx.metadata`
 2. `thread_id` from `ctx.deps` or `ctx.metadata`
 3. the run's own conversation id: the `conversation_id` passed to the run, else the one its `message_history` carries, else a new one Pydantic AI makes for the run. Runs that continue one message history therefore share a conversation.
-4. fallback `agento11y:framework:pydantic-ai:<run_id>`, only on Pydantic AI releases whose runs have no conversation id, such as 1.86
+4. fallback `agento11y:framework:pydantic-ai:<run_id>`, only on Pydantic AI 1.86 to 1.88, whose runs have no conversation id
 
-`ctx.deps` wins over `ctx.metadata`.
+For the same key, `ctx.deps` wins over `ctx.metadata`.
+Across keys, `conversation_id` comes first, so a `conversation_id` in `ctx.metadata` beats a `session_id` in `ctx.deps`.
 
 ## Recorded messages
 
@@ -88,7 +89,7 @@ Each generation records the message history Pydantic AI sent the model and the r
 - `temperature`, `max_tokens`, `top_p`, and `tool_choice` are recorded from the request's model settings.
 - The unified `thinking` model setting, which the `Thinking` capability also sets, is recorded as the generation's thinking flag, and an effort level as `agento11y.gen_ai.request.thinking.level` metadata. Provider-specific thinking settings are not read.
 - The provider's response id is recorded as the generation's response id.
-- Token usage includes cache read and cache write tokens, and reasoning tokens: on Pydantic AI 2.x whenever the model reports them, on 1.x for OpenAI, xAI, Google, and Gemini models.
+- Token usage includes cache read and cache write tokens, and reasoning tokens: on Pydantic AI 2.58 and later whenever the model reports them, on earlier releases for OpenAI, xAI, and Google models, and on 1.x also for Gemini models.
 - A streamed request is recorded as a stream generation. Its time to first token is recorded for `run_stream()` and for a run with an `event_stream_handler`.
 
 ## Metadata and lineage
@@ -102,6 +103,6 @@ Resolver order: explicit provider option -> callback payload -> model prefix inf
 
 ## Troubleshooting
 
-- To keep a conversation's runs together, pass the same `conversation_id` to each run or continue from `message_history`. On Pydantic AI releases whose runs have no conversation id, provide `conversation_id` via `ctx.deps` or `ctx.metadata`.
+- To keep a conversation's runs together, pass the same `conversation_id` to each run or continue from `message_history`. On Pydantic AI 1.86 to 1.88, whose runs have no conversation id, provide `conversation_id` via `ctx.deps` or `ctx.metadata`.
 - If model aliases are custom, set explicit `provider` on the handler.
 - Always call `client.shutdown()` during teardown to flush buffered telemetry.
