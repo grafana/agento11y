@@ -1,13 +1,23 @@
 package claudecode
 
 import (
+	"bytes"
 	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // replCallLine builds an assistant line whose only block is a REPL tool call
@@ -151,7 +161,218 @@ func TestHook_REPLSkillLoadMarksTheREPLCall(t *testing.T) {
 	}
 }
 
-// TestHook_REPLSkillCases covers the attribution shapes around a REPL skill
+// twoREPLCallsLine builds one assistant line holding two REPL tool calls,
+// as Claude Code writes when the model calls the REPL tool twice in one
+// turn. Both calls share the line's source range, so their Call.Start is
+// equal and recency cannot separate them.
+func twoREPLCallsLine(sessionID, requestID, id1, script1, id2, script2, ts string) string {
+	return buildHookAssistantLineAt(sessionID, requestID, "tool_use", ts, []any{
+		map[string]any{"type": "tool_use", "id": id1, "name": "REPL", "input": map[string]any{"script": script1}},
+		map[string]any{"type": "tool_use", "id": id2, "name": "REPL", "input": map[string]any{"script": script2}},
+	}, 7)
+}
+
+// TestHook_REPLSkillParallelCalls covers two REPL calls that both finish
+// before the attributed line arrives. Recency alone would mark the newer
+// call even when the older one ran the load, so the call whose own script
+// loads the skill wins; when neither script mentions it, the newest call
+// is still the pick.
+func TestHook_REPLSkillParallelCalls(t *testing.T) {
+	const session = "repl-skill-parallel"
+	answer := func(req, ts string) string {
+		return withAttribution(t, buildHookAssistantJSONLAt(session, req, "end_turn", "answer", 5, ts), "keybindings-help")
+	}
+	tests := []struct {
+		name  string
+		lines []string
+		want  []wantToolSpan
+	}{
+		{
+			name: "older call loads the skill, newer call runs something else",
+			lines: []string{
+				buildHookUserJSONLAt(session, "load keybindings-help and list files", "2025-06-01T12:00:00Z"),
+				replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+				buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+				replCallLine(session, "req_b", "repl-2", `tools.Bash({command: "ls"})`, "2025-06-01T12:00:03Z"),
+				buildHookToolResultJSONLAt(session, "repl-2", "file list", "2025-06-01T12:00:04Z"),
+				answer("req_c", "2025-06-01T12:00:05Z"),
+			},
+			want: []wantToolSpan{
+				{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+				{callID: "repl-2", name: "execute_tool REPL"},
+			},
+		},
+		{
+			name: "both calls in one line, only one script loads the skill",
+			lines: []string{
+				buildHookUserJSONLAt(session, "load keybindings-help and list files", "2025-06-01T12:00:00Z"),
+				twoREPLCallsLine(session, "req_a",
+					"repl-1", `tools.Skill({skill: "keybindings-help"})`,
+					"repl-2", `tools.Bash({command: "ls"})`, "2025-06-01T12:00:01Z"),
+				buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+				buildHookToolResultJSONLAt(session, "repl-2", "file list", "2025-06-01T12:00:03Z"),
+				answer("req_b", "2025-06-01T12:00:04Z"),
+			},
+			want: []wantToolSpan{
+				{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+				{callID: "repl-2", name: "execute_tool REPL"},
+			},
+		},
+		{
+			name: "neither script mentions the skill, newest call wins",
+			lines: []string{
+				buildHookUserJSONLAt(session, "list files, then check the directory", "2025-06-01T12:00:00Z"),
+				replCallLine(session, "req_a", "repl-1", `tools.Bash({command: "ls"})`, "2025-06-01T12:00:01Z"),
+				buildHookToolResultJSONLAt(session, "repl-1", "file list", "2025-06-01T12:00:02Z"),
+				replCallLine(session, "req_b", "repl-2", `tools.Bash({command: "pwd"})`, "2025-06-01T12:00:03Z"),
+				buildHookToolResultJSONLAt(session, "repl-2", "/home/user", "2025-06-01T12:00:04Z"),
+				answer("req_c", "2025-06-01T12:00:05Z"),
+			},
+			want: []wantToolSpan{
+				{callID: "repl-1", name: "execute_tool REPL"},
+				{callID: "repl-2", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{tt.lines})
+			checkToolSpans(t, session, tools, gens, tt.want)
+		})
+	}
+}
+
+// TestHook_REPLSkillUnattributedLineDoesNotRearm checks that an assistant
+// line with no attributionSkill — the shape of the notices Claude Code
+// writes itself, such as API errors — does not reset the stored
+// attribution. If it did, the next line repeating the current skill would
+// look like a fresh load and mark an unrelated REPL call.
+func TestHook_REPLSkillUnattributedLineDoesNotRearm(t *testing.T) {
+	const session = "repl-skill-rearm"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help, then list files", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "keybindings-help"),
+		// A line Claude Code wrote itself carries no attributionSkill.
+		buildHookAssistantJSONLAt(session, "req_c", "end_turn", "API error: overloaded, retrying", 5, "2025-06-01T12:00:04Z"),
+		replCallLine(session, "req_d", "repl-2", `tools.Bash({command: "ls"})`, "2025-06-01T12:00:05Z"),
+		buildHookToolResultJSONLAt(session, "repl-2", "file list", "2025-06-01T12:00:06Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_e", "end_turn", "answer", 5, "2025-06-01T12:00:07Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+		{callID: "repl-2", name: "execute_tool REPL"},
+	})
+}
+
+// runREPLHookBatches runs the hook once per batch like runSlashHook, but
+// lets the test inspect state between batches: attribution state only
+// proves itself across separate hook reads of one transcript.
+func runREPLHookBatches(t *testing.T, session string, batches [][]string, afterBatch func(int)) ([]*tracepb.Span, map[string]*tracepb.Span) {
+	t.Helper()
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AGENTO11Y_CONTENT_CAPTURE_MODE", agento11y.ContentCaptureModeMetadataOnly.String())
+	var mu sync.Mutex
+	var spans []*tracepb.Span
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/v1/generations:export":
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			acceptGenerationExport(w, r)
+		case "/v1/traces":
+			var request coltracepb.ExportTraceServiceRequest
+			if err := proto.Unmarshal(body, &request); err != nil {
+				t.Error(err)
+			}
+			for _, resource := range request.ResourceSpans {
+				for _, scope := range resource.ScopeSpans {
+					spans = append(spans, scope.Spans...)
+				}
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	setHookExportEnv(t, server.URL)
+	t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", server.URL)
+
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	input := hookInput{HookEventName: "Stop", SessionID: session, TranscriptPath: path}
+	var written []string
+	for i, batch := range batches {
+		written = append(written, batch...)
+		if err := os.WriteFile(path, []byte(strings.Join(written, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runHookForTest(t, input)
+		if afterBatch != nil {
+			afterBatch(i)
+		}
+	}
+	var tools []*tracepb.Span
+	gens := map[string]*tracepb.Span{}
+	for _, span := range spans {
+		switch {
+		case strings.HasPrefix(span.Name, "execute_tool"):
+			tools = append(tools, span)
+		case strings.HasPrefix(span.Name, "generateText"):
+			gens[hex.EncodeToString(span.SpanId)] = span
+		}
+	}
+	return tools, gens
+}
+
+// TestHook_REPLSkillAttributionPersistsAcrossHooks checks that the stored
+// attribution survives from one hook read to the next: a skill repeated in
+// a later batch is not a new load, and a change to another skill in that
+// batch still marks its own REPL call.
+func TestHook_REPLSkillAttributionPersistsAcrossHooks(t *testing.T) {
+	const session = "repl-skill-persistence"
+	batch1 := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "keybindings-help"),
+	}
+	batch2 := []string{
+		replCallLine(session, "req_c", "repl-2", `tools.Bash({command: "ls"})`, "2025-06-01T12:00:04Z"),
+		buildHookToolResultJSONLAt(session, "repl-2", "file list", "2025-06-01T12:00:05Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_d", "end_turn", "answer", 5, "2025-06-01T12:00:06Z"), "keybindings-help"),
+		replCallLine(session, "req_e", "repl-3", `tools.Skill({skill: "review"})`, "2025-06-01T12:00:07Z"),
+		buildHookToolResultJSONLAt(session, "repl-3", "skill loaded", "2025-06-01T12:00:08Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_f", "end_turn", "answer", 5, "2025-06-01T12:00:09Z"), "review"),
+	}
+	tools, gens := runREPLHookBatches(t, session, [][]string{batch1, batch2}, func(batch int) {
+		attrs := state.Load(session).Tools.Attributions
+		if len(attrs) != 1 {
+			t.Fatalf("after batch %d: attributions = %v, want exactly one stored value", batch, attrs)
+		}
+		want := "keybindings-help"
+		if batch == 1 {
+			want = "review"
+		}
+		for _, v := range attrs {
+			if v != want {
+				t.Errorf("after batch %d: stored attribution = %q, want %q", batch, v, want)
+			}
+		}
+	})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+		{callID: "repl-2", name: "execute_tool REPL"},
+		{callID: "repl-3", name: "execute_tool REPL review", skill: "review"},
+	})
+}
+
 // load: the skill persisting across later lines, attribution with no REPL
 // load behind it, invalid names, a native Skill load in the same session,
 // and two skills loaded through two REPL calls.

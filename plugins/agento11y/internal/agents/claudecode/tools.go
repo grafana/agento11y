@@ -322,11 +322,23 @@ func observeSlashSkill(st *state.Session, path, scope string, line transcript.Li
 // load is a tools.Skill call inside a script, so the transcript holds no Skill
 // tool_use: the only record is attributionSkill appearing on the assistant
 // lines after the REPL result. When that attribution changes to a new valid
-// name, the newest unmarked REPL call whose result precedes the line is the
-// load, and its own span carries the skill name. A name a native Skill call
+// name, an unmarked REPL call whose result precedes the line is the load, and
+// its own span carries the skill name. A call whose own script loads the
+// skill beats a newer call that does not — parallel REPL calls in one turn
+// all finish before the attributed line, so recency alone can pick the wrong
+// one — and recency breaks the remaining ties. A name a native Skill call
 // (or a slash candidate) already accounts for is left to that call, so one
 // load is never reported twice.
 func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Line) {
+	// A line with no attributionSkill carries no signal, and it must not
+	// clear the stored value: Claude Code writes assistant lines of its
+	// own, such as API-error and interrupt notices, and if one reset the
+	// value, the next line repeating the current skill would look like a
+	// fresh load and mark an unrelated REPL call. The transcript type
+	// cannot tell an absent field from an empty one, so empty is absent.
+	if line.AttributionSkill == "" {
+		return
+	}
 	if st.Tools.Attributions == nil {
 		st.Tools.Attributions = map[string]string{}
 	}
@@ -340,7 +352,11 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 		return
 	}
 	var candidate *state.PendingTool
-	for _, p := range st.Tools.Pending {
+	candidateLoads := false
+	// Sorted keys keep the pick deterministic: when two calls tie, the
+	// first key wins, never Go's map iteration order.
+	for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+		p := st.Tools.Pending[k]
 		if p.SessionID != line.SessionID || p.Scope != scope || p.Path != path || p.Call == nil {
 			continue
 		}
@@ -350,13 +366,35 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 		if p.Name != "REPL" || p.AttributedSkill != "" || p.Result == nil || p.Result.End > line.StartOffset {
 			continue
 		}
-		if candidate == nil || p.Call.Start > candidate.Call.Start {
-			candidate = p
+		loads := replCallLoadsSkill(p, name)
+		if candidate == nil || loads && !candidateLoads ||
+			loads == candidateLoads && p.Call.Start > candidate.Call.Start {
+			candidate, candidateLoads = p, loads
 		}
 	}
 	if candidate != nil {
 		candidate.AttributedSkill = name
 	}
+}
+
+// replCallLoadsSkill reports whether a REPL call's own script loads the
+// named skill, re-reading the call from the transcript the way toolContent
+// does: pending records keep source ranges, never payloads.
+func replCallLoadsSkill(p *state.PendingTool, name string) bool {
+	line, err := readToolSource(p.Path, *p.Call)
+	if err != nil || line.Type != "assistant" || !toolSourceMatches(p, line, p.Call.At) {
+		return false
+	}
+	var msg transcript.AssistantMessage
+	if json.Unmarshal(line.Message, &msg) != nil {
+		return false
+	}
+	for _, block := range msg.Content {
+		if block.Type == "tool_use" && block.ID == p.ID && block.Name == "REPL" {
+			return skilldetect.ScriptLoad(block.Input, name)
+		}
+	}
+	return false
 }
 
 // toolParentFor copies the generation fields a tool span inherits.
