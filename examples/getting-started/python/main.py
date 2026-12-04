@@ -61,18 +61,6 @@ agento11y = Client(
 
 prompt = "Explain what LLM observability is in two sentences."
 
-completion = openai_client.chat.completions.create(
-    model=model,
-    messages=[
-        {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": prompt},
-    ],
-)
-
-response_text = completion.choices[0].message.content
-usage = completion.usage
-print(f"Response: {response_text}\n")
-
 with agento11y.start_generation(
     GenerationStart(
         conversation_id="getting-started-python",
@@ -88,6 +76,20 @@ with agento11y.start_generation(
         metadata={"prompt_version": "v2"},
     )
 ) as rec:
+    # The model call runs inside the generation block, so the span covers its
+    # latency and an exception from the call is recorded on the generation.
+    completion = openai_client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": prompt},
+        ],
+    )
+
+    response_text = completion.choices[0].message.content
+    usage = completion.usage
+    print(f"Response: {response_text}\n")
+
     rec.set_result(
         input=[user_text_message(prompt)],
         output=[assistant_text_message(response_text or "")],
