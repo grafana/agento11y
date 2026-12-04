@@ -10,6 +10,7 @@ import (
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -86,9 +87,7 @@ func Map(in Inputs) Mapped {
 
 	id := GenerationID(frag.SessionID, frag.TurnID)
 	tags := map[string]string{"entrypoint": "codex"}
-	if frag.Cwd != "" {
-		tags["cwd"] = frag.Cwd
-	}
+	cwdtag.Set(tags, frag.Cwd, in.ContentCapture)
 	if branch := gitbranch.Resolve(frag.Cwd); branch != "" {
 		tags["git.branch"] = branch
 	}

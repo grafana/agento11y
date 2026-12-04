@@ -740,7 +740,7 @@ func TestProcess_Tags(t *testing.T) {
 			line.Entrypoint = tt.entry
 
 			st := &state.Session{}
-			gens, _ := Process([]transcript.Line{line}, st, Options{SessionID: "sess-1", ExtraTags: tt.extras}, nil)
+			gens, _ := Process([]transcript.Line{line}, st, Options{SessionID: "sess-1", ExtraTags: tt.extras, ContentCapture: agento11y.ContentCaptureModeFull}, nil)
 
 			tags := gens[0].Tags
 			if (tags == nil) != tt.wantNil {

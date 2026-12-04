@@ -691,8 +691,10 @@ func TestMap_GitBranchTag(t *testing.T) {
 			if got := g.Tags["git.branch"]; got != tc.want {
 				t.Fatalf("git.branch = %q, want %q", got, tc.want)
 			}
-			if g.Tags["cwd"] != root {
-				t.Fatalf("cwd = %q, want %q", g.Tags["cwd"], root)
+			// The branch still resolves from the working directory, but
+			// metadata_only keeps the path itself on the machine.
+			if _, ok := g.Tags["cwd"]; ok {
+				t.Fatalf("cwd exported under metadata_only: %+v", g.Tags)
 			}
 		})
 	}
@@ -732,6 +734,37 @@ func TestMap_AgentNameOverride(t *testing.T) {
 			}, 1)
 			if got.Generation.AgentName != tt.want || got.Start.AgentName != tt.want {
 				t.Fatalf("AgentName = %q/%q, want %q", got.Start.AgentName, got.Generation.AgentName, tt.want)
+			}
+		})
+	}
+}
+
+// TestMap_WorkingDirectoryTagFollowsCaptureMode pins that a metadata_only
+// export leaves out the session's working directory, whose absolute path
+// usually holds the OS account name.
+func TestMap_WorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
+	tp := filepath.Join("..", "testdata", "messages.jsonl")
+	lines, _, err := transcript.Read(tp, 0)
+	if err != nil {
+		t.Fatalf("read transcript: %v", err)
+	}
+	m, err := meta.Load(tp)
+	if err != nil {
+		t.Fatalf("load meta: %v", err)
+	}
+	for _, tc := range []struct {
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{agento11y.ContentCaptureModeFull, true},
+		{agento11y.ContentCaptureModeMetadataOnly, false},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			got := Map(Inputs{SessionID: "s", Lines: lines, Meta: m, ContentCapture: tc.mode, CWD: "/Users/robin.example/src/nordwind"}, m.Stats.Steps)
+			for name, tags := range map[string]map[string]string{"start": got.Start.Tags, "generation": got.Generation.Tags} {
+				if _, present := tags["cwd"]; present != tc.want {
+					t.Errorf("%s cwd tag present = %v, want %v", name, present, tc.want)
+				}
 			}
 		})
 	}

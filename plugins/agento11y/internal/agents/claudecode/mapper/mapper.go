@@ -13,6 +13,7 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
@@ -56,6 +57,12 @@ type Options struct {
 	// metadata_only does, so Process titles every generation with the session
 	// ID instead of redacting a title no one sees. The zero value redacts.
 	TitleDropped bool
+	// ContentCapture is the mode the generations are exported with. Process
+	// reads it only to leave out the working-directory tag under
+	// metadata_only, the unset default included (package cwdtag); the SDK
+	// strips the content. The history importer maps at full capture and lets
+	// its exporter decide.
+	ContentCapture agento11y.ContentCaptureMode
 	// GenerationSources optionally records the assistant source line at each
 	// output position. Synthetic generations have no entry. Positions, unlike
 	// generation IDs, distinguish separate turns that reuse a request ID.
@@ -670,7 +677,7 @@ func synthesiseSubagentGens(line transcript.Line, results []agento11y.Message, c
 				StopReason:          "end_turn",
 				StartedAt:           startedAt,
 				CompletedAt:         completedAt,
-				Tags:                buildTags(line, true, opts.ExtraTags),
+				Tags:                buildTags(line, true, opts.ExtraTags, opts.ContentCapture),
 			}
 
 			// Use the tool result content as the output.
@@ -821,7 +828,7 @@ func processAssistantLine(line transcript.Line, uctx *userContext, _ *state.Sess
 		StopReason:    msg.StopReason,
 		StartedAt:     startedAt,
 		CompletedAt:   completedAt,
-		Tags:          buildTags(line, isSidechain, opts.ExtraTags),
+		Tags:          buildTags(line, isSidechain, opts.ExtraTags, opts.ContentCapture),
 	}
 
 	toolNames := map[string]bool{}
@@ -850,7 +857,7 @@ func processAssistantLine(line transcript.Line, uctx *userContext, _ *state.Sess
 	return gen, true
 }
 
-func buildTags(line transcript.Line, subagent bool, extras map[string]string) map[string]string {
+func buildTags(line transcript.Line, subagent bool, extras map[string]string, mode agento11y.ContentCaptureMode) map[string]string {
 	if line.GitBranch == "" && line.CWD == "" && line.Entrypoint == "" && !subagent && len(extras) == 0 {
 		return nil
 	}
@@ -861,14 +868,15 @@ func buildTags(line transcript.Line, subagent bool, extras map[string]string) ma
 	if line.GitBranch != "" {
 		tags["git.branch"] = line.GitBranch
 	}
-	if line.CWD != "" {
-		tags["cwd"] = line.CWD
-	}
+	cwdtag.Set(tags, line.CWD, mode)
 	if line.Entrypoint != "" {
 		tags["entrypoint"] = line.Entrypoint
 	}
 	if subagent {
 		tags["subagent"] = "true"
+	}
+	if len(tags) == 0 {
+		return nil
 	}
 	return tags
 }

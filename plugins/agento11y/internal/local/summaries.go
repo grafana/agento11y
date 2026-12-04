@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 )
 
 // fileSummary holds one conversation file's list, token, and tool projections
@@ -468,7 +470,7 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		// agent_name carries a subagent suffix ("claude-code/general-purpose")
 		// is one step of a spawned subagent.
 		if sum.Workspace == "" {
-			sum.Workspace = gen.Tags["cwd"]
+			sum.Workspace = gen.Tags[cwdtag.Key]
 		}
 		if sum.Branch == "" {
 			sum.Branch = gen.Tags["git.branch"]

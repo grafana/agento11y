@@ -735,7 +735,9 @@ func TestMapFragment_BuiltinTags(t *testing.T) {
 			ConversationID: "conv-1",
 			WorkspaceRoots: []string{"/no-such-dir-without-git"},
 		},
-		ContentCapture: agento11y.ContentCaptureModeMetadataOnly,
+		// Full capture: metadata_only leaves cwd out, so where it comes from
+		// is only visible here.
+		ContentCapture: agento11y.ContentCaptureModeFull,
 		Now:            fixedTime,
 	})
 	// No real .git → git.branch absent.
@@ -994,5 +996,27 @@ func TestMapFragmentBoundsToolPayloads(t *testing.T) {
 		if len(tt.raw) > tt.limit+32 {
 			t.Fatalf("%s is %d bytes after bounding, want at most %d plus the marker", tt.what, len(tt.raw), tt.limit)
 		}
+	}
+}
+
+// TestMapFragment_WorkingDirectoryTagFollowsCaptureMode pins that the mapper
+// passes its capture mode to the built-in tags: metadata_only leaves out the
+// working directory.
+func TestMapFragment_WorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{agento11y.ContentCaptureModeFull, true},
+		{agento11y.ContentCaptureModeMetadataOnly, false},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			got := MapFragment(Inputs{Fragment: basicFragment(t), ContentCapture: tc.mode, Now: fixedTime})
+			for name, tags := range map[string]map[string]string{"start": got.Start.Tags, "generation": got.Generation.Tags} {
+				if _, present := tags["cwd"]; present != tc.want {
+					t.Errorf("%s cwd tag present = %v, want %v", name, present, tc.want)
+				}
+			}
+		})
 	}
 }

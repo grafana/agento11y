@@ -14,6 +14,7 @@ import (
 
 	"github.com/grafana/agento11y/go/agento11y"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
 
@@ -596,7 +597,7 @@ func piTags(cwd string) map[string]string {
 	if cwd == "" {
 		return nil
 	}
-	return map[string]string{"cwd": cwd}
+	return map[string]string{cwdtag.Key: cwd}
 }
 
 // piQuality reports what the session log did not carry. Neither timestamp flag

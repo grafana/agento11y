@@ -1066,3 +1066,70 @@ func TestOpenCodeV2SDKLoopback(t *testing.T) {
 		})
 	}
 }
+
+// TestExporterDropsWorkingDirectoryUnderMetadataOnly pins that an import sent
+// as metadata_only leaves out the session's working directory. Every source
+// maps at full capture, so the exporter is where the target's mode decides.
+func TestExporterDropsWorkingDirectoryUnderMetadataOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{"full", agento11y.ContentCaptureModeFull, true},
+		{"metadata_only", agento11y.ContentCaptureModeMetadataOnly, false},
+		{"unset", agento11y.ContentCaptureModeDefault, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, captured := stubExporter()
+			e.ContentCapture = tc.mode
+			source := map[string]string{"cwd": "/Users/robin.example/src/nordwind", "git.branch": "main"}
+			src := SourceRef{Agent: AgentClaudeCode, SessionID: "s1", SourcePath: "/a.jsonl", TurnID: "t1"}
+			exportOne(t, e, HistoricalGeneration{Source: src, Gen: agento11y.Generation{Tags: source}})
+
+			tags := (*captured)[0].gen.Tags
+			if _, present := tags["cwd"]; present != tc.want {
+				t.Fatalf("cwd tag present = %v, want %v (tags %v)", present, tc.want, tags)
+			}
+			if tags["git.branch"] != "main" {
+				t.Fatalf("git.branch = %q, want main", tags["git.branch"])
+			}
+			if source["cwd"] != "/Users/robin.example/src/nordwind" {
+				t.Fatal("the exporter changed the source's tag map")
+			}
+		})
+	}
+}
+
+// TestNewTargetExporterCarriesTheResolvedCaptureMode pins the wiring the
+// working-directory rule needs: the exporter knows the mode its client exports
+// with. A Cloud target keeps its configured mode, and the local daemon always
+// imports at full capture, so its viewer keeps the path.
+func TestNewTargetExporterCarriesTheResolvedCaptureMode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target Target
+		want   agento11y.ContentCaptureMode
+	}{
+		{"cloud metadata_only", Target{Endpoint: "https://cloud.example.invalid", TenantID: "example-tenant", AuthToken: "example-token", ContentMode: "metadata_only"}, agento11y.ContentCaptureModeMetadataOnly},
+		{"cloud unset", Target{Endpoint: "https://cloud.example.invalid", TenantID: "example-tenant", AuthToken: "example-token"}, agento11y.ContentCaptureModeMetadataOnly},
+		{"cloud full", Target{Endpoint: "https://cloud.example.invalid", TenantID: "example-tenant", AuthToken: "example-token", ContentMode: "full"}, agento11y.ContentCaptureModeFull},
+		{"local daemon", Target{Endpoint: "http://127.0.0.1:1", ContentMode: "metadata_only"}, agento11y.ContentCaptureModeFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			exp, cleanup, err := NewTargetExporter(context.Background(), tc.target, log.New(io.Discard, "", 0))
+			if err != nil {
+				t.Fatalf("NewTargetExporter: %v", err)
+			}
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = cleanup(ctx)
+			}()
+			if exp.ContentCapture != tc.want {
+				t.Fatalf("ContentCapture = %s, want %s", exp.ContentCapture, tc.want)
+			}
+		})
+	}
+}

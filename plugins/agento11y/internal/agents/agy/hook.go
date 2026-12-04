@@ -222,7 +222,7 @@ func mapStep(e hookEvent, s step, first bool, end time.Time, reason string, mode
 		ConversationID: e.Conversation, AgentName: envconfig.ResolveAgentName("agy"), AgentVersion: version, EffectiveVersion: version,
 		Model: s.ModelRef(), Mode: agento11y.GenerationModeSync,
 		OperationName: "generateText", StartedAt: s.Created, ContentCapture: mode,
-		Tags: tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD}),
+		Tags: tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD, ContentCapture: mode}),
 	}
 	if end.Before(s.Created) {
 		end = s.Created

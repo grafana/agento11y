@@ -216,3 +216,27 @@ func TestPostToolUseIsNotBlockedByAnExport(t *testing.T) {
 	require.Contains(t, state.Tools, 9, "the later record was pruned")
 	require.NotContains(t, state.Tools, 2)
 }
+
+// TestMapStepWorkingDirectoryTagFollowsCaptureMode pins that a metadata_only
+// export leaves out the session's working directory, whose absolute path
+// usually holds the OS account name.
+func TestMapStepWorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
+	calls, err := latestCalls(strings.NewReader(`{"type":"USER_INPUT","step_index":0}
+{"type":"PLANNER_RESPONSE","step_index":1,"model":"gemini-test","created_at":"2026-01-01T00:00:01Z","tool_calls":[{"name":"read_file","args":{"Path":"a"}}]}`), nil)
+	require.NoError(t, err)
+	require.Len(t, calls, 1)
+	for _, tc := range []struct {
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{agento11y.ContentCaptureModeFull, true},
+		{agento11y.ContentCaptureModeMetadataOnly, false},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			start, _ := mapStep(hookEvent{Conversation: "c", CWD: "/Users/robin.example/src/nordwind"}, calls[0], false, calls[0].Created, "", tc.mode, false)
+			_, present := start.Tags["cwd"]
+			require.Equal(t, tc.want, present, "cwd tag present")
+			require.Equal(t, "agy", start.Tags["entrypoint"])
+		})
+	}
+}

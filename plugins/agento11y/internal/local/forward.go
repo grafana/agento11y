@@ -21,6 +21,7 @@ import (
 	"github.com/grafana/agento11y/go/agento11y/model"
 	agento11yv1 "github.com/grafana/agento11y/go/proto/agento11y/v1"
 	"github.com/grafana/agento11y/go/proto/agento11y/wire"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
@@ -884,6 +885,9 @@ func buildGenerationPayload(raw []json.RawMessage, strip bool) ([]byte, error) {
 		// daemon holds a call_error string rather than an error, so it cannot
 		// classify one.
 		contentcapture.StripGeneration(gen, "")
+		// The working directory is a tag, not content, so the shared strip
+		// keeps it. The local viewer has it; the reduced copy must not.
+		delete(gen.Tags, cwdtag.Key)
 		relabelContentCaptureMode(gen)
 	}
 	return wire.MarshalExportGenerationsJSON(&req)
@@ -959,6 +963,9 @@ func stripTraceContent(req *coltracepb.ExportTraceServiceRequest) error {
 				if err := stripGenerationMetadata(span); err != nil {
 					return err
 				}
+				if err := stripGenerationTags(span); err != nil {
+					return err
+				}
 				// The status message is read before the attribute filter so
 				// the replacement category is still available.
 				stripSpanStatus(span)
@@ -1003,6 +1010,42 @@ func stripGenerationMetadata(span *tracepb.Span) error {
 				StringValue: `{"agento11y.sdk.content_capture_mode":"metadata_only"}`,
 			}},
 		})
+	}
+	return nil
+}
+
+// stripGenerationTags drops the working-directory tag from the JSON object
+// that carries a generation's tags on the OTel generation route. The attribute
+// filter keeps the object, because tags are not content. An emptied object is
+// removed, as the SDK sends no attribute for a generation without tags.
+func stripGenerationTags(span *tracepb.Span) error {
+	const key = "agento11y.generation.tags"
+	for i, kv := range span.GetAttributes() {
+		if kv.GetKey() != key {
+			continue
+		}
+		raw, ok := kv.GetValue().GetValue().(*commonpb.AnyValue_StringValue)
+		if !ok || !strings.HasPrefix(strings.TrimSpace(raw.StringValue), "{") {
+			return fmt.Errorf("%s must be a JSON object", key)
+		}
+		var tags map[string]string
+		if err := json.Unmarshal([]byte(raw.StringValue), &tags); err != nil {
+			return fmt.Errorf("invalid %s JSON object", key)
+		}
+		if _, ok := tags[cwdtag.Key]; !ok {
+			return nil
+		}
+		delete(tags, cwdtag.Key)
+		if len(tags) == 0 {
+			span.Attributes = append(span.Attributes[:i:i], span.Attributes[i+1:]...)
+			return nil
+		}
+		encoded, err := json.Marshal(tags)
+		if err != nil {
+			return fmt.Errorf("encode reduced %s: %w", key, err)
+		}
+		kv.Value = &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: string(encoded)}}
+		return nil
 	}
 	return nil
 }

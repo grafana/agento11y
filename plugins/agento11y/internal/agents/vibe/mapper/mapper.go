@@ -22,6 +22,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/vibe/meta"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/vibe/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/vibe/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
@@ -121,9 +122,7 @@ func Map(in Inputs, turnSeq int) Mapped {
 		"entrypoint":    "vibe",
 		"vibe.turn_seq": strconv.Itoa(turnSeq),
 	}
-	if in.CWD != "" {
-		tags["cwd"] = in.CWD
-	}
+	cwdtag.Set(tags, in.CWD, in.ContentCapture)
 	if branch := gitbranch.Resolve(in.CWD); branch != "" {
 		tags["git.branch"] = branch
 	}
