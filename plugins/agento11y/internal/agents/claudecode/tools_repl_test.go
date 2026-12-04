@@ -14,6 +14,7 @@ import (
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
@@ -633,6 +634,151 @@ func TestHook_REPLSkillLoadReportedByREPLWhenBothSlashCandidatesDrop(t *testing.
 	checkToolSpans(t, session, tools, gens, []wantToolSpan{
 		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
 	})
+}
+
+// TestRelinkPreemptedMarksKeepsMarkForUnreadyCandidate checks the Cursor
+// Bugbot finding on #1205: a replacement slash candidate whose parent is
+// set but not ready can still be dropped, so the REPL mark must link to it
+// instead of standing down. Only a ready candidate withdraws the mark at
+// once.
+func TestRelinkPreemptedMarksKeepsMarkForUnreadyCandidate(t *testing.T) {
+	const session = "repl-skill-relink-unready"
+	newState := func(ready bool) *state.Session {
+		return &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
+			"repl-1": {
+				SessionID: session, Path: "transcript.jsonl", Name: "REPL",
+				Result:          &state.ToolResult{ToolSource: state.ToolSource{End: 100}},
+				AttributedSkill: "keybindings-help", PreemptedBy: "slash:cmd-1", AttributedAt: 90,
+			},
+			"slash:cmd-2": {
+				SessionID: session, Path: "transcript.jsonl", Slash: true,
+				SkillName: "keybindings-help",
+				Call:      &state.ToolSource{Start: 50, End: 60},
+				Result:    &state.ToolResult{ToolSource: state.ToolSource{End: 200}},
+				Parent:    state.ToolParent{ID: "gen-1", Ready: ready},
+			},
+		}}}
+	}
+	dropped := &state.PendingTool{SessionID: session, Path: "transcript.jsonl"}
+
+	t.Run("unready candidate keeps the mark linked", func(t *testing.T) {
+		st := newState(false)
+		relinkPreemptedMarks(st, "slash:cmd-1", dropped)
+		repl := st.Tools.Pending["repl-1"]
+		if repl.AttributedSkill != "keybindings-help" {
+			t.Errorf("AttributedSkill = %q, want %q", repl.AttributedSkill, "keybindings-help")
+		}
+		if repl.PreemptedBy != "slash:cmd-2" {
+			t.Errorf("PreemptedBy = %q, want %q", repl.PreemptedBy, "slash:cmd-2")
+		}
+	})
+
+	t.Run("ready candidate withdraws the mark", func(t *testing.T) {
+		st := newState(true)
+		relinkPreemptedMarks(st, "slash:cmd-1", dropped)
+		repl := st.Tools.Pending["repl-1"]
+		if repl.AttributedSkill != "" {
+			t.Errorf("AttributedSkill = %q, want empty", repl.AttributedSkill)
+		}
+		if repl.PreemptedBy != "" {
+			t.Errorf("PreemptedBy = %q, want empty", repl.PreemptedBy)
+		}
+	})
+}
+
+// TestAssociateSlashSkillsKeepsMarkWhenCandidateDropsAfterFailedRecord checks
+// the Cursor Bugbot finding on #1205 at the association level: a slash
+// candidate associated in one run, whose generation's record then fails,
+// stays unready, so the REPL mark must not stand down at association.
+// When the candidate is dropped in a later run, the mark survives and the
+// REPL span still carries the skill.
+func TestAssociateSlashSkillsKeepsMarkWhenCandidateDropsAfterFailedRecord(t *testing.T) {
+	const session = "repl-skill-failed-record"
+	const path = "transcript.jsonl"
+	// associateSlashSkills normalizes the path, so the pending tools must
+	// carry the normalized form to be seen at all.
+	normPath := toolPath(path)
+	st := &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
+		"repl-1": {
+			SessionID: session, Path: normPath, Scope: normPath, Name: "REPL",
+			Call:            &state.ToolSource{Start: 10, End: 20},
+			Result:          &state.ToolResult{ToolSource: state.ToolSource{Start: 30, End: 100}},
+			AttributedSkill: "keybindings-help", AttributedAt: 300, PreemptedBy: "slash:cmd-1",
+		},
+		"slash:cmd-1": {
+			SessionID: session, Path: normPath, Scope: normPath, Slash: true,
+			SkillName: "keybindings-help",
+			Call:      &state.ToolSource{Start: 50, End: 60},
+			Result:    &state.ToolResult{ToolSource: state.ToolSource{Start: 150, End: 200}},
+		},
+	}}}
+	// Run 1: the first generation is attributed to the skill, so the
+	// candidate is associated — but no captureToolParent call runs, so it
+	// stays unready, as after a failed record.
+	gens := []agento11y.Generation{{ID: "gen-a", Model: agento11y.ModelRef{Name: "claude", Provider: "anthropic"}}}
+	sources := map[int]transcript.Line{0: {SessionID: session, StartOffset: 300, AttributionSkill: "keybindings-help"}}
+	associateSlashSkills(st, path, sources, gens, make([][]*state.PendingTool, 1))
+	cand := st.Tools.Pending["slash:cmd-1"]
+	if cand == nil {
+		t.Fatal("slash candidate was dropped in run 1")
+	}
+	if cand.Parent.ID != "gen-a" || cand.Parent.Ready {
+		t.Errorf("candidate parent = %+v, want ID gen-a, Ready false", cand.Parent)
+	}
+	if repl := st.Tools.Pending["repl-1"]; repl.AttributedSkill != "keybindings-help" || repl.PreemptedBy != "slash:cmd-1" {
+		t.Errorf("REPL mark after association = %q/%q, want keybindings-help/slash:cmd-1", repl.AttributedSkill, repl.PreemptedBy)
+	}
+	// Run 2: the next batch's first generation is not attributed to the
+	// skill, so the candidate is dropped.
+	gens2 := []agento11y.Generation{{ID: "gen-b", Model: agento11y.ModelRef{Name: "claude", Provider: "anthropic"}}}
+	sources2 := map[int]transcript.Line{0: {SessionID: session, StartOffset: 400}}
+	associateSlashSkills(st, path, sources2, gens2, make([][]*state.PendingTool, 1))
+	if _, ok := st.Tools.Pending["slash:cmd-1"]; ok {
+		t.Error("slash candidate was not dropped in run 2")
+	}
+	if repl := st.Tools.Pending["repl-1"]; repl.AttributedSkill != "keybindings-help" {
+		t.Errorf("REPL AttributedSkill after drop = %q, want keybindings-help", repl.AttributedSkill)
+	}
+}
+
+// TestWithdrawReadyLinkedMarksPinsDanglingAndUnreadyCases checks the
+// pre-emission pass directly: a mark linked to a ready candidate stands
+// down, a mark linked to an unready candidate stays, and a mark whose
+// linked candidate is gone keeps the skill rather than losing the load.
+func TestWithdrawReadyLinkedMarksPinsDanglingAndUnreadyCases(t *testing.T) {
+	const session = "repl-skill-withdraw-cases"
+	st := &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
+		"repl-ready": {
+			SessionID: session, Name: "REPL",
+			AttributedSkill: "keybindings-help", PreemptedBy: "slash:ready",
+		},
+		"slash:ready": {
+			SessionID: session, Slash: true, SkillName: "keybindings-help",
+			Parent: state.ToolParent{ID: "gen-1", Ready: true},
+		},
+		"repl-unready": {
+			SessionID: session, Name: "REPL",
+			AttributedSkill: "keybindings-help", PreemptedBy: "slash:unready",
+		},
+		"slash:unready": {
+			SessionID: session, Slash: true, SkillName: "keybindings-help",
+			Parent: state.ToolParent{ID: "gen-2"},
+		},
+		"repl-dangling": {
+			SessionID: session, Name: "REPL",
+			AttributedSkill: "keybindings-help", PreemptedBy: "slash:gone",
+		},
+	}}}
+	withdrawReadyLinkedMarks(st)
+	if repl := st.Tools.Pending["repl-ready"]; repl.AttributedSkill != "" || repl.PreemptedBy != "" {
+		t.Errorf("ready-linked mark = %q/%q, want empty", repl.AttributedSkill, repl.PreemptedBy)
+	}
+	if repl := st.Tools.Pending["repl-unready"]; repl.AttributedSkill != "keybindings-help" || repl.PreemptedBy != "slash:unready" {
+		t.Errorf("unready-linked mark = %q/%q, want keybindings-help/slash:unready", repl.AttributedSkill, repl.PreemptedBy)
+	}
+	if repl := st.Tools.Pending["repl-dangling"]; repl.AttributedSkill != "keybindings-help" || repl.PreemptedBy != "slash:gone" {
+		t.Errorf("dangling-linked mark = %q/%q, want keybindings-help/slash:gone", repl.AttributedSkill, repl.PreemptedBy)
+	}
 }
 
 // TestHook_REPLSkillLoadReportedOnceWhenLinkedSlashDropsAndAnotherConfirmsSwappedIDs

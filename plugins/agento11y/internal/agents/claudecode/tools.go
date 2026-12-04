@@ -352,7 +352,9 @@ func forgetAttributionAtPrompt(st *state.Session, scope string, line transcript.
 // attribution line that made the mark, so a command from a later prompt
 // (a separate load) never takes the link. A candidate already confirmed
 // accounts for the load now, so the mark is withdrawn at once instead of
-// linked to it.
+// linked to it. Confirmed means ready: a candidate whose parent is set
+// but not ready can still be dropped, so the mark links to it instead
+// and only stands down once it confirms or drops.
 func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.PendingTool) {
 	for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
 		other := st.Tools.Pending[k]
@@ -388,9 +390,14 @@ func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.P
 		}
 		// A candidate already confirmed accounts for the load now: the
 		// mark stands down at once instead of waiting for a
-		// confirmation that already ran.
+		// confirmation that already ran. Parent.ID alone is not
+		// confirmation: it is set when the candidate is associated,
+		// before its span is ready, and an unready candidate can
+		// still be dropped. Only a ready candidate is past dropping,
+		// so only then does the mark stand down; otherwise the mark
+		// links to it and survives until it confirms or drops.
 		if best != "" {
-			if cand := st.Tools.Pending[best]; cand != nil && cand.Parent.ID != "" {
+			if cand := st.Tools.Pending[best]; cand != nil && cand.Parent.ID != "" && cand.Parent.Ready {
 				other.AttributedSkill = ""
 				other.PreemptedBy = ""
 				continue
@@ -415,12 +422,13 @@ func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.P
 // associateSlashSkills parents it, and a candidate dropped there would
 // otherwise leave the load unreported with the stored attribution blocking
 // any later mark. The mark records the candidate it pre-empted, and when
-// that candidate is confirmed only the linked mark is withdrawn; when it
-// is dropped the mark is re-linked to the next candidate that could still
-// account for the load. The link goes only to a candidate whose expansion
-// came after this REPL call's result (or has no result yet): a candidate
-// from an earlier turn is a separate load and keeps the mark. The same
-// after-the-REPL rule applies to a native Skill call deferring the mark.
+// that candidate's parent is Ready the linked mark is withdrawn by
+// withdrawReadyLinkedMarks before emission; when it is dropped the mark is
+// re-linked to the next candidate that could still account for the load.
+// The link goes only to a candidate whose expansion came after this REPL
+// call's result (or has no result yet): a candidate from an earlier turn
+// is a separate load and keeps the mark. The same after-the-REPL rule
+// applies to a native Skill call deferring the mark.
 func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Line) {
 	// A line with no attributionSkill carries no signal, and it must not
 	// clear the stored value: Claude Code writes assistant lines of its
@@ -605,16 +613,32 @@ func associateSlashSkills(st *state.Session, path string, sources map[int]transc
 		}
 		p.Parent = toolParentFor(gens[first])
 		out[first] = append(out[first], p)
-		// The slash call now accounts for this load, so a REPL call that
-		// was marked while this candidate pre-empted it stands down:
-		// without this, one load would be reported twice. Only marks
-		// linked to this candidate are withdrawn; a REPL load from
-		// another turn is a separate load and keeps its mark.
-		for _, other := range st.Tools.Pending {
-			if other.PreemptedBy == key {
-				other.AttributedSkill = ""
-				other.PreemptedBy = ""
-			}
+		// The slash call now accounts for this load, but the REPL mark
+		// linked to it stands down only later, in
+		// withdrawReadyLinkedMarks before emission, once the
+		// candidate's parent is Ready. Withdrawing here would lose the
+		// skill if the generation's record then fails and the
+		// candidate is dropped in a later run.
+	}
+}
+
+// withdrawReadyLinkedMarks stands down REPL marks whose linked slash
+// candidate is past dropping: its parent generation recorded, so the
+// slash span will report the load and the REPL span must not. A mark
+// linked to a candidate whose parent is only set, not ready, stays:
+// that candidate can still be dropped, and a failed record leaves the
+// mark linked so a later drop re-links it instead of losing the skill.
+// Call this right before emitting pending tools, after the record loop
+// has set Parent.Ready on the recorded generations.
+func withdrawReadyLinkedMarks(st *state.Session) {
+	for _, other := range st.Tools.Pending {
+		if other.PreemptedBy == "" {
+			continue
+		}
+		cand := st.Tools.Pending[other.PreemptedBy]
+		if cand != nil && cand.Parent.Ready {
+			other.AttributedSkill = ""
+			other.PreemptedBy = ""
 		}
 	}
 }
