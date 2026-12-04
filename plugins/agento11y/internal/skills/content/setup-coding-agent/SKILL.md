@@ -411,10 +411,10 @@ For direct OTel export, the SDK upgrades `full_with_metadata_spans` to `full`, s
 Capture modes choose which fields ship. By default, every plugin redacts known secret formats from captured content, but redaction does not guarantee that shipped content is safe. Ask before enabling `full`, especially on shared machines. Hosts can omit or truncate fields.
 
 Live skill-load recognition covers native tools in [Claude Code](https://github.com/grafana/agento11y/tree/main/plugins/claude-code#3-verify) and [OpenCode](https://github.com/grafana/agento11y/tree/main/plugins/opencode#3-verify), and catalog-matched instruction reads in [Pi](https://github.com/grafana/agento11y/tree/main/plugins/pi#3-verify).
-Recognized attempts mark existing tool spans with `gen_ai.skill.name`, including failures, without proving successful loading or explaining later actions.
+Recognized attempts mark existing tool spans with `gen_ai.skill.name`, including failures, without proving successful loading or explaining later actions. A Claude Code skill loaded inside a `REPL` script (`tools.Skill`) is recognized from the `attributionSkill` that follows the REPL result and marks the `REPL` call's own span.
 Validated names remain in reduced modes; secret-like names are omitted. Recognition adds no descriptions, paths, or URIs and changes no payload policy.
 Recognized attempts also add `gen_ai.skill.name` and `agento11y.tool.execution.kind="load_skill"` to the existing `gen_ai.client.operation.duration` histogram, including failures. Names remain under metric retention even in reduced modes; use stable, nonsensitive names.
-Recognition excludes other hosts, imported history, direct `/skill` prompt insertion, resource reads, scripts, and attribution of later activity.
+Recognition excludes other hosts, imported history, direct `/skill` prompt insertion, and resource reads.
 Claude Code and OpenCode retain requested identifiers, not resolved directory basenames; Pi retains catalog names. Only surrounding whitespace is trimmed.
 Cloud skill trace visibility requires retained tool and generation spans in Tempo plus deployed Sigil consumer support. Local recording and analytics do not require Tempo.
 
