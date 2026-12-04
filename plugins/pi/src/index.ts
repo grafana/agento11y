@@ -268,6 +268,7 @@ export default function (pi: ExtensionAPI) {
     const tags = buildBuiltinTags({
       cwd: summaryCwd,
       gitBranch: summaryCwd ? resolveGitBranch(summaryCwd) : undefined,
+      contentCapture: config.contentCapture,
     });
 
     let sessionName: string | undefined;
@@ -763,13 +764,14 @@ export default function (pi: ExtensionAPI) {
       );
 
       // Resolved per turn so mid-session checkouts land on the next
-      // generation. Always sent, regardless of content capture mode:
-      // `git.branch` and `cwd` are low-cardinality session metadata,
-      // not message content, matching claude-code/cursor.
+      // generation. `git.branch` is sent in every capture mode; `cwd` is
+      // left out under metadata_only, as claude-code and cursor do, because
+      // the path usually holds the OS account name.
       const turnCwd = ctx.cwd;
       const builtinTags = buildBuiltinTags({
         cwd: turnCwd,
         gitBranch: resolveGitBranch(turnCwd),
+        contentCapture,
       });
 
       // Resolve lineage at `turn_end`, not `message_end`: pi awaits
