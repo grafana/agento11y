@@ -130,15 +130,6 @@ try:
     else:
         print("agento11y hook allowed the call.\n")
 
-    completion = openai_client.chat.completions.create(
-        model=model,
-        messages=openai_messages(system_prompt, input_messages),
-    )
-
-    response_text = completion.choices[0].message.content or ""
-    usage = completion.usage
-    print(f"Response: {response_text}\n")
-
     with agento11y.start_generation(
         GenerationStart(
             conversation_id="getting-started-python-hooks",
@@ -148,6 +139,17 @@ try:
             system_prompt=system_prompt,
         )
     ) as rec:
+        # The model call runs inside the generation block, so the span covers its
+        # latency and an exception from the call is recorded on the generation.
+        completion = openai_client.chat.completions.create(
+            model=model,
+            messages=openai_messages(system_prompt, input_messages),
+        )
+
+        response_text = completion.choices[0].message.content or ""
+        usage = completion.usage
+        print(f"Response: {response_text}\n")
+
         rec.set_result(
             input=input_messages,
             output=[assistant_text_message(response_text)],
