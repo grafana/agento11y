@@ -231,6 +231,7 @@ func observeTools(st *state.Session, path string, raw []transcript.Line, pos int
 			if err != nil {
 				continue
 			}
+			forgetAttributionAtPrompt(st, scope, line, blocks)
 			if observeSlashSkill(st, path, scope, line, text, blocks, source) {
 				openSlash = true
 			}
@@ -315,6 +316,27 @@ func observeSlashSkill(st *state.Session, path, scope string, line transcript.Li
 		Name: "Skill", SkillName: skill, Call: &source, Slash: true,
 	}
 	return true
+}
+
+// forgetAttributionAtPrompt resets the stored attribution at a turn
+// boundary: a user line that is a genuine new prompt — not a tool_result
+// line and not a line Claude Code wrote itself (IsMeta) — starts a new
+// turn, and attribution belongs to a turn. Without the reset, the stored
+// value could never be cleared (a line with no attributionSkill must not
+// clear it; see markREPLSkillLoad), so a skill loaded in one turn would
+// suppress the report of the same skill loaded again in a later turn.
+// Claude Code's own API-error and interrupt notices are assistant lines,
+// never user lines, so they cannot trigger this reset.
+func forgetAttributionAtPrompt(st *state.Session, scope string, line transcript.Line, blocks []transcript.UserContentBlock) {
+	if line.IsMeta {
+		return
+	}
+	for _, block := range blocks {
+		if block.Type == "tool_result" {
+			return
+		}
+	}
+	delete(st.Tools.Attributions, toolKey(line.SessionID, scope, ""))
 }
 
 // markREPLSkillLoad records a skill load that happened inside a REPL script.

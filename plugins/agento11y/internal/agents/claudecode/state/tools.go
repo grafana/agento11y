@@ -14,7 +14,8 @@ type ToolState struct {
 	Spawns             map[string]*ToolSpawn   `json:"spawns,omitempty"`
 	// Attributions holds the newest attributionSkill per session and scope,
 	// keyed by toolKey(session, scope, ""), so that a change in the value is
-	// still a change across separate hook reads of one transcript.
+	// still a change across separate hook reads of one transcript. A genuine
+	// new user prompt forgets the value: attribution belongs to a turn.
 	Attributions map[string]string `json:"attributions,omitempty"`
 }
 

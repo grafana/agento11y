@@ -373,6 +373,38 @@ func TestHook_REPLSkillAttributionPersistsAcrossHooks(t *testing.T) {
 	})
 }
 
+// TestHook_REPLSkillReloadInLaterTurnIsReported checks that the stored
+// attribution is forgotten at a turn boundary: the same skill loaded again
+// in a later turn is a new load and marks that turn's REPL call too. A
+// line with no attributionSkill must not clear the value (that is the
+// API-error case TestHook_REPLSkillUnattributedLineDoesNotRearm covers);
+// only a genuine new user prompt ends the turn the attribution belongs
+// to, so without the reset the second load would compare equal to the
+// stored value and never be reported.
+func TestHook_REPLSkillReloadInLaterTurnIsReported(t *testing.T) {
+	const session = "repl-skill-reload"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "keybindings-help"),
+		// A new prompt ends the turn; the plain answer after it carries
+		// no attributionSkill.
+		buildHookUserJSONLAt(session, "thanks, one more question", "2025-06-01T12:00:04Z"),
+		buildHookAssistantJSONLAt(session, "req_c", "end_turn", "answer", 5, "2025-06-01T12:00:05Z"),
+		// The same skill loaded again, in a later turn.
+		buildHookUserJSONLAt(session, "load keybindings-help again", "2025-06-01T12:00:06Z"),
+		replCallLine(session, "req_d", "repl-2", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:07Z"),
+		buildHookToolResultJSONLAt(session, "repl-2", "skill loaded", "2025-06-01T12:00:08Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_e", "end_turn", "answer", 5, "2025-06-01T12:00:09Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+		{callID: "repl-2", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+	})
+}
+
 // load: the skill persisting across later lines, attribution with no REPL
 // load behind it, invalid names, a native Skill load in the same session,
 // and two skills loaded through two REPL calls.
