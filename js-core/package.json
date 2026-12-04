@@ -48,7 +48,7 @@
   "devDependencies": {
     "@grpc/grpc-js": "1.14.7",
     "@grpc/proto-loader": "0.8.1",
-    "@types/node": "24.19.2",
+    "@types/node": "24.19.4",
     "typescript": "6.0.2"
   }
 }
