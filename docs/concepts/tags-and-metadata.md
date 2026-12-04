@@ -135,7 +135,7 @@ The coding-agent plugins (claude-code, codex, copilot, cursor, opencode, pi, vib
 
 | Tag | Value | Emitted by |
 | --- | --- | --- |
-| `cwd` | Working directory of the session. For pi, the directory pi was launched from, which can be a subdirectory of the repo. Left out under `metadata_only`, because the absolute path usually contains the OS account name. In local mode the viewer keeps it and the daemon drops it from the copy it forwards. | all launchers |
+| `cwd` | Working directory of the session. For pi, the directory pi was launched from, which can be a subdirectory of the repo. Left out under `metadata_only`, because the absolute path usually contains the OS account name. In local mode the viewer keeps it, and the daemon drops it from the reduced copy it forwards in every mode but `full`. | all launchers |
 | `git.branch` | Branch checked out in that directory, or a short commit SHA when HEAD is detached. Omitted outside a git checkout. | all launchers |
 | `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, cursor, opencode |
 | `pi.call_kind` | The host made this model call outside a user turn: `compaction` for context compaction, `branch_summary` for a tree-navigation summary. Absent on ordinary turns. | pi |

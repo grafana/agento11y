@@ -18,7 +18,7 @@ export interface BuiltinTagInputs {
    * which the plugin's config resolves to `metadata_only`, leave out `cwd`:
    * the absolute path usually holds the OS account name. A local session
    * records with full capture, and the agento11y daemon drops `cwd` from the
-   * copy it forwards.
+   * reduced copy it forwards in every mode but `full`.
    */
   contentCapture: ContentCaptureMode;
 }

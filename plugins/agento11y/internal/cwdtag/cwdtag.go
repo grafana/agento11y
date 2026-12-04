@@ -1,13 +1,15 @@
 // Package cwdtag owns the built-in cwd tag: the absolute working directory of
-// a coding-agent session. The launchers record it on every generation, and the
-// local viewer groups conversations by it.
+// a coding-agent session. The launchers record it on the generations they
+// export with a mode that allows it, and the local viewer groups conversations
+// by it.
 //
 // The path usually holds the OS account name (/Users/<name>/...), so it
 // identifies the person even when the user id is a pseudonym. A generation
 // exported as metadata_only therefore never carries it. A launcher leaves the
-// tag out when it exports with that mode itself, and the local daemon and the
-// history exporter drop it from a reduced copy they send on. A local session
-// records with full capture, so the viewer keeps the path on the machine.
+// tag out when it exports with that mode itself. The history exporter drops it
+// when its target is metadata_only, and the local daemon drops it from the
+// reduced copy it forwards in every mode but full. A local session records
+// with full capture, so the viewer keeps the path on the machine.
 //
 // The rule lives here and not in the SDK's metadata_only strip: the SDK leaves
 // user-provided tags alone by contract, and the plugin builds against a
