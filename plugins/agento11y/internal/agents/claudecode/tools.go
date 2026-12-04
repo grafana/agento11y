@@ -282,6 +282,13 @@ func dropUnexpandedSlashSkills(st *state.Session, path, scope string, line trans
 			continue
 		}
 		delete(st.Tools.Pending, key)
+		// A REPL mark linked to the dropped candidate stands; only the
+		// link is cleared.
+		for _, other := range st.Tools.Pending {
+			if other.PreemptedBy == key {
+				other.PreemptedBy = ""
+			}
+		}
 	}
 }
 
@@ -349,8 +356,16 @@ func forgetAttributionAtPrompt(st *state.Session, scope string, line transcript.
 // skill beats a newer call that does not — parallel REPL calls in one turn
 // all finish before the attributed line, so recency alone can pick the wrong
 // one — and recency breaks the remaining ties. A name a native Skill call
-// (or a slash candidate) already accounts for is left to that call, so one
-// load is never reported twice.
+// already accounts for is left to that call, so one load is never reported
+// twice. A slash candidate does not defer the mark: it is unconfirmed until
+// associateSlashSkills parents it, and a candidate dropped there would
+// otherwise leave the load unreported with the stored attribution blocking
+// any later mark. The mark records the candidate it pre-empted, and when
+// that candidate is confirmed only the linked mark is withdrawn. The link
+// goes only to a candidate whose expansion came after this REPL call's
+// result (or has no result yet): a candidate from an earlier turn is a
+// separate load and keeps the mark. The same after-the-REPL rule applies
+// to a native Skill call deferring the mark.
 func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Line) {
 	// A line with no attributionSkill carries no signal, and it must not
 	// clear the stored value: Claude Code writes assistant lines of its
@@ -375,6 +390,9 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 	}
 	var candidate *state.PendingTool
 	candidateLoads := false
+	var native *state.PendingTool
+	var slashKeys []string
+	var slashCands []*state.PendingTool
 	// Sorted keys keep the pick deterministic: when two calls tie, the
 	// first key wins, never Go's map iteration order.
 	for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
@@ -383,7 +401,13 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 			continue
 		}
 		if p.Name == "Skill" && p.SkillName == name {
-			return
+			if p.Slash {
+				slashKeys = append(slashKeys, k)
+				slashCands = append(slashCands, p)
+			} else if native == nil || native.Result != nil && (p.Result == nil || p.Result.End > native.Result.End) {
+				native = p
+			}
+			continue
 		}
 		if p.Name != "REPL" || p.AttributedSkill != "" || p.Result == nil || p.Result.End > line.StartOffset {
 			continue
@@ -394,8 +418,41 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 			candidate, candidateLoads = p, loads
 		}
 	}
-	if candidate != nil {
-		candidate.AttributedSkill = name
+	if candidate == nil {
+		return
+	}
+	// A native Skill call accounts for this load only when it ran after
+	// the REPL call it would pre-empt: a call from an earlier turn is a
+	// separate load and must not block this one. A call still waiting for
+	// its result has no end yet, so it defers as before.
+	if native != nil && (native.Result == nil || native.Result.End > candidate.Result.End) {
+		return
+	}
+	candidate.AttributedSkill = name
+	// Link the mark to the slash candidate it pre-empted, if any: only a
+	// candidate whose expansion came after this REPL call's result can be
+	// the load this attribution refers to. A candidate from an earlier
+	// turn is a separate load. A candidate with no result yet has its
+	// expansion still to come, so it counts too. The nearest such
+	// candidate wins; with none, the mark stands on its own.
+	best := -1
+	for i, p := range slashCands {
+		if p.Result != nil && p.Result.End <= candidate.Result.End {
+			continue
+		}
+		if best < 0 {
+			best = i
+			continue
+		}
+		b := slashCands[best]
+		if b.Result == nil && p.Result != nil {
+			best = i
+		} else if p.Result != nil && b.Result != nil && p.Result.End < b.Result.End {
+			best = i
+		}
+	}
+	if best >= 0 {
+		candidate.PreemptedBy = slashKeys[best]
 	}
 }
 
@@ -487,10 +544,28 @@ func associateSlashSkills(st *state.Session, path string, sources map[int]transc
 		attributed, ok := skillidentity.Validate(sources[first].AttributionSkill)
 		if !p.SkillBody && (!ok || attributed != p.SkillName) {
 			delete(st.Tools.Pending, key)
+			// The dropped candidate never accounted for the load, so a
+			// REPL mark linked to it stands; only the link is cleared.
+			for _, other := range st.Tools.Pending {
+				if other.PreemptedBy == key {
+					other.PreemptedBy = ""
+				}
+			}
 			continue
 		}
 		p.Parent = toolParentFor(gens[first])
 		out[first] = append(out[first], p)
+		// The slash call now accounts for this load, so a REPL call that
+		// was marked while this candidate pre-empted it stands down:
+		// without this, one load would be reported twice. Only marks
+		// linked to this candidate are withdrawn; a REPL load from
+		// another turn is a separate load and keeps its mark.
+		for _, other := range st.Tools.Pending {
+			if other.PreemptedBy == key {
+				other.AttributedSkill = ""
+				other.PreemptedBy = ""
+			}
+		}
 	}
 }
 

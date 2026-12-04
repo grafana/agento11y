@@ -72,6 +72,12 @@ type PendingTool struct {
 	// the call's result is the only record of the load, and this call's own
 	// span carries the skill name.
 	AttributedSkill string `json:"attributed_skill,omitempty"`
+	// PreemptedBy links a REPL mark to the slash candidate it pre-empted:
+	// the pending-tool key of an unconfirmed slash candidate with the same
+	// skill name that existed when the mark was made. When that candidate
+	// is confirmed, the mark stands down; when it is dropped, the mark
+	// stands. A mark made with no such candidate has no link.
+	PreemptedBy string `json:"preempted_by,omitempty"`
 }
 
 // ToolSpawn survives a late acknowledgement until mapping and child association finish.
