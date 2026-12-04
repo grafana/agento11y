@@ -155,6 +155,8 @@ Per-language READMEs include code examples:
 
 For coding-agent plugins, the relevant env var is `AGENTO11Y_CONTENT_CAPTURE_MODE`. All plugins (the shared `agento11y` binary used by Claude Code, Codex, Copilot, Cursor, Vibe, and Kiro; Pi via `@grafana/agento11y-pi`; OpenCode via `@grafana/agento11y-opencode`; Hermes via `agento11y-hermes`) accept `full`, `no_tool_content`, `metadata_only`, and `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only` so plugins match the Go envconfig resolver rather than the JS SDK's client-level default of `no_tool_content`.
 
+Under `metadata_only` and `default`, the coding-agent plugins also leave out their built-in `cwd` tag, because the session's absolute working directory usually contains the OS account name. This is the plugins' rule for a tag they set themselves; the SDK still never strips user-provided tags.
+
 Unknown values fall back to `metadata_only`. The launchers, Pi, and OpenCode log a warning; Hermes falls back silently. A plugin can still export less than the SDK allows. For example, an adapter may drop a field if the host agent does not pass it through.
 
 ### Pi observation limits

@@ -290,8 +290,10 @@ func TestMapResolvesGitBranchFromCwd(t *testing.T) {
 			if got.Generation.Tags["git.branch"] != tc.want {
 				t.Fatalf("git.branch = %q, want %q", got.Generation.Tags["git.branch"], tc.want)
 			}
-			if got.Generation.Tags["cwd"] != root {
-				t.Fatalf("cwd = %q, want %q", got.Generation.Tags["cwd"], root)
+			// The branch still resolves from the working directory, but
+			// metadata_only keeps the path itself on the machine.
+			if _, ok := got.Generation.Tags["cwd"]; ok {
+				t.Fatalf("cwd exported under metadata_only: %+v", got.Generation.Tags)
 			}
 		})
 	}
@@ -309,8 +311,9 @@ func TestMapOmitsGitBranchWhenNoCheckout(t *testing.T) {
 	if _, ok := got.Generation.Tags["git.branch"]; ok {
 		t.Fatalf("git.branch should be absent when no .git found; got tags=%+v", got.Generation.Tags)
 	}
-	if got.Generation.Tags["cwd"] != root {
-		t.Fatalf("cwd should still be present; got %q", got.Generation.Tags["cwd"])
+	// metadata_only keeps the working directory on the machine.
+	if _, ok := got.Generation.Tags["cwd"]; ok {
+		t.Fatalf("cwd exported under metadata_only: %+v", got.Generation.Tags)
 	}
 }
 
@@ -689,5 +692,28 @@ func requireBounded(t *testing.T, what string, raw []byte, limit int) {
 	}
 	if len(raw) > limit+32 {
 		t.Fatalf("%s is %d bytes after bounding, want at most %d plus the marker", what, len(raw), limit)
+	}
+}
+
+// TestMapWorkingDirectoryTagFollowsCaptureMode pins that a metadata_only
+// export leaves out the session's working directory, whose absolute path
+// usually holds the OS account name. The branch tag still says where it ran.
+func TestMapWorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{agento11y.ContentCaptureModeFull, true},
+		{agento11y.ContentCaptureModeMetadataOnly, false},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			f := &fragment.Fragment{SessionID: "sess", TurnID: "turn", Model: "gpt-5.5", Cwd: "/Users/robin.example/src/nordwind"}
+			got := Map(Inputs{Fragment: f, ContentCapture: tc.mode, Now: time.Unix(1, 0)})
+			for name, tags := range map[string]map[string]string{"start": got.Start.Tags, "generation": got.Generation.Tags} {
+				if _, present := tags["cwd"]; present != tc.want {
+					t.Errorf("%s cwd tag present = %v, want %v", name, present, tc.want)
+				}
+			}
+		})
 	}
 }

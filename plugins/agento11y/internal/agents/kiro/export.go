@@ -28,7 +28,7 @@ func mapTurn(sessionID string, t turn, mode agento11y.ContentCaptureMode) (agent
 		"kiro.tool_count":               len(t.Tools),
 	}
 	version := envconfig.ResolveAgentVersion("")
-	tagMap := tags.Build(tags.BuiltinInputs{Entrypoint: "kiro", Cwd: t.CWD})
+	tagMap := tags.Build(tags.BuiltinInputs{Entrypoint: "kiro", Cwd: t.CWD, ContentCapture: mode})
 	start := agento11y.GenerationStart{
 		ID: t.ID, ConversationID: sessionID, AgentName: envconfig.ResolveAgentName("kiro"),
 		Model: agento11y.ModelRef{Provider: "kiro", Name: "unknown"},

@@ -349,7 +349,9 @@ func TestStopExportsRepositoryFromSessionCWD(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(body), &req))
 			require.Len(t, req.Generations, 1)
 			tags := req.Generations[0].Tags
-			assert.Equal(t, cwd, tags["cwd"])
+			// The repo still comes from the session's working directory, but
+			// metadata_only must not export the absolute path itself.
+			assert.NotContains(t, tags, "cwd")
 			assert.Equal(t, "session-branch", tags["git.branch"])
 			if tc.wantRepo == "" {
 				assert.NotContains(t, tags, "repo")

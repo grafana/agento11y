@@ -401,6 +401,9 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 	gens, _ := mapper.Process(coalesced, st, mapper.Options{
 		SessionID: sess.SessionID,
 		Titles:    titles,
+		// Full capture, as the codex and cursor imports map: the exporter drops
+		// what the target's mode may not carry.
+		ContentCapture: agento11y.ContentCaptureModeFull,
 		// A subagent whose own transcript is imported must not also appear as
 		// the parent's one-line Agent summary.
 		SuppressSyntheticSubagentToolCallIDs: subagent.SyntheticToolCallIDs(lines, refs),

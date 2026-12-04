@@ -365,3 +365,59 @@ func TestForwardStatusGenerationTransport(t *testing.T) {
 type forwardErrorReader struct{}
 
 func (forwardErrorReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
+// TestStripTraceGenerationTagsDropsWorkingDirectory covers the OTel generation
+// route, where a generation's tags travel as JSON in one span attribute. The
+// reduced copy drops the working directory and keeps every other tag.
+func TestStripTraceGenerationTagsDropsWorkingDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tags string
+		want string // empty: the attribute is gone
+	}{
+		{name: "among other tags", tags: `{"cwd":"/Users/robin.example/src/nordwind","git.branch":"main","team":"lumen"}`, want: `{"git.branch":"main","team":"lumen"}`},
+		{name: "alone", tags: `{"cwd":"/Users/robin.example/src/nordwind"}`},
+		{name: "absent", tags: `{"team":"lumen"}`, want: `{"team":"lumen"}`},
+	} {
+		for _, contentType := range []string{wire.ContentTypeProto, wire.ContentTypeJSON} {
+			t.Run(tc.name+"/"+contentType, func(t *testing.T) {
+				span := &tracepb.Span{Attributes: []*commonpb.KeyValue{
+					stringKV("agento11y.generation.id", "generation-id"),
+					stringKV("agento11y.generation.tags", tc.tags),
+				}}
+				request := traceRequestForSpans(span)
+				var body []byte
+				var err error
+				if contentType == wire.ContentTypeJSON {
+					body, err = protojson.Marshal(request)
+				} else {
+					body, err = proto.Marshal(request)
+				}
+				require.NoError(t, err)
+				out, _, err := stripTracePayload(body, contentType)
+				require.NoError(t, err)
+				reduced, err := decodeTracePayload(out, contentType)
+				require.NoError(t, err)
+				attrs := reduced.ResourceSpans[0].ScopeSpans[0].Spans[0].Attributes
+				require.Equal(t, "generation-id", stringAttribute(attrs, "agento11y.generation.id"))
+				got := stringAttribute(attrs, "agento11y.generation.tags")
+				if tc.want == "" {
+					for _, kv := range attrs {
+						require.NotEqual(t, "agento11y.generation.tags", kv.GetKey(), "an emptied tags attribute must go")
+					}
+				} else {
+					require.JSONEq(t, tc.want, got)
+				}
+				require.NotContains(t, string(out), "robin.example")
+			})
+		}
+	}
+}
+
+func TestStripTraceGenerationTagsRejectsMalformedJSON(t *testing.T) {
+	span := &tracepb.Span{Attributes: []*commonpb.KeyValue{stringKV("agento11y.generation.tags", `{"cwd":`)}}
+	body, err := proto.Marshal(traceRequestForSpans(span))
+	require.NoError(t, err)
+	_, _, err = stripTracePayload(body, wire.ContentTypeProto)
+	require.Error(t, err)
+}

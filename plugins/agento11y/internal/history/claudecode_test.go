@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/agento11y/go/agento11y"
+
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
@@ -277,7 +279,7 @@ func TestClaudeTurnsMatchTheLiveMapper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := mapper.Process(mapper.CoalesceSession(lines), &state.Session{}, mapper.Options{SessionID: preview.SessionID, Titles: titles}, nil)
+	want, _ := mapper.Process(mapper.CoalesceSession(lines), &state.Session{}, mapper.Options{SessionID: preview.SessionID, Titles: titles, ContentCapture: agento11y.ContentCaptureModeFull}, nil)
 	if len(want) != len(turns) {
 		t.Fatalf("the importer produced %d turns, the live mapper %d", len(turns), len(want))
 	}

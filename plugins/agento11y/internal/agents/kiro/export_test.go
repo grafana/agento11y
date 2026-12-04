@@ -81,3 +81,28 @@ func TestToolExportBounds(t *testing.T) {
 		})
 	}
 }
+
+// TestMapTurnWorkingDirectoryTagFollowsCaptureMode pins that a metadata_only
+// export leaves out the session's working directory, whose absolute path
+// usually holds the OS account name.
+func TestMapTurnWorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{agento11y.ContentCaptureModeFull, true},
+		{agento11y.ContentCaptureModeMetadataOnly, false},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			start, gen := mapTurn("session", turn{ID: "turn", CWD: "/Users/robin.example/src/nordwind"}, tc.mode)
+			for name, tags := range map[string]map[string]string{"start": start.Tags, "generation": gen.Tags} {
+				if _, present := tags["cwd"]; present != tc.want {
+					t.Errorf("%s cwd tag present = %v, want %v", name, present, tc.want)
+				}
+				if tags["entrypoint"] != "kiro" {
+					t.Errorf("%s entrypoint = %q, want kiro", name, tags["entrypoint"])
+				}
+			}
+		})
+	}
+}

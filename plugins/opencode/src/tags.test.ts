@@ -4,7 +4,7 @@ import { buildBuiltinTags } from "./tags.js";
 describe("buildBuiltinTags", () => {
   const cases: {
     name: string;
-    in: Parameters<typeof buildBuiltinTags>[0];
+    in: Omit<Parameters<typeof buildBuiltinTags>[0], "contentCapture">;
     want: ReturnType<typeof buildBuiltinTags>;
   }[] = [
     {
@@ -54,7 +54,33 @@ describe("buildBuiltinTags", () => {
     },
   ];
 
+  // The table is about which keys appear; capture modes are tested below.
   it.each(cases)("$name", ({ in: input, want }) => {
-    expect(buildBuiltinTags(input)).toEqual(want);
+    const tags = buildBuiltinTags({ ...input, contentCapture: "full" });
+    expect(tags).toEqual(want);
+  });
+});
+
+describe("buildBuiltinTags capture modes", () => {
+  it.each([
+    ["full", true],
+    ["no_tool_content", true],
+    ["full_with_metadata_spans", true],
+    ["metadata_only", false],
+    ["default", false],
+  ] as const)("%s keeps cwd: %s", (contentCapture, keepsCwd) => {
+    const tags = buildBuiltinTags({
+      cwd: "/Users/robin.example/src/nordwind",
+      gitBranch: "main",
+      contentCapture,
+    });
+    expect(tags?.cwd !== undefined).toBe(keepsCwd);
+    expect(tags?.["git.branch"]).toBe("main");
+  });
+
+  it("returns undefined when cwd was the only tag", () => {
+    expect(
+      buildBuiltinTags({ cwd: "/repo", contentCapture: "metadata_only" }),
+    ).toBeUndefined();
   });
 });

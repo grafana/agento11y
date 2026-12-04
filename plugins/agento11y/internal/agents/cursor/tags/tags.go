@@ -1,5 +1,11 @@
 package tags
 
+import (
+	"github.com/grafana/agento11y/go/agento11y"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
+)
+
 // BuiltinInputs carries the values used to populate built-in tag keys.
 //
 // `git.branch` resolution lives in the shared package
@@ -11,6 +17,10 @@ type BuiltinInputs struct {
 	Entrypoint        string
 	GitBranch         string
 	IsBackgroundAgent bool
+	// ContentCapture is the mode the generation is exported with. Under
+	// metadata_only, the unset default included, Build leaves out the working
+	// directory, whose path usually holds the OS account name (package cwdtag).
+	ContentCapture agento11y.ContentCaptureMode
 }
 
 // Build returns the per-generation built-in tags. SIGIL_TAGS-supplied values
@@ -26,9 +36,7 @@ func Build(in BuiltinInputs) map[string]string {
 	if cwd == "" {
 		cwd = in.WorkspaceRoot
 	}
-	if cwd != "" {
-		out["cwd"] = cwd
-	}
+	cwdtag.Set(out, cwd, in.ContentCapture)
 	if in.Entrypoint != "" {
 		out["entrypoint"] = in.Entrypoint
 	}

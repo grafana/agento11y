@@ -230,7 +230,7 @@ Use `agento11y history import agy` for Google Antigravity CLI transcripts. `agen
 
 ## Content capture
 
-Coding-agent plugins default to `metadata_only`: model, tokens, tool names, recognized skill names, timing, and cost are sent. Prompts, responses, and tool I/O stay local unless guards are enabled. Guards send evaluated messages and tool arguments to `AGENTO11Y_ENDPOINT` in every capture mode. To opt into captured content, set `AGENTO11Y_CONTENT_CAPTURE_MODE` in `~/.config/agento11y/config.env`.
+Coding-agent plugins default to `metadata_only`: model, tokens, tool names, recognized skill names, timing, and cost are sent. Prompts, responses, and tool I/O stay local unless guards are enabled. The built-in `cwd` tag (the session's absolute working directory, which usually contains the OS account name) stays local too. Guards send evaluated messages and tool arguments to `AGENTO11Y_ENDPOINT` in every capture mode. To opt into captured content, set `AGENTO11Y_CONTENT_CAPTURE_MODE` in `~/.config/agento11y/config.env`.
 
 Accepted values depend on the plugin surface:
 

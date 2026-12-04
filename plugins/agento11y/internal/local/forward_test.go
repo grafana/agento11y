@@ -712,6 +712,19 @@ func TestBuildGenerationPayload_StripsThroughSharedPolicy(t *testing.T) {
 			},
 		},
 		{
+			// The launchers tag every generation with the absolute working
+			// directory, which usually holds the OS account name. The local
+			// viewer keeps it; the reduced copy must not.
+			name: "working_directory_tag_dropped",
+			gen: &agento11yv1.Generation{
+				Id:   "gen-1",
+				Tags: map[string]string{"cwd": "/Users/robin.example/src/nordwind", "git.branch": "main", "team": "lumen"},
+			},
+			assert: func(t *testing.T, g *agento11yv1.Generation) {
+				assert.Equal(t, map[string]string{"git.branch": "main", "team": "lumen"}, g.GetTags())
+			},
+		},
+		{
 			// The strip leaves Metadata unset when content keys were all it
 			// held, so the relabel has to build the container instead of
 			// writing through a nil map.

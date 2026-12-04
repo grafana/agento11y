@@ -11,6 +11,7 @@ import (
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/opencode/sessiondb"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 )
 
 type opencodeLineage struct {
@@ -312,7 +313,7 @@ func opencodeError(messageError *sessiondb.MessageError) string {
 func opencodeTags(cwd string, subagent bool) map[string]string {
 	tags := map[string]string{}
 	if cwd != "" {
-		tags["cwd"] = cwd
+		tags[cwdtag.Key] = cwd
 	}
 	if subagent {
 		tags["subagent"] = "true"

@@ -161,7 +161,7 @@ agento11y opencode --tag team=ai -- run "say hi"
 The plugin attaches built-in tags of its own:
 
 - `git.branch` — current branch from the opencode project directory, or a 12-char short SHA on detached HEAD. Omitted when not inside a git checkout.
-- `cwd` — the opencode project directory.
+- `cwd` — the opencode project directory. Left out under `metadata_only`, because the absolute path usually contains the OS account name. A local session still records it on the machine.
 - `subagent` — `"true"` on generations from a subagent session. Omitted for ordinary sessions, and for a subagent that opencode started before the plugin loaded.
 - `opencode.call_kind` is `compaction` on separate OpenCode 2 compaction generations. Absent on ordinary turns.
 

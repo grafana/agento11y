@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/grafana/agento11y/go/agento11y"
+
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -400,4 +402,42 @@ func buildAssistantFragmentJSONL(sessionID, requestID string, outputTokens int, 
 	}
 	data, _ := json.Marshal(line)
 	return string(data)
+}
+
+// TestProcess_WorkingDirectoryTagFollowsCaptureMode pins that a metadata_only
+// export leaves out the session's working directory, whose absolute path
+// usually holds the OS account name, while the branch tag stays.
+func TestProcess_WorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	path := filepath.Join(dir, "cwd.jsonl")
+	if err := os.WriteFile(path, []byte(buildTestTranscript()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lines, _, err := transcript.Read(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coalesced, _ := Coalesce(lines)
+	for _, tc := range []struct {
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{agento11y.ContentCaptureModeFull, true},
+		{agento11y.ContentCaptureModeMetadataOnly, false},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			st := state.Load("cwd-" + tc.mode.String())
+			gens, _ := Process(coalesced, &st, Options{SessionID: "sess-integration", ContentCapture: tc.mode}, redact.New())
+			if len(gens) == 0 {
+				t.Fatal("expected at least 1 generation")
+			}
+			if _, present := gens[0].Tags["cwd"]; present != tc.want {
+				t.Errorf("cwd tag present = %v, want %v (tags %v)", present, tc.want, gens[0].Tags)
+			}
+			if gens[0].Tags["git.branch"] != "main" {
+				t.Errorf("git.branch = %q, want main", gens[0].Tags["git.branch"])
+			}
+		})
+	}
 }

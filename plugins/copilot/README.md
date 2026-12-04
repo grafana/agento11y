@@ -198,11 +198,11 @@ When the documented Copilot hook payloads provide it, the plugin exports:
 - subagent lifecycle metadata from `SubagentStart` and `SubagentStop`
 - timestamps and turn duration
 
-Exported generations are always tagged with:
+Exported generations are tagged with:
 
 - `entrypoint=copilot`
 - `hook.surface` — `copilot-cli` or `vscode`, inferred at runtime (see below)
-- `cwd` when Copilot includes it
+- `cwd` when Copilot includes it, except under `metadata_only`, because the absolute path usually contains the OS account name
 - `hook.source` when Copilot includes it
 
 ### Surface detection (`copilot-cli` vs `vscode`)

@@ -9,6 +9,7 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -143,7 +144,7 @@ func Map(in Inputs) Mapped {
 	}
 
 	tools := buildToolDefinitions(frag.Tools)
-	tags := buildTags(frag, in.Session)
+	tags := buildTags(frag, in.Session, in.ContentCapture)
 	input, output := buildMessages(frag, payloadMode, in.SkipPromptRedaction)
 	stopReason := strings.TrimSpace(frag.StopReason)
 	if stopReason == "" {
@@ -201,7 +202,7 @@ func Map(in Inputs) Mapped {
 	return Mapped{Start: start, Generation: gen, CallError: callErr}
 }
 
-func buildTags(frag *fragment.Fragment, session *fragment.Session) map[string]string {
+func buildTags(frag *fragment.Fragment, session *fragment.Session, mode agento11y.ContentCaptureMode) map[string]string {
 	tags := map[string]string{
 		"entrypoint": "copilot",
 	}
@@ -209,9 +210,7 @@ func buildTags(frag *fragment.Fragment, session *fragment.Session) map[string]st
 	if cwd == "" && session != nil {
 		cwd = session.Cwd
 	}
-	if cwd != "" {
-		tags["cwd"] = cwd
-	}
+	cwdtag.Set(tags, cwd, mode)
 	if branch := gitbranch.Resolve(cwd); branch != "" {
 		tags["git.branch"] = branch
 	}

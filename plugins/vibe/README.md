@@ -107,11 +107,11 @@ agento11y vibe --tag team=ai -- --workdir ~/src/app
 
 `--tag` is shorthand for `AGENTO11Y_TAGS`; flag tags merge onto (and override) any `AGENTO11Y_TAGS` already in the environment or `~/.config/agento11y/config.env`. The launcher merges the flags into `AGENTO11Y_TAGS` before it starts Mistral Vibe, and the SDK applies that value to every generation, so the hook never reparses them.
 
-The hook always attaches these built-in tags:
+The hook attaches these built-in tags:
 
 - `entrypoint=vibe`
 - `vibe.turn_seq` — the turn number within the session.
-- `cwd` — the working directory Mistral Vibe reports for the session.
+- `cwd` — the working directory Mistral Vibe reports for the session. Left out under `metadata_only`, because the absolute path usually contains the OS account name.
 - `git.branch` — current branch for that directory, or a 12-char short SHA on detached HEAD. Omitted outside a git checkout.
 
 Subagent turns are not tagged `subagent`. Mistral Vibe only exposes a session-level parent link, so the hook records `vibe.parent_session_id` on the child, and `vibe.child_session_id` when the child is reparented onto the parent conversation.

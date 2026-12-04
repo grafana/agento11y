@@ -2383,10 +2383,10 @@ describe("extension lifecycle", () => {
     });
   });
 
-  it("emits git.branch and cwd tags regardless of content capture mode", async () => {
-    // git.branch + cwd are low-cardinality session metadata, not message
-    // content; they ship in every content-capture mode (matches
-    // claude-code/cursor).
+  it("emits git.branch in every capture mode and cwd unless metadata_only", async () => {
+    // git.branch is low-cardinality session metadata and ships in every
+    // content-capture mode. cwd usually holds the OS account name, so
+    // metadata_only leaves it on the machine (matches claude-code/cursor).
     resolveGitBranchMock.mockReturnValue("feature-x");
 
     for (const mode of [
@@ -2446,10 +2446,11 @@ describe("extension lifecycle", () => {
       expect(resolveGitBranchMock, `mode=${mode}`).toHaveBeenCalledWith(
         ctx.cwd,
       );
-      expect(capturedSeed!.tags, `mode=${mode}`).toEqual({
-        "git.branch": "feature-x",
-        cwd: ctx.cwd,
-      });
+      expect(capturedSeed!.tags, `mode=${mode}`).toEqual(
+        mode === "metadata_only"
+          ? { "git.branch": "feature-x" }
+          : { "git.branch": "feature-x", cwd: ctx.cwd },
+      );
     }
   });
 

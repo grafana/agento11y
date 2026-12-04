@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
@@ -91,6 +92,11 @@ type Exporter struct {
 	// endpoint. nil skips the confirmation, for a test stub that records into
 	// memory and has nothing to deliver.
 	Confirm func(ctx context.Context) error
+	// ContentCapture is the mode the client exports with. Every source maps a
+	// turn at full capture, so prepare drops the working-directory tag when
+	// this mode may not carry it (package cwdtag). The zero value exports as
+	// metadata_only and drops it too.
+	ContentCapture agento11y.ContentCaptureMode
 }
 
 // NewExporter builds an Exporter that records through client and confirms
@@ -210,6 +216,7 @@ func NewTargetExporter(ctx context.Context, target Target, logger *log.Logger) (
 	}
 	exporter := NewExporter(client)
 	exporter.Target = resolved
+	exporter.ContentCapture = cfg.ContentCapture
 	return exporter, cleanup, nil
 }
 
@@ -293,6 +300,13 @@ func (e *Exporter) prepare(g *HistoricalGeneration) {
 	// Usage with no recorded tokens means the source carried none.
 	if gen.Usage == (agento11y.TokenUsage{}) {
 		q.ApproxUsage = true
+	}
+
+	// The session's working directory usually holds the OS account name, and
+	// the source's tag map is not this exporter's to change.
+	if _, ok := gen.Tags[cwdtag.Key]; ok && !cwdtag.Allowed(e.ContentCapture) {
+		gen.Tags = maps.Clone(gen.Tags)
+		delete(gen.Tags, cwdtag.Key)
 	}
 
 	e.applyTimestamps(gen, q)

@@ -114,10 +114,10 @@ agento11y pi --tag team=ai -- --resume
 
 `--tag` is shorthand for `AGENTO11Y_TAGS`; flag tags override matching values from the environment or `~/.config/agento11y/config.env`. Guards use the same precedence as generation exports: automatic tags, configured tags, then built-in tags.
 
-The plugin always attaches two built-in tags to every generation:
+The plugin attaches up to two built-in tags to each generation:
 
 - `git.branch` — current branch from the working directory, or a 12-char short SHA on detached HEAD. Omitted when not inside a git checkout.
-- `cwd` — the session working directory.
+- `cwd` — the session working directory. Left out under `metadata_only`, because the absolute path usually contains the OS account name. A local session still records it on the machine, and guard requests keep it, because a guard rule can match `tags.cwd`.
 
 One more tag appears on generations pi produces outside a user turn:
 
