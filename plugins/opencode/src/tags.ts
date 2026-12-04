@@ -15,9 +15,10 @@ export interface BuiltinTagInputs {
   isSubagent?: boolean;
   /**
    * The mode the generation is exported with. `metadata_only`, and `default`,
-   * which exports as `metadata_only`, leave out `cwd`: the absolute path
-   * usually holds the OS account name. A local session records with full
-   * capture, and the agento11y daemon drops `cwd` from the copy it forwards.
+   * which the plugin's config resolves to `metadata_only`, leave out `cwd`:
+   * the absolute path usually holds the OS account name. A local session
+   * records with full capture, and the agento11y daemon drops `cwd` from the
+   * copy it forwards.
    */
   contentCapture: ContentCaptureMode;
 }
@@ -41,8 +42,9 @@ export function buildBuiltinTags(
   return out;
 }
 
-// `metadata_only` keeps the working directory on the machine, and so does
-// `default`, which exports as `metadata_only`.
-function keepsCwd(mode: ContentCaptureMode | undefined): boolean {
+// `metadata_only` keeps the working directory on the machine. `default` is
+// treated the same way: config.ts already resolves it to `metadata_only`, and
+// a caller that passes it unresolved must not export the path either.
+function keepsCwd(mode: ContentCaptureMode): boolean {
   return mode !== "metadata_only" && mode !== "default";
 }
