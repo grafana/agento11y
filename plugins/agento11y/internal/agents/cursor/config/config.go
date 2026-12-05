@@ -52,7 +52,7 @@ func (c Config) Agent() string {
 // HasCredentials reports whether the canonical SIGIL_* credentials are
 // populated in the OS env.
 func HasCredentials() bool {
-	return dotenv.HasCredentials()
+	return dotenv.HasExportCredentials()
 }
 
 // FilePath is the dotenv config path for the consolidated binary.
