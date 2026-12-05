@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/guard"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/guardeval"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/localhealth"
 	"github.com/stretchr/testify/assert"
@@ -575,6 +577,80 @@ func TestServer_BranchMerges(t *testing.T) {
 		assert.Equal(t, "main", got.Branches[0].Name)
 		assert.Equal(t, "default", got.Branches[0].MergeStatus)
 	})
+}
+
+// TestServer_BranchMergesOptionShapedBranchDoesNotWriteOutsideRepo posts the
+// branch name HEAD resolves to, which is what the local viewer sends to
+// /api/v1/metrics/branch-merges. The name is a git log output option pointing
+// at a file outside the checkout. The handler must leave that file unchanged
+// and still report the real default branch.
+func TestServer_BranchMergesOptionShapedBranchDoesNotWriteOutsideRepo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the option value is a POSIX absolute path")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required for merge-status tests")
+	}
+	srv, _, _ := newTestServerStorage(t)
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "--initial-branch=main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "test")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), []byte("base\n"), 0o644))
+	run("add", "file")
+	run("commit", "-m", "init")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file"), []byte("changed\n"), 0o644))
+	run("commit", "-am", "change")
+
+	outside := filepath.Join(t.TempDir(), "local-file")
+	const sentinel = "sentinel-do-not-replace\n"
+	require.NoError(t, os.WriteFile(outside, []byte(sentinel), 0o644))
+	branch := "--output=" + outside
+	ref := "refs/heads/" + branch
+	run("check-ref-format", ref)
+	run("update-ref", ref, "HEAD")
+	run("reset", "--hard", "HEAD~1")
+	run("symbolic-ref", "HEAD", ref)
+	require.Equal(t, branch, gitbranch.Resolve(dir))
+
+	body, err := json.Marshal(map[string]any{
+		"branches": []map[string]string{
+			{"name": branch, "workspace": dir},
+			{"name": "main", "workspace": dir},
+		},
+	})
+	require.NoError(t, err)
+	resp := post(t, srv, "/api/v1/metrics/branch-merges", "application/json", string(body))
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var got struct {
+		Branches []struct {
+			Name        string `json:"name"`
+			MergeStatus string `json:"merge_status"`
+		} `json:"branches"`
+	}
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+	require.Len(t, got.Branches, 2)
+	assert.Equal(t, "default", got.Branches[1].MergeStatus)
+
+	gotBytes, err := os.ReadFile(outside)
+	require.NoError(t, err)
+	assert.Equal(t, sentinel, string(gotBytes), "branch %q replaced the file outside the checkout", branch)
 }
 
 func TestServer_ConversationFacetParams(t *testing.T) {
