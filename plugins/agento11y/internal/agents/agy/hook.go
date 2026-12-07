@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -36,9 +37,12 @@ type hookEvent struct {
 	Event        string   `json:"hookEventName"`
 	Conversation string   `json:"conversationId"`
 	Transcript   string   `json:"transcriptPath"`
-	Prompt       string   `json:"lastUserInput"`
-	CWD          string   `json:"cwd"`
-	Reason       string   `json:"terminationReason"`
+	Artifacts    string   `json:"artifactDirectoryPath"`
+	FullyIdle    *bool    `json:"fullyIdle"`
+	surface      surface
+	Prompt       string `json:"lastUserInput"`
+	CWD          string `json:"cwd"`
+	Reason       string `json:"terminationReason"`
 }
 
 type step = transcript.Step[toolCall]
@@ -51,10 +55,11 @@ type toolCall struct {
 
 // The Stop transcript contains the whole conversation. Only emit model calls
 // following the last user message, including when the user resumes a session.
-func latestCalls(r io.Reader, observed map[int]execution) ([]step, error) {
+func latestCalls(r io.Reader, observed map[int]execution) ([]step, string, error) {
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 64<<10), 16<<20)
 	var calls []step
+	var prompt string
 	active := false
 	for scan.Scan() {
 		if len(bytes.TrimSpace(scan.Bytes())) == 0 {
@@ -62,12 +67,13 @@ func latestCalls(r io.Reader, observed map[int]execution) ([]step, error) {
 		}
 		var item step
 		if err := json.Unmarshal(scan.Bytes(), &item); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		switch item.Type {
 		case "USER_INPUT":
 			active = true
 			calls = nil
+			prompt = transcript.UserRequest(item.Content)
 		case "PLANNER_RESPONSE":
 			if active && strings.TrimSpace(item.Model) != "" && !item.Created.IsZero() {
 				calls = append(calls, item)
@@ -78,10 +84,18 @@ func latestCalls(r io.Reader, observed map[int]execution) ([]step, error) {
 			}
 		}
 	}
-	return calls, scan.Err()
+	return calls, prompt, scan.Err()
 }
 
 func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
+	return hook(ctx, stdin, stdout, logger, cliSurface)
+}
+
+func DesktopHook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
+	return hook(ctx, stdin, stdout, logger, desktopSurface)
+}
+
+func hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger, client surface) error {
 	// An empty JSON object leaves the host's stop decision alone.
 	defer func() { _, _ = io.WriteString(stdout, "{}\n") }()
 	var event hookEvent
@@ -92,6 +106,11 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	if event.Conversation == "" {
 		return nil
 	}
+	detected := eventSurface(event.Transcript, event.Artifacts)
+	if detected != client && !(client == cliSurface && detected == "") {
+		return nil
+	}
+	event.surface = client
 	if event.Event == "PostToolUse" {
 		if err := rememberTool(event); err != nil {
 			logger.Printf("agy: capture tool: %v", err)
@@ -101,9 +120,22 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	if event.Event != "Stop" || event.Transcript == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
-	defer cancel()
-	if err := capture(ctx, event, logger); err != nil {
+	if client == desktopSurface && (eventSurface(event.Transcript) != desktopSurface || (event.FullyIdle != nil && !*event.FullyIdle)) {
+		return nil
+	}
+	if strings.HasPrefix(event.Transcript, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		event.Transcript = filepath.Join(home, event.Transcript[2:])
+	}
+	// Serialize Stop exports without blocking PostToolUse from recording results.
+	if err := fragmentstore.WithFileLock(event.statePath()+".capture", func() error {
+		ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
+		defer cancel()
+		return capture(ctx, event, logger)
+	}); err != nil {
 		logger.Printf("agy: capture: %v", err)
 	}
 	return nil
@@ -119,18 +151,21 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 	// step. Exporting under it would block PostToolUse in other processes,
 	// which wait 2s, and a killed export would leave the lock behind.
 	var snap session
-	if err := updateSession(e.Conversation, func(state *session, _ string) error {
+	if err := updateSession(e.statePath(), func(state *session, _ string) error {
 		snap = *state
 		return nil
 	}); err != nil {
 		return err
 	}
-	calls, err := latestCalls(f, snap.Tools)
+	calls, prompt, err := latestCalls(f, snap.Tools)
 	if err != nil || len(calls) == 0 {
 		return err
 	}
 	if calls[len(calls)-1].Index <= snap.Last {
 		return nil
+	}
+	if e.Prompt == "" {
+		e.Prompt = prompt
 	}
 	mode := envconfig.ResolveContentMode(logger)
 	protocol, err := envconfig.ResolveGenerationTransport()
@@ -181,7 +216,7 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 			return err
 		}
 		last := i+1 == len(calls)
-		if err := updateSession(e.Conversation, func(state *session, path string) error {
+		if err := updateSession(e.statePath(), func(state *session, path string) error {
 			state.Last = max(state.Last, s.Index)
 			if state.Exported == nil {
 				state.Exported = map[string]map[int]bool{}
@@ -217,12 +252,16 @@ func shutdown(fn func(context.Context) error) {
 
 func mapStep(e hookEvent, s step, first bool, end time.Time, reason string, mode agento11y.ContentCaptureMode, redactPrompt bool) (agento11y.GenerationStart, agento11y.Generation) {
 	version := envconfig.ResolveAgentVersion("")
+	builtInTags := tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD, ContentCapture: mode})
+	if e.surface != "" {
+		builtInTags["agy.surface"] = string(e.surface)
+	}
 	start := agento11y.GenerationStart{
-		ID:             transcript.GenerationID(e.Conversation, s.Index),
+		ID:             e.generationID(s.Index),
 		ConversationID: e.Conversation, AgentName: envconfig.ResolveAgentName("agy"), AgentVersion: version, EffectiveVersion: version,
 		Model: s.ModelRef(), Mode: agento11y.GenerationModeSync,
 		OperationName: "generateText", StartedAt: s.Created, ContentCapture: mode,
-		Tags: tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD, ContentCapture: mode}),
+		Tags: builtInTags,
 	}
 	if end.Before(s.Created) {
 		end = s.Created

@@ -38,6 +38,11 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 		}
 		return deny(out, event, "agento11y could not read the Antigravity guard event")
 	}
+	// Installed workspace guards belong to the CLI, even when the desktop
+	// app opens a workspace that already has them.
+	if client := eventSurface(e.Transcript, e.Artifacts); client == desktopSurface || client == ideSurface {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, guardTimeout(cfg))
 	defer cancel()
 	name, version := envconfig.ResolveAgentName("agy"), envconfig.ResolveAgentVersion("")

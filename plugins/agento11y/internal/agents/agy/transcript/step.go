@@ -49,3 +49,13 @@ func StatePath(id string) string {
 type LiveReceipts struct {
 	Exported map[string]map[int]bool `json:",omitempty"`
 }
+
+// UserRequest extracts the user text without the host-generated metadata.
+func UserRequest(content string) string {
+	if body, ok := strings.CutPrefix(content, "<USER_REQUEST>\n"); ok {
+		if text, _, ok := strings.Cut(body, "\n</USER_REQUEST>"); ok {
+			return text
+		}
+	}
+	return ""
+}

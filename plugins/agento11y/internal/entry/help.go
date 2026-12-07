@@ -96,7 +96,13 @@ func publicHelpPages() map[string]clihelp.Page {
 		children(name, "Commands", "install")
 	}
 	children("claude", "Experiments", "eval")
-	add("agy uninstall", "Remove the agento11y hook group from this workspace.", "")
+	pageAgy := pages["agy"]
+	pageAgy.Summary = "Configure Antigravity desktop and CLI capture, then launch agy. Arguments after -- belong to agy."
+	pages["agy"] = pageAgy
+	pageAgyInstall := pages["agy install"]
+	pageAgyInstall.Summary = "Configure Antigravity desktop and CLI capture without launching agy."
+	pages["agy install"] = pageAgyInstall
+	add("agy uninstall", "Remove agento11y hooks from this workspace and the personal Antigravity configuration.", "")
 	children("agy", "Removal", "uninstall")
 	add("kiro uninstall", "Remove agento11y hooks from the current workspace.", "")
 	children("kiro", "Removal", "uninstall")

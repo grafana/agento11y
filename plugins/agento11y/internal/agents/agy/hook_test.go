@@ -42,7 +42,9 @@ func (s *exportServer) generations() []map[string]any {
 func captureEnv(t *testing.T, reject map[string]int) *exportServer {
 	t.Helper()
 	envconfig.PinAliasEnvBlank(t)
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	s := &exportServer{reject: reject}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -82,10 +84,15 @@ func captureEnv(t *testing.T, reject map[string]int) *exportServer {
 
 func fireHook(t *testing.T, event map[string]any) {
 	t.Helper()
+	fireHookWith(t, Hook, event)
+}
+
+func fireHookWith(t *testing.T, hook func(context.Context, io.Reader, io.Writer, *log.Logger) error, event map[string]any) {
+	t.Helper()
 	raw, err := json.Marshal(event)
 	require.NoError(t, err)
 	var out bytes.Buffer
-	require.NoError(t, Hook(context.Background(), bytes.NewReader(raw), &out, log.New(io.Discard, "", 0)))
+	require.NoError(t, hook(context.Background(), bytes.NewReader(raw), &out, log.New(io.Discard, "", 0)))
 	require.Equal(t, "{}\n", out.String())
 }
 
@@ -172,7 +179,7 @@ func TestLatestCallsToleratesBlankLinesAndNames(t *testing.T) {
 		`{"type":"PLANNER_RESPONSE","step_index":2,"model":"gemini-test","created_at":"2026-01-01T00:00:02Z","tool_calls":[{"name":"  "},{"name":"read_file","args":{"Path":"a"}}]}`,
 		`   `,
 	}, "\n")
-	calls, err := latestCalls(strings.NewReader(rows), nil)
+	calls, _, err := latestCalls(strings.NewReader(rows), nil)
 	require.NoError(t, err)
 	require.Len(t, calls, 1)
 	_, gen := mapStep(hookEvent{Conversation: "c"}, calls[0], false, calls[0].Created, "", agento11y.ContentCaptureModeFull, false)
@@ -184,7 +191,7 @@ func TestLatestCallsToleratesBlankLinesAndNames(t *testing.T) {
 // A clock behind the step's own timestamp must not end a generation before it
 // starts, which OTel ingest would drop.
 func TestMapStepNeverEndsBeforeStart(t *testing.T) {
-	calls, err := latestCalls(strings.NewReader(twoToolTurn), nil)
+	calls, _, err := latestCalls(strings.NewReader(twoToolTurn), nil)
 	require.NoError(t, err)
 	start, gen := mapStep(hookEvent{Conversation: "c"}, calls[1], false, calls[0].Created, "", agento11y.ContentCaptureModeFull, false)
 	require.False(t, gen.CompletedAt.Before(start.StartedAt))
@@ -221,7 +228,7 @@ func TestPostToolUseIsNotBlockedByAnExport(t *testing.T) {
 // export leaves out the session's working directory, whose absolute path
 // usually holds the OS account name.
 func TestMapStepWorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
-	calls, err := latestCalls(strings.NewReader(`{"type":"USER_INPUT","step_index":0}
+	calls, _, err := latestCalls(strings.NewReader(`{"type":"USER_INPUT","step_index":0}
 {"type":"PLANNER_RESPONSE","step_index":1,"model":"gemini-test","created_at":"2026-01-01T00:00:01Z","tool_calls":[{"name":"read_file","args":{"Path":"a"}}]}`), nil)
 	require.NoError(t, err)
 	require.Len(t, calls, 1)
@@ -239,4 +246,54 @@ func TestMapStepWorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
 			require.Equal(t, "agy", start.Tags["entrypoint"])
 		})
 	}
+}
+
+func TestDesktopAndWorkspaceHooksExportEachClientOnce(t *testing.T) {
+	srv := captureEnv(t, nil)
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	const id = "d16cb795-4eb3-4801-823c-7e5162637f91"
+	const transcriptRows = `{"type":"USER_INPUT","step_index":0,"content":"<USER_REQUEST>\nconversation prompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>internal details</ADDITIONAL_METADATA>"}
+{"type":"PLANNER_RESPONSE","step_index":1,"model":"gemini-test","created_at":"2026-01-01T00:00:01Z","input_tokens":11,"output_tokens":1,"tool_calls":[{"name":"run_command","args":{"CommandLine":"printf sample"}}]}
+{"type":"GENERIC","step_index":2,"content":"sample tool output","created_at":"2026-01-01T00:00:02Z"}
+{"type":"PLANNER_RESPONSE","step_index":3,"model":"gemini-test","created_at":"2026-01-01T00:00:03Z","content":"conversation reply"}`
+
+	for _, client := range []struct{ dir, want string }{
+		{"antigravity", "desktop"},
+		{"antigravity-cli", "cli"},
+		{"antigravity-ide", ""},
+	} {
+		t.Run(client.dir, func(t *testing.T) {
+			before := len(srv.generations())
+			artifacts := filepath.Join(home, ".gemini", client.dir, "brain", id)
+			path := filepath.Join(artifacts, ".system_generated", "logs", "transcript_full.jsonl")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+			require.NoError(t, os.WriteFile(path, []byte(transcriptRows), 0o600))
+
+			for _, hook := range []func(context.Context, io.Reader, io.Writer, *log.Logger) error{Hook, DesktopHook} {
+				fireHookWith(t, hook, map[string]any{"hookEventName": "PostToolUse", "conversationId": id,
+					"artifactDirectoryPath": artifacts, "stepIdx": 2, "toolCall": map[string]any{"id": "native-id", "name": "run_command", "args": map[string]any{"CommandLine": "printf sample"}}})
+				for _, idle := range []bool{false, true, true} {
+					fireHookWith(t, hook, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path, "fullyIdle": idle})
+					if !idle && client.want == "desktop" {
+						require.Len(t, srv.generations(), before, "desktop must wait for the idle event")
+					}
+				}
+			}
+			got := srv.generations()[before:]
+			if client.want == "" {
+				require.Empty(t, got, "neither hook owns IDE events")
+				return
+			}
+			require.Len(t, got, 2)
+			require.Equal(t, client.want, got[0]["tags"].(map[string]any)["agy.surface"])
+			require.Contains(t, encoded(t, got[0]["input"]), "conversation prompt")
+			require.NotContains(t, encoded(t, got[0]["input"]), "internal details")
+			require.Contains(t, encoded(t, got[0]["output"]), "native-id")
+			require.Contains(t, encoded(t, got[1]["input"]), "sample tool output")
+			require.Contains(t, encoded(t, got[1]["output"]), "conversation reply")
+		})
+	}
+	got := srv.generations()
+	require.NotEqual(t, got[0]["id"], got[2]["id"], "client identities must not collide")
 }

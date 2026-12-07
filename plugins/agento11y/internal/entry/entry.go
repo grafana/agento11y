@@ -189,13 +189,14 @@ type agentLauncher func(ctx context.Context, args []string, localEnv *local.Laun
 // agents maps the argv agent name to its adapter Hook. The map is a package
 // var so tests can substitute mock hooks.
 var agents = map[string]agentHook{
-	"claude-code": claudecode.Hook,
-	"codex":       codex.Hook,
-	"copilot":     copilot.Hook,
-	"cursor":      cursor.Hook,
-	"vibe":        vibe.Hook,
-	"agy":         agy.Hook,
-	"kiro":        kiro.Hook,
+	"claude-code":    claudecode.Hook,
+	"codex":          codex.Hook,
+	"copilot":        copilot.Hook,
+	"cursor":         cursor.Hook,
+	"vibe":           vibe.Hook,
+	"agy":            agy.Hook,
+	agy.DesktopAgent: agy.DesktopHook,
+	"kiro":           kiro.Hook,
 }
 
 // launchers maps the argv name to its launcher adapter. Launchers are

@@ -13,6 +13,9 @@ import (
 )
 
 func TestAgyInstallAndUninstallDispatch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Chdir(t.TempDir())
 	old := execpath.Executable
 	execpath.Executable = func() (string, error) { return "/opt/homebrew/bin/agento11y", nil }

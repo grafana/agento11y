@@ -2,6 +2,7 @@ package agy
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,9 @@ import (
 )
 
 func TestWorkspaceHooks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Chdir(t.TempDir())
 	require.NoError(t, os.Mkdir(".agents", 0700))
 	require.NoError(t, os.WriteFile(hooksPath(), []byte(`{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`), 0600))
@@ -30,6 +34,33 @@ func TestWorkspaceHooks(t *testing.T) {
 	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
 }
 
+func TestInstallConfiguresDesktopAndPreservesOtherGlobalHooks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	global := filepath.Join(home, ".gemini", "config", "hooks.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(global), 0o700))
+	require.NoError(t, os.WriteFile(global, []byte(`{"other":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
+	changed, err := Install()
+	require.NoError(t, err)
+	require.True(t, changed)
+	raw, err := os.ReadFile(global)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "agento11y-desktop")
+	require.Contains(t, string(raw), "agy-desktop hook")
+	require.NotContains(t, string(raw), "PreToolUse")
+	require.Contains(t, string(raw), "PostToolUse")
+	require.Contains(t, string(raw), "audit")
+	changed, err = Install()
+	require.NoError(t, err)
+	require.False(t, changed)
+	require.NoError(t, Uninstall())
+	raw, err = os.ReadFile(global)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"other":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
+}
+
 func TestResumeCaptureModesAndUsage(t *testing.T) {
 	rows := `{"type":"USER_INPUT","step_index":0}
 {"type":"PLANNER_RESPONSE","model":"old","created_at":"2026-01-01T00:00:00Z"}
@@ -37,7 +68,7 @@ func TestResumeCaptureModesAndUsage(t *testing.T) {
 {"type":"PLANNER_RESPONSE","step_index":9,"model":"gemini-test","created_at":"2026-01-01T01:00:00Z","content":"answer","input_tokens":5,"cache_read_tokens":8,"output_tokens":3,"tool_calls":[{"name":"read_file","args":{"authorization":"secret-argument"}}]}
 {"type":"GENERIC","step_index":10,"content":"file contents"}`
 	records := map[int]execution{10: {ID: "native-call", Name: "read_file", Arguments: digest([]byte(`{"authorization":"secret-argument"}`))}}
-	calls, err := latestCalls(strings.NewReader(rows), records)
+	calls, _, err := latestCalls(strings.NewReader(rows), records)
 	require.NoError(t, err)
 	require.Len(t, calls, 1)
 	for _, mode := range []agento11y.ContentCaptureMode{agento11y.ContentCaptureModeMetadataOnly, agento11y.ContentCaptureModeNoToolContent, agento11y.ContentCaptureModeFullWithMetadataSpans} {
@@ -82,6 +113,9 @@ func TestResumeCaptureModesAndUsage(t *testing.T) {
 }
 
 func TestCustomHookIsPreserved(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Chdir(t.TempDir())
 	require.NoError(t, os.Mkdir(".agents", 0700))
 	_, err := Install()
@@ -109,6 +143,9 @@ func useExecutable(t *testing.T, path string) {
 // Moving the binary, or switching from sigil to agento11y, must not strand the
 // hook group: install points it at the current binary and uninstall removes it.
 func TestInstallFollowsAMovedBinary(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	for _, tc := range []struct{ name, from, to string }{
 		{"renamed", "/opt/homebrew/bin/sigil", "/opt/homebrew/bin/agento11y"},
 		{"moved", "/usr/local/bin/agento11y", "/home/me/bin/agento11y"},
@@ -142,6 +179,9 @@ func TestInstallFollowsAMovedBinary(t *testing.T) {
 }
 
 func TestUninstallLeavesACleanWorkspaceAlone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Chdir(t.TempDir())
 	require.NoError(t, Uninstall())
 	_, err := os.Stat(".agents")
