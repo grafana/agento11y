@@ -268,6 +268,8 @@ run = "GOWORK=off go test ./..."
 [tasks."test:go:weavertest"]
 description = "Run the Weaver conformance harness unit tests as standalone module"
 dir = "go/otelgenai/weavertest"
+# The policy tests skip without Weaver. 0.28.0 is the version semantic-conventions-genai v0.1.0 pins.
+tools."github:open-telemetry/weaver" = "0.28.0"
 run = "GOWORK=off go test ./..."
 
 [tasks."test:go:conformance"]

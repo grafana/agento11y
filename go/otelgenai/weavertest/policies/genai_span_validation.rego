@@ -17,6 +17,8 @@ _memory_ops := {
 	"delete_memory_store",
 }
 
+_inference_ops := {"chat", "generate_content", "text_completion"}
+
 # ─── Span name format (violation) ───────────────────────────────────────────
 
 _span_name_keyed_attr["chat"]              := "gen_ai.request.model"
@@ -26,11 +28,31 @@ _span_name_keyed_attr["embeddings"]        := "gen_ai.request.model"
 _span_name_keyed_attr["execute_tool"]      := "gen_ai.tool.name"
 _span_name_keyed_attr["invoke_agent"]      := "gen_ai.agent.name"
 _span_name_keyed_attr["create_agent"]      := "gen_ai.agent.name"
-_span_name_keyed_attr["invoke_workflow"]   := "gen_ai.workflow.name"
+_span_name_keyed_attr["invoke_runner"]     := "gen_ai.agent.name"
+_span_name_keyed_attr["realtime_inference"] := "gen_ai.request.model"
 _span_name_keyed_attr["retrieval"]         := "gen_ai.data_source.id"
 _span_name_keyed_attr["plan"]              := "gen_ai.agent.name"
 
-_operation_only_span_names := {"fetch_response"} | _memory_ops
+# From v0.1.0, workflows use the agent span type and its name rule.
+_span_name_keyed_attr["invoke_workflow"] := "gen_ai.workflow.name" if {
+	data["coverage-model"].spans["gen_ai.invoke_workflow.internal"]
+}
+
+_span_name_keyed_attr["invoke_workflow"] := "gen_ai.agent.name" if {
+	not data["coverage-model"].spans["gen_ai.invoke_workflow.internal"]
+}
+
+_operation_only_span_names := {"fetch_response", "user_speech"} | _memory_ops
+
+_operation_only_span(_, op) if {
+	op in _operation_only_span_names
+}
+
+# v0.1.0 names an in-process retrieval span `{gen_ai.operation.name}`.
+_operation_only_span(span, "retrieval") if {
+	span.kind == "internal"
+	data["coverage-model"].spans["gen_ai.retrieval"]
+}
 
 # Span name SHOULD be `{op}` (when the keyed attribute is absent) or
 # `{op} {value}` (when present). Mirrors the "SHOULD append when known"
@@ -60,6 +82,7 @@ deny contains _span_finding(
 	input.sample.span
 	op := _attr_value(input.sample.span, "gen_ai.operation.name")
 	keyed_attr := _span_name_keyed_attr[op]
+	not _operation_only_span(input.sample.span, op)
 	not _valid_op_and_attr_span_name(input.sample.span, op, keyed_attr)
 }
 
@@ -72,26 +95,57 @@ deny contains _span_finding(
 ) if {
 	input.sample.span
 	op := _attr_value(input.sample.span, "gen_ai.operation.name")
-	op in _operation_only_span_names
+	_operation_only_span(input.sample.span, op)
 	input.sample.span.name != op
 }
 
 # ─── Per-operation expected attributes (violation) ──────────────────────────
 
-_matching_span_type(op, _, "gen_ai.inference.client") if {
-	op in {"chat", "generate_content", "text_completion"}
+# Candidate span types by operation and span kind, v0.1.0 name first, so one
+# policy checks registries from before and after the v0.1.0 renames. "*"
+# matches every span kind.
+_inference_span_types := ["gen_ai.client.inference", "gen_ai.inference.client"]
+
+_named_span_type_candidates := {
+	"chat": {"*": _inference_span_types},
+	"generate_content": {"*": _inference_span_types},
+	"text_completion": {"*": _inference_span_types},
+	"embeddings": {"client": ["gen_ai.client.embeddings", "gen_ai.embeddings.client"]},
+	"invoke_agent": {
+		"client": ["gen_ai.client.invoke_agent", "gen_ai.invoke_agent.client"],
+		"internal": ["gen_ai.invoke_agent.internal"],
+	},
+	"invoke_runner": {"internal": ["gen_ai.invoke_agent.internal"]},
+	"invoke_workflow": {"internal": ["gen_ai.invoke_workflow.internal", "gen_ai.invoke_agent.internal"]},
+	"execute_tool": {"internal": ["gen_ai.execute_tool", "gen_ai.execute_tool.internal"]},
+	"retrieval": {
+		"client": ["gen_ai.retrieval.client"],
+		"internal": ["gen_ai.retrieval"],
+	},
 }
 
-_matching_span_type(op, _, "gen_ai.memory.client") if {
-	op in _memory_ops
+_span_type_candidates := object.union(
+	_named_span_type_candidates,
+	{op: {"*": ["gen_ai.memory.client"]} | some op in _memory_ops},
+)
+
+_kind_candidates(op, kind) := _span_type_candidates[op][kind]
+
+_kind_candidates(op, _) := _span_type_candidates[op]["*"]
+
+_matching_span_type(op, kind) := span_type if {
+	present := [candidate |
+		some candidate in _kind_candidates(op, kind)
+		data["coverage-model"].spans[candidate]
+	]
+	span_type := present[0]
 }
 
-_matching_span_type(op, kind, span_type) if {
-	not op in {"chat", "generate_content", "text_completion"}
-	not op in _memory_ops
+# Operations outside the table use the span type `gen_ai.{op}.{kind}`.
+_matching_span_type(op, kind) := span_type if {
+	not _span_type_candidates[op]
+	span_type := sprintf("gen_ai.%v.%v", [op, kind])
 	data["coverage-model"].spans[span_type]
-	startswith(span_type, sprintf("gen_ai.%v", [op]))
-	endswith(span_type, sprintf(".%v", [kind]))
 }
 
 # These recommended attributes have no value unless the request, response, or
@@ -120,7 +174,7 @@ _level_expected(level, attr) if {
 
 _internal_client_span(op, kind) if {
 	kind == "internal"
-	op in {"chat", "generate_content", "text_completion"}
+	op in _inference_ops
 }
 
 _internal_client_span(op, kind) if {
@@ -134,15 +188,13 @@ _unavailable_tool_agent(op, attr, level) if {
 	level == "recommended"
 	op == "execute_tool"
 	attr == "gen_ai.agent.name"
-	data["coverage-model"].tool_execution_kinds["gen_ai.execute_tool.load_skill.internal"]
+	count(data["coverage-model"].tool_execution_kinds) > 0
 }
 
 _expected_for_op(op, kind) := expected if {
 	data["coverage-model"].spans
 	not _internal_client_span(op, kind)
-	some span_type
-	_matching_span_type(op, kind, span_type)
-	attrs := data["coverage-model"].spans[span_type].attributes
+	attrs := data["coverage-model"].spans[_matching_span_type(op, kind)].attributes
 	expected := { attr |
 		some attr, level in attrs
 		_level_expected(level, attr)
@@ -150,21 +202,11 @@ _expected_for_op(op, kind) := expected if {
 	}
 }
 
-# In-process inference follows the client attribute contract except for the
-# remote endpoint address, which does not exist for an in-process model.
+# In-process inference and memory calls follow the client attribute contract
+# except for the remote endpoint address, which does not exist in process.
 _expected_for_op(op, "internal") := expected if {
-	op in {"chat", "generate_content", "text_completion"}
-	attrs := data["coverage-model"].spans["gen_ai.inference.client"].attributes
-	registry_expected := { attr |
-		some attr, level in attrs
-		_level_expected(level, attr)
-	}
-	expected := registry_expected - {"server.address"}
-}
-
-_expected_for_op(op, "internal") := expected if {
-	op in _memory_ops
-	attrs := data["coverage-model"].spans["gen_ai.memory.client"].attributes
+	_internal_client_span(op, "internal")
+	attrs := data["coverage-model"].spans[_matching_span_type(op, "internal")].attributes
 	registry_expected := { attr |
 		some attr, level in attrs
 		_level_expected(level, attr)
@@ -228,15 +270,11 @@ deny contains _span_finding(
 
 # ─── Per-operation span kind (violation) ────────────────────────────────────
 #
-# Declared kinds come from the coverage model. Inference and memory client
-# conventions additionally allow INTERNAL for same-process calls.
-_op_allowed_kind(op, span_type, span_def) := kind if {
-	startswith(span_type, sprintf("gen_ai.%v", [op]))
-	kind := span_def.kind
-}
-
+# Declared kinds come from the coverage model: the kinds of the candidate span
+# types it holds. Inference and memory client conventions additionally allow
+# INTERNAL for same-process calls.
 _expected_kinds_for_op[op] := {"client", "internal"} if {
-	some op in {"chat", "generate_content", "text_completion"}
+	some op in _inference_ops
 }
 
 _expected_kinds_for_op[op] := {"client", "internal"} if {
@@ -244,12 +282,22 @@ _expected_kinds_for_op[op] := {"client", "internal"} if {
 }
 
 _expected_kinds_for_op[op] := kinds if {
+	some op, by_kind in _named_span_type_candidates
+	not op in _inference_ops
+	kinds := { span_def.kind |
+		some candidates in by_kind
+		some span_type in candidates
+		span_def := data["coverage-model"].spans[span_type]
+	}
+	count(kinds) > 0
+}
+
+_expected_kinds_for_op[op] := kinds if {
 	some op in data["coverage-model"].enums["gen_ai.operation.name"]
-	not op in {"chat", "generate_content", "text_completion"}
-	not op in _memory_ops
-	kinds := { kind |
+	not _span_type_candidates[op]
+	kinds := { span_def.kind |
 		some span_type, span_def in data["coverage-model"].spans
-		kind := _op_allowed_kind(op, span_type, span_def)
+		startswith(span_type, sprintf("gen_ai.%v.", [op]))
 	}
 	count(kinds) > 0
 }
@@ -305,7 +353,7 @@ _valid_op_and_attr_span_name(span, op, attr_key) if {
 # Exported spans have no execution-kind discriminator. Accept the union of standard
 # tool forms, including the generic name even when skill attributes are present.
 _valid_op_and_attr_span_name(span, "execute_tool", "gen_ai.tool.name") if {
-	data["coverage-model"].tool_execution_kinds["gen_ai.execute_tool.load_skill.internal"]
+	count(data["coverage-model"].tool_execution_kinds) > 0
 	_valid_skill_process_span_name(span)
 }
 
