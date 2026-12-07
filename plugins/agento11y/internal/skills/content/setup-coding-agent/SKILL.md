@@ -212,7 +212,7 @@ rules in the Reference.
 | OpenCode | `agento11y opencode` | installs `@grafana/agento11y-opencode`; OpenCode 1.3.13 to 1.x or 2.0.22 to 2.x, other releases are refused; OpenCode 2 sessions get `--standalone` so a private server inherits launcher settings |
 | pi | `agento11y pi` | installs `@grafana/agento11y-pi` |
 | Vibe | `agento11y vibe` | shared Go binary via `hooks.toml` |
-| Google Antigravity | `agento11y agy` (desktop only: `agento11y agy install`) | personal hooks in `~/.gemini/config/hooks.json` for the CLI and desktop app; guards; CLI history import; reopen the app after install |
+| Google Antigravity | `agento11y agy` (desktop only: `agento11y agy install`) | global hooks in `~/.gemini/config/hooks.json` for the CLI and desktop app; guards; CLI history import; reopen the app after install |
 | Kiro CLI 3 (experimental) | `agento11y kiro -- chat` | current workspace hooks; prompts/tools only, no assistant text, model usage, cost, or guards |
 
 After the first `agento11y codex` launch, open `/hooks` inside Codex and trust

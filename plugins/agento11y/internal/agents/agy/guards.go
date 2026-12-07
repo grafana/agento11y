@@ -24,10 +24,10 @@ func guardTimeout(cfg envconfig.GuardsConfig) time.Duration {
 }
 
 // WorkspaceGuard handles a guard event from a workspace group that an
-// earlier release installed. While the personal group is installed, its
+// earlier release installed. While the global group is installed, its
 // guards evaluate the same event, so this one allows it without a check.
 func WorkspaceGuard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
-	if personalInstalled() {
+	if globalInstalled() {
 		return nil
 	}
 	return Guard(ctx, event, stdin, out, logger)

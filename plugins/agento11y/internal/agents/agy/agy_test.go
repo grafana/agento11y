@@ -30,12 +30,12 @@ func antigravityHome(t *testing.T) string {
 	return home
 }
 
-func personalPath(home string) string { return filepath.Join(home, ".gemini", "config", "hooks.json") }
+func globalPath(home string) string { return filepath.Join(home, ".gemini", "config", "hooks.json") }
 
-func TestPersonalHooks(t *testing.T) {
+func TestGlobalHooks(t *testing.T) {
 	home := antigravityHome(t)
 	t.Chdir(t.TempDir())
-	path := personalPath(home)
+	path := globalPath(home)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	require.NoError(t, os.WriteFile(path, []byte(`{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
 	changed, err := Install()
@@ -43,7 +43,7 @@ func TestPersonalHooks(t *testing.T) {
 	require.True(t, changed)
 	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
-	require.Contains(t, string(raw), "antigravity hook PreToolUse", "the personal group carries the guards")
+	require.Contains(t, string(raw), "antigravity hook PreToolUse", "the global group carries the guards")
 	require.Contains(t, string(raw), "antigravity hook PreInvocation")
 	require.Contains(t, string(raw), "audit")
 	changed, err = Install()
@@ -95,7 +95,7 @@ func TestInstallReportsAMissingHost(t *testing.T) {
 	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
 	_, err := Install()
 	require.ErrorIs(t, err, ErrHostNotFound)
-	_, err = os.Stat(personalPath(home))
+	_, err = os.Stat(globalPath(home))
 	require.ErrorIs(t, err, os.ErrNotExist, "a missing host must not get a config file")
 
 	// The desktop app alone is enough.
@@ -111,12 +111,12 @@ func TestInstallReportsAMissingHost(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// A broken personal hook file must not stop the CLI from starting, as the
+// A broken global hook file must not stop the CLI from starting, as the
 // shared launcher continues when a plugin install fails.
 func TestLaunchContinuesWhenInstallFails(t *testing.T) {
 	home := antigravityHome(t)
 	t.Chdir(t.TempDir())
-	path := personalPath(home)
+	path := globalPath(home)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	require.NoError(t, os.WriteFile(path, []byte(`{"agento11y":{"Stop":[{"type":"command","command":"custom"}]}}`), 0o600))
 	oldExec := execFn
@@ -188,7 +188,7 @@ func TestCustomHookIsPreserved(t *testing.T) {
 	t.Chdir(t.TempDir())
 	_, err := Install()
 	require.NoError(t, err)
-	path := personalPath(home)
+	path := globalPath(home)
 	original, err := os.ReadFile(path)
 	require.NoError(t, err)
 	cfg := strings.Replace(string(original), `"command":"`, `"command":"echo custom && `, 1)
@@ -237,7 +237,7 @@ func TestInstallFollowsAMovedBinary(t *testing.T) {
 			require.True(t, installed)
 			useExecutable(t, tc.from)
 			require.NoError(t, Uninstall())
-			raw, err := os.ReadFile(personalPath(home))
+			raw, err := os.ReadFile(globalPath(home))
 			require.NoError(t, err)
 			require.JSONEq(t, "{}", string(raw))
 		})
@@ -250,7 +250,7 @@ func TestUninstallLeavesACleanHomeAndWorkspaceAlone(t *testing.T) {
 	require.NoError(t, Uninstall())
 	_, err := os.Stat(".agents")
 	require.ErrorIs(t, err, os.ErrNotExist)
-	_, err = os.Stat(personalPath(home))
+	_, err = os.Stat(globalPath(home))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 

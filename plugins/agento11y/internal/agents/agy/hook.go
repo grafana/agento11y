@@ -134,17 +134,17 @@ func pendingFrom(calls []invocation, last int) int {
 	return 0
 }
 
-// Hook handles capture events from the personal hook group, for both the
+// Hook handles capture events from the global hook group, for both the
 // CLI and the desktop app.
 func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	return hook(ctx, stdin, stdout, logger)
 }
 
 // WorkspaceHook handles capture events from a workspace group that an
-// earlier release installed. While the personal group is installed, the
+// earlier release installed. While the global group is installed, the
 // host runs it for the same events, so this one does nothing.
 func WorkspaceHook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
-	if personalInstalled() {
+	if globalInstalled() {
 		_, _ = io.WriteString(stdout, "{}\n")
 		return nil
 	}

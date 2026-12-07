@@ -1,5 +1,5 @@
 // Package agy captures Google Antigravity CLI and desktop sessions through
-// one hook group in the personal Antigravity configuration.
+// one hook group in the global Antigravity configuration.
 package agy
 
 import (
@@ -25,7 +25,7 @@ import (
 
 const group = "agento11y"
 
-// HookAgent is the hook entry point of the personal hook group. Workspace
+// HookAgent is the hook entry point of the global hook group. Workspace
 // groups that earlier releases installed call `agy hook` instead, so the
 // binary can tell the two apart and run each event once.
 const HookAgent = "antigravity"
@@ -43,10 +43,10 @@ func workspaceTarget() hookTarget {
 	return hookTarget{path: hooksPath(), group: group, command: "agy hook", guards: true}
 }
 
-// personalTarget is the hook group in the personal Antigravity
+// globalTarget is the hook group in the global Antigravity
 // configuration. The CLI and the desktop app both load this file, as Claude
 // Code's CLI and desktop app share one user-scope plugin.
-func personalTarget() (hookTarget, error) {
+func globalTarget() (hookTarget, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return hookTarget{}, fmt.Errorf("resolve Antigravity home: %w", err)
@@ -206,19 +206,19 @@ func init() {
 	})
 }
 
-// Install writes the personal hook group, which captures the CLI in every
+// Install writes the global hook group, which captures the CLI in every
 // directory and the desktop app. It also removes the group an earlier
 // release wrote to the current workspace. Groups left in other workspaces
-// do nothing while the personal group is installed.
+// do nothing while the global group is installed.
 func Install() (bool, error) {
-	personal, err := personalTarget()
+	global, err := globalTarget()
 	if err != nil {
 		return false, err
 	}
-	if !hostPresent(filepath.Dir(filepath.Dir(personal.path))) {
+	if !hostPresent(filepath.Dir(filepath.Dir(global.path))) {
 		return false, fmt.Errorf("%w: install the agy CLI or open the desktop app once, then run this again", ErrHostNotFound)
 	}
-	changed, err := personal.update(false)
+	changed, err := global.update(false)
 	if err != nil {
 		return false, err
 	}
@@ -226,16 +226,16 @@ func Install() (bool, error) {
 	return changed || migrated, err
 }
 
-// Uninstall removes the personal hook group and the group an earlier
+// Uninstall removes the global hook group and the group an earlier
 // release wrote to the current workspace.
 func Uninstall() error {
-	personal, err := personalTarget()
+	global, err := globalTarget()
 	if err != nil {
 		return err
 	}
-	_, personalErr := personal.update(true)
+	_, globalErr := global.update(true)
 	_, workspaceErr := removeWorkspaceGroup()
-	return errors.Join(personalErr, workspaceErr)
+	return errors.Join(globalErr, workspaceErr)
 }
 
 // hostPresent reports whether the agy CLI is on PATH or either client has
@@ -262,29 +262,29 @@ func removeWorkspaceGroup() (bool, error) {
 	return changed, err
 }
 
-// personalInstalled reports whether the personal group is installed, for
+// globalInstalled reports whether the global group is installed, for
 // any binary path, so a workspace group from an earlier release can step
 // aside instead of running every event a second time.
-func personalInstalled() bool {
-	personal, err := personalTarget()
+func globalInstalled() bool {
+	global, err := globalTarget()
 	if err != nil {
 		return false
 	}
-	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](personal.path)
+	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](global.path)
 	if err != nil || groups == nil {
 		return false
 	}
 	raw, ok := (*groups)[group]
-	return ok && personal.owned(raw)
+	return ok && global.owned(raw)
 }
 
-// Status reports whether the personal hook group is current.
+// Status reports whether the global hook group is current.
 func Status(context.Context) (bool, string, error) {
-	personal, err := personalTarget()
+	global, err := globalTarget()
 	if err != nil {
 		return false, "", err
 	}
-	return personal.status()
+	return global.status()
 }
 
 func (target hookTarget) status() (bool, string, error) {
@@ -305,7 +305,7 @@ var (
 	execFn   launcher.ExecFunc = launcher.DefaultExec
 )
 
-// Launch installs the personal hook group and starts agy. A failed install
+// Launch installs the global hook group and starts agy. A failed install
 // does not stop the session: like the shared launcher used by Claude Code
 // and Codex, it reports the failure and runs agy without capture.
 func Launch(_ context.Context, args []string, env *local.LaunchEnv, _ io.Reader, _, stderr io.Writer, logger *log.Logger, _ string) error {

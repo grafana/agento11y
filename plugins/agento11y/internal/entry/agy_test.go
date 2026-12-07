@@ -20,7 +20,7 @@ func TestAgyInstallAndUninstallDispatch(t *testing.T) {
 	old := execpath.Executable
 	execpath.Executable = func() (string, error) { return "/opt/homebrew/bin/agento11y", nil }
 	t.Cleanup(func() { execpath.Executable = old })
-	personal := filepath.Join(home, ".gemini", "config", "hooks.json")
+	global := filepath.Join(home, ".gemini", "config", "hooks.json")
 	install := func() agentInstallResult {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
@@ -43,7 +43,7 @@ func TestAgyInstallAndUninstallDispatch(t *testing.T) {
 	if got := install(); got.Status != "installed" {
 		t.Fatalf("bad install receipt %+v", got)
 	}
-	raw, err := os.ReadFile(personal)
+	raw, err := os.ReadFile(global)
 	if err != nil || !strings.Contains(string(raw), "agento11y antigravity hook PreToolUse") {
 		t.Fatalf("hooks not installed: %v %s", err, raw)
 	}
@@ -52,7 +52,7 @@ func TestAgyInstallAndUninstallDispatch(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	withExit(t, func() { run([]string{"agy", "uninstall"}, strings.NewReader(""), &stdout, &stderr) })
-	raw, err = os.ReadFile(personal)
+	raw, err = os.ReadFile(global)
 	if err != nil || strings.Contains(string(raw), "agento11y") {
 		t.Fatalf("hooks not removed: %v %s", err, raw)
 	}
@@ -77,9 +77,9 @@ func TestAgyHookDispatch(t *testing.T) {
 		{"tool guard", []string{"agy", "hook", "PreToolUse"}, `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}`, `"decision":"deny"`},
 		{"prompt guard", []string{"agy", "hook", "PreInvocation"}, `{"hookEventName":"PreInvocation","lastUserInput":"hello"}`, `"terminationBehavior":"terminate"`},
 		{"capture", []string{"agy", "hook"}, `{"hookEventName":"Stop","conversationId":"c"}`, "{}\n"},
-		{"personal tool guard", []string{"antigravity", "hook", "PreToolUse"}, `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}`, `"decision":"deny"`},
-		{"personal prompt guard", []string{"antigravity", "hook", "PreInvocation"}, `{"hookEventName":"PreInvocation","lastUserInput":"hello"}`, `"terminationBehavior":"terminate"`},
-		{"personal capture", []string{"antigravity", "hook"}, `{"hookEventName":"Stop","conversationId":"c"}`, "{}\n"},
+		{"global tool guard", []string{"antigravity", "hook", "PreToolUse"}, `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}`, `"decision":"deny"`},
+		{"global prompt guard", []string{"antigravity", "hook", "PreInvocation"}, `{"hookEventName":"PreInvocation","lastUserInput":"hello"}`, `"terminationBehavior":"terminate"`},
+		{"global capture", []string{"antigravity", "hook"}, `{"hookEventName":"Stop","conversationId":"c"}`, "{}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer

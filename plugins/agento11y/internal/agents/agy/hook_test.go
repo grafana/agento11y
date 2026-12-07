@@ -301,9 +301,9 @@ func TestHookRoutesEachClient(t *testing.T) {
 	require.NotEqual(t, got[0]["id"], got[2]["id"], "client identities must not collide")
 }
 
-// A workspace group from an earlier release runs next to the personal group
+// A workspace group from an earlier release runs next to the global group
 // in that workspace. It must step aside, or every event would run twice.
-func TestWorkspaceGroupStepsAsideForThePersonalGroup(t *testing.T) {
+func TestWorkspaceGroupStepsAsideForTheGlobalGroup(t *testing.T) {
 	srv := captureEnv(t, nil)
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)
@@ -317,14 +317,14 @@ func TestWorkspaceGroupStepsAsideForThePersonalGroup(t *testing.T) {
 		return map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path}
 	}
 
-	// Without the personal group, the workspace group still captures.
+	// Without the global group, the workspace group still captures.
 	fireHookWith(t, WorkspaceHook, stop("before"))
 	require.Len(t, srv.generations(), 3)
 
 	_, err = Install()
 	require.NoError(t, err)
 	fireHookWith(t, WorkspaceHook, stop("after"))
-	require.Len(t, srv.generations(), 3, "the workspace group exported next to the personal group")
+	require.Len(t, srv.generations(), 3, "the workspace group exported next to the global group")
 	fireHook(t, stop("after"))
 	require.Len(t, srv.generations(), 6)
 
@@ -334,10 +334,10 @@ func TestWorkspaceGroupStepsAsideForThePersonalGroup(t *testing.T) {
 	event := `{"hookEventName":"PreToolUse","conversationId":"after","toolCall":{"id":"t","name":"read_file","args":{"Path":"a"}}}`
 	require.NoError(t, WorkspaceGuard(context.Background(), "PreToolUse", strings.NewReader(event), &out, log.New(io.Discard, "", 0)))
 	require.Empty(t, out.String())
-	require.Empty(t, *bodies, "the workspace guard evaluated next to the personal guard")
+	require.Empty(t, *bodies, "the workspace guard evaluated next to the global guard")
 	require.NoError(t, Guard(context.Background(), "PreToolUse", strings.NewReader(event), &out, log.New(io.Discard, "", 0)))
 	require.Len(t, *bodies, 1)
-	require.Contains(t, out.String(), `"decision":"deny"`, "the personal guard must still evaluate")
+	require.Contains(t, out.String(), `"decision":"deny"`, "the global guard must still evaluate")
 }
 
 // A Stop that was missed, for example because it gave up waiting for a
