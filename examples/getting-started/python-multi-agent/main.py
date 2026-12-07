@@ -75,10 +75,11 @@ def call_openai(system: str, user: str) -> tuple:
     return completion, completion.choices[0].message.content or "", completion.usage
 
 
-def record(rec, completion, user_prompt, response_text, usage):
-    """Record result on a generation recorder."""
+def generate(rec, system: str, user: str) -> str:
+    """Call OpenAI inside the generation block, record the result, and return the text."""
+    completion, response_text, usage = call_openai(system, user)
     rec.set_result(
-        input=[user_text_message(user_prompt)],
+        input=[user_text_message(user)],
         output=[assistant_text_message(response_text)],
         response_id=completion.id,
         response_model=completion.model,
@@ -88,14 +89,10 @@ def record(rec, completion, user_prompt, response_text, usage):
             output_tokens=usage.completion_tokens if usage else 0,
         ),
     )
+    return response_text
 
 
 # ── Step 1: fan-out — researcher and critic (no parents) ────────────────
-
-comp, research, usage = call_openai(
-    "You are a research analyst. Give a 2-sentence factual overview.", topic
-)
-print(f"Researcher: {research}\n")
 
 with agento11y.start_generation(
     GenerationStart(
@@ -105,16 +102,14 @@ with agento11y.start_generation(
         model=ModelRef(provider="openai", name=model),
     )
 ) as researcher_rec:
-    record(researcher_rec, comp, topic, research, usage)
+    research = generate(
+        researcher_rec, "You are a research analyst. Give a 2-sentence factual overview.", topic
+    )
+print(f"Researcher: {research}\n")
 
 if researcher_rec.err() is not None:
     print("SDK error:", researcher_rec.err())
 researcher_id = researcher_rec.last_generation.id
-
-comp, critique, usage = call_openai(
-    "You are a critical reviewer. List 2 counterarguments in 2 sentences.", topic
-)
-print(f"Critic: {critique}\n")
 
 with agento11y.start_generation(
     GenerationStart(
@@ -124,7 +119,10 @@ with agento11y.start_generation(
         model=ModelRef(provider="openai", name=model),
     )
 ) as critic_rec:
-    record(critic_rec, comp, topic, critique, usage)
+    critique = generate(
+        critic_rec, "You are a critical reviewer. List 2 counterarguments in 2 sentences.", topic
+    )
+print(f"Critic: {critique}\n")
 
 if critic_rec.err() is not None:
     print("SDK error:", critic_rec.err())
@@ -133,10 +131,6 @@ critic_id = critic_rec.last_generation.id
 # ── Step 2: fan-in — synthesizer depends on both ────────────────────────
 
 synth_prompt = f"Research:\n{research}\n\nCritique:\n{critique}"
-comp, synthesis, usage = call_openai(
-    "Combine the research and critique into a balanced 2-sentence summary.", synth_prompt
-)
-print(f"Synthesizer: {synthesis}\n")
 
 with agento11y.start_generation(
     GenerationStart(
@@ -147,7 +141,12 @@ with agento11y.start_generation(
         parent_generation_ids=[researcher_id, critic_id],
     )
 ) as synth_rec:
-    record(synth_rec, comp, synth_prompt, synthesis, usage)
+    synthesis = generate(
+        synth_rec,
+        "Combine the research and critique into a balanced 2-sentence summary.",
+        synth_prompt,
+    )
+print(f"Synthesizer: {synthesis}\n")
 
 if synth_rec.err() is not None:
     print("SDK error:", synth_rec.err())
