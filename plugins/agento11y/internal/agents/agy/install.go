@@ -1,5 +1,5 @@
-// Package agy captures Google Antigravity CLI and desktop sessions. The CLI
-// hooks live in each workspace and the desktop hooks in the personal config.
+// Package agy captures Google Antigravity CLI and desktop sessions through
+// one hook group in the personal Antigravity configuration.
 package agy
 
 import (
@@ -23,10 +23,12 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 )
 
-const (
-	group        = "agento11y"
-	desktopGroup = "agento11y-desktop"
-)
+const group = "agento11y"
+
+// HookAgent is the hook entry point of the personal hook group. Workspace
+// groups that earlier releases installed call `agy hook` instead, so the
+// binary can tell the two apart and run each event once.
+const HookAgent = "antigravity"
 
 type hookTarget struct {
 	path    string
@@ -35,17 +37,26 @@ type hookTarget struct {
 	guards  bool
 }
 
+// workspaceTarget is the hook group earlier releases wrote to the current
+// workspace. Install and uninstall only remove it.
 func workspaceTarget() hookTarget {
 	return hookTarget{path: hooksPath(), group: group, command: "agy hook", guards: true}
 }
 
-func desktopTarget() (hookTarget, error) {
+// personalTarget is the hook group in the personal Antigravity
+// configuration. The CLI and the desktop app both load this file, as Claude
+// Code's CLI and desktop app share one user-scope plugin.
+func personalTarget() (hookTarget, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return hookTarget{}, fmt.Errorf("resolve Antigravity home: %w", err)
 	}
-	return hookTarget{path: filepath.Join(home, ".gemini", "config", "hooks.json"), group: desktopGroup, command: DesktopAgent + " hook"}, nil
+	return hookTarget{path: filepath.Join(home, ".gemini", "config", "hooks.json"), group: group, command: HookAgent + " hook", guards: true}, nil
 }
+
+// errCustomised marks a group someone has edited, which install and
+// uninstall leave alone.
+var errCustomised = errors.New("customised")
 
 func hooksPath() string { return filepath.Join(".agents", "hooks.json") }
 
@@ -156,7 +167,7 @@ func (target hookTarget) update(remove bool) (bool, error) {
 		if exists {
 			current := matches(raw, want)
 			if !current && !target.owned(raw) {
-				return fmt.Errorf("customised %s group in %s", target.group, path)
+				return fmt.Errorf("%w %s group in %s", errCustomised, target.group, path)
 			}
 			if !remove && current {
 				return nil
@@ -182,59 +193,98 @@ func (target hookTarget) update(remove bool) (bool, error) {
 	return changed, err
 }
 
-// ErrDesktopNotFound means the Antigravity desktop app has no data directory
-// for this user. Managed setup can treat it as a skipped agent, as it does
-// for the ChatGPT desktop app.
-var ErrDesktopNotFound = errors.New("Antigravity desktop app data not found")
+// ErrHostNotFound means neither Antigravity client is set up for this user.
+// Managed setup can treat it as a skipped agent, as it does for a missing
+// Claude Code CLI.
+var ErrHostNotFound = errors.New("Antigravity not found")
 
 func init() {
 	agentinstall.Register(agentinstall.Spec{
-		Name:          DesktopAgent,
-		Install:       func(context.Context, io.Writer, *log.Logger) (bool, error) { return InstallDesktop() },
-		IsMissingHost: func(err error) bool { return errors.Is(err, ErrDesktopNotFound) },
+		Name:          "agy",
+		Install:       func(context.Context, io.Writer, *log.Logger) (bool, error) { return Install() },
+		IsMissingHost: func(err error) bool { return errors.Is(err, ErrHostNotFound) },
 	})
 }
 
-// Install configures the CLI hooks in the current workspace.
-func Install() (bool, error) { return workspaceTarget().update(false) }
-
-// Uninstall removes the CLI hooks from the current workspace.
-func Uninstall() error { _, err := workspaceTarget().update(true); return err }
-
-// InstallDesktop configures the desktop app's personal hooks. It needs the
-// app's data directory, which the app creates when it first runs.
-func InstallDesktop() (bool, error) {
-	desktop, err := desktopTarget()
+// Install writes the personal hook group, which captures the CLI in every
+// directory and the desktop app. It also removes the group an earlier
+// release wrote to the current workspace. Groups left in other workspaces
+// do nothing while the personal group is installed.
+func Install() (bool, error) {
+	personal, err := personalTarget()
 	if err != nil {
 		return false, err
 	}
-	data := filepath.Join(filepath.Dir(filepath.Dir(desktop.path)), "antigravity")
-	if info, err := os.Stat(data); err != nil || !info.IsDir() {
-		return false, fmt.Errorf("%w at %s; open the app once, then run this again", ErrDesktopNotFound, data)
+	if !hostPresent(filepath.Dir(filepath.Dir(personal.path))) {
+		return false, fmt.Errorf("%w: install the agy CLI or open the desktop app once, then run this again", ErrHostNotFound)
 	}
-	return desktop.update(false)
+	changed, err := personal.update(false)
+	if err != nil {
+		return false, err
+	}
+	migrated, err := removeWorkspaceGroup()
+	return changed || migrated, err
 }
 
-// UninstallDesktop removes the desktop app's personal hooks.
-func UninstallDesktop() error {
-	desktop, err := desktopTarget()
+// Uninstall removes the personal hook group and the group an earlier
+// release wrote to the current workspace.
+func Uninstall() error {
+	personal, err := personalTarget()
 	if err != nil {
 		return err
 	}
-	_, err = desktop.update(true)
-	return err
+	_, personalErr := personal.update(true)
+	_, workspaceErr := removeWorkspaceGroup()
+	return errors.Join(personalErr, workspaceErr)
 }
 
+// hostPresent reports whether the agy CLI is on PATH or either client has
+// created its data directory under gemini.
+func hostPresent(gemini string) bool {
+	if _, err := lookPath("agy"); err == nil {
+		return true
+	}
+	for _, dir := range []string{"antigravity", "antigravity-cli"} {
+		if info, err := os.Stat(filepath.Join(gemini, dir)); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// removeWorkspaceGroup removes an earlier release's group from the current
+// workspace. A group someone has edited stays, like any other group.
+func removeWorkspaceGroup() (bool, error) {
+	changed, err := workspaceTarget().update(true)
+	if errors.Is(err, errCustomised) {
+		return false, nil
+	}
+	return changed, err
+}
+
+// personalInstalled reports whether the personal group is installed, for
+// any binary path, so a workspace group from an earlier release can step
+// aside instead of running every event a second time.
+func personalInstalled() bool {
+	personal, err := personalTarget()
+	if err != nil {
+		return false
+	}
+	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](personal.path)
+	if err != nil || groups == nil {
+		return false
+	}
+	raw, ok := (*groups)[group]
+	return ok && personal.owned(raw)
+}
+
+// Status reports whether the personal hook group is current.
 func Status(context.Context) (bool, string, error) {
-	return workspaceTarget().status()
-}
-
-func DesktopStatus(context.Context) (bool, string, error) {
-	desktop, err := desktopTarget()
+	personal, err := personalTarget()
 	if err != nil {
 		return false, "", err
 	}
-	return desktop.status()
+	return personal.status()
 }
 
 func (target hookTarget) status() (bool, string, error) {
@@ -255,7 +305,7 @@ var (
 	execFn   launcher.ExecFunc = launcher.DefaultExec
 )
 
-// Launch installs the workspace CLI hooks and starts agy. A failed install
+// Launch installs the personal hook group and starts agy. A failed install
 // does not stop the session: like the shared launcher used by Claude Code
 // and Codex, it reports the failure and runs agy without capture.
 func Launch(_ context.Context, args []string, env *local.LaunchEnv, _ io.Reader, _, stderr io.Writer, logger *log.Logger, _ string) error {

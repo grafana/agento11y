@@ -134,15 +134,24 @@ func pendingFrom(calls []invocation, last int) int {
 	return 0
 }
 
+// Hook handles capture events from the personal hook group, for both the
+// CLI and the desktop app.
 func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
-	return hook(ctx, stdin, stdout, logger, cliSurface)
+	return hook(ctx, stdin, stdout, logger)
 }
 
-func DesktopHook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
-	return hook(ctx, stdin, stdout, logger, desktopSurface)
+// WorkspaceHook handles capture events from a workspace group that an
+// earlier release installed. While the personal group is installed, the
+// host runs it for the same events, so this one does nothing.
+func WorkspaceHook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
+	if personalInstalled() {
+		_, _ = io.WriteString(stdout, "{}\n")
+		return nil
+	}
+	return hook(ctx, stdin, stdout, logger)
 }
 
-func hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger, client surface) error {
+func hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	// An empty JSON object leaves the host's stop decision alone.
 	defer func() { _, _ = io.WriteString(stdout, "{}\n") }()
 	var event hookEvent
@@ -153,9 +162,16 @@ func hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	if event.Conversation == "" {
 		return nil
 	}
-	detected := eventSurface(event.Transcript, event.Artifacts)
-	if detected != client && !(client == cliSurface && detected == "") {
+	// The data paths name the client. The CLI sends them under
+	// antigravity-cli; an event without them is treated as the CLI's, as
+	// before desktop capture existed. IDE sessions are not captured.
+	client := eventSurface(event.Transcript, event.Artifacts)
+	switch client {
+	case ideSurface:
 		return nil
+	case "":
+		client = cliSurface
+	case cliSurface, desktopSurface:
 	}
 	event.surface = client
 	if event.Event == "PostToolUse" {

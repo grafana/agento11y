@@ -1,6 +1,6 @@
 # Google Antigravity
 
-Run `agento11y agy` from the workspace you want to observe with the Antigravity CLI. The launcher adds a hook group to `.agents/hooks.json` and starts the `agy` executable on your PATH. Arguments after `--` go to the CLI. If the hook group cannot be written, the launcher prints the error and starts `agy` without capture.
+Run `agento11y agy` to configure capture and start the `agy` executable on your PATH. Arguments after `--` go to the CLI. If the hooks cannot be written, the launcher prints the error and starts `agy` without capture.
 
 ```sh
 agento11y agy
@@ -8,23 +8,15 @@ agento11y agy --local
 agento11y agy -- --print 'Summarise this project'
 ```
 
-Use `agento11y agy install --json` to configure the workspace without launching the CLI. The hooks also run when you start `agy` directly in that workspace. Run `agento11y agy uninstall` to remove them from that workspace.
+The launcher adds one hook group to your personal Antigravity configuration, `~/.gemini/config/hooks.json`. The Antigravity CLI and the desktop app both load that file, so the group captures CLI sessions in every directory and desktop conversations, including those outside a project. This works like the user-scope plugin that Claude Code's CLI and desktop app share. If the desktop app was open during installation, reopen it to load the hooks.
 
-## Desktop app
+Use `agento11y agy install --json` to configure capture without launching the CLI, for example when you only use the desktop app. It reports `missing_host` and changes nothing when `agy` is not on your PATH and neither `~/.gemini/antigravity` nor `~/.gemini/antigravity-cli` exists. Run `agento11y agy uninstall` to remove the group. Install and uninstall preserve unrelated and customized hook groups. Antigravity's workspace trust and hook settings still apply. Run `agento11y doctor` to check the registration.
 
-The desktop app has no launcher. Run this command once to add a hook group to your personal Antigravity configuration in `~/.gemini/config/hooks.json`:
-
-```sh
-agento11y agy-desktop install
-```
-
-The desktop hooks apply to new turns in the app, including conversations outside a project. If the app was open during installation, reopen it to load the hooks. The command needs the app's data directory, `~/.gemini/antigravity`, which the app creates when it first runs. Without it, `agento11y agy-desktop install --json` reports `missing_host` and changes nothing. Run `agento11y agy-desktop uninstall` to remove the group.
-
-The workspace and desktop commands are independent. `agento11y agy install` and `agento11y agy uninstall` never change the desktop configuration, and the `agy-desktop` commands never change a workspace. Both preserve unrelated and customized hook groups. Antigravity's workspace trust and hook settings still apply. Run `agento11y doctor` from a workspace to check the CLI and desktop hook registrations.
+Earlier releases added the group to each workspace's `.agents/hooks.json` instead. `agento11y agy install` and `agento11y agy uninstall` remove that group from the current workspace. A workspace group left elsewhere does nothing while the personal group is installed, so no event is captured or guarded twice.
 
 For full conversation capture in Grafana Cloud, select **Full** when you run `agento11y login` or set `AGENTO11Y_CONTENT_CAPTURE_MODE=full` in the saved agento11y configuration. Both clients use that configuration. If you use the local receiver, enable Cloud forwarding to send a copy. In Grafana Cloud, open **Agent > Conversations** and filter by agent `agy`. The `agy.surface` tag identifies `cli` and `desktop` generations.
 
-The Antigravity IDE also runs workspace hooks, but its sessions are not captured. The hooks ignore events whose data is under `~/.gemini/antigravity-ide`.
+The Antigravity IDE is not captured. The hooks ignore capture events whose data is under `~/.gemini/antigravity-ide`.
 
 ## Captured data
 
@@ -34,7 +26,7 @@ The default `metadata_only` mode records usage and tool names. Use `no_tool_cont
 
 ## Prompt and tool guards
 
-Set `AGENTO11Y_GUARDS_ENABLED=true` to evaluate the first PreInvocation of each user turn and every PreToolUse. The guards are part of the workspace hook group. They apply to every Antigravity client that runs those hooks, including the desktop app and the IDE in a configured workspace. The desktop hook group has no guards, so desktop conversations outside a configured workspace are not checked. Cloud guard evaluation sends the submitted prompt or tool arguments even in metadata-only capture mode. Local mode uses the receiver's guard rules and relay settings.
+Set `AGENTO11Y_GUARDS_ENABLED=true` to evaluate the first PreInvocation of each user turn and every PreToolUse. The guards are part of the personal hook group, so they apply to the CLI and the desktop app in every directory, and to any other Antigravity client that runs the group. Cloud guard evaluation sends the submitted prompt or tool arguments even in metadata-only capture mode. Local mode uses the receiver's guard rules and relay settings.
 
 A prompt denial stops the turn before the model runs. A tool denial stops that tool call. On a pass, the hook writes nothing and leaves Antigravity to apply its own permissions. For a tool rewrite, the hook returns the changed arguments with Antigravity's `ask` decision. A transform that removes a top-level argument is blocked because Antigravity shallow-merges replacements. A prompt rewrite is also blocked because Antigravity cannot replace the submitted prompt. Warnings let the turn proceed.
 

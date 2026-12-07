@@ -189,14 +189,14 @@ type agentLauncher func(ctx context.Context, args []string, localEnv *local.Laun
 // agents maps the argv agent name to its adapter Hook. The map is a package
 // var so tests can substitute mock hooks.
 var agents = map[string]agentHook{
-	"claude-code":    claudecode.Hook,
-	"codex":          codex.Hook,
-	"copilot":        copilot.Hook,
-	"cursor":         cursor.Hook,
-	"vibe":           vibe.Hook,
-	"agy":            agy.Hook,
-	agy.DesktopAgent: agy.DesktopHook,
-	"kiro":           kiro.Hook,
+	"claude-code": claudecode.Hook,
+	"codex":       codex.Hook,
+	"copilot":     copilot.Hook,
+	"cursor":      cursor.Hook,
+	"vibe":        vibe.Hook,
+	"agy":         agy.WorkspaceHook,
+	agy.HookAgent: agy.Hook,
+	"kiro":        kiro.Hook,
 }
 
 // launchers maps the argv name to its launcher adapter. Launchers are
@@ -360,7 +360,6 @@ var (
 // gocyclo limit.
 var agentInstallers = map[string]bool{
 	"agy": true, "kiro": true, "claude": true, "copilot": true, "opencode": true, "pi": true, "chatgpt": true,
-	agy.DesktopAgent: true,
 }
 
 // Main is the entrypoint shared by cmd/agento11y and cmd/sigil.
@@ -619,7 +618,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 
 func dispatchHook(args []string, hook agentHook, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	ctx := context.Background()
-	if args[0] == "agy" && len(args) == 3 && (args[2] == "PreInvocation" || args[2] == "PreToolUse") {
+	if (args[0] == "agy" || args[0] == agy.HookAgent) && len(args) == 3 && (args[2] == "PreInvocation" || args[2] == "PreToolUse") {
+		if args[0] == "agy" {
+			return agy.WorkspaceGuard(ctx, args[2], stdin, stdout, logger)
+		}
 		return agy.Guard(ctx, args[2], stdin, stdout, logger)
 	}
 	return hook(ctx, stdin, stdout, logger)
@@ -1062,11 +1064,9 @@ func runAgentInstall(agent string, args []string, stdout, stderr io.Writer) {
 		closeLog()
 	case "chatgpt":
 		changed, err = chatgptInstall(context.Background(), writer)
-	case agy.DesktopAgent:
-		changed, err = agy.InstallDesktop()
 	}
 	switch {
-	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound), errors.Is(err, agy.ErrDesktopNotFound):
+	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound), errors.Is(err, agy.ErrHostNotFound):
 		result.Status = "missing_host"
 	case err != nil:
 		result.Status, result.Error = "error", err.Error()
@@ -1686,10 +1686,9 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 	}
 }
 
-// handleWorkspaceUninstall routes removal before the launcher can forward the
-// verb. It also removes the Antigravity desktop hooks, which have no launcher.
+// handleWorkspaceUninstall routes removal before the launcher can forward the verb.
 func handleWorkspaceUninstall(args []string, stderr io.Writer) bool {
-	if len(args) < 2 || (args[0] != "kiro" && args[0] != "agy" && args[0] != agy.DesktopAgent) || args[1] != "uninstall" {
+	if len(args) < 2 || (args[0] != "kiro" && args[0] != "agy") || args[1] != "uninstall" {
 		return false
 	}
 	if len(args) != 2 {
@@ -1698,11 +1697,8 @@ func handleWorkspaceUninstall(args []string, stderr io.Writer) bool {
 		return true
 	}
 	uninstall := kiroUninstall
-	switch args[0] {
-	case "agy":
+	if args[0] == "agy" {
 		uninstall = agy.Uninstall
-	case agy.DesktopAgent:
-		uninstall = agy.UninstallDesktop
 	}
 	if err := uninstall(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)

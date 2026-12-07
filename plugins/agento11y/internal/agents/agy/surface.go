@@ -11,8 +11,9 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/xdg"
 )
 
-// DesktopAgent is the hook entry point. Both clients report generations as agy.
-const DesktopAgent = "agy-desktop"
+// desktopNamespace keeps desktop state and generation IDs apart from the
+// CLI's. Both clients report generations as agy.
+const desktopNamespace = "agy-desktop"
 
 type surface string
 
@@ -104,14 +105,14 @@ func resolveExisting(path string) string {
 
 func (e hookEvent) statePath() string {
 	if e.surface == desktopSurface {
-		return filepath.Join(xdg.AppStateRoot(), DesktopAgent, xdg.SafeComponent(e.Conversation)+".json")
+		return filepath.Join(xdg.AppStateRoot(), desktopNamespace, xdg.SafeComponent(e.Conversation)+".json")
 	}
 	return transcript.StatePath(e.Conversation)
 }
 
 func (e hookEvent) generationID(index int) string {
 	if e.surface == desktopSurface {
-		return mapperutil.DeterministicID(DesktopAgent, e.Conversation, strconv.Itoa(index))
+		return mapperutil.DeterministicID(desktopNamespace, e.Conversation, strconv.Itoa(index))
 	}
 	return transcript.GenerationID(e.Conversation, index)
 }

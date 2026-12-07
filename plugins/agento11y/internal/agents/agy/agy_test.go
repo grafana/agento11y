@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,100 +16,111 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWorkspaceHooks(t *testing.T) {
+// antigravityHome gives the test a home directory where the Antigravity CLI
+// has run, and hides any agy on the test machine's PATH.
+func antigravityHome(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700))
+	old := lookPath
+	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	t.Cleanup(func() { lookPath = old })
+	return home
+}
+
+func personalPath(home string) string { return filepath.Join(home, ".gemini", "config", "hooks.json") }
+
+func TestPersonalHooks(t *testing.T) {
+	home := antigravityHome(t)
 	t.Chdir(t.TempDir())
-	require.NoError(t, os.Mkdir(".agents", 0700))
-	require.NoError(t, os.WriteFile(hooksPath(), []byte(`{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`), 0600))
+	path := personalPath(home)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte(`{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
 	changed, err := Install()
 	require.NoError(t, err)
 	require.True(t, changed)
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), "antigravity hook PreToolUse", "the personal group carries the guards")
+	require.Contains(t, string(raw), "antigravity hook PreInvocation")
+	require.Contains(t, string(raw), "audit")
 	changed, err = Install()
 	require.NoError(t, err)
 	require.False(t, changed)
 	installed, _, err := Status(t.Context())
 	require.NoError(t, err)
 	require.True(t, installed)
+	_, err = os.Stat(".agents")
+	require.ErrorIs(t, err, os.ErrNotExist, "install must not create workspace hooks")
 	require.NoError(t, Uninstall())
-	raw, err := os.ReadFile(hooksPath())
+	raw, err = os.ReadFile(path)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
 }
 
-func TestInstallDesktopPreservesOtherGlobalHooks(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+// Install removes the workspace group an earlier release wrote, so the CLI
+// does not run two groups there. Other and edited groups stay.
+func TestInstallMigratesTheWorkspaceGroup(t *testing.T) {
+	antigravityHome(t)
 	t.Chdir(t.TempDir())
-	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity"), 0o700))
-	global := filepath.Join(home, ".gemini", "config", "hooks.json")
-	require.NoError(t, os.MkdirAll(filepath.Dir(global), 0o700))
-	require.NoError(t, os.WriteFile(global, []byte(`{"other":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
-	changed, err := InstallDesktop()
+	require.NoError(t, os.Mkdir(".agents", 0o700))
+	require.NoError(t, os.WriteFile(hooksPath(), []byte(`{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
+	_, err := workspaceTarget().update(false)
+	require.NoError(t, err)
+	changed, err := Install()
 	require.NoError(t, err)
 	require.True(t, changed)
-	raw, err := os.ReadFile(global)
+	raw, err := os.ReadFile(hooksPath())
 	require.NoError(t, err)
-	require.Contains(t, string(raw), "agento11y-desktop")
-	require.Contains(t, string(raw), "agy-desktop hook")
-	require.NotContains(t, string(raw), "PreToolUse")
-	require.Contains(t, string(raw), "PostToolUse")
-	require.Contains(t, string(raw), "audit")
-	installed, _, err := DesktopStatus(context.Background())
+	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
+
+	edited := `{"agento11y":{"Stop":[{"type":"command","command":"echo custom"}]}}`
+	require.NoError(t, os.WriteFile(hooksPath(), []byte(edited), 0o600))
+	_, err = Install()
+	require.NoError(t, err, "an edited workspace group must not fail the install")
+	raw, err = os.ReadFile(hooksPath())
 	require.NoError(t, err)
-	require.True(t, installed)
-	changed, err = InstallDesktop()
-	require.NoError(t, err)
-	require.False(t, changed)
-	_, err = os.Stat(hooksPath())
-	require.ErrorIs(t, err, os.ErrNotExist, "desktop install must not touch the workspace")
-	require.NoError(t, UninstallDesktop())
-	raw, err = os.ReadFile(global)
-	require.NoError(t, err)
-	require.JSONEq(t, `{"other":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
+	require.JSONEq(t, edited, string(raw))
 }
 
-// The desktop and workspace hooks are managed apart, as the ChatGPT desktop
-// app is managed apart from the Codex CLI.
-func TestWorkspaceAndDesktopInstallsAreIndependent(t *testing.T) {
+func TestInstallReportsAMissingHost(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Chdir(t.TempDir())
-	global := filepath.Join(home, ".gemini", "config", "hooks.json")
+	old := lookPath
+	t.Cleanup(func() { lookPath = old })
+	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	_, err := Install()
+	require.ErrorIs(t, err, ErrHostNotFound)
+	_, err = os.Stat(personalPath(home))
+	require.ErrorIs(t, err, os.ErrNotExist, "a missing host must not get a config file")
 
-	_, err := InstallDesktop()
-	require.ErrorIs(t, err, ErrDesktopNotFound)
-	_, err = os.Stat(global)
-	require.ErrorIs(t, err, os.ErrNotExist, "a missing app must not get a config file")
-
+	// The desktop app alone is enough.
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity"), 0o700))
-	_, err = InstallDesktop()
-	require.NoError(t, err)
-	require.NoError(t, os.Mkdir(".agents", 0o700))
 	_, err = Install()
 	require.NoError(t, err)
-	before, err := os.ReadFile(global)
-	require.NoError(t, err)
 	require.NoError(t, Uninstall())
-	after, err := os.ReadFile(global)
+
+	// So is the CLI on PATH before its first run.
+	require.NoError(t, os.RemoveAll(filepath.Join(home, ".gemini")))
+	lookPath = func(string) (string, error) { return "/bin/agy", nil }
+	_, err = Install()
 	require.NoError(t, err)
-	require.Equal(t, string(before), string(after), "workspace uninstall must keep desktop capture")
 }
 
-// A broken personal or workspace hook file must not stop the CLI from
-// starting, as the shared launcher continues when a plugin install fails.
+// A broken personal hook file must not stop the CLI from starting, as the
+// shared launcher continues when a plugin install fails.
 func TestLaunchContinuesWhenInstallFails(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	home := antigravityHome(t)
 	t.Chdir(t.TempDir())
-	require.NoError(t, os.Mkdir(".agents", 0o700))
-	require.NoError(t, os.WriteFile(hooksPath(), []byte(`{"agento11y":{"Stop":[{"type":"command","command":"custom"}]}}`), 0o600))
-	oldLook, oldExec := lookPath, execFn
-	t.Cleanup(func() { lookPath, execFn = oldLook, oldExec })
+	path := personalPath(home)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte(`{"agento11y":{"Stop":[{"type":"command","command":"custom"}]}}`), 0o600))
+	oldExec := execFn
+	t.Cleanup(func() { execFn = oldExec })
 	lookPath = func(string) (string, error) { return "/bin/agy", nil }
 	launched := false
 	execFn = func(string, []string, []string) error { launched = true; return nil }
@@ -172,23 +184,20 @@ func TestResumeCaptureModesAndUsage(t *testing.T) {
 }
 
 func TestCustomHookIsPreserved(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	home := antigravityHome(t)
 	t.Chdir(t.TempDir())
-	require.NoError(t, os.Mkdir(".agents", 0700))
 	_, err := Install()
 	require.NoError(t, err)
-	original, err := os.ReadFile(hooksPath())
+	path := personalPath(home)
+	original, err := os.ReadFile(path)
 	require.NoError(t, err)
 	cfg := strings.Replace(string(original), `"command":"`, `"command":"echo custom && `, 1)
-	require.NoError(t, os.WriteFile(hooksPath(), []byte(cfg), 0600))
+	require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
 	_, err = Install()
 	require.Error(t, err)
 	require.Error(t, Uninstall())
-	raw, err := os.ReadFile(hooksPath())
+	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
-
 	require.JSONEq(t, cfg, string(raw))
 }
 
@@ -202,23 +211,21 @@ func useExecutable(t *testing.T, path string) {
 // Moving the binary, or switching from sigil to agento11y, must not strand the
 // hook group: install points it at the current binary and uninstall removes it.
 func TestInstallFollowsAMovedBinary(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
 	for _, tc := range []struct{ name, from, to string }{
 		{"renamed", "/opt/homebrew/bin/sigil", "/opt/homebrew/bin/agento11y"},
 		{"moved", "/usr/local/bin/agento11y", "/home/me/bin/agento11y"},
 		{"quoted path", "/Users/me/My Tools/agento11y", "/opt/homebrew/bin/agento11y"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			home := antigravityHome(t)
 			t.Chdir(t.TempDir())
 			useExecutable(t, tc.from)
-			from, err := execpath.HookCommand("agy hook")
+			from, err := execpath.HookCommand(HookAgent + " hook")
 			require.NoError(t, err)
 			_, err = Install()
 			require.NoError(t, err)
 			useExecutable(t, tc.to)
-			to, err := execpath.HookCommand("agy hook")
+			to, err := execpath.HookCommand(HookAgent + " hook")
 			require.NoError(t, err)
 			changed, err := Install()
 			require.NoError(t, err)
@@ -230,20 +237,20 @@ func TestInstallFollowsAMovedBinary(t *testing.T) {
 			require.True(t, installed)
 			useExecutable(t, tc.from)
 			require.NoError(t, Uninstall())
-			raw, err := os.ReadFile(hooksPath())
+			raw, err := os.ReadFile(personalPath(home))
 			require.NoError(t, err)
 			require.JSONEq(t, "{}", string(raw))
 		})
 	}
 }
 
-func TestUninstallLeavesACleanWorkspaceAlone(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+func TestUninstallLeavesACleanHomeAndWorkspaceAlone(t *testing.T) {
+	home := antigravityHome(t)
 	t.Chdir(t.TempDir())
 	require.NoError(t, Uninstall())
 	_, err := os.Stat(".agents")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(personalPath(home))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 

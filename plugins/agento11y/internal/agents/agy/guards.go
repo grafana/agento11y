@@ -23,6 +23,16 @@ func guardTimeout(cfg envconfig.GuardsConfig) time.Duration {
 	return min(time.Duration(cfg.TimeoutMs)*time.Millisecond+500*time.Millisecond, maxGuardTimeout)
 }
 
+// WorkspaceGuard handles a guard event from a workspace group that an
+// earlier release installed. While the personal group is installed, its
+// guards evaluate the same event, so this one allows it without a check.
+func WorkspaceGuard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
+	if personalInstalled() {
+		return nil
+	}
+	return Guard(ctx, event, stdin, out, logger)
+}
+
 // Guard handles the event named by the installed hook command. This also lets
 // fail-closed installations block malformed input before an event can be decoded.
 func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
@@ -38,9 +48,8 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 		}
 		return deny(out, event, "agento11y could not read the Antigravity guard event")
 	}
-	// Workspace guards apply to every Antigravity client that runs them,
-	// including the desktop app and the IDE in a configured workspace. The
-	// desktop hook group installs no guards, so nothing is evaluated twice.
+	// Guards apply to every Antigravity client that runs the hook group,
+	// whatever its data paths say.
 	ctx, cancel := context.WithTimeout(ctx, guardTimeout(cfg))
 	defer cancel()
 	name, version := envconfig.ResolveAgentName("agy"), envconfig.ResolveAgentVersion("")

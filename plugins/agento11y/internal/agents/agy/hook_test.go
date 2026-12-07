@@ -249,7 +249,9 @@ func TestMapStepWorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
 	}
 }
 
-func TestDesktopAndWorkspaceHooksExportEachClientOnce(t *testing.T) {
+// One hook group serves both clients: the data paths decide which one an
+// event belongs to, and each keeps its own checkpoint and generation IDs.
+func TestHookRoutesEachClient(t *testing.T) {
 	srv := captureEnv(t, nil)
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)
@@ -259,10 +261,12 @@ func TestDesktopAndWorkspaceHooksExportEachClientOnce(t *testing.T) {
 {"type":"GENERIC","step_index":2,"content":"sample tool output","created_at":"2026-01-01T00:00:02Z"}
 {"type":"PLANNER_RESPONSE","step_index":3,"model":"gemini-test","created_at":"2026-01-01T00:00:03Z","content":"conversation reply"}`
 
+	// The IDE runs first: a CLI checkpoint for the same conversation would
+	// otherwise hide an IDE export.
 	for _, client := range []struct{ dir, want string }{
+		{"antigravity-ide", ""},
 		{"antigravity", "desktop"},
 		{"antigravity-cli", "cli"},
-		{"antigravity-ide", ""},
 	} {
 		t.Run(client.dir, func(t *testing.T) {
 			before := len(srv.generations())
@@ -271,19 +275,17 @@ func TestDesktopAndWorkspaceHooksExportEachClientOnce(t *testing.T) {
 			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 			require.NoError(t, os.WriteFile(path, []byte(transcriptRows), 0o600))
 
-			for _, hook := range []func(context.Context, io.Reader, io.Writer, *log.Logger) error{Hook, DesktopHook} {
-				fireHookWith(t, hook, map[string]any{"hookEventName": "PostToolUse", "conversationId": id,
-					"artifactDirectoryPath": artifacts, "stepIdx": 2, "toolCall": map[string]any{"id": "native-id", "name": "run_command", "args": map[string]any{"CommandLine": "printf sample"}}})
-				for _, idle := range []bool{false, true, true} {
-					fireHookWith(t, hook, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path, "fullyIdle": idle})
-					if !idle && client.want == "desktop" {
-						require.Len(t, srv.generations(), before, "desktop must wait for the idle event")
-					}
+			fireHook(t, map[string]any{"hookEventName": "PostToolUse", "conversationId": id,
+				"artifactDirectoryPath": artifacts, "stepIdx": 2, "toolCall": map[string]any{"id": "native-id", "name": "run_command", "args": map[string]any{"CommandLine": "printf sample"}}})
+			for _, idle := range []bool{false, true, true} {
+				fireHook(t, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path, "fullyIdle": idle})
+				if !idle && client.want == "desktop" {
+					require.Len(t, srv.generations(), before, "desktop must wait for the idle event")
 				}
 			}
 			got := srv.generations()[before:]
 			if client.want == "" {
-				require.Empty(t, got, "neither hook owns IDE events")
+				require.Empty(t, got, "IDE sessions are not captured")
 				return
 			}
 			require.Len(t, got, 2)
@@ -297,6 +299,45 @@ func TestDesktopAndWorkspaceHooksExportEachClientOnce(t *testing.T) {
 	}
 	got := srv.generations()
 	require.NotEqual(t, got[0]["id"], got[2]["id"], "client identities must not collide")
+}
+
+// A workspace group from an earlier release runs next to the personal group
+// in that workspace. It must step aside, or every event would run twice.
+func TestWorkspaceGroupStepsAsideForThePersonalGroup(t *testing.T) {
+	srv := captureEnv(t, nil)
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700))
+	t.Chdir(t.TempDir())
+	// Ownership is recognised by the binary name, which is not the test's.
+	useExecutable(t, "/opt/homebrew/bin/agento11y")
+	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(twoToolTurn), 0o600))
+	stop := func(id string) map[string]any {
+		return map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path}
+	}
+
+	// Without the personal group, the workspace group still captures.
+	fireHookWith(t, WorkspaceHook, stop("before"))
+	require.Len(t, srv.generations(), 3)
+
+	_, err = Install()
+	require.NoError(t, err)
+	fireHookWith(t, WorkspaceHook, stop("after"))
+	require.Len(t, srv.generations(), 3, "the workspace group exported next to the personal group")
+	fireHook(t, stop("after"))
+	require.Len(t, srv.generations(), 6)
+
+	bodies, closeGuards := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
+	defer closeGuards()
+	var out bytes.Buffer
+	event := `{"hookEventName":"PreToolUse","conversationId":"after","toolCall":{"id":"t","name":"read_file","args":{"Path":"a"}}}`
+	require.NoError(t, WorkspaceGuard(context.Background(), "PreToolUse", strings.NewReader(event), &out, log.New(io.Discard, "", 0)))
+	require.Empty(t, out.String())
+	require.Empty(t, *bodies, "the workspace guard evaluated next to the personal guard")
+	require.NoError(t, Guard(context.Background(), "PreToolUse", strings.NewReader(event), &out, log.New(io.Discard, "", 0)))
+	require.Len(t, *bodies, 1)
+	require.Contains(t, out.String(), `"decision":"deny"`, "the personal guard must still evaluate")
 }
 
 // A Stop that was missed, for example because it gave up waiting for a
@@ -378,7 +419,7 @@ func TestStopWaitsForAConcurrentExport(t *testing.T) {
 }
 
 // Antigravity can report data paths with a leading ~/.
-func TestDesktopHookExpandsHomeInPaths(t *testing.T) {
+func TestHookExpandsHomeInPaths(t *testing.T) {
 	srv := captureEnv(t, nil)
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)
@@ -386,7 +427,7 @@ func TestDesktopHookExpandsHomeInPaths(t *testing.T) {
 	rel := filepath.Join(".gemini", "antigravity", "brain", id, ".system_generated", "logs", "transcript_full.jsonl")
 	require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(home, rel)), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(home, rel), []byte(twoToolTurn), 0o600))
-	fireHookWith(t, DesktopHook, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": "~/" + filepath.ToSlash(rel), "fullyIdle": true})
+	fireHook(t, map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": "~/" + filepath.ToSlash(rel), "fullyIdle": true})
 	got := srv.generations()
 	require.Len(t, got, 3)
 	require.Equal(t, "desktop", got[0]["tags"].(map[string]any)["agy.surface"])
