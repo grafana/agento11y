@@ -250,6 +250,16 @@ func TestGenAIPolicySpanTypeNaming(t *testing.T) {
 					"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "weather",
 					"gen_ai.tool.call.result": "sunny",
 				}),
+				// Weaver's OTLP receiver passes a kvlist as null and an array of
+				// kvlists as []. Null is skipped. [] still fails the object schema.
+				policySample(t, "execute_tool kvlist", "internal", map[string]any{
+					"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "kvlist",
+					"gen_ai.tool.call.result": nil,
+				}),
+				policySample(t, "execute_tool list", "internal", map[string]any{
+					"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "list",
+					"gen_ai.tool.call.result": []any{},
+				}),
 				policySample(t, "search_memory store", "internal", map[string]any{
 					"gen_ai.operation.name": "search_memory",
 				}),
@@ -281,6 +291,7 @@ func TestGenAIPolicySpanTypeNaming(t *testing.T) {
 				// Detail leaves out operation=execute_tool because it repeats the span name.
 				{Span: "execute_tool", ID: "genai_expected_attribute_missing", Level: LevelViolation, Detail: "missing_attribute=gen_ai.tool.name"}: true,
 				{Span: "chat malformed", ID: "genai_content_schema", Level: LevelViolation, Target: "gen_ai.output.messages"}:                       true,
+				{Span: "execute_tool list", ID: "genai_content_schema", Level: LevelViolation, Target: "gen_ai.tool.call.result"}:                   true,
 			}
 			// From v0.1.0 a string value gets one finding, genai_content_not_structured.
 			// Before it, only invalid JSON is reported, and a plain-text tool result passes.

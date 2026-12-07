@@ -99,7 +99,11 @@ deny contains result if {
 }
 
 # Structured values arrive as JSON values, not strings, so they are matched
-# against the schema directly.
+# against the schema directly. Weaver's OTLP receiver turns a kvlist into null
+# and drops kvlist items from an array. Null is skipped. An array is still
+# checked. The content schemas set no minimum length, so an array that lost
+# items fails only where the original fails too, for example an array where
+# the schema wants an object.
 deny contains result if {
 	input.sample.attribute
 	attr_name := input.sample.attribute.name

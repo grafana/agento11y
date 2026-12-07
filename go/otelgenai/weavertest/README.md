@@ -103,9 +103,11 @@ The policies add what the registry cannot express on its own:
 `SampleFromSpan` encodes an OTLP kvlist value as a JSON object, and an empty
 value inside one as `null`. It accepts a kvlist only in the content attributes
 the policy checks. For any other attribute, and for a kvlist with a repeated
-key, it returns an error. Only `LiveCheck` checks structured values. Weaver's
-OTLP receiver, which `Start` uses, drops kvlist values, so the policy gets null
-or an empty array and checks nothing.
+key, it returns an error. Only `LiveCheck` checks the objects inside structured
+values. Weaver's OTLP receiver, which `Start` uses, drops kvlist values. A
+kvlist attribute reaches the policy as null and gets no finding. An array loses
+its kvlist items, and the policy checks the rest: an array of kvlists passes an
+array schema and fails an object schema.
 
 Weaver's OTLP receiver does not retain original structured log values in its
 report. Tests that need to compare those values must use an in-memory log
