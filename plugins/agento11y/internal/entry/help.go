@@ -34,6 +34,9 @@ func publicHelpPages() map[string]clihelp.Page {
 	add("chatgpt", "Manage capture for Codex threads in the ChatGPT desktop app. ChatGPT is a GUI app and has no launcher.", "<command>")
 	add("chatgpt install", "Register the agento11y-codex plugin through the app's bundled Codex CLI without prompting. Trust its hooks in Settings > Hooks afterwards.", "[--json]")
 	add("chatgpt uninstall", "Remove the agento11y-codex plugin. The plugin is shared with the Codex CLI.", "")
+	add("agy-desktop", "Manage capture for the Antigravity desktop app. The desktop app has no launcher.", "<command>")
+	add("agy-desktop install", "Add agento11y hooks to the personal Antigravity configuration without prompting. Reopen the app to load them.", "[--json]")
+	add("agy-desktop uninstall", "Remove agento11y hooks from the personal Antigravity configuration.", "")
 	add("local", "Manage the local capture daemon and viewer.", "<command>")
 	for _, row := range []clihelp.Row{{Name: "start", Description: "Start the receiver if needed and print its address."}, {Name: "open", Description: "Start the receiver if needed, print its address, and try to open the viewer."}, {Name: "status", Description: "Report whether the receiver is running."}, {Name: "stop", Description: "Stop the receiver."}, {Name: "restart", Description: "Stop and start the receiver."}} {
 		usage := ""
@@ -82,9 +85,10 @@ func publicHelpPages() map[string]clihelp.Page {
 	}
 	children("", "Setup", "login", "doctor", "agents")
 	children("", "Launchers", launcherNames...)
-	children("", "Commands", "chatgpt", "cursor", "guards", "harbor", "local", "history", "skills", "help")
+	children("", "Commands", "agy-desktop", "chatgpt", "cursor", "guards", "harbor", "local", "history", "skills", "help")
 	children("guards", "Commands", "test")
 	children("agents", "Commands", "reconcile")
+	children("agy-desktop", "Commands", "install", "uninstall")
 	children("chatgpt", "Commands", "install", "uninstall")
 	children("cursor", "Commands", "install", "uninstall")
 	children("local", "Commands", "start", "open", "status", "stop", "restart")
@@ -96,13 +100,7 @@ func publicHelpPages() map[string]clihelp.Page {
 		children(name, "Commands", "install")
 	}
 	children("claude", "Experiments", "eval")
-	pageAgy := pages["agy"]
-	pageAgy.Summary = "Configure Antigravity desktop and CLI capture, then launch agy. Arguments after -- belong to agy."
-	pages["agy"] = pageAgy
-	pageAgyInstall := pages["agy install"]
-	pageAgyInstall.Summary = "Configure Antigravity desktop and CLI capture without launching agy."
-	pages["agy install"] = pageAgyInstall
-	add("agy uninstall", "Remove agento11y hooks from this workspace and the personal Antigravity configuration.", "")
+	add("agy uninstall", "Remove the agento11y hook group from this workspace.", "")
 	children("agy", "Removal", "uninstall")
 	add("kiro uninstall", "Remove agento11y hooks from the current workspace.", "")
 	children("kiro", "Removal", "uninstall")
@@ -175,7 +173,7 @@ func helpFlags(path string) *flag.FlagSet {
 		return historyHelpFlags()
 	case path == "claude eval import":
 		return claudeEvalHelpFlags()
-	case path == "agy install" || path == "kiro install" || path == "claude install" || path == "copilot install" || path == "opencode install" || path == "pi install" || path == "chatgpt install":
+	case path == "agy install" || path == "kiro install" || path == "claude install" || path == "copilot install" || path == "opencode install" || path == "pi install" || path == "chatgpt install" || path == "agy-desktop install":
 		fs, _ := newJSONFlags(path)
 		return fs
 	default:
@@ -215,7 +213,7 @@ func usageError(stderr io.Writer, path, message string) {
 
 // helpGroups are command groups that print their help when run without a subcommand.
 var helpGroups = map[string]bool{
-	"local": true, "history": true, "skills": true, "agents": true, "chatgpt": true, "cursor": true, "claude eval": true, "harbor": true,
+	"local": true, "history": true, "skills": true, "agents": true, "agy-desktop": true, "chatgpt": true, "cursor": true, "claude eval": true, "harbor": true,
 }
 
 func routeHelp(args []string, stdout, stderr io.Writer) bool {

@@ -1,4 +1,5 @@
-// Package agy captures Google Antigravity CLI and desktop sessions.
+// Package agy captures Google Antigravity CLI and desktop sessions. The CLI
+// hooks live in each workspace and the desktop hooks in the personal config.
 package agy
 
 import (
@@ -15,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agentinstall"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/execpath"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/launcher"
@@ -180,28 +182,47 @@ func (target hookTarget) update(remove bool) (bool, error) {
 	return changed, err
 }
 
-// Install configures workspace CLI hooks and the desktop app's personal hooks.
-func Install() (bool, error) {
-	desktop, err := desktopTarget()
-	if err != nil {
-		return false, err
-	}
-	workspaceChanged, err := workspaceTarget().update(false)
-	if err != nil {
-		return false, err
-	}
-	desktopChanged, err := desktop.update(false)
-	return workspaceChanged || desktopChanged, err
+// ErrDesktopNotFound means the Antigravity desktop app has no data directory
+// for this user. Managed setup can treat it as a skipped agent, as it does
+// for the ChatGPT desktop app.
+var ErrDesktopNotFound = errors.New("Antigravity desktop app data not found")
+
+func init() {
+	agentinstall.Register(agentinstall.Spec{
+		Name:          DesktopAgent,
+		Install:       func(context.Context, io.Writer, *log.Logger) (bool, error) { return InstallDesktop() },
+		IsMissingHost: func(err error) bool { return errors.Is(err, ErrDesktopNotFound) },
+	})
 }
 
-func Uninstall() error {
-	_, workspaceErr := workspaceTarget().update(true)
+// Install configures the CLI hooks in the current workspace.
+func Install() (bool, error) { return workspaceTarget().update(false) }
+
+// Uninstall removes the CLI hooks from the current workspace.
+func Uninstall() error { _, err := workspaceTarget().update(true); return err }
+
+// InstallDesktop configures the desktop app's personal hooks. It needs the
+// app's data directory, which the app creates when it first runs.
+func InstallDesktop() (bool, error) {
 	desktop, err := desktopTarget()
 	if err != nil {
-		return errors.Join(workspaceErr, err)
+		return false, err
 	}
-	_, desktopErr := desktop.update(true)
-	return errors.Join(workspaceErr, desktopErr)
+	data := filepath.Join(filepath.Dir(filepath.Dir(desktop.path)), "antigravity")
+	if info, err := os.Stat(data); err != nil || !info.IsDir() {
+		return false, fmt.Errorf("%w at %s; open the app once, then run this again", ErrDesktopNotFound, data)
+	}
+	return desktop.update(false)
+}
+
+// UninstallDesktop removes the desktop app's personal hooks.
+func UninstallDesktop() error {
+	desktop, err := desktopTarget()
+	if err != nil {
+		return err
+	}
+	_, err = desktop.update(true)
+	return err
 }
 
 func Status(context.Context) (bool, string, error) {
@@ -228,13 +249,28 @@ func (target hookTarget) status() (bool, string, error) {
 	return matches((*groups)[target.group], want), "", nil
 }
 
-func Launch(_ context.Context, args []string, env *local.LaunchEnv, _ io.Reader, _, _ io.Writer, _ *log.Logger, _ string) error {
-	bin, err := exec.LookPath("agy")
+// lookPath and execFn are test seams, as in the Kiro launcher.
+var (
+	lookPath                   = exec.LookPath
+	execFn   launcher.ExecFunc = launcher.DefaultExec
+)
+
+// Launch installs the workspace CLI hooks and starts agy. A failed install
+// does not stop the session: like the shared launcher used by Claude Code
+// and Codex, it reports the failure and runs agy without capture.
+func Launch(_ context.Context, args []string, env *local.LaunchEnv, _ io.Reader, _, stderr io.Writer, logger *log.Logger, _ string) error {
+	bin, err := lookPath("agy")
 	if err != nil {
 		return err
 	}
 	if _, err := Install(); err != nil {
-		return err
+		if logger != nil {
+			logger.Printf("install agy hooks: %v", err)
+		}
+		fmt.Fprintf(stderr,
+			"agento11y: install of agento11y hooks for agy failed: %v\n"+
+				"agento11y: continuing without agento11y capture. To retry manually:\n"+
+				"          agento11y agy install\n", err)
 	}
-	return launcher.Exec(launcher.DefaultExec, bin, "agy", args, local.Environ(env))
+	return launcher.Exec(execFn, bin, "agy", args, local.Environ(env))
 }

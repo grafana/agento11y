@@ -1,6 +1,9 @@
 package agy
 
 import (
+	"context"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,15 +37,16 @@ func TestWorkspaceHooks(t *testing.T) {
 	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
 }
 
-func TestInstallConfiguresDesktopAndPreservesOtherGlobalHooks(t *testing.T) {
+func TestInstallDesktopPreservesOtherGlobalHooks(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Chdir(t.TempDir())
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity"), 0o700))
 	global := filepath.Join(home, ".gemini", "config", "hooks.json")
 	require.NoError(t, os.MkdirAll(filepath.Dir(global), 0o700))
 	require.NoError(t, os.WriteFile(global, []byte(`{"other":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
-	changed, err := Install()
+	changed, err := InstallDesktop()
 	require.NoError(t, err)
 	require.True(t, changed)
 	raw, err := os.ReadFile(global)
@@ -52,13 +56,66 @@ func TestInstallConfiguresDesktopAndPreservesOtherGlobalHooks(t *testing.T) {
 	require.NotContains(t, string(raw), "PreToolUse")
 	require.Contains(t, string(raw), "PostToolUse")
 	require.Contains(t, string(raw), "audit")
-	changed, err = Install()
+	installed, _, err := DesktopStatus(context.Background())
+	require.NoError(t, err)
+	require.True(t, installed)
+	changed, err = InstallDesktop()
 	require.NoError(t, err)
 	require.False(t, changed)
-	require.NoError(t, Uninstall())
+	_, err = os.Stat(hooksPath())
+	require.ErrorIs(t, err, os.ErrNotExist, "desktop install must not touch the workspace")
+	require.NoError(t, UninstallDesktop())
 	raw, err = os.ReadFile(global)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"other":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
+}
+
+// The desktop and workspace hooks are managed apart, as the ChatGPT desktop
+// app is managed apart from the Codex CLI.
+func TestWorkspaceAndDesktopInstallsAreIndependent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	global := filepath.Join(home, ".gemini", "config", "hooks.json")
+
+	_, err := InstallDesktop()
+	require.ErrorIs(t, err, ErrDesktopNotFound)
+	_, err = os.Stat(global)
+	require.ErrorIs(t, err, os.ErrNotExist, "a missing app must not get a config file")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity"), 0o700))
+	_, err = InstallDesktop()
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(".agents", 0o700))
+	_, err = Install()
+	require.NoError(t, err)
+	before, err := os.ReadFile(global)
+	require.NoError(t, err)
+	require.NoError(t, Uninstall())
+	after, err := os.ReadFile(global)
+	require.NoError(t, err)
+	require.Equal(t, string(before), string(after), "workspace uninstall must keep desktop capture")
+}
+
+// A broken personal or workspace hook file must not stop the CLI from
+// starting, as the shared launcher continues when a plugin install fails.
+func TestLaunchContinuesWhenInstallFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir(".agents", 0o700))
+	require.NoError(t, os.WriteFile(hooksPath(), []byte(`{"agento11y":{"Stop":[{"type":"command","command":"custom"}]}}`), 0o600))
+	oldLook, oldExec := lookPath, execFn
+	t.Cleanup(func() { lookPath, execFn = oldLook, oldExec })
+	lookPath = func(string) (string, error) { return "/bin/agy", nil }
+	launched := false
+	execFn = func(string, []string, []string) error { launched = true; return nil }
+	var stderr strings.Builder
+	require.NoError(t, Launch(context.Background(), nil, nil, nil, io.Discard, &stderr, log.New(io.Discard, "", 0), "dev"))
+	require.True(t, launched)
+	require.Contains(t, stderr.String(), "continuing without agento11y capture")
 }
 
 func TestResumeCaptureModesAndUsage(t *testing.T) {
@@ -68,11 +125,13 @@ func TestResumeCaptureModesAndUsage(t *testing.T) {
 {"type":"PLANNER_RESPONSE","step_index":9,"model":"gemini-test","created_at":"2026-01-01T01:00:00Z","content":"answer","input_tokens":5,"cache_read_tokens":8,"output_tokens":3,"tool_calls":[{"name":"read_file","args":{"authorization":"secret-argument"}}]}
 {"type":"GENERIC","step_index":10,"content":"file contents"}`
 	records := map[int]execution{10: {ID: "native-call", Name: "read_file", Arguments: digest([]byte(`{"authorization":"secret-argument"}`))}}
-	calls, _, err := latestCalls(strings.NewReader(rows), records)
+	all, err := transcriptCalls(strings.NewReader(rows), records)
 	require.NoError(t, err)
+	// Without a checkpoint, a resumed session exports only the latest turn.
+	calls := all[pendingFrom(all, -1):]
 	require.Len(t, calls, 1)
 	for _, mode := range []agento11y.ContentCaptureMode{agento11y.ContentCaptureModeMetadataOnly, agento11y.ContentCaptureModeNoToolContent, agento11y.ContentCaptureModeFullWithMetadataSpans} {
-		start, gen := mapStep(hookEvent{Conversation: "session", Prompt: "prompt"}, calls[0], true, time.Now(), "NO_TOOL_CALL", mode, true)
+		start, gen := mapStep(hookEvent{Conversation: "session", Prompt: "prompt"}, calls[0].step, true, time.Now(), "NO_TOOL_CALL", mode, true)
 		require.Equal(t, mode, start.ContentCapture)
 		require.EqualValues(t, 13, gen.Usage.InputTokens)
 		require.EqualValues(t, 8, gen.Usage.CacheReadInputTokens)

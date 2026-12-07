@@ -41,6 +41,58 @@ func TestAgyInstallAndUninstallDispatch(t *testing.T) {
 	if stderr.Len() != 0 {
 		t.Fatal(stderr.String())
 	}
+	if _, err := os.Stat(filepath.Join(home, ".gemini", "config", "hooks.json")); !os.IsNotExist(err) {
+		t.Fatalf("agy install touched the desktop configuration: %v", err)
+	}
+}
+
+func TestAgyDesktopInstallAndUninstallDispatch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	old := execpath.Executable
+	execpath.Executable = func() (string, error) { return "/opt/homebrew/bin/agento11y", nil }
+	t.Cleanup(func() { execpath.Executable = old })
+	global := filepath.Join(home, ".gemini", "config", "hooks.json")
+	install := func() agentInstallResult {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := withExit(t, func() { run([]string{"agy-desktop", "install", "--json"}, strings.NewReader(""), &stdout, &stderr) }); code != nil {
+			t.Fatalf("exit %v: %s", *code, stderr.String())
+		}
+		var receipt agentInstallResult
+		if err := json.Unmarshal(stdout.Bytes(), &receipt); err != nil {
+			t.Fatalf("%v: %s %s", err, stdout.String(), stderr.String())
+		}
+		return receipt
+	}
+
+	if got := install(); got.Agent != "agy-desktop" || got.Status != "missing_host" {
+		t.Fatalf("receipt without the app %+v", got)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "antigravity"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := install(); got.Status != "installed" {
+		t.Fatalf("bad install receipt %+v", got)
+	}
+	raw, err := os.ReadFile(global)
+	if err != nil || !strings.Contains(string(raw), "agento11y agy-desktop hook") {
+		t.Fatalf("desktop hooks not installed: %v %s", err, raw)
+	}
+	if _, err := os.Stat(".agents"); !os.IsNotExist(err) {
+		t.Fatalf("desktop install created workspace hooks: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	withExit(t, func() { run([]string{"agy-desktop", "uninstall"}, strings.NewReader(""), &stdout, &stderr) })
+	raw, err = os.ReadFile(global)
+	if err != nil || strings.Contains(string(raw), "agento11y") {
+		t.Fatalf("desktop hooks not removed: %v %s", err, raw)
+	}
+	if stderr.Len() != 0 {
+		t.Fatal(stderr.String())
+	}
 }
 
 func TestAgyHookDispatch(t *testing.T) {

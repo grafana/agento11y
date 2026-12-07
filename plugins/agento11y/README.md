@@ -81,12 +81,15 @@ agento11y claude
 | [OpenCode](https://opencode.ai) | `agento11y opencode` |
 | [Pi](https://github.com/earendil-works/pi) | `agento11y pi` |
 | [Vibe](https://github.com/mistralai/vibe) | `agento11y vibe` |
-| [Google Antigravity](../agy/README.md) | `agento11y agy` |
+| [Google Antigravity CLI](../agy/README.md) | `agento11y agy` |
+| [Google Antigravity desktop](../agy/README.md#desktop-app) | `agento11y agy-desktop install`, then reopen the app |
 | [Kiro CLI 3 (experimental)](../kiro/README.md) | `agento11y kiro -- chat` |
 
 Cursor has no launcher. Run `agento11y cursor install` once, then start Cursor normally. Remove its hooks with `agento11y cursor uninstall`. See also [`cursor/README.md`](../cursor/README.md).
 
-The ChatGPT desktop app has no launcher either. It is the Codex app renamed and shares `~/.codex` with the Codex CLI, so `agento11y chatgpt install` registers the same `agento11y-codex` plugin through the Codex CLI bundled inside the app; the standalone `codex` does not need to be on `PATH`. Then open **Settings > Hooks** in ChatGPT and trust the hooks. Only Codex threads are captured. See [ChatGPT desktop app](../codex/README.md#chatgpt-desktop-app). Per-agent notes and glue live under [`plugins/`](../).
+The ChatGPT desktop app has no launcher either. It is the Codex app renamed and shares `~/.codex` with the Codex CLI, so `agento11y chatgpt install` registers the same `agento11y-codex` plugin through the Codex CLI bundled inside the app; the standalone `codex` does not need to be on `PATH`. Then open **Settings > Hooks** in ChatGPT and trust the hooks. Only Codex threads are captured. See [ChatGPT desktop app](../codex/README.md#chatgpt-desktop-app).
+
+The Antigravity desktop app has no launcher. `agento11y agy-desktop install` adds a hook group to `~/.gemini/config/hooks.json`, separate from the workspace hooks that `agento11y agy` installs. Remove it with `agento11y agy-desktop uninstall`. See [Desktop app](../agy/README.md#desktop-app). Per-agent notes and glue live under [`plugins/`](../).
 
 Kiro capture is workspace-scoped and captures prompts and tools only; assistant text, model usage, and cost are unavailable. See the [Kiro limitations](../kiro/README.md#captured-data-and-limits).
 
@@ -501,7 +504,7 @@ agento11y pi install --json
 
 Each command prints one secret-free result with `installed`, `already_installed`, `missing_host`, or `error`. OpenCode reports `error` and changes nothing for a release outside 1.3.13 to 1.x or 2.0.22 to 2.x. Copilot writes its shared user hook file and does not require the Copilot CLI on `PATH`; that file is also read by Copilot Chat in VS Code. OpenCode and pi require their respective CLI to be on the current user's `PATH`; `missing_host` is a successful deferral, so a later run can configure a host installed after the script.
 
-Claude Code provides the same command as `agento11y claude install --json`, and the ChatGPT desktop app as `agento11y chatgpt install --json`, which reports `missing_host` when `/Applications/ChatGPT.app` is absent. A new ChatGPT install still needs its hooks trusted once in the app.
+Claude Code provides the same command as `agento11y claude install --json`, and the ChatGPT desktop app as `agento11y chatgpt install --json`, which reports `missing_host` when `/Applications/ChatGPT.app` is absent. A new ChatGPT install still needs its hooks trusted once in the app. The Antigravity desktop app uses `agento11y agy-desktop install --json`, which reports `missing_host` when `~/.gemini/antigravity` is absent.
 
 #### Fleet reconciliation
 

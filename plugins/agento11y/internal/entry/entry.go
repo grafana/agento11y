@@ -360,6 +360,7 @@ var (
 // gocyclo limit.
 var agentInstallers = map[string]bool{
 	"agy": true, "kiro": true, "claude": true, "copilot": true, "opencode": true, "pi": true, "chatgpt": true,
+	agy.DesktopAgent: true,
 }
 
 // Main is the entrypoint shared by cmd/agento11y and cmd/sigil.
@@ -1061,9 +1062,11 @@ func runAgentInstall(agent string, args []string, stdout, stderr io.Writer) {
 		closeLog()
 	case "chatgpt":
 		changed, err = chatgptInstall(context.Background(), writer)
+	case agy.DesktopAgent:
+		changed, err = agy.InstallDesktop()
 	}
 	switch {
-	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound):
+	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound), errors.Is(err, agy.ErrDesktopNotFound):
 		result.Status = "missing_host"
 	case err != nil:
 		result.Status, result.Error = "error", err.Error()
@@ -1683,9 +1686,10 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 	}
 }
 
-// handleWorkspaceUninstall routes removal before the launcher can forward the verb.
+// handleWorkspaceUninstall routes removal before the launcher can forward the
+// verb. It also removes the Antigravity desktop hooks, which have no launcher.
 func handleWorkspaceUninstall(args []string, stderr io.Writer) bool {
-	if len(args) < 2 || (args[0] != "kiro" && args[0] != "agy") || args[1] != "uninstall" {
+	if len(args) < 2 || (args[0] != "kiro" && args[0] != "agy" && args[0] != agy.DesktopAgent) || args[1] != "uninstall" {
 		return false
 	}
 	if len(args) != 2 {
@@ -1694,8 +1698,11 @@ func handleWorkspaceUninstall(args []string, stderr io.Writer) bool {
 		return true
 	}
 	uninstall := kiroUninstall
-	if args[0] == "agy" {
+	switch args[0] {
+	case "agy":
 		uninstall = agy.Uninstall
+	case agy.DesktopAgent:
+		uninstall = agy.UninstallDesktop
 	}
 	if err := uninstall(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)

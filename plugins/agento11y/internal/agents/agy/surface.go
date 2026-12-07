@@ -29,15 +29,14 @@ func eventSurface(paths ...string) surface {
 	if err != nil {
 		return ""
 	}
+	root := filepath.Join(home, ".gemini")
 	for _, path := range paths {
-		if strings.HasPrefix(path, "~/") {
-			path = filepath.Join(home, path[2:])
-		}
+		path = expandHome(path, home)
 		if !filepath.IsAbs(path) {
 			continue
 		}
-		relative, err := filepath.Rel(filepath.Join(home, ".gemini"), path)
-		if err != nil {
+		relative, ok := underRoot(root, path)
+		if !ok {
 			continue
 		}
 		client, rest, _ := strings.Cut(relative, string(filepath.Separator))
@@ -54,6 +53,53 @@ func eventSurface(paths ...string) surface {
 		}
 	}
 	return ""
+}
+
+// expandHome replaces a leading ~/ with home. Antigravity can report data
+// paths in that form.
+func expandHome(path, home string) string {
+	if rest, ok := strings.CutPrefix(path, "~/"); ok {
+		return filepath.Join(home, rest)
+	}
+	return path
+}
+
+// underRoot returns path relative to root when path is inside it. When the
+// plain comparison fails, it compares again with symlinks resolved, because
+// ~/.gemini or the home directory can be a link (dotfile managers, network
+// homes) while Antigravity reports the resolved path, or the reverse. The
+// claudeevals trace reader checks containment the same way.
+func underRoot(root, path string) (string, bool) {
+	if relative, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(relative) {
+		return relative, true
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolveExisting(path))
+	if err != nil || !filepath.IsLocal(relative) {
+		return "", false
+	}
+	return relative, true
+}
+
+// resolveExisting resolves symlinks in the longest existing prefix of path,
+// as the Claude Code hook does for tool paths, so a transcript that is not
+// written yet still resolves.
+func resolveExisting(path string) string {
+	prefix, suffix := filepath.Clean(path), ""
+	for {
+		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+			return filepath.Join(resolved, suffix)
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			return filepath.Clean(path)
+		}
+		suffix = filepath.Join(filepath.Base(prefix), suffix)
+		prefix = parent
+	}
 }
 
 func (e hookEvent) statePath() string {

@@ -51,11 +51,16 @@ type LiveReceipts struct {
 }
 
 // UserRequest extracts the user text without the host-generated metadata.
+// It cuts at the last closing tag, as the Cursor importer does for its
+// <user_query> wrapper, so a tag quoted inside the typed text stays in it.
 func UserRequest(content string) string {
-	if body, ok := strings.CutPrefix(content, "<USER_REQUEST>\n"); ok {
-		if text, _, ok := strings.Cut(body, "\n</USER_REQUEST>"); ok {
-			return text
-		}
+	body, ok := strings.CutPrefix(content, "<USER_REQUEST>\n")
+	if !ok {
+		return ""
 	}
-	return ""
+	end := strings.LastIndex(body, "\n</USER_REQUEST>")
+	if end < 0 {
+		return ""
+	}
+	return body[:end]
 }
