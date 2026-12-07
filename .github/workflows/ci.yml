@@ -148,6 +148,10 @@ jobs:
       - name: Experiment conformance
         run: mise run test:sdk:experiments-conformance
 
+      # The go-module job has no Weaver, so the weavertest policy tests run here.
+      - name: Weaver harness policy tests
+        run: mise run test:go:weavertest
+
       - name: GenAI semantic-convention live check
         run: mise run test:go:conformance
 

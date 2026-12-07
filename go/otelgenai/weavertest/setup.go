@@ -17,6 +17,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,10 @@ var inputs embed.FS
 const (
 	fetchTimeout          = 60 * time.Second
 	registryStampContents = "v3\n"
+	// adviceDataVersion is part of the input digest that names the cached
+	// advice data. Bump it when Go code that writes advice data changes, such
+	// as writeRegistryFlags.
+	adviceDataVersion = "registry-flags-v1"
 )
 
 // maxEntryBytes limits the size of each extracted file. The registry's largest
@@ -65,8 +70,10 @@ type Assets struct {
 	Policies string
 	// Config is the Weaver configuration file.
 	Config string
-	// AdviceData is a glob containing the registry's JSON schemas and the
-	// generated coverage model.
+	// AdviceData is a glob containing the registry's JSON schemas, the
+	// generated coverage model, and weavertest-registry.json. Without
+	// weavertest-registry.json the policies treat the registry as older than
+	// semantic-conventions-genai v0.1.0 and do not report JSON-string content.
 	AdviceData string
 	// RegistryRef is the semantic-conventions-genai commit the registry
 	// was built from.
@@ -187,6 +194,7 @@ func loadEmbeddedInputs() ([]embeddedInput, string, error) {
 		digestInput = binary.AppendUvarint(digestInput, uint64(len(contents)))
 		digestInput = append(digestInput, contents...)
 	}
+	digestInput = append(digestInput, adviceDataVersion...)
 	digest := fmt.Sprintf("%x", sha256.Sum256(digestInput))
 	return files, digest, nil
 }
@@ -611,6 +619,9 @@ func prepareAdviceData(ctx context.Context, registryRoot, config string) (string
 		}
 	}
 
+	if err := writeRegistryFlags(registryRoot, staging); err != nil {
+		return "", err
+	}
 	if err := generateCoverageModel(
 		ctx,
 		filepath.Join(registryRoot, "model"),
@@ -623,6 +634,64 @@ func prepareAdviceData(ctx context.Context, registryRoot, config string) (string
 		return "", fmt.Errorf("install Weaver advice data: %w", err)
 	}
 	return filepath.ToSlash(filepath.Join(adviceRoot, "*.json")), nil
+}
+
+// From semantic-conventions-genai v0.1.0 on, the manifest schema_url has this
+// prefix and the registry forbids JSON-string content attributes. Older
+// registries use .../schemas/gen-ai-dev/.
+const structuredContentSchemaPrefix = "https://opentelemetry.io/schemas/semconv-genai"
+
+// writeRegistryFlags writes weavertest-registry.json, which the policies read
+// as data["weavertest-registry"].
+func writeRegistryFlags(registryRoot, dir string) error {
+	manifest := filepath.Join(registryRoot, "model", "manifest.yaml")
+	contents, err := os.ReadFile(manifest)
+	if err != nil {
+		return fmt.Errorf("read GenAI manifest schema URL: %w", err)
+	}
+	schemaURL, err := manifestSchemaURL(contents)
+	if err != nil {
+		return fmt.Errorf("%s: %w", manifest, err)
+	}
+	structured := strings.HasPrefix(schemaURL, structuredContentSchemaPrefix)
+	flags, err := json.Marshal(map[string]bool{"structured_content": structured})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "weavertest-registry.json"), flags, 0o644); err != nil {
+		return fmt.Errorf("write weavertest registry flags: %w", err)
+	}
+	return nil
+}
+
+// manifestSchemaURL reads the top-level schema_url scalar. It handles quotes
+// and a trailing comment, the forms a one-line YAML scalar takes in a
+// manifest. A missing or empty value is an error, so the structured-content
+// check never turns off without notice.
+func manifestSchemaURL(manifest []byte) (string, error) {
+	for line := range strings.SplitSeq(string(manifest), "\n") {
+		value, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "schema_url:")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if quote := value[:min(1, len(value))]; quote == `"` || quote == "'" {
+			end := strings.Index(value[1:], quote)
+			if end < 0 {
+				return "", fmt.Errorf("unterminated quote in schema_url %s", value)
+			}
+			value = value[1 : end+1]
+		} else if comment := strings.Index(value, " #"); comment >= 0 {
+			value = strings.TrimSpace(value[:comment])
+		} else if strings.HasPrefix(value, "#") {
+			value = ""
+		}
+		if value == "" {
+			return "", fmt.Errorf("empty schema_url")
+		}
+		return value, nil
+	}
+	return "", fmt.Errorf("no top-level schema_url")
 }
 
 func generateCoverageModel(ctx context.Context, registry, templates, output string) error {
