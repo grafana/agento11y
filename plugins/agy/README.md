@@ -1,6 +1,6 @@
-# Google Antigravity CLI
+# Google Antigravity
 
-Run `agento11y agy` from the root of the workspace you want to observe. The launcher adds a hook group to `.agents/hooks.json` and starts the `agy` executable on your PATH. Arguments after `--` go to Antigravity.
+Run `agento11y agy` from the workspace you want to observe. The launcher installs CLI capture in `.agents/hooks.json` and desktop capture in `~/.gemini/config/hooks.json`. Then it starts the `agy` executable on your PATH. Arguments after `--` go to the CLI.
 
 ```sh
 agento11y agy
@@ -8,15 +8,19 @@ agento11y agy --local
 agento11y agy -- --print 'Summarise this project'
 ```
 
-Use `agento11y agy install --json` to configure capture without starting a session. Once installed, the hooks also run when you start `agy` directly in that workspace. Antigravity must trust the workspace and allow hooks. Run `agento11y doctor` there to check the installation, or `agento11y agy uninstall` to remove the group. Both install and uninstall preserve other hook groups. Install points the group at the current binary after you move it or switch from `sigil`. A group you have edited is left alone.
+Use `agento11y agy install --json` to configure both clients without launching the CLI. The CLI hooks run when you start `agy` directly in the configured workspace. The desktop hooks apply to new turns in the app, including conversations outside a project. If the desktop app was open during installation, reopen it to load the hooks. Antigravity's workspace trust and hook settings still apply.
+
+Run `agento11y doctor` from your workspace to check the CLI and desktop hook registrations. Run `agento11y agy uninstall` to remove the hooks from that workspace and your personal Antigravity configuration. Install and uninstall preserve unrelated and customized hook groups.
+
+For full conversation capture in Grafana Cloud, select **Full** when you run `agento11y login` or set `AGENTO11Y_CONTENT_CAPTURE_MODE=full` in the saved agento11y configuration. Both clients use that configuration. If you use the local receiver, enable Cloud forwarding to send a copy. In Grafana Cloud, open **Agent > Conversations** and filter by agent `agy`. The `agy.surface` tag identifies `cli` and `desktop` generations.
 
 ## Captured data
 
-The Stop hook reads the current turn from the transcript supplied by the CLI. Each model invocation becomes one generation under Antigravity's conversation ID. This includes the model name, fresh and cached input tokens, output tokens and tool calls. The reported input total includes cache reads. PostToolUse links tool results and execution spans to the host's tool call IDs. Tool timing runs from the transcript step timestamp to receipt of the completion hook.
+The Stop hook reads the current turn from the transcript supplied by Antigravity. Each model invocation becomes one generation under Antigravity's conversation ID. This includes the model name, fresh and cached input tokens, output tokens and tool calls. The reported input total includes cache reads. PostToolUse links tool results and execution spans to the host's tool call IDs. Tool timing runs from the transcript step timestamp to receipt of the completion hook.
 
 The default `metadata_only` mode records usage and tool names. Use `no_tool_content` for prompts and replies, `full` to include tool arguments and results, or `full_with_metadata_spans` to keep content off auxiliary spans. Shared redaction and tag settings apply. The adapter keeps an export checkpoint and pending tool identifiers in the agento11y state directory. Antigravity owns the transcript.
 
-## Prompt and tool guards
+## CLI prompt and tool guards
 
 Set `AGENTO11Y_GUARDS_ENABLED=true` to evaluate the first PreInvocation of each user turn and every PreToolUse. Cloud guard evaluation sends the submitted prompt or tool arguments even in metadata-only capture mode. Local mode uses the receiver's guard rules and relay settings.
 
@@ -33,4 +37,4 @@ agento11y history import agy --local
 
 The importer reads the full JSONL transcript under each conversation in `~/.gemini/antigravity-cli/brain`. Preview shows session IDs, activity, sizes and invocation counts. Backfill includes submitted prompt text when recoverable, model replies, tool calls and reported usage. Completion times are approximate. Tool results and execution spans require live hook IDs. The importer skips previously imported invocations and live exports recorded for the same destination. A destination can only recognise live exports for which this version recorded a receipt.
 
-Tested with Google Antigravity CLI 1.5.21 on Linux. This integration covers the CLI.
+History import and guard enforcement apply to the CLI.

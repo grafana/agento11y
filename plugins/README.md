@@ -40,7 +40,7 @@ Cursor has no launcher; see [`cursor/README.md`](cursor/README.md) for setup.
 
 | Agent | Plugin | Status |
 |-------|--------|--------|
-| Google Antigravity CLI | [`agy/`](agy/) | Experimental |
+| Google Antigravity | [`agy/`](agy/) | Experimental |
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [`claude-code/`](claude-code/) | Available |
 | [Codex](https://developers.openai.com/codex) | [`codex/`](codex/) | Experimental |
 | [Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli/using-github-copilot-in-the-cli) | [`copilot/`](copilot/) | Experimental |
