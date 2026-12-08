@@ -194,7 +194,6 @@ var agents = map[string]agentHook{
 	"copilot":     copilot.Hook,
 	"cursor":      cursor.Hook,
 	"vibe":        vibe.Hook,
-	"agy":         agy.WorkspaceHook,
 	agy.HookAgent: agy.Hook,
 	"kiro":        kiro.Hook,
 }
@@ -618,10 +617,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 
 func dispatchHook(args []string, hook agentHook, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	ctx := context.Background()
-	if (args[0] == "agy" || args[0] == agy.HookAgent) && len(args) == 3 && (args[2] == "PreInvocation" || args[2] == "PreToolUse") {
-		if args[0] == "agy" {
-			return agy.WorkspaceGuard(ctx, args[2], stdin, stdout, logger)
-		}
+	if args[0] == agy.HookAgent && len(args) == 3 && (args[2] == "PreInvocation" || args[2] == "PreToolUse") {
 		return agy.Guard(ctx, args[2], stdin, stdout, logger)
 	}
 	return hook(ctx, stdin, stdout, logger)

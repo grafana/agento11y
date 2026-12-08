@@ -12,7 +12,7 @@ The launcher adds one hook group to the global Antigravity configuration, `~/.ge
 
 Use `agento11y agy install --json` to configure capture without launching the CLI, for example when you only use the desktop app. It reports `missing_host` and changes nothing when `agy` is not on your PATH and neither `~/.gemini/antigravity` nor `~/.gemini/antigravity-cli` exists. Run `agento11y agy uninstall` to remove the group. Install and uninstall preserve unrelated and customized hook groups. Antigravity's workspace trust and hook settings still apply. Run `agento11y doctor` to check the registration.
 
-Earlier releases added the group to each workspace's `.agents/hooks.json`. Existing workspace hooks keep capturing and evaluating guards while a running client reloads its configuration. If both groups run, capture uses one export checkpoint and guard deliveries with matching event identities share one evaluation. `agento11y agy uninstall` also removes the legacy group from the current workspace.
+If you tried the workspace installer from an unreleased build, remove its `agento11y` group from each affected workspace’s `.agents/hooks.json` before installing the global hooks.
 
 For full conversation capture in Grafana Cloud, select **Full** when you run `agento11y login` or set `AGENTO11Y_CONTENT_CAPTURE_MODE=full` in the saved agento11y configuration. Both clients use that configuration. If you use the local receiver, enable Cloud forwarding to send a copy. In Grafana Cloud, open **Agent > Conversations** and filter by agent `agy`. The `agy.surface` tag identifies `cli` and `desktop` generations.
 

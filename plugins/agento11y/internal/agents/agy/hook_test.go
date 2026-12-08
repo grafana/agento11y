@@ -85,15 +85,10 @@ func captureEnv(t *testing.T, reject map[string]int) *exportServer {
 
 func fireHook(t *testing.T, event map[string]any) {
 	t.Helper()
-	fireHookWith(t, Hook, event)
-}
-
-func fireHookWith(t *testing.T, hook func(context.Context, io.Reader, io.Writer, *log.Logger) error, event map[string]any) {
-	t.Helper()
 	raw, err := json.Marshal(event)
 	require.NoError(t, err)
 	var out bytes.Buffer
-	require.NoError(t, hook(context.Background(), bytes.NewReader(raw), &out, log.New(io.Discard, "", 0)))
+	require.NoError(t, Hook(t.Context(), bytes.NewReader(raw), &out, log.New(io.Discard, "", 0)))
 	require.Equal(t, "{}\n", out.String())
 }
 
@@ -299,69 +294,6 @@ func TestHookRoutesEachClient(t *testing.T) {
 	}
 	got := srv.generations()
 	require.NotEqual(t, got[0]["id"], got[2]["id"], "client identities must not collide")
-}
-
-func TestWorkspaceHooksKeepCapturingDuringMigration(t *testing.T) {
-	srv := captureEnv(t, nil)
-	home, err := os.UserHomeDir()
-	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700))
-	t.Chdir(t.TempDir())
-	useExecutable(t, "/opt/homebrew/bin/agento11y")
-	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
-	require.NoError(t, os.WriteFile(path, []byte(twoToolTurn), 0o600))
-	stop := func(id string) map[string]any {
-		return map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path}
-	}
-
-	fireHookWith(t, WorkspaceHook, stop("before"))
-	require.Len(t, srv.generations(), 3)
-	_, err = Install()
-	require.NoError(t, err)
-
-	// The old process still calls only the workspace hook after install.
-	fireHookWith(t, WorkspaceHook, stop("workspace-first"))
-	require.Len(t, srv.generations(), 6)
-	fireHook(t, stop("workspace-first"))
-	require.Len(t, srv.generations(), 6, "overlapping Stop must reuse the checkpoint")
-
-	fireHook(t, stop("global-first"))
-	fireHookWith(t, WorkspaceHook, stop("global-first"))
-	require.Len(t, srv.generations(), 9)
-}
-
-func TestWorkspaceGuardsKeepEvaluatingDuringMigration(t *testing.T) {
-	antigravityHome(t)
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Chdir(t.TempDir())
-	useExecutable(t, "/opt/homebrew/bin/agento11y")
-	_, err := Install()
-	require.NoError(t, err)
-	envconfig.PinAliasEnvBlank(t)
-	bodies, closeGuards := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
-	defer closeGuards()
-	logger := log.New(io.Discard, "", 0)
-
-	for _, tc := range []struct {
-		name, event, payload, blocked string
-		first, second                 func(context.Context, string, io.Reader, io.Writer, *log.Logger) error
-	}{
-		{"workspace tool", "PreToolUse", `{"hookEventName":"PreToolUse","conversationId":"migration","toolCall":{"id":"t","name":"read_file","args":{"Path":"example"}}}`, `"decision":"deny"`, WorkspaceGuard, Guard},
-		{"global prompt", "PreInvocation", `{"hookEventName":"PreInvocation","conversationId":"migration","initialNumSteps":6,"lastUserInput":"example"}`, `"terminationBehavior":"terminate"`, Guard, WorkspaceGuard},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			before := len(*bodies)
-			var verdict, duplicate bytes.Buffer
-			require.NoError(t, tc.first(t.Context(), tc.event, strings.NewReader(tc.payload), &verdict, logger))
-			require.Contains(t, verdict.String(), tc.blocked)
-			require.NoError(t, tc.second(t.Context(), tc.event, strings.NewReader(tc.payload), &duplicate, logger))
-			require.Empty(t, duplicate.String(), "the second hook must leave the first verdict in effect")
-			require.Len(t, *bodies, before+1)
-			// A later delivery to the same scope is evaluated again.
-			require.NoError(t, tc.first(t.Context(), tc.event, strings.NewReader(tc.payload), io.Discard, logger))
-			require.Len(t, *bodies, before+2)
-		})
-	}
 }
 
 // A Stop that was missed, for example because it gave up waiting for a

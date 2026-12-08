@@ -31,7 +31,6 @@ import (
 type hookEvent struct {
 	Model        string   `json:"modelName"`
 	Invocation   int      `json:"invocationNum"`
-	InitialSteps *int     `json:"initialNumSteps"`
 	StepIndex    int      `json:"stepIdx"`
 	Tool         toolCall `json:"toolCall"`
 	Error        string   `json:"error"`
@@ -135,13 +134,7 @@ func pendingFrom(calls []invocation, last int) int {
 	return 0
 }
 
-// WorkspaceHook handles capture events from the legacy workspace group.
-func WorkspaceHook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
-	return Hook(ctx, stdin, stdout, logger)
-}
-
-// Hook handles capture from either hook group. Both groups use the same
-// session state and export checkpoint.
+// Hook handles capture from the global hook group.
 func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	// An empty JSON object leaves the host's stop decision alone.
 	defer func() { _, _ = io.WriteString(stdout, "{}\n") }()

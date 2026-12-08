@@ -60,35 +60,37 @@ func TestGlobalHooks(t *testing.T) {
 	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
 }
 
-// A client may still be using the workspace configuration during installation.
-func TestInstallPreservesTheWorkspaceGroup(t *testing.T) {
-	antigravityHome(t)
+func TestAgySetupOnlyManagesGlobalHooks(t *testing.T) {
+	home := antigravityHome(t)
 	t.Chdir(t.TempDir())
-	require.NoError(t, os.Mkdir(".agents", 0o700))
-	require.NoError(t, os.WriteFile(hooksPath(), []byte(`{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
-	_, err := workspaceTarget().update(false)
-	require.NoError(t, err)
-	before, err := os.ReadFile(hooksPath())
-	require.NoError(t, err)
+	useExecutable(t, "/opt/homebrew/bin/agento11y")
+	workspace := filepath.Join(".agents", "hooks.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(workspace), 0o700))
+	original := []byte(`{
+		"audit": {"Stop": [{"type": "command", "command": "audit"}]},
+		"agento11y": {
+			"Stop": [{"type": "command", "command": "agento11y agy hook", "timeout": 30}],
+			"PostToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": "agento11y agy hook", "timeout": 30}]}],
+			"PreInvocation": [{"type": "command", "command": "agento11y agy hook PreInvocation", "timeout": 30}],
+			"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": "agento11y agy hook PreToolUse", "timeout": 30}]}]
+		}
+	}`)
+	require.NoError(t, os.WriteFile(workspace, original, 0o600))
+
 	changed, err := Install()
 	require.NoError(t, err)
 	require.True(t, changed)
-	raw, err := os.ReadFile(hooksPath())
+	raw, err := os.ReadFile(workspace)
 	require.NoError(t, err)
-	require.Equal(t, before, raw)
+	require.Equal(t, original, raw)
 
 	require.NoError(t, Uninstall())
-	raw, err = os.ReadFile(hooksPath())
+	raw, err = os.ReadFile(workspace)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
-
-	edited := `{"agento11y":{"Stop":[{"type":"command","command":"echo custom"}]}}`
-	require.NoError(t, os.WriteFile(hooksPath(), []byte(edited), 0o600))
-	_, err = Install()
-	require.NoError(t, err, "an edited workspace group must not fail the install")
-	raw, err = os.ReadFile(hooksPath())
+	require.Equal(t, original, raw)
+	raw, err = os.ReadFile(globalPath(home))
 	require.NoError(t, err)
-	require.JSONEq(t, edited, string(raw))
+	require.JSONEq(t, "{}", string(raw))
 }
 
 func TestInstallReportsAMissingHost(t *testing.T) {

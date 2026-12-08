@@ -23,17 +23,8 @@ func guardTimeout(cfg envconfig.GuardsConfig) time.Duration {
 	return min(time.Duration(cfg.TimeoutMs)*time.Millisecond+500*time.Millisecond, maxGuardTimeout)
 }
 
-// WorkspaceGuard handles guard events from the legacy workspace group.
-func WorkspaceGuard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
-	return guardHook(ctx, workspaceGuard, event, stdin, out, logger)
-}
-
-// Guard handles guard events from the global group.
+// Guard handles prompt and tool events from the global hook group.
 func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
-	return guardHook(ctx, globalGuard, event, stdin, out, logger)
-}
-
-func guardHook(ctx context.Context, source guardSource, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
 	cfg := envconfig.ResolveGuards(logger)
 	if !cfg.Enabled {
 		return nil
@@ -51,27 +42,8 @@ func guardHook(ctx context.Context, source guardSource, event string, stdin io.R
 	if event == "PreInvocation" && e.Invocation != 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, maxGuardTimeout)
+	ctx, cancel := context.WithTimeout(ctx, guardTimeout(cfg))
 	defer cancel()
-	timeout := guardTimeout(cfg)
-	evaluate := func() error {
-		guardCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		return evaluateGuard(guardCtx, e, cfg, out, logger)
-	}
-	if !e.identifiedGuardEvent() {
-		return evaluate()
-	}
-	// Give the first hook time to evaluate and record its verdict. A
-	// coordination failure still runs the guard with its own request timeout
-	// inside the overall hook deadline.
-	waitCtx, stopWaiting := context.WithTimeout(ctx, timeout+2*guardReceiptLockTimeout)
-	defer stopWaiting()
-	return guardOnce(waitCtx, source, raw, logger, evaluate)
-}
-
-func evaluateGuard(ctx context.Context, e hookEvent, cfg envconfig.GuardsConfig, out io.Writer, logger *log.Logger) error {
-	event := e.Event
 	name, version := envconfig.ResolveAgentName("agy"), envconfig.ResolveAgentVersion("")
 	provider := mapperutil.InferProvider(e.Model)
 	if event == "PreInvocation" {

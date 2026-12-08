@@ -74,9 +74,6 @@ func TestAgyHookDispatch(t *testing.T) {
 		input string
 		want  string
 	}{
-		{"tool guard", []string{"agy", "hook", "PreToolUse"}, `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}`, `"decision":"deny"`},
-		{"prompt guard", []string{"agy", "hook", "PreInvocation"}, `{"hookEventName":"PreInvocation","lastUserInput":"hello"}`, `"terminationBehavior":"terminate"`},
-		{"capture", []string{"agy", "hook"}, `{"hookEventName":"Stop","conversationId":"c"}`, "{}\n"},
 		{"global tool guard", []string{"antigravity", "hook", "PreToolUse"}, `{"hookEventName":"PreToolUse","toolCall":{"name":"read_file"}}`, `"decision":"deny"`},
 		{"global prompt guard", []string{"antigravity", "hook", "PreInvocation"}, `{"hookEventName":"PreInvocation","lastUserInput":"hello"}`, `"terminationBehavior":"terminate"`},
 		{"global capture", []string{"antigravity", "hook"}, `{"hookEventName":"Stop","conversationId":"c"}`, "{}\n"},

@@ -25,40 +25,18 @@ import (
 
 const group = "agento11y"
 
-// HookAgent is the hook entry point of the global hook group. Workspace
-// groups that earlier releases installed call `agy hook` instead. Keep
-// both entry points so already-running clients can still invoke the hook.
+// HookAgent is the internal hook entry point used by the global hook group.
 const HookAgent = "antigravity"
 
-type hookTarget struct {
-	path    string
-	group   string
-	command string
-	guards  bool
-}
+const hookCommand = HookAgent + " hook"
 
-// workspaceTarget is the hook group earlier releases wrote to the current
-// workspace. Uninstall removes it.
-func workspaceTarget() hookTarget {
-	return hookTarget{path: hooksPath(), group: group, command: "agy hook", guards: true}
-}
-
-// globalTarget is the hook group in the global Antigravity
-// configuration. The CLI and the desktop app both load this file, as Claude
-// Code's CLI and desktop app share one user-scope plugin.
-func globalTarget() (hookTarget, error) {
+func globalHooksPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return hookTarget{}, fmt.Errorf("resolve Antigravity home: %w", err)
+		return "", fmt.Errorf("resolve Antigravity home: %w", err)
 	}
-	return hookTarget{path: filepath.Join(home, ".gemini", "config", "hooks.json"), group: group, command: HookAgent + " hook", guards: true}, nil
+	return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
 }
-
-// errCustomised marks a group someone has edited, which install and
-// uninstall leave alone.
-var errCustomised = errors.New("customised")
-
-func hooksPath() string { return filepath.Join(".agents", "hooks.json") }
 
 type commandHook struct {
 	Type    string `json:"type"`
@@ -77,21 +55,21 @@ type toolMatcher struct {
 	Hooks   []commandHook `json:"hooks"`
 }
 
-func (target hookTarget) desired() (hookGroup, error) {
-	command, err := execpath.HookCommand(target.command)
+func desiredHooks() (hookGroup, error) {
+	command, err := execpath.HookCommand(hookCommand)
 	handlers := func(cmd string) []commandHook { return []commandHook{{Type: "command", Command: cmd, Timeout: 30}} }
 	tools := func(cmd string) []toolMatcher { return []toolMatcher{{Matcher: ".*", Hooks: handlers(cmd)}} }
-	result := hookGroup{Stop: handlers(command), PostToolUse: tools(command)}
-	if target.guards {
-		result.PreInvocation = handlers(command + " PreInvocation")
-		result.PreToolUse = tools(command + " PreToolUse")
-	}
-	return result, err
+	return hookGroup{
+		Stop:          handlers(command),
+		PostToolUse:   tools(command),
+		PreInvocation: handlers(command + " PreInvocation"),
+		PreToolUse:    tools(command + " PreToolUse"),
+	}, err
 }
 
-// owned recognises a group this integration wrote, for any binary path and
-// with or without the guard hooks, and refuses a group someone has edited.
-func (target hookTarget) owned(raw json.RawMessage) bool {
+// ownsHooks recognises the global hook group for any previous binary path
+// and refuses a group someone has edited.
+func ownsHooks(raw json.RawMessage) bool {
 	var got hookGroup
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -104,13 +82,8 @@ func (target hookTarget) owned(raw json.RawMessage) bool {
 	tools := func(m []toolMatcher, suffix string) bool {
 		return len(m) == 1 && m[0].Matcher == ".*" && ours(m[0].Hooks, suffix)
 	}
-	if !ours(got.Stop, target.command) || !tools(got.PostToolUse, target.command) {
-		return false
-	}
-	if got.PreInvocation == nil && got.PreToolUse == nil {
-		return true // installed before guards were added
-	}
-	return target.guards && ours(got.PreInvocation, target.command+" PreInvocation") && tools(got.PreToolUse, target.command+" PreToolUse")
+	return ours(got.Stop, hookCommand) && tools(got.PostToolUse, hookCommand) &&
+		ours(got.PreInvocation, hookCommand+" PreInvocation") && tools(got.PreToolUse, hookCommand+" PreToolUse")
 }
 
 // ourCommand accepts "<binary> <suffix>" when the binary is one path, bare or
@@ -140,14 +113,13 @@ func matches(raw json.RawMessage, want hookGroup) bool {
 	return dec.Decode(&got) == nil && reflect.DeepEqual(got, want)
 }
 
-func (target hookTarget) update(remove bool) (bool, error) {
-	path := target.path
-	want, err := target.desired()
+func updateHooks(path string, remove bool) (bool, error) {
+	want, err := desiredHooks()
 	if err != nil {
 		return false, err
 	}
 	if remove {
-		// Uninstalling from a workspace without hooks must not create .agents.
+		// Uninstalling without a hook file must not create one.
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
@@ -163,11 +135,11 @@ func (target hookTarget) update(remove bool) (bool, error) {
 		} else if *groups == nil {
 			return fmt.Errorf("expected hook groups in %s", path)
 		}
-		raw, exists := (*groups)[target.group]
+		raw, exists := (*groups)[group]
 		if exists {
 			current := matches(raw, want)
-			if !current && !target.owned(raw) {
-				return fmt.Errorf("%w %s group in %s", errCustomised, target.group, path)
+			if !current && !ownsHooks(raw) {
+				return fmt.Errorf("customised %s group in %s", group, path)
 			}
 			if !remove && current {
 				return nil
@@ -176,13 +148,13 @@ func (target hookTarget) update(remove bool) (bool, error) {
 			return nil
 		}
 		if remove {
-			delete(*groups, target.group)
+			delete(*groups, group)
 		} else {
 			encoded, err := json.Marshal(want)
 			if err != nil {
 				return err
 			}
-			(*groups)[target.group] = encoded
+			(*groups)[group] = encoded
 		}
 		if err := fragmentstore.WriteJSON(path, groups); err != nil {
 			return err
@@ -206,29 +178,26 @@ func init() {
 	})
 }
 
-// Install writes the global hook group. Leave existing workspace groups in
-// place because a running client may still be using them.
+// Install writes the global hook group for the CLI and desktop app.
 func Install() (bool, error) {
-	global, err := globalTarget()
+	path, err := globalHooksPath()
 	if err != nil {
 		return false, err
 	}
-	if !hostPresent(filepath.Dir(filepath.Dir(global.path))) {
+	if !hostPresent(filepath.Dir(filepath.Dir(path))) {
 		return false, fmt.Errorf("%w: install the agy CLI or open the desktop app once, then run this again", ErrHostNotFound)
 	}
-	return global.update(false)
+	return updateHooks(path, false)
 }
 
-// Uninstall removes the global hook group and the group an earlier
-// release wrote to the current workspace.
+// Uninstall removes the global hook group.
 func Uninstall() error {
-	global, err := globalTarget()
+	path, err := globalHooksPath()
 	if err != nil {
 		return err
 	}
-	_, globalErr := global.update(true)
-	_, workspaceErr := removeWorkspaceGroup()
-	return errors.Join(globalErr, workspaceErr)
+	_, err = updateHooks(path, true)
+	return err
 }
 
 // hostPresent reports whether the agy CLI is on PATH or either client has
@@ -245,35 +214,21 @@ func hostPresent(gemini string) bool {
 	return false
 }
 
-// removeWorkspaceGroup removes an earlier release's group from the current
-// workspace. A group someone has edited stays, like any other group.
-func removeWorkspaceGroup() (bool, error) {
-	changed, err := workspaceTarget().update(true)
-	if errors.Is(err, errCustomised) {
-		return false, nil
-	}
-	return changed, err
-}
-
 // Status reports whether the global hook group is current.
 func Status(context.Context) (bool, string, error) {
-	global, err := globalTarget()
+	path, err := globalHooksPath()
 	if err != nil {
 		return false, "", err
 	}
-	return global.status()
-}
-
-func (target hookTarget) status() (bool, string, error) {
-	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](target.path)
+	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](path)
 	if err != nil || groups == nil {
 		return false, "", err
 	}
-	want, err := target.desired()
+	want, err := desiredHooks()
 	if err != nil {
 		return false, "", err
 	}
-	return matches((*groups)[target.group], want), "", nil
+	return matches((*groups)[group], want), "", nil
 }
 
 // lookPath and execFn are test seams, as in the Kiro launcher.

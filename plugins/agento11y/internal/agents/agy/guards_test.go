@@ -3,25 +3,17 @@ package agy
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
-	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
-	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
-	"github.com/grafana/agento11y/plugins/agento11y/internal/xdg"
 	"github.com/stretchr/testify/require"
 )
 
@@ -242,181 +234,4 @@ func TestGuardsApplyToEveryClient(t *testing.T) {
 			require.Equal(t, "deny", v["decision"])
 		})
 	}
-}
-
-func TestSlowGuardDoesNotHoldReceiptStorageLock(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	logger := log.New(io.Discard, "", 0)
-	raw := []byte("synthetic event")
-	hash := sha256.Sum256(raw)
-	path := filepath.Join(xdg.AppStateRoot(), "agy", "guard-overlap", hex.EncodeToString(hash[:1])+".json.lock")
-	started := make(chan struct{})
-	release := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- guardOnce(t.Context(), workspaceGuard, raw, logger, func() error {
-			close(started)
-			<-release
-			return nil
-		})
-	}()
-	<-started
-
-	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-	defer cancel()
-	lock, err := filelock.AcquireContext(ctx, path)
-	if lock != nil {
-		lock.Release()
-	}
-	close(release)
-	require.NoError(t, <-done)
-	require.NoError(t, err, "receipt storage must remain available during guard evaluation")
-}
-
-func TestDistinctGuardsEvaluateIndependentlyInSharedReceiptFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "receipts.json")
-	slow := guardEvent{path: path, key: "slow event"}
-	fast := guardEvent{path: path, key: "unrelated event"}
-	logger := log.New(io.Discard, "", 0)
-	started := make(chan struct{})
-	release := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- slow.evaluateOnce(t.Context(), workspaceGuard, logger, func() error {
-			close(started)
-			<-release
-			return nil
-		})
-	}()
-	<-started
-
-	// Share the receipt file directly. These keys represent separate events,
-	// so the second scope should reach its guard while the first is in flight.
-	fastDone := make(chan error, 1)
-	go func() {
-		fastDone <- fast.evaluateOnce(t.Context(), globalGuard, logger, func() error { return nil })
-	}()
-	select {
-	case err := <-fastDone:
-		close(release)
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		close(release)
-		<-done
-		<-fastDone
-		t.Fatal("the unrelated guard waited for the slow guard")
-	}
-	require.NoError(t, <-done)
-
-	// Both receipts survive writing to the same file and pair with the other scope.
-	unexpected := func() error { return errors.New("matching event evaluated again") }
-	require.NoError(t, slow.evaluateOnce(t.Context(), globalGuard, logger, unexpected))
-	require.NoError(t, fast.evaluateOnce(t.Context(), workspaceGuard, logger, unexpected))
-}
-
-func TestBusyReceiptStorageStillReachesGuardBackend(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	envconfig.PinAliasEnvBlank(t)
-	bodies, closeGuards := guardServer(t, `{"action":"deny","reason":"mock rule matched"}`)
-	defer closeGuards()
-	t.Setenv("AGENTO11Y_GUARDS_TIMEOUT_MS", "100")
-	logger := log.New(io.Discard, "", 0)
-	const raw = `{"hookEventName":"PreToolUse","conversationId":"synthetic","toolCall":{"id":"t","name":"read_file","args":{"Path":"example"}}}`
-	event := guardEventFor([]byte(raw))
-	lock, err := filelock.AcquireContext(t.Context(), event.path+".lock")
-	require.NoError(t, err)
-	defer lock.Release()
-
-	var out bytes.Buffer
-	require.NoError(t, Guard(t.Context(), "PreToolUse", strings.NewReader(raw), &out, logger))
-	require.Len(t, *bodies, 1)
-	require.Contains(t, out.String(), "mock rule matched")
-}
-
-func TestOverlappingGuardsWaitForOneEvaluation(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	logger := log.New(t.Output(), "", 0)
-	raw := []byte("same synthetic guard event")
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	reachedServer := make(chan struct{})
-	finish := make(chan struct{})
-	results := make(chan error, 2)
-	var evaluations atomic.Int32
-	evaluate := func() error {
-		if evaluations.Add(1) == 1 {
-			close(reachedServer)
-			<-finish
-		}
-		return nil
-	}
-
-	go func() { results <- guardOnce(ctx, workspaceGuard, raw, logger, evaluate) }()
-	<-reachedServer
-	// Simulate another process receiving the same guard event while the
-	// workspace hook is still waiting for its decision.
-	started := make(chan struct{})
-	go func() {
-		close(started)
-		results <- guardOnce(ctx, globalGuard, raw, logger, evaluate)
-	}()
-	<-started
-	close(finish)
-	require.NoError(t, <-results)
-	require.NoError(t, <-results)
-	require.EqualValues(t, 1, evaluations.Load())
-}
-
-func TestAbandonedGuardClaimCanBeReevaluated(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	logger := log.New(io.Discard, "", 0)
-	event := guardEventFor([]byte("synthetic abandoned event"))
-	require.NoError(t, fragmentstore.WriteJSON(event.path, map[string]guardReceipt{
-		event.key: {Source: workspaceGuard, Started: time.Now().Add(-guardClaimWindow)},
-	}))
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	evaluations := 0
-	require.NoError(t, event.evaluateOnce(ctx, globalGuard, logger, func() error {
-		evaluations++
-		return nil
-	}))
-	require.NoError(t, event.evaluateOnce(ctx, workspaceGuard, logger, func() error {
-		return errors.New("matching event evaluated again")
-	}))
-	require.Equal(t, 1, evaluations)
-}
-
-func TestGuardReceiptRequiresACompletedVerdict(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	logger := log.New(io.Discard, "", 0)
-	raw := []byte("same synthetic guard event")
-	ctx := t.Context()
-
-	require.NoError(t, guardOnce(ctx, workspaceGuard, raw, logger, func() error { return nil }))
-	// Same-scope deliveries are evaluated again, even if the payload matches.
-	// The failed second delivery must not leave the first delivery's receipt.
-	require.ErrorContains(t, guardOnce(ctx, workspaceGuard, raw, logger, func() error {
-		return errors.New("verdict writer closed")
-	}), "verdict writer closed")
-	evaluated := false
-	require.NoError(t, guardOnce(ctx, globalGuard, raw, logger, func() error {
-		evaluated = true
-		return nil
-	}))
-	require.True(t, evaluated)
-}
-
-func TestUnidentifiedPromptDoesNotUseGuardReceipt(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	envconfig.PinAliasEnvBlank(t)
-	bodies, closeGuards := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
-	defer closeGuards()
-	logger := log.New(io.Discard, "", 0)
-	const event = `{"hookEventName":"PreInvocation","conversationId":"c","lastUserInput":"same prompt"}`
-	var first, second bytes.Buffer
-	require.NoError(t, WorkspaceGuard(t.Context(), "PreInvocation", strings.NewReader(event), &first, logger))
-	require.NoError(t, Guard(t.Context(), "PreInvocation", strings.NewReader(event), &second, logger))
-	require.Equal(t, first.String(), second.String())
-	require.Len(t, *bodies, 2)
 }
