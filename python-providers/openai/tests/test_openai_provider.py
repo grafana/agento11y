@@ -16,6 +16,8 @@ from agento11y_openai import (
     embeddings,
     responses,
 )
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
+from openai.types.responses import Response
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -860,3 +862,90 @@ def test_chat_stream_output_text_keeps_rebuilt_tool_calls() -> None:
         assert text_gen.output[0].parts[0].text == "override"
     finally:
         client.shutdown()
+
+
+def test_mappers_accept_openai_sdk_models() -> None:
+    chat_response = ChatCompletion.model_validate(
+        {
+            "id": "chatcmpl-sdk",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o-mini-2024-07-18",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_abc",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": _CHAT_STREAM_USAGE,
+        }
+    )
+    mapped_chat = chat.completions.from_request_response(
+        _CHAT_STREAM_REQUEST,
+        chat_response,
+        OpenAIOptions(raw_artifacts=True),
+    )
+    assert mapped_chat.response_id == "chatcmpl-sdk"
+    assert mapped_chat.stop_reason == "tool_calls"
+    assert mapped_chat.output[0].parts[0].tool_call.name == "get_weather"
+    assert mapped_chat.usage.cache_read_input_tokens == 8
+    assert mapped_chat.usage.reasoning_tokens == 4
+    response_artifact = next(a for a in mapped_chat.artifacts if a.kind.value == "response")
+    assert b'"id":"chatcmpl-sdk"' in response_artifact.payload
+
+    chunks = [ChatCompletionChunk.model_validate(event) for event in _CHAT_TOOL_STREAM_EVENTS]
+    _assert_tool_stream_generation(
+        chat.completions.from_stream(_CHAT_STREAM_REQUEST, ChatCompletionsStreamSummary(events=chunks))
+    )
+
+    responses_response = Response.model_validate(
+        {
+            "id": "resp-sdk",
+            "object": "response",
+            "created_at": 0,
+            "model": "gpt-5",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg-1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "from the sdk", "annotations": []}],
+                }
+            ],
+            "error": None,
+            "incomplete_details": None,
+            "instructions": None,
+            "metadata": {},
+            "parallel_tool_calls": True,
+            "temperature": 1,
+            "tool_choice": "auto",
+            "tools": [],
+            "top_p": 1,
+            "usage": {
+                "input_tokens": 80,
+                "output_tokens": 20,
+                "total_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 3},
+            },
+        }
+    )
+    mapped_responses = responses.from_request_response({"model": "gpt-5", "input": "hello"}, responses_response)
+    assert mapped_responses.response_id == "resp-sdk"
+    assert mapped_responses.stop_reason == "stop"
+    assert mapped_responses.output[0].parts[0].text == "from the sdk"
+    assert mapped_responses.usage.cache_read_input_tokens == 2
+    assert mapped_responses.usage.reasoning_tokens == 3

@@ -8,6 +8,8 @@
 pip install agento11y agento11y-openai
 ```
 
+This package supports OpenAI Python SDK 1.66 through 3.x. The wrappers never send requests themselves, so the HTTPX2 client that SDK 3.0 made the default does not affect them.
+
 ## Public API
 
 - Chat Completions namespace:
