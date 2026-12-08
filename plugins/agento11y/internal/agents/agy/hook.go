@@ -31,6 +31,7 @@ import (
 type hookEvent struct {
 	Model        string   `json:"modelName"`
 	Invocation   int      `json:"invocationNum"`
+	InitialSteps *int     `json:"initialNumSteps"`
 	StepIndex    int      `json:"stepIdx"`
 	Tool         toolCall `json:"toolCall"`
 	Error        string   `json:"error"`
@@ -134,24 +135,14 @@ func pendingFrom(calls []invocation, last int) int {
 	return 0
 }
 
-// Hook handles capture events from the global hook group, for both the
-// CLI and the desktop app.
-func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
-	return hook(ctx, stdin, stdout, logger)
-}
-
-// WorkspaceHook handles capture events from a workspace group that an
-// earlier release installed. While the global group is installed, the
-// host runs it for the same events, so this one does nothing.
+// WorkspaceHook handles capture events from the legacy workspace group.
 func WorkspaceHook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
-	if globalInstalled() {
-		_, _ = io.WriteString(stdout, "{}\n")
-		return nil
-	}
-	return hook(ctx, stdin, stdout, logger)
+	return Hook(ctx, stdin, stdout, logger)
 }
 
-func hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
+// Hook handles capture from either hook group. Both groups use the same
+// session state and export checkpoint.
+func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	// An empty JSON object leaves the host's stop decision alone.
 	defer func() { _, _ = io.WriteString(stdout, "{}\n") }()
 	var event hookEvent

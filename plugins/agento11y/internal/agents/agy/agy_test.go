@@ -60,19 +60,25 @@ func TestGlobalHooks(t *testing.T) {
 	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
 }
 
-// Install removes the workspace group an earlier release wrote, so the CLI
-// does not run two groups there. Other and edited groups stay.
-func TestInstallMigratesTheWorkspaceGroup(t *testing.T) {
+// A client may still be using the workspace configuration during installation.
+func TestInstallPreservesTheWorkspaceGroup(t *testing.T) {
 	antigravityHome(t)
 	t.Chdir(t.TempDir())
 	require.NoError(t, os.Mkdir(".agents", 0o700))
 	require.NoError(t, os.WriteFile(hooksPath(), []byte(`{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`), 0o600))
 	_, err := workspaceTarget().update(false)
 	require.NoError(t, err)
+	before, err := os.ReadFile(hooksPath())
+	require.NoError(t, err)
 	changed, err := Install()
 	require.NoError(t, err)
 	require.True(t, changed)
 	raw, err := os.ReadFile(hooksPath())
+	require.NoError(t, err)
+	require.Equal(t, before, raw)
+
+	require.NoError(t, Uninstall())
+	raw, err = os.ReadFile(hooksPath())
 	require.NoError(t, err)
 	require.JSONEq(t, `{"audit":{"Stop":[{"type":"command","command":"audit"}]}}`, string(raw))
 

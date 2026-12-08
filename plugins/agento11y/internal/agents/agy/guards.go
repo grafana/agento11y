@@ -23,19 +23,17 @@ func guardTimeout(cfg envconfig.GuardsConfig) time.Duration {
 	return min(time.Duration(cfg.TimeoutMs)*time.Millisecond+500*time.Millisecond, maxGuardTimeout)
 }
 
-// WorkspaceGuard handles a guard event from a workspace group that an
-// earlier release installed. While the global group is installed, its
-// guards evaluate the same event, so this one allows it without a check.
+// WorkspaceGuard handles guard events from the legacy workspace group.
 func WorkspaceGuard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
-	if globalInstalled() {
-		return nil
-	}
-	return Guard(ctx, event, stdin, out, logger)
+	return guardHook(ctx, workspaceGuard, event, stdin, out, logger)
 }
 
-// Guard handles the event named by the installed hook command. This also lets
-// fail-closed installations block malformed input before an event can be decoded.
+// Guard handles guard events from the global group.
 func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
+	return guardHook(ctx, globalGuard, event, stdin, out, logger)
+}
+
+func guardHook(ctx context.Context, source guardSource, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
 	cfg := envconfig.ResolveGuards(logger)
 	if !cfg.Enabled {
 		return nil
@@ -50,14 +48,23 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 	}
 	// Guards apply to every Antigravity client that runs the hook group,
 	// whatever its data paths say.
+	if event == "PreInvocation" && e.Invocation != 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, guardTimeout(cfg))
 	defer cancel()
+	evaluate := func() error { return evaluateGuard(ctx, e, cfg, out, logger) }
+	if !e.identifiedGuardEvent() {
+		return evaluate()
+	}
+	return guardOnce(ctx, source, raw, logger, evaluate)
+}
+
+func evaluateGuard(ctx context.Context, e hookEvent, cfg envconfig.GuardsConfig, out io.Writer, logger *log.Logger) error {
+	event := e.Event
 	name, version := envconfig.ResolveAgentName("agy"), envconfig.ResolveAgentVersion("")
 	provider := mapperutil.InferProvider(e.Model)
 	if event == "PreInvocation" {
-		if e.Invocation != 0 {
-			return nil
-		}
 		r := guard.EvaluatePrompt(ctx, cfg, guard.PromptInput{
 			AgentName: name, AgentVersion: version, ModelProvider: provider, ModelName: e.Model,
 			ConversationID: e.Conversation, Prompt: e.Prompt,
@@ -84,10 +91,11 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 		}
 		original["command"] = original["CommandLine"]
 		delete(original, "CommandLine")
-		args, err = json.Marshal(original)
+		normalized, err := json.Marshal(original)
 		if err != nil {
 			return err
 		}
+		args = normalized
 		shell = true
 	}
 	r := guard.EvaluateToolCall(ctx, cfg, guard.ToolCallInput{

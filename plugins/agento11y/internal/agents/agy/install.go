@@ -26,8 +26,8 @@ import (
 const group = "agento11y"
 
 // HookAgent is the hook entry point of the global hook group. Workspace
-// groups that earlier releases installed call `agy hook` instead, so the
-// binary can tell the two apart and run each event once.
+// groups that earlier releases installed call `agy hook` instead. Keep
+// both entry points so already-running clients can still invoke the hook.
 const HookAgent = "antigravity"
 
 type hookTarget struct {
@@ -38,7 +38,7 @@ type hookTarget struct {
 }
 
 // workspaceTarget is the hook group earlier releases wrote to the current
-// workspace. Install and uninstall only remove it.
+// workspace. Uninstall removes it.
 func workspaceTarget() hookTarget {
 	return hookTarget{path: hooksPath(), group: group, command: "agy hook", guards: true}
 }
@@ -206,10 +206,8 @@ func init() {
 	})
 }
 
-// Install writes the global hook group, which captures the CLI in every
-// directory and the desktop app. It also removes the group an earlier
-// release wrote to the current workspace. Groups left in other workspaces
-// do nothing while the global group is installed.
+// Install writes the global hook group. Leave existing workspace groups in
+// place because a running client may still be using them.
 func Install() (bool, error) {
 	global, err := globalTarget()
 	if err != nil {
@@ -218,12 +216,7 @@ func Install() (bool, error) {
 	if !hostPresent(filepath.Dir(filepath.Dir(global.path))) {
 		return false, fmt.Errorf("%w: install the agy CLI or open the desktop app once, then run this again", ErrHostNotFound)
 	}
-	changed, err := global.update(false)
-	if err != nil {
-		return false, err
-	}
-	migrated, err := removeWorkspaceGroup()
-	return changed || migrated, err
+	return global.update(false)
 }
 
 // Uninstall removes the global hook group and the group an earlier
@@ -260,22 +253,6 @@ func removeWorkspaceGroup() (bool, error) {
 		return false, nil
 	}
 	return changed, err
-}
-
-// globalInstalled reports whether the global group is installed, for
-// any binary path, so a workspace group from an earlier release can step
-// aside instead of running every event a second time.
-func globalInstalled() bool {
-	global, err := globalTarget()
-	if err != nil {
-		return false
-	}
-	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](global.path)
-	if err != nil || groups == nil {
-		return false
-	}
-	raw, ok := (*groups)[group]
-	return ok && global.owned(raw)
 }
 
 // Status reports whether the global hook group is current.

@@ -68,6 +68,9 @@ func rememberTool(e hookEvent) error {
 		return nil
 	}
 	return updateSession(e.statePath(), func(state *session, path string) error {
+		if recorded, ok := state.Tools[e.StepIndex]; ok && recorded.ID == e.Tool.ID {
+			return nil
+		}
 		if state.Tools == nil {
 			state.Tools = map[int]execution{}
 		}

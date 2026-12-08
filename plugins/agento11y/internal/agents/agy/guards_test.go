@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -234,4 +236,70 @@ func TestGuardsApplyToEveryClient(t *testing.T) {
 			require.Equal(t, "deny", v["decision"])
 		})
 	}
+}
+
+func TestOverlappingGuardsWaitForOneEvaluation(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.New(io.Discard, "", 0)
+	raw := []byte("same synthetic guard event")
+	reachedServer := make(chan struct{})
+	finish := make(chan struct{})
+	results := make(chan error, 2)
+	var evaluations atomic.Int32
+	evaluate := func() error {
+		if evaluations.Add(1) == 1 {
+			close(reachedServer)
+			<-finish
+		}
+		return nil
+	}
+
+	go func() { results <- guardOnce(t.Context(), workspaceGuard, raw, logger, evaluate) }()
+	<-reachedServer
+	// Simulate another process receiving the same guard event while the
+	// workspace hook is still waiting for its decision.
+	started := make(chan struct{})
+	go func() {
+		close(started)
+		results <- guardOnce(t.Context(), globalGuard, raw, logger, evaluate)
+	}()
+	<-started
+	close(finish)
+	require.NoError(t, <-results)
+	require.NoError(t, <-results)
+	require.EqualValues(t, 1, evaluations.Load())
+}
+
+func TestGuardReceiptRequiresACompletedVerdict(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.New(io.Discard, "", 0)
+	raw := []byte("same synthetic guard event")
+	ctx := t.Context()
+
+	require.NoError(t, guardOnce(ctx, workspaceGuard, raw, logger, func() error { return nil }))
+	// Same-scope deliveries are evaluated again, even if the payload matches.
+	// The failed second delivery must not leave the first delivery's receipt.
+	require.ErrorContains(t, guardOnce(ctx, workspaceGuard, raw, logger, func() error {
+		return errors.New("verdict writer closed")
+	}), "verdict writer closed")
+	evaluated := false
+	require.NoError(t, guardOnce(ctx, globalGuard, raw, logger, func() error {
+		evaluated = true
+		return nil
+	}))
+	require.True(t, evaluated)
+}
+
+func TestUnidentifiedPromptDoesNotUseGuardReceipt(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	envconfig.PinAliasEnvBlank(t)
+	bodies, closeGuards := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
+	defer closeGuards()
+	logger := log.New(io.Discard, "", 0)
+	const event = `{"hookEventName":"PreInvocation","conversationId":"c","lastUserInput":"same prompt"}`
+	var first, second bytes.Buffer
+	require.NoError(t, WorkspaceGuard(t.Context(), "PreInvocation", strings.NewReader(event), &first, logger))
+	require.NoError(t, Guard(t.Context(), "PreInvocation", strings.NewReader(event), &second, logger))
+	require.Equal(t, first.String(), second.String())
+	require.Len(t, *bodies, 2)
 }

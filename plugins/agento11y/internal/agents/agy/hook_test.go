@@ -301,15 +301,12 @@ func TestHookRoutesEachClient(t *testing.T) {
 	require.NotEqual(t, got[0]["id"], got[2]["id"], "client identities must not collide")
 }
 
-// A workspace group from an earlier release runs next to the global group
-// in that workspace. It must step aside, or every event would run twice.
-func TestWorkspaceGroupStepsAsideForTheGlobalGroup(t *testing.T) {
+func TestWorkspaceHooksKeepCapturingDuringMigration(t *testing.T) {
 	srv := captureEnv(t, nil)
 	home, err := os.UserHomeDir()
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0o700))
 	t.Chdir(t.TempDir())
-	// Ownership is recognised by the binary name, which is not the test's.
 	useExecutable(t, "/opt/homebrew/bin/agento11y")
 	path := filepath.Join(t.TempDir(), "transcript_full.jsonl")
 	require.NoError(t, os.WriteFile(path, []byte(twoToolTurn), 0o600))
@@ -317,27 +314,54 @@ func TestWorkspaceGroupStepsAsideForTheGlobalGroup(t *testing.T) {
 		return map[string]any{"hookEventName": "Stop", "conversationId": id, "transcriptPath": path}
 	}
 
-	// Without the global group, the workspace group still captures.
 	fireHookWith(t, WorkspaceHook, stop("before"))
 	require.Len(t, srv.generations(), 3)
-
 	_, err = Install()
 	require.NoError(t, err)
-	fireHookWith(t, WorkspaceHook, stop("after"))
-	require.Len(t, srv.generations(), 3, "the workspace group exported next to the global group")
-	fireHook(t, stop("after"))
-	require.Len(t, srv.generations(), 6)
 
+	// The old process still calls only the workspace hook after install.
+	fireHookWith(t, WorkspaceHook, stop("workspace-first"))
+	require.Len(t, srv.generations(), 6)
+	fireHook(t, stop("workspace-first"))
+	require.Len(t, srv.generations(), 6, "overlapping Stop must reuse the checkpoint")
+
+	fireHook(t, stop("global-first"))
+	fireHookWith(t, WorkspaceHook, stop("global-first"))
+	require.Len(t, srv.generations(), 9)
+}
+
+func TestWorkspaceGuardsKeepEvaluatingDuringMigration(t *testing.T) {
+	antigravityHome(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	useExecutable(t, "/opt/homebrew/bin/agento11y")
+	_, err := Install()
+	require.NoError(t, err)
+	envconfig.PinAliasEnvBlank(t)
 	bodies, closeGuards := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
 	defer closeGuards()
-	var out bytes.Buffer
-	event := `{"hookEventName":"PreToolUse","conversationId":"after","toolCall":{"id":"t","name":"read_file","args":{"Path":"a"}}}`
-	require.NoError(t, WorkspaceGuard(context.Background(), "PreToolUse", strings.NewReader(event), &out, log.New(io.Discard, "", 0)))
-	require.Empty(t, out.String())
-	require.Empty(t, *bodies, "the workspace guard evaluated next to the global guard")
-	require.NoError(t, Guard(context.Background(), "PreToolUse", strings.NewReader(event), &out, log.New(io.Discard, "", 0)))
-	require.Len(t, *bodies, 1)
-	require.Contains(t, out.String(), `"decision":"deny"`, "the global guard must still evaluate")
+	logger := log.New(io.Discard, "", 0)
+
+	for _, tc := range []struct {
+		name, event, payload, blocked string
+		first, second                 func(context.Context, string, io.Reader, io.Writer, *log.Logger) error
+	}{
+		{"workspace tool", "PreToolUse", `{"hookEventName":"PreToolUse","conversationId":"migration","toolCall":{"id":"t","name":"read_file","args":{"Path":"example"}}}`, `"decision":"deny"`, WorkspaceGuard, Guard},
+		{"global prompt", "PreInvocation", `{"hookEventName":"PreInvocation","conversationId":"migration","initialNumSteps":6,"lastUserInput":"example"}`, `"terminationBehavior":"terminate"`, Guard, WorkspaceGuard},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(*bodies)
+			var verdict, duplicate bytes.Buffer
+			require.NoError(t, tc.first(t.Context(), tc.event, strings.NewReader(tc.payload), &verdict, logger))
+			require.Contains(t, verdict.String(), tc.blocked)
+			require.NoError(t, tc.second(t.Context(), tc.event, strings.NewReader(tc.payload), &duplicate, logger))
+			require.Empty(t, duplicate.String(), "the second hook must leave the first verdict in effect")
+			require.Len(t, *bodies, before+1)
+			// A later delivery to the same scope is evaluated again.
+			require.NoError(t, tc.first(t.Context(), tc.event, strings.NewReader(tc.payload), io.Discard, logger))
+			require.Len(t, *bodies, before+2)
+		})
+	}
 }
 
 // A Stop that was missed, for example because it gave up waiting for a
