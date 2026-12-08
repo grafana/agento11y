@@ -1000,7 +1000,9 @@ func (c *Client) StartToolExecution(ctx context.Context, start ToolExecutionStar
 		trace.WithAttributes(toolSpanAttributes(seed)...),
 	)
 	span.SetAttributes(toolPrivateSpanAttributes(seed, toolMode)...)
-	setSpanTagAttributes(span, c.config.Tags)
+	// Context tags (WithTag/WithTags) are dimensions on tools as on generations,
+	// so a tag filter keeps a turn's tool calls next to its generations.
+	setSpanTagAttributes(span, mergeTags(c.config.Tags, TagsFromContext(ctx)))
 
 	return callCtx, &ToolExecutionRecorder{
 		client:             c,
@@ -2416,7 +2418,7 @@ func (c *Client) recordToolExecutionMetrics(ctx context.Context, seed ToolExecut
 			attrs = append(attrs, metricStringAttribute("gen_ai.skill.name", skill))
 		}
 	}
-	attrs = append(attrs, c.clientTagMetricAttributes()...)
+	attrs = append(attrs, metricTagAttributes(mergeTags(c.config.Tags, TagsFromContext(ctx)))...)
 	attrs = append(attrs,
 		metricStringAttribute(spanAttrErrorType, errorType),
 		metricStringAttribute(spanAttrErrorCategory, errorCategory),
