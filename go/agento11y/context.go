@@ -85,6 +85,7 @@ func AgentVersionFromContext(ctx context.Context) (string, bool) {
 // as dimensions: StartGeneration and StartStreamingGeneration merge them into
 // the generation's tags for export AND emit them on the generation span and
 // metrics as agento11y.tag.<key>, alongside the static Config.Tags.
+// StartToolExecution emits them on the tool span and metrics the same way.
 //
 // Successive WithTag / WithTags calls accumulate; a later call overrides an
 // earlier value for the same key. An empty key is ignored.

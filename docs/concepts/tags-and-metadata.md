@@ -82,6 +82,7 @@ ctx, rec := client.StartGeneration(ctx, agento11y.GenerationStart{
 })
 ```
 
+The SDK also emits context tags on tool execution spans and metrics started with that context, so a filter on a context tag keeps the request's tool calls.
 Context tags override client tags on span and metric conflicts.
 Generation-start tags override client and context tags only in the generation export.
 Generation-result tags override every earlier source there, including generation-start tags.
