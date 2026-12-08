@@ -51,13 +51,23 @@ func guardHook(ctx context.Context, source guardSource, event string, stdin io.R
 	if event == "PreInvocation" && e.Invocation != 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, guardTimeout(cfg))
+	ctx, cancel := context.WithTimeout(ctx, maxGuardTimeout)
 	defer cancel()
-	evaluate := func() error { return evaluateGuard(ctx, e, cfg, out, logger) }
+	timeout := guardTimeout(cfg)
+	evaluate := func() error {
+		guardCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return evaluateGuard(guardCtx, e, cfg, out, logger)
+	}
 	if !e.identifiedGuardEvent() {
 		return evaluate()
 	}
-	return guardOnce(ctx, source, raw, logger, evaluate)
+	// Give the first hook time to evaluate and record its verdict. A
+	// coordination failure still runs the guard with its own request timeout
+	// inside the overall hook deadline.
+	waitCtx, stopWaiting := context.WithTimeout(ctx, timeout+2*guardReceiptLockTimeout)
+	defer stopWaiting()
+	return guardOnce(waitCtx, source, raw, logger, evaluate)
 }
 
 func evaluateGuard(ctx context.Context, e hookEvent, cfg envconfig.GuardsConfig, out io.Writer, logger *log.Logger) error {
