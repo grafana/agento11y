@@ -19,6 +19,7 @@ from agento11y import (
     MessageRole,
     Part,
     PartKind,
+    TokenInputSemantics,
     ToolCall,
     ToolResult,
 )
@@ -336,6 +337,7 @@ def test_agento11y_pydantic_ai_capability_wrap_model_request() -> None:
         assert generation.usage.cache_read_input_tokens == 3
         assert generation.usage.cache_write_input_tokens == 2
         assert generation.usage.total_tokens == 15
+        assert generation.usage.input_semantics == TokenInputSemantics.INCLUSIVE
     finally:
         client.shutdown()
 
