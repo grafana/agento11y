@@ -33,8 +33,7 @@ type session struct {
 	Tools map[int]execution `json:",omitempty"`
 }
 
-func updateSession(id string, change func(*session, string) error) error {
-	path := transcript.StatePath(id)
+func updateSession(path string, change func(*session, string) error) error {
 	return fragmentstore.WithFileLock(path, func() error {
 		// A corrupt file is replaced rather than blocking every later hook.
 		state, corrupt, err := fragmentstore.ReadJSON[session](path)
@@ -68,7 +67,10 @@ func rememberTool(e hookEvent) error {
 	if e.Tool.ID == "" || strings.TrimSpace(e.Tool.Name) == "" {
 		return nil
 	}
-	return updateSession(e.Conversation, func(state *session, path string) error {
+	return updateSession(e.statePath(), func(state *session, path string) error {
+		if recorded, ok := state.Tools[e.StepIndex]; ok && recorded.ID == e.Tool.ID {
+			return nil
+		}
 		if state.Tools == nil {
 			state.Tools = map[int]execution{}
 		}

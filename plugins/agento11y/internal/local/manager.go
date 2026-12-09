@@ -143,7 +143,7 @@ func EnsureRunning(ctx context.Context, dir string, logger *log.Logger) (*Status
 	if err != nil {
 		return nil, err
 	}
-	defer lock.release()
+	defer lock.Release()
 	// Re-check inside the lock — a concurrent caller may have just
 	// finished spawning a healthy daemon while we were waiting.
 	if s, err := IsRunning(dir); err != nil {

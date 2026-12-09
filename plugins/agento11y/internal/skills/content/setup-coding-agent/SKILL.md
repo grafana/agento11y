@@ -2,7 +2,7 @@
 name: setup-coding-agent
 description: >-
   Set up Grafana Agent observability for a coding agent (Claude Code, Codex,
-  Copilot CLI, Cursor, OpenCode, pi, Vibe, Google Antigravity CLI, or experimental Kiro CLI) with the agento11y binary:
+  Copilot CLI, Cursor, OpenCode, pi, Vibe, Google Antigravity, or experimental Kiro CLI) with the agento11y binary:
   install it, save credentials, wire the agent, verify a session reaches
   Grafana Cloud, and diagnose a broken pipeline. Use when the user says "set
   up agento11y", "monitor my coding agent", "agento11y doctor says something
@@ -212,7 +212,7 @@ rules in the Reference.
 | OpenCode | `agento11y opencode` | installs `@grafana/agento11y-opencode`; OpenCode 1.3.13 to 1.x or 2.0.22 to 2.x, other releases are refused; OpenCode 2 sessions get `--standalone` so a private server inherits launcher settings |
 | pi | `agento11y pi` | installs `@grafana/agento11y-pi` |
 | Vibe | `agento11y vibe` | shared Go binary via `hooks.toml` |
-| Google Antigravity CLI | `agento11y agy` | workspace capture, prompt and tool guards, history import |
+| Google Antigravity | `agento11y agy` (desktop only: `agento11y agy install`) | global hooks in `~/.gemini/config/hooks.json` for the CLI and desktop app; guards; CLI history import; reopen the app after install |
 | Kiro CLI 3 (experimental) | `agento11y kiro -- chat` | current workspace hooks; prompts/tools only, no assistant text, model usage, cost, or guards |
 
 After the first `agento11y codex` launch, open `/hooks` inside Codex and trust
@@ -358,7 +358,7 @@ AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true
 
 Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and OTLP authentication. Use an endpoint that supports Agent Observability generation ingestion.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
+OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
