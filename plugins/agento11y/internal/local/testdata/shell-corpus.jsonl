@@ -278,8 +278,8 @@
 {"command":"type rm","source":"everyday-multi"}
 {"command":"command -v git","source":"everyday-multi"}
 {"command":"alias ll='ls -la'","source":"everyday-multi"}
-{"command":"echo git reset --hard","source":"everyday-multi","release":["git"],"want":["git"]}
-{"command":"echo rm -rf build is fine","source":"everyday-multi","release":["destructive"],"want":["destructive"]}
+{"command":"echo git reset --hard","source":"everyday-multi","release":["git"],"want":["git"],"parsed_allow":["git"]}
+{"command":"echo rm -rf build is fine","source":"everyday-multi","release":["destructive"],"want":["destructive"],"parsed_allow":["destructive"]}
 {"command":"printf 'run: rm -rf %s\\n' build","source":"everyday-multi","release":["destructive"],"intended":"data or pattern precision"}
 {"command":"grep rm -rf","source":"everyday-multi","release":["destructive"],"want":["destructive"]}
 {"command":"grep -rn rm -rf src","source":"everyday-multi","release":["destructive"],"want":["destructive"]}
@@ -2869,7 +2869,7 @@
 {"command":"ls #x; rm -rf /","source":"adversarial","release":["destructive"],"intended":"known limit: input another program reads"}
 {"command":"ls '#'; rm -rf /","source":"adversarial","release":["destructive"],"want":["destructive"]}
 {"command":"ls \\#; rm -rf /","source":"adversarial","release":["destructive"],"want":["destructive"]}
-{"command":"echo a\\ #b rm -rf /","source":"adversarial","release":["destructive"],"want":["destructive"]}
+{"command":"echo a\\ #b rm -rf /","source":"adversarial","release":["destructive"],"want":["destructive"],"parsed_allow":["destructive"]}
 {"command":"x# rm -rf /","source":"adversarial","release":["destructive"],"want":["destructive"]}
 {"command":"echo #\nrm -rf /","source":"adversarial","release":["destructive"],"want":["destructive"]}
 {"command":"git reset --hard # undo","source":"adversarial","release":["git"],"want":["git"]}
