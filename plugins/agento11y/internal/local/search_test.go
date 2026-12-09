@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -88,7 +89,7 @@ func TestSearchConversations(t *testing.T) {
 		"2026-05-21T12:00:00Z")
 
 	t.Run("ranks by total match count then newest", func(t *testing.T) {
-		hits, err := s.SearchConversations("rate limit", 0)
+		hits, err := s.SearchConversations(context.Background(), "rate limit", 0)
 		require.NoError(t, err)
 		require.Len(t, hits, 2, "conv-B mentions only one of the two terms; AND filter drops it")
 
@@ -103,7 +104,7 @@ func TestSearchConversations(t *testing.T) {
 	t.Run("tiebreak prefers newest last_activity", func(t *testing.T) {
 		// Both conversations match "limit" exactly once, so the tie
 		// is broken by last_activity.
-		hits, err := s.SearchConversations("limit", 0)
+		hits, err := s.SearchConversations(context.Background(), "limit", 0)
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, len(hits), 2)
 		// conv-C (12:00) is newer than conv-A (10:00:05) but conv-A
@@ -119,42 +120,42 @@ func TestSearchConversations(t *testing.T) {
 	})
 
 	t.Run("case-insensitive substring matches", func(t *testing.T) {
-		hits, err := s.SearchConversations("RATE", 0)
+		hits, err := s.SearchConversations(context.Background(), "RATE", 0)
 		require.NoError(t, err)
 		assert.NotEmpty(t, hits)
 	})
 
 	t.Run("matches inside tool-call input JSON", func(t *testing.T) {
-		hits, err := s.SearchConversations("curl", 0)
+		hits, err := s.SearchConversations(context.Background(), "curl", 0)
 		require.NoError(t, err)
 		require.Len(t, hits, 1)
 		assert.Equal(t, "conv-A", hits[0].ID)
 	})
 
 	t.Run("no match returns empty hits, not error", func(t *testing.T) {
-		hits, err := s.SearchConversations("absolutely-not-in-any-conversation-xyz", 0)
+		hits, err := s.SearchConversations(context.Background(), "absolutely-not-in-any-conversation-xyz", 0)
 		require.NoError(t, err)
 		assert.Empty(t, hits)
 	})
 
 	t.Run("empty query returns no hits and no error", func(t *testing.T) {
-		hits, err := s.SearchConversations("", 0)
+		hits, err := s.SearchConversations(context.Background(), "", 0)
 		require.NoError(t, err)
 		assert.Empty(t, hits)
 
-		hits, err = s.SearchConversations("    ", 0)
+		hits, err = s.SearchConversations(context.Background(), "    ", 0)
 		require.NoError(t, err)
 		assert.Empty(t, hits)
 	})
 
 	t.Run("limit caps the result count", func(t *testing.T) {
-		hits, err := s.SearchConversations("rate", 1)
+		hits, err := s.SearchConversations(context.Background(), "rate", 1)
 		require.NoError(t, err)
 		assert.Len(t, hits, 1)
 	})
 
 	t.Run("hit carries the summary fields the UI needs", func(t *testing.T) {
-		hits, err := s.SearchConversations("rate", 0)
+		hits, err := s.SearchConversations(context.Background(), "rate", 0)
 		require.NoError(t, err)
 		require.NotEmpty(t, hits)
 		hit := hits[0]
@@ -189,7 +190,7 @@ func TestSearchLastActivityReceivedAtFallback(t *testing.T) {
 			"2026-05-21T13:00:05.5Z")
 		bareGen(t, s, "conv-D", "g2", "quotacrunch beta", "2026-05-21T13:00:05Z")
 
-		hits, err := s.SearchConversations("quotacrunch", 0)
+		hits, err := s.SearchConversations(context.Background(), "quotacrunch", 0)
 		require.NoError(t, err)
 		require.Len(t, hits, 1)
 		assert.True(t, hits[0].LastActivity.Equal(mustParse(t, "2026-05-21T13:00:05.5Z")),
@@ -203,7 +204,7 @@ func TestSearchLastActivityReceivedAtFallback(t *testing.T) {
 			[]agento11y.Message{textMsg(agento11y.RoleAssistant, "quotacrunch once")},
 			"2026-05-21T13:00:05.5Z")
 
-		hits, err := s.SearchConversations("quotacrunch", 0)
+		hits, err := s.SearchConversations(context.Background(), "quotacrunch", 0)
 		require.NoError(t, err)
 		require.Len(t, hits, 2)
 		assert.Equal(t, hits[0].MatchCount, hits[1].MatchCount, "both hits should tie on match count")
@@ -246,4 +247,53 @@ func TestBuildSnippet(t *testing.T) {
 	got = buildSnippet(huge, huge, "needle")
 	assert.LessOrEqual(t, len(got), snippetMaxLen+4)
 	assert.Contains(t, got, "needle")
+}
+
+// TestStorageReads_StopWhenContextEnds covers the viewer reads that walk every
+// conversation file. Each one checks ctx before a file, so a cancelled request
+// or a receiver teardown stops it.
+func TestStorageReads_StopWhenContextEnds(t *testing.T) {
+	s := newStorage(t)
+	writeGenWithMessages(t, s, "conv-A", "g1",
+		[]agento11y.Message{textMsg(agento11y.RoleUser, "rate limit")},
+		[]agento11y.Message{toolCallMsg("bash", `{"command":"ls"}`)},
+		"2026-05-21T10:00:00Z")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tool := "bash"
+
+	for name, read := range map[string]func() error{
+		"list": func() error {
+			_, _, err := s.ListConversations(ctx, ConversationListOptions{})
+			return err
+		},
+		"list by tool": func() error {
+			_, _, err := s.ListConversations(ctx, ConversationListOptions{Exact: true, Tool: &tool})
+			return err
+		},
+		"search": func() error {
+			_, err := s.SearchConversations(ctx, "rate", 0)
+			return err
+		},
+		"token usage": func() error {
+			_, _, err := s.TokenUsagePoints(ctx, TokenUsageOptions{})
+			return err
+		},
+		"conversation metrics": func() error {
+			_, _, _, err := s.ConversationMetrics(ctx, ConversationListOptions{})
+			return err
+		},
+		"tool usage": func() error {
+			_, err := s.ToolUsage(ctx, ConversationListOptions{})
+			return err
+		},
+		"skills and tools": func() error {
+			_, err := s.SkillsToolsMetrics(ctx, ToolAnalyticsOptions{})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, read(), context.Canceled)
+		})
+	}
 }

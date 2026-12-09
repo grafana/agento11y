@@ -11,9 +11,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -277,4 +279,231 @@ func (w *testLogWriter) stop() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.stopped = true
+}
+
+// notADaemon makes the identity check read this test binary's command line for
+// the test's PID, so Stop sees a live process that is not an agento11y daemon.
+func notADaemon(t *testing.T) {
+	t.Helper()
+	withProcessCommandLine(t, func(pid int) (string, error) {
+		require.Equal(t, os.Getpid(), pid)
+		return os.Args[0] + " -test.run=" + t.Name(), nil
+	})
+}
+
+// failOnStopSignal fails the test when this process gets SIGTERM or SIGINT.
+// Notify also keeps such a signal from killing the test binary.
+func failOnStopSignal(t *testing.T) {
+	t.Helper()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
+	t.Cleanup(func() {
+		// Delivery is asynchronous, so give a late signal time to arrive.
+		select {
+		case sig := <-signals:
+			t.Errorf("Stop signalled the host process: %v", sig)
+		case <-time.After(100 * time.Millisecond):
+		}
+		signal.Stop(signals)
+	})
+}
+
+// TestStop_InProcessHost stops a receiver that this test process hosts, the
+// way an app embeds it. Its PID never exits, so Stop must wait for serve.lock
+// rather than for the process, and must not signal it.
+func TestStop_InProcessHost(t *testing.T) {
+	dir := t.TempDir()
+	rs := startTestServer(t, dir)
+	notADaemon(t)
+	failOnStopSignal(t)
+	waited := make(chan error, 1)
+	go func() { waited <- rs.wait() }()
+
+	stopped, err := Stop(dir)
+	require.NoError(t, err)
+	assert.True(t, stopped)
+	select {
+	case err := <-waited:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("the host's wait did not return after Stop")
+	}
+	assert.False(t, serveLockHeld(dir))
+	_, err = os.Stat(filepath.Join(dir, StatusFile))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// newHostEndpoint answers /healthz with 200 and POST /api/v1/shutdown with
+// shutdownCode, and stops nothing.
+func newHostEndpoint(t *testing.T, shutdownCode int) (endpoint string, shutdowns *atomic.Int32) {
+	t.Helper()
+	shutdowns = new(atomic.Int32)
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case "/api/v1/shutdown":
+			shutdowns.Add(1)
+			w.WriteHeader(shutdownCode)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(host.Close)
+	return host.URL, shutdowns
+}
+
+func TestStop_HostThatKeepsTheServeLock(t *testing.T) {
+	dir := t.TempDir()
+	lock, err := acquireServeLock(dir)
+	require.NoError(t, err)
+	t.Cleanup(lock.Release)
+	endpoint, shutdowns := newHostEndpoint(t, http.StatusAccepted)
+	notADaemon(t)
+	failOnStopSignal(t)
+	require.NoError(t, SaveStatus(dir, Status{PID: os.Getpid(), Port: 1, Endpoint: endpoint, StartedAt: "2026-12-09T00:00:00Z"}))
+
+	begin := time.Now()
+	stopped, err := Stop(dir)
+	require.ErrorContains(t, err, "did not release "+ServeLockFile)
+	assert.False(t, stopped)
+	assert.GreaterOrEqual(t, time.Since(begin), stopTimeout)
+	assert.EqualValues(t, 1, shutdowns.Load())
+	_, err = os.Stat(filepath.Join(dir, StatusFile))
+	assert.NoError(t, err, "a receiver that still serves keeps its status")
+}
+
+// TestStop_HostAlreadyDraining covers a host whose endpoint is gone but which
+// still holds serve.lock while it finishes background work.
+func TestStop_HostAlreadyDraining(t *testing.T) {
+	dir := t.TempDir()
+	lock, err := acquireServeLock(dir)
+	require.NoError(t, err)
+	notADaemon(t)
+	failOnStopSignal(t)
+	require.NoError(t, SaveStatus(dir, Status{PID: os.Getpid(), Port: 1, Endpoint: "http://127.0.0.1:1"}))
+	time.AfterFunc(200*time.Millisecond, lock.Release)
+
+	stopped, err := Stop(dir)
+	require.NoError(t, err)
+	assert.True(t, stopped)
+	_, err = os.Stat(filepath.Join(dir, StatusFile))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// TestStop_HostRefusesShutdown covers a live endpoint that holds serve.lock
+// but does not accept the shutdown. Stop treats the record as stale, but the
+// status file belongs to the lock holder, so Stop leaves it.
+func TestStop_HostRefusesShutdown(t *testing.T) {
+	dir := t.TempDir()
+	lock, err := acquireServeLock(dir)
+	require.NoError(t, err)
+	t.Cleanup(lock.Release)
+	endpoint, shutdowns := newHostEndpoint(t, http.StatusNotFound)
+	notADaemon(t)
+	failOnStopSignal(t)
+	require.NoError(t, SaveStatus(dir, Status{PID: os.Getpid(), Port: 1, Endpoint: endpoint}))
+
+	stopped, err := Stop(dir)
+	require.NoError(t, err)
+	assert.False(t, stopped)
+	assert.EqualValues(t, 1, shutdowns.Load())
+	_, err = os.Stat(filepath.Join(dir, StatusFile))
+	assert.NoError(t, err, "Stop removed the status while serve.lock was held")
+}
+
+// TestEnsureRunning_KeepsTheServeLockHoldersStatus covers a start that finds a
+// record while another receiver holds serve.lock. That receiver writes the
+// record, so the start must not delete it.
+func TestEnsureRunning_KeepsTheServeLockHoldersStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status func(t *testing.T) Status
+	}{
+		{name: "the recorded process is gone", status: func(*testing.T) Status {
+			return Status{PID: 999999, Port: 1, Endpoint: "http://127.0.0.1:1"}
+		}},
+		{name: "the recorded endpoint refuses the shutdown", status: func(t *testing.T) Status {
+			var probes atomic.Int32
+			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// The two IsRunning checks in ensureRunning must fail, or it
+				// returns the record without calling Stop.
+				if r.URL.Path == "/healthz" && probes.Add(1) > 2 {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(host.Close)
+			notADaemon(t)
+			failOnStopSignal(t)
+			return Status{PID: os.Getpid(), Port: 1, Endpoint: host.URL}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			lock, err := acquireServeLock(dir)
+			require.NoError(t, err)
+			t.Cleanup(lock.Release)
+			record := tc.status(t)
+			require.NoError(t, SaveStatus(dir, record))
+
+			_, err = ensureRunning(context.Background(), dir, nil, func(context.Context, string, *log.Logger) (*Status, error) {
+				return nil, errors.New("another receiver serves")
+			})
+			require.Error(t, err)
+
+			got, err := LoadStatus(dir)
+			require.NoError(t, err)
+			require.NotNil(t, got, "the start removed the status while serve.lock was held")
+			assert.Equal(t, record, *got)
+		})
+	}
+}
+
+// TestStop_HostShutdownGetsNoReply covers a host whose POST /api/v1/shutdown
+// gets no reply: it answers after the client gives up, or drops the
+// connection. Either way the host may still be draining, so Stop waits for
+// serve.lock and keeps the status until the lock frees.
+func TestStop_HostShutdownGetsNoReply(t *testing.T) {
+	for name, shutdown := range map[string]http.HandlerFunc{
+		"slow reply": func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(700 * time.Millisecond)
+			w.WriteHeader(http.StatusAccepted)
+		},
+		"connection dropped": func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			lock, err := acquireServeLock(dir)
+			require.NoError(t, err)
+			host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/shutdown" {
+					shutdown(w, r)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(host.Close)
+			notADaemon(t)
+			failOnStopSignal(t)
+			require.NoError(t, SaveStatus(dir, Status{PID: os.Getpid(), Port: 1, Endpoint: host.URL}))
+			time.AfterFunc(time.Second, func() {
+				_, err := os.Stat(filepath.Join(dir, StatusFile))
+				assert.NoError(t, err, "Stop removed the status while serve.lock was held")
+				lock.Release()
+			})
+
+			stopped, err := Stop(dir)
+			require.NoError(t, err)
+			assert.True(t, stopped)
+			_, err = os.Stat(filepath.Join(dir, StatusFile))
+			assert.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
 }

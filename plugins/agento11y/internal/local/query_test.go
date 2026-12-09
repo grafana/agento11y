@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"os"
@@ -113,7 +114,7 @@ func TestListConversations_Aggregates(t *testing.T) {
 
 	// The order comes from the file modification time, which each append
 	// above stamped with the newest activity it carried.
-	got, _, err := s.ListConversations(ConversationListOptions{})
+	got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	if err != nil {
 		t.Fatalf("ListConversations: %v", err)
 	}
@@ -304,7 +305,7 @@ func TestToolUsagePairsCallsAndResults(t *testing.T) {
 			for i, generation := range tc.generations {
 				writeGen(t, s, "conv-tools", "g"+strconv.Itoa(i+1), generation, "2026-05-21T10:00:00Z")
 			}
-			rows, err := s.ToolUsage(ConversationListOptions{})
+			rows, err := s.ToolUsage(context.Background(), ConversationListOptions{})
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			assert.Equal(t, "conv-tools", rows[0].ID)
@@ -355,7 +356,7 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 
 	since := mustParse(t, "2026-05-21T10:00:00Z")
 	before := mustParse(t, "2026-05-21T11:00:00Z")
-	rows, matched, aggregate, err := s.ConversationMetrics(ConversationListOptions{Limit: 1, Since: since, Before: before})
+	rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), ConversationListOptions{Limit: 1, Since: since, Before: before})
 	require.NoError(t, err)
 	assert.Equal(t, 3, matched, "coverage is counted before the limit")
 	assert.Equal(t, 4, aggregate.Calls, "aggregate is calculated before the limit")
@@ -418,7 +419,7 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 	assert.Equal(t, rows[0].StartedAt, rows[0].LastActivity)
 
 	workspace := "/repo"
-	rows, matched, aggregate, err = s.ConversationMetrics(ConversationListOptions{Since: since, Before: before, Workspace: &workspace})
+	rows, matched, aggregate, err = s.ConversationMetrics(context.Background(), ConversationListOptions{Since: since, Before: before, Workspace: &workspace})
 	require.NoError(t, err)
 	assert.Equal(t, 1, matched)
 	require.Len(t, rows, 1)
@@ -472,13 +473,13 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 	}}, aggregate.BranchRows)
 
 	blank := ""
-	rows, matched, _, err = s.ConversationMetrics(ConversationListOptions{Since: since, Before: before, Workspace: &blank})
+	rows, matched, _, err = s.ConversationMetrics(context.Background(), ConversationListOptions{Since: since, Before: before, Workspace: &blank})
 	require.NoError(t, err)
 	assert.Equal(t, 1, matched)
 	require.Len(t, rows, 1)
 	assert.Equal(t, "conv-unknown", rows[0].ID)
 
-	previous, matched, previousAggregate, err := s.ConversationMetrics(ConversationListOptions{
+	previous, matched, previousAggregate, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
 		Since: mustParse(t, "2026-05-21T09:00:00Z"), Before: since, Workspace: &workspace,
 	})
 	require.NoError(t, err)
@@ -556,11 +557,11 @@ func TestConversationFacetFilters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := tc.opts
 			opts.Since, opts.Before, opts.Exact = since, before, true
-			listed, _, err := s.ListConversations(opts)
+			listed, _, err := s.ListConversations(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(listed), "list")
 
-			rows, matched, aggregate, err := s.ConversationMetrics(opts)
+			rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(rows), "metrics")
 			assert.Equal(t, len(tc.want), matched, "matched count")
@@ -568,7 +569,7 @@ func TestConversationFacetFilters(t *testing.T) {
 		})
 	}
 
-	rows, matched, aggregate, err := s.ConversationMetrics(ConversationListOptions{
+	rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
 		Limit: 1, Since: since, Before: before,
 	})
 	require.NoError(t, err)
@@ -579,7 +580,7 @@ func TestConversationFacetFilters(t *testing.T) {
 
 	// A facet cuts a candidate before it counts toward the limit, so the page
 	// reaches conversations the unfiltered page would have truncated away.
-	listed, _, err := s.ListConversations(ConversationListOptions{Limit: 1, MinSubagents: 1})
+	listed, _, err := s.ListConversations(context.Background(), ConversationListOptions{Limit: 1, MinSubagents: 1})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-pi-sub"}, summaryIDs(listed))
 }
@@ -609,20 +610,20 @@ func TestConversationFacetsSelectOneSetAcrossQueries(t *testing.T) {
 		Status: "err",
 		Exact:  true,
 	}
-	listed, _, err := s.ListConversations(opts)
+	listed, _, err := s.ListConversations(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Empty(t, summaryIDs(listed), "the errored generation is outside the period")
 
-	rows, matched, _, err := s.ConversationMetrics(opts)
+	rows, matched, _, err := s.ConversationMetrics(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Empty(t, summaryIDs(rows))
 	assert.Equal(t, 0, matched)
 
 	opts.Status = ""
-	listed, _, err = s.ListConversations(opts)
+	listed, _, err = s.ListConversations(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-err-old"}, summaryIDs(listed))
-	rows, matched, _, err = s.ConversationMetrics(opts)
+	rows, matched, _, err = s.ConversationMetrics(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-err-old"}, summaryIDs(rows))
 	assert.Equal(t, 1, matched)
@@ -668,11 +669,11 @@ func TestConversationMetricsToolCallOutsideItsGeneration(t *testing.T) {
 			if tc.skill {
 				opts.Tool, opts.Skill = nil, &skill
 			}
-			listed, _, err := s.ListConversations(opts)
+			listed, _, err := s.ListConversations(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(listed), "list")
 
-			rows, matched, aggregate, err := s.ConversationMetrics(opts)
+			rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(rows), "metrics")
 			assert.Equal(t, len(tc.want), matched)
@@ -756,14 +757,14 @@ func TestConversationSkillIdentityAndTimestampEligibility(t *testing.T) {
 			if !tc.unbounded {
 				opts.Since, opts.Before = lower, upper
 			}
-			listed, _, err := s.ListConversations(opts)
+			listed, _, err := s.ListConversations(context.Background(), opts)
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tc.want, summaryIDs(listed), "list")
-			rows, matched, _, err := s.ConversationMetrics(opts)
+			rows, matched, _, err := s.ConversationMetrics(context.Background(), opts)
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tc.want, summaryIDs(rows), "metrics")
 			assert.Equal(t, len(tc.want), matched)
-			analytics, err := s.SkillsToolsMetrics(ToolAnalyticsOptions{Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace})
+			analytics, err := s.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace})
 			require.NoError(t, err)
 			sessions := 0
 			for _, row := range analytics.Skills.Rows {
@@ -803,12 +804,12 @@ func TestConversationSkillFiltersBeforeLimits(t *testing.T) {
 	require.NoError(t, err)
 	for _, limit := range []int{1, 200} {
 		opts := ConversationListOptions{Limit: limit, Skill: &skill, Workspace: &repo, Since: lower, Before: lower.Add(time.Hour), Exact: true}
-		listed, total, err := s.ListConversations(opts)
+		listed, total, err := s.ListConversations(context.Background(), opts)
 		require.NoError(t, err)
 		assert.Equal(t, matches+3, total)
 		require.Len(t, listed, limit)
 		assert.Equal(t, "conv-204", listed[0].ID, "newer nonmatches do not consume the limit")
-		rows, matched, aggregate, err := s.ConversationMetrics(opts)
+		rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), opts)
 		require.NoError(t, err)
 		require.Len(t, rows, limit)
 		assert.Equal(t, summaryIDs(listed), summaryIDs(rows))
@@ -847,12 +848,12 @@ func TestToolUsagePeriodClippingAttributesResultsToCalls(t *testing.T) {
 	}, resultAt.Format(time.RFC3339))
 
 	workspace := "/repo"
-	rows, err := s.ToolUsage(ConversationListOptions{Since: callAt, Before: resultAt, Workspace: &workspace})
+	rows, err := s.ToolUsage(context.Background(), ConversationListOptions{Since: callAt, Before: resultAt, Workspace: &workspace})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, []ToolUsage{{Name: "Bash", Calls: 1, Failures: 1}}, rows[0].Tools)
 
-	rows, err = s.ToolUsage(ConversationListOptions{Since: resultAt, Before: resultAt.Add(time.Hour), Workspace: &workspace})
+	rows, err = s.ToolUsage(context.Background(), ConversationListOptions{Since: resultAt, Before: resultAt.Add(time.Hour), Workspace: &workspace})
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "the result generation still matches the conversation period")
 	assert.Empty(t, rows[0].Tools, "the matched result is attributed to the earlier call timestamp")
@@ -865,7 +866,7 @@ func TestToolUsagePeriodClippingAttributesResultsToCalls(t *testing.T) {
 		}}}},
 	}, resultAt.Format(time.RFC3339))
 	orphanWorkspace := "/orphan"
-	rows, err = s.ToolUsage(ConversationListOptions{
+	rows, err = s.ToolUsage(context.Background(), ConversationListOptions{
 		Since: resultAt, Before: resultAt.Add(time.Hour), Workspace: &orphanWorkspace,
 	})
 	require.NoError(t, err)
@@ -892,7 +893,7 @@ func TestConversationQueriesUseLatestGenerationRecord(t *testing.T) {
 		Usage:       agento11y.TokenUsage{InputTokens: 12, OutputTokens: 8, TotalTokens: 20},
 	}, "2026-05-21T10:00:02Z")
 
-	summaries, _, err := s.ListConversations(ConversationListOptions{})
+	summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, summaries, 1)
 	assert.Equal(t, 1, summaries[0].Calls)
@@ -934,7 +935,7 @@ func TestListConversations_LimitAndEmpty(t *testing.T) {
 					CompletedAt: mustParse(t, "2026-05-21T10:00:01Z").Add(time.Duration(i) * time.Minute),
 				}, "2026-05-21T10:00:01Z")
 			}
-			got, _, err := s.ListConversations(ConversationListOptions{Limit: tc.limit})
+			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{Limit: tc.limit})
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
@@ -1001,7 +1002,7 @@ func TestListConversations_BoundedPage(t *testing.T) {
 				}
 			}
 
-			got, _, err := s.ListConversations(tc.opts)
+			got, _, err := s.ListConversations(context.Background(), tc.opts)
 			if tc.wantErr {
 				require.Error(t, err)
 				return
@@ -1053,7 +1054,7 @@ func TestListConversations_SkipsMessageTrees(t *testing.T) {
 				Generation:     json.RawMessage(gen),
 			}))
 
-			got, _, err := s.ListConversations(ConversationListOptions{})
+			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			assert.Equal(t, "conv-big", got[0].ID)
@@ -1063,7 +1064,7 @@ func TestListConversations_SkipsMessageTrees(t *testing.T) {
 			assert.Equal(t, []string{"claude-sonnet-4"}, got[0].Models)
 			assert.Equal(t, "/repo", got[0].Workspace)
 
-			period, matched, _, err := s.ConversationMetrics(ConversationListOptions{
+			period, matched, _, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
 				Since:  mustParse(t, "2026-08-03T10:00:00Z"),
 				Before: mustParse(t, "2026-08-03T11:00:00Z"),
 			})
@@ -1133,7 +1134,7 @@ func TestListAndDetailUseCacheAwareTotalFallback(t *testing.T) {
 		},
 	}, "2026-05-21T10:00:02Z")
 
-	summaries, _, err := s.ListConversations(ConversationListOptions{})
+	summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, summaries, 1)
 	assert.Equal(t, int64(365365), summaries[0].TotalTokens)
@@ -1792,18 +1793,18 @@ func TestInputSemanticsMarkerSurvivesTheStore(t *testing.T) {
 			assert.Equal(t, tc.wantBuckets, detail.Generations[0].TokenBuckets, "detail buckets")
 			assert.Equal(t, tc.wantTotal, detail.Generations[0].TotalTokens, "detail total")
 
-			summaries, _, err := s.ListConversations(ConversationListOptions{})
+			summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 			require.NoError(t, err)
 			require.Len(t, summaries, 1)
 			assert.Equal(t, tc.wantBuckets, summaries[0].TokenBuckets, "list buckets")
 			assert.Equal(t, tc.wantTotal, summaries[0].TotalTokens, "list total")
 
-			points, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+			points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 			require.NoError(t, err)
 			require.Len(t, points, 1)
 			assert.Equal(t, tc.wantBuckets, points[0].TokenBuckets, "chart buckets")
 
-			hits, err := s.SearchConversations("semantics", 10)
+			hits, err := s.SearchConversations(context.Background(), "semantics", 10)
 			require.NoError(t, err)
 			require.Len(t, hits, 1)
 			assert.Equal(t, tc.wantBuckets, hits[0].TokenBuckets, "search buckets")
@@ -1859,7 +1860,7 @@ func TestTokenUsagePoints(t *testing.T) {
 	}, "2300-01-01T00:00:01Z")
 
 	// One-minute buckets keep every seeded generation in its own bucket.
-	points, interval, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Minute})
+	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Minute})
 	require.NoError(t, err)
 	assert.Equal(t, time.Minute, interval)
 	require.Len(t, points, 4, "only the unplaceable generation should be dropped")
@@ -1915,7 +1916,7 @@ func TestTokenUsagePointsBeforeAndWorkspace(t *testing.T) {
 	since := mustParse(t, "2026-05-21T10:00:00Z")
 	before := mustParse(t, "2026-05-21T11:00:00Z")
 	repo := "/repo"
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: &repo, Interval: time.Hour,
 	})
 	require.NoError(t, err)
@@ -1923,7 +1924,7 @@ func TestTokenUsagePointsBeforeAndWorkspace(t *testing.T) {
 	assert.Equal(t, int64(10), points[0].FreshInput, "before is exclusive and other workspaces are excluded")
 
 	blank := ""
-	points, _, err = s.TokenUsagePoints(TokenUsageOptions{
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: &blank, Interval: time.Hour,
 	})
 	require.NoError(t, err)
@@ -1951,16 +1952,16 @@ func TestTokenUsagePointsAgentUsesPeriodClippedSummary(t *testing.T) {
 	since := mustParse(t, "2026-05-21T10:00:00Z")
 	before := mustParse(t, "2026-05-21T11:00:00Z")
 
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{Since: since, Before: before, Agent: "codex", Interval: time.Hour})
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "codex", Interval: time.Hour})
 	require.NoError(t, err)
 	assert.Empty(t, points, "codex ran only before the window, so the facet excludes the conversation")
 
-	points, _, err = s.TokenUsagePoints(TokenUsageOptions{Since: since, Before: before, Agent: "claude-code", Interval: time.Hour})
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "claude-code", Interval: time.Hour})
 	require.NoError(t, err)
 	require.Len(t, points, 1)
 	assert.Equal(t, int64(10), points[0].FreshInput)
 
-	points, _, err = s.TokenUsagePoints(TokenUsageOptions{Agent: "codex", Interval: time.Hour})
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Agent: "codex", Interval: time.Hour})
 	require.NoError(t, err)
 	var total int64
 	for _, p := range points {
@@ -1989,7 +1990,7 @@ func TestTokenUsagePoints_InvertedTimestampsStayInRange(t *testing.T) {
 	require.NoError(t, err)
 	assert.WithinDuration(t, started, info.ModTime(), time.Second, "the stamp follows started_at")
 
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since:    started.Add(-time.Minute),
 		Interval: time.Hour,
 	})
@@ -1997,7 +1998,7 @@ func TestTokenUsagePoints_InvertedTimestampsStayInRange(t *testing.T) {
 	require.Len(t, points, 1)
 	assert.Equal(t, int64(5), points[0].FreshInput)
 
-	summaries, _, err := s.ListConversations(ConversationListOptions{Since: started.Add(-time.Minute)})
+	summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{Since: started.Add(-time.Minute)})
 	require.NoError(t, err)
 	require.Len(t, summaries, 1, "the list keeps the conversation its own bound covers")
 }
@@ -2089,7 +2090,7 @@ func TestTokenUsagePoints_Buckets(t *testing.T) {
 					Usage:     agento11y.TokenUsage{InputTokens: sd.in, OutputTokens: sd.out},
 				}, sd.when)
 			}
-			points, interval, err := s.TokenUsagePoints(tc.opts)
+			points, interval, err := s.TokenUsagePoints(context.Background(), tc.opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantInterval, interval)
 			assert.Equal(t, tc.wantPoints, points)
@@ -2142,7 +2143,7 @@ func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
 		require.Equal(t, perConv, written)
 	}
 
-	points, interval, err := s.TokenUsagePoints(TokenUsageOptions{
+	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since:    start,
 		Interval: time.Hour,
 	})
@@ -2168,7 +2169,7 @@ func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
 // no points and no error before any conversations exist.
 func TestTokenUsagePoints_EmptyStore(t *testing.T) {
 	s := newStorage(t)
-	points, interval, err := s.TokenUsagePoints(TokenUsageOptions{})
+	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, points)
 	assert.Equal(t, 10*time.Second, interval, "an empty range derives the finest bucket")
@@ -2209,7 +2210,7 @@ func TestListConversations_WorkspaceFacets(t *testing.T) {
 		Tags:        map[string]string{"cwd": "/other/repo"},
 	}, "2026-05-21T11:00:01Z")
 
-	got, _, err := s.ListConversations(ConversationListOptions{})
+	got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 
@@ -2325,7 +2326,7 @@ func TestReadsReportSkippedLines(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	convs, total, err := s.ListConversations(ConversationListOptions{})
+	convs, total, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, convs, 1)
 	assert.Equal(t, 1, total)
@@ -2336,7 +2337,7 @@ func TestReadsReportSkippedLines(t *testing.T) {
 	require.NotNil(t, detail)
 	assert.Len(t, detail.Generations, 1)
 
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Minute})
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Minute})
 	require.NoError(t, err)
 	assert.Len(t, points, 1)
 
@@ -2344,13 +2345,13 @@ func TestReadsReportSkippedLines(t *testing.T) {
 	// summaries. The count describes the store, so a cache hit reports it
 	// again instead of reporting zero. The detail read has no cache, so it
 	// scans the file again and reports its own count twice.
-	again, _, err := s.ListConversations(ConversationListOptions{})
+	again, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, convs, again)
 	againDetail, err := s.ConversationDetail("conv-A")
 	require.NoError(t, err)
 	assert.Equal(t, detail, againDetail)
-	againPoints, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Minute})
+	againPoints, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Minute})
 	require.NoError(t, err)
 	assert.Equal(t, points, againPoints)
 
@@ -2369,14 +2370,14 @@ func TestReadsReportSkippedLines(t *testing.T) {
 func TestReadsShareOneDecodePerFile(t *testing.T) {
 	list := func(t *testing.T, s *Storage) {
 		t.Helper()
-		convs, _, err := s.ListConversations(ConversationListOptions{})
+		convs, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 		require.NoError(t, err)
 		require.Len(t, convs, 1)
 		assert.Equal(t, int64(10), convs[0].InputTokens)
 	}
 	tokens := func(t *testing.T, s *Storage) {
 		t.Helper()
-		points, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+		points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 		require.NoError(t, err)
 		require.Len(t, points, 1)
 		assert.Equal(t, TokenBuckets{FreshInput: 10, Output: 3}, points[0].TokenBuckets)
@@ -2417,7 +2418,7 @@ func TestTokenUsagePointsFollowAppends(t *testing.T) {
 			Usage:     agento11y.TokenUsage{InputTokens: 4, OutputTokens: 1},
 		}, "2026-08-03T10:00:01Z")
 	}
-	before, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+	before, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 	require.NoError(t, err)
 	require.Len(t, before, 1)
 	assert.Equal(t, TokenBuckets{FreshInput: 8, Output: 2}, before[0].TokenBuckets)
@@ -2429,7 +2430,7 @@ func TestTokenUsagePointsFollowAppends(t *testing.T) {
 		Usage:     agento11y.TokenUsage{InputTokens: 13, OutputTokens: 2},
 	}, "2026-08-03T10:30:01Z")
 
-	after, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+	after, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 	require.NoError(t, err)
 	require.Len(t, after, 1)
 	assert.Equal(t, TokenBuckets{FreshInput: 21, Output: 4}, after[0].TokenBuckets)
