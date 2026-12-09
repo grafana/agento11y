@@ -1496,9 +1496,9 @@ func TestConversationDetail_InputOutputPassThrough(t *testing.T) {
 // inside input_tokens, so both are carved back out whatever the provider
 // is named. Without the marker the provider-name heuristic decides:
 // Anthropic keeps cache tokens separate from input; OpenAI, Gemini, and
-// codex fold cache_read into input; OpenAI and codex also nest reasoning
-// in output while Gemini keeps thoughts additive; unknown providers
-// default to "separate" on both axes.
+// codex fold cache_read into input; OpenAI and codex also fold
+// cache_write into input and nest reasoning in output while Gemini keeps
+// thoughts additive; unknown providers default to "separate" on both axes.
 func TestDisjointTokenUsage(t *testing.T) {
 	cases := []struct {
 		name                                                 string
@@ -1517,6 +1517,27 @@ func TestDisjointTokenUsage(t *testing.T) {
 			provider:   "openai",
 			usage:      agento11y.TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadInputTokens: 30, ReasoningTokens: 10},
 			freshInput: 70, cacheRead: 30, cacheWrite: 0, output: 40, reasoning: 10,
+		},
+		{
+			// OpenAI counts cache writes inside prompt/input tokens, so
+			// unmarked usage carves them out as well: 100 - 64 - 16 = 20.
+			name:       "openai carves cache_write out of input",
+			provider:   "openai",
+			usage:      agento11y.TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadInputTokens: 64, CacheWriteInputTokens: 16},
+			freshInput: 20, cacheRead: 64, cacheWrite: 16, output: 50, reasoning: 0,
+		},
+		{
+			name:       "azure carves cache_write out of input",
+			provider:   "azure",
+			usage:      agento11y.TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadInputTokens: 30, CacheWriteInputTokens: 20},
+			freshInput: 50, cacheRead: 30, cacheWrite: 20, output: 50, reasoning: 0,
+		},
+		{
+			// Gemini reports no cache writes; a stray value stays standalone.
+			name:       "gemini keeps cache_write additive",
+			provider:   "gemini",
+			usage:      agento11y.TokenUsage{InputTokens: 80, OutputTokens: 20, CacheReadInputTokens: 20, CacheWriteInputTokens: 10},
+			freshInput: 60, cacheRead: 20, cacheWrite: 10, output: 20, reasoning: 0,
 		},
 		{
 			name:       "gemini fully cached prompt leaves zero fresh input",

@@ -688,6 +688,9 @@ function mapChatUsage(usage: unknown): TokenUsage | undefined {
   const cacheReadInputTokens = isRecord(usage.prompt_tokens_details)
     ? readIntFromAny(usage.prompt_tokens_details.cached_tokens)
     : undefined;
+  const cacheWriteInputTokens = isRecord(usage.prompt_tokens_details)
+    ? readIntFromAny(usage.prompt_tokens_details.cache_write_tokens)
+    : undefined;
   const reasoningTokens = isRecord(usage.completion_tokens_details)
     ? readIntFromAny(usage.completion_tokens_details.reasoning_tokens)
     : undefined;
@@ -705,14 +708,17 @@ function mapChatUsage(usage: unknown): TokenUsage | undefined {
   if (cacheReadInputTokens !== undefined) {
     out.cacheReadInputTokens = cacheReadInputTokens;
   }
+  if (cacheWriteInputTokens !== undefined) {
+    out.cacheWriteInputTokens = cacheWriteInputTokens;
+  }
   if (reasoningTokens !== undefined) {
     out.reasoningTokens = reasoningTokens;
   }
   if (Object.keys(out).length === 0) {
     return undefined;
   }
-  // OpenAI's prompt/input token totals already include cached tokens, which
-  // is the inclusive contract as-is.
+  // OpenAI's prompt/input token totals already include cache-read and
+  // cache-write tokens, which is the inclusive contract as-is.
   out.inputSemantics = 'inclusive';
 
   return out;
@@ -1056,6 +1062,9 @@ function mapResponsesUsage(value: unknown): TokenUsage | undefined {
   const cacheReadInputTokens = isRecord(value.input_tokens_details)
     ? readIntFromAny(value.input_tokens_details.cached_tokens)
     : undefined;
+  const cacheWriteInputTokens = isRecord(value.input_tokens_details)
+    ? readIntFromAny(value.input_tokens_details.cache_write_tokens)
+    : undefined;
   const reasoningTokens = isRecord(value.output_tokens_details)
     ? readIntFromAny(value.output_tokens_details.reasoning_tokens)
     : undefined;
@@ -1073,14 +1082,17 @@ function mapResponsesUsage(value: unknown): TokenUsage | undefined {
   if (cacheReadInputTokens !== undefined) {
     out.cacheReadInputTokens = cacheReadInputTokens;
   }
+  if (cacheWriteInputTokens !== undefined) {
+    out.cacheWriteInputTokens = cacheWriteInputTokens;
+  }
   if (reasoningTokens !== undefined) {
     out.reasoningTokens = reasoningTokens;
   }
   if (Object.keys(out).length === 0) {
     return undefined;
   }
-  // OpenAI's prompt/input token totals already include cached tokens, which
-  // is the inclusive contract as-is.
+  // OpenAI's prompt/input token totals already include cache-read and
+  // cache-write tokens, which is the inclusive contract as-is.
   out.inputSemantics = 'inclusive';
 
   return out;

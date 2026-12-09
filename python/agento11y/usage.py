@@ -54,16 +54,25 @@ def from_openai_chat(raw: Any) -> TokenUsage:
     """Extract usage from OpenAI Chat Completions (prompt_tokens / completion_tokens + nested details)."""
     if raw is None:
         return TokenUsage()
+    prompt_details = _read(raw, "prompt_tokens_details")
+    # OpenAI names the field cache_write_tokens. LiteLLM before 1.95 and the
+    # LlamaIndex adapter's reshaped Anthropic usage use cache_creation_tokens.
+    cache_write_raw = _read(prompt_details, "cache_write_tokens")
+    cache_write = (
+        _as_int(cache_write_raw)
+        if cache_write_raw is not None
+        else _as_int(
+            _read(prompt_details, "cache_creation_tokens"),
+        )
+    )
     return TokenUsage(
         input_tokens=_as_int(_read(raw, "prompt_tokens")),
         output_tokens=_as_int(_read(raw, "completion_tokens")),
         total_tokens=_as_int(_read(raw, "total_tokens")),
         cache_read_input_tokens=_as_int(
-            _read(_read(raw, "prompt_tokens_details"), "cached_tokens"),
+            _read(prompt_details, "cached_tokens"),
         ),
-        cache_write_input_tokens=_as_int(
-            _read(_read(raw, "prompt_tokens_details"), "cache_creation_tokens"),
-        ),
+        cache_write_input_tokens=cache_write,
         reasoning_tokens=_as_int(
             _read(_read(raw, "completion_tokens_details"), "reasoning_tokens"),
         ),
@@ -82,6 +91,9 @@ def from_openai_responses(raw: Any) -> TokenUsage:
         total_tokens=_as_int(_read(raw, "total_tokens")),
         cache_read_input_tokens=_as_int(
             _read(_read(raw, "input_tokens_details"), "cached_tokens"),
+        ),
+        cache_write_input_tokens=_as_int(
+            _read(_read(raw, "input_tokens_details"), "cache_write_tokens"),
         ),
         reasoning_tokens=_as_int(
             _read(_read(raw, "output_tokens_details"), "reasoning_tokens"),

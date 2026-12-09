@@ -1232,14 +1232,14 @@ func generationTime(gen summaryGeneration, receivedAt string) time.Time {
 //     so cache_read/cache_write are extra on top. OpenAI, Gemini, and
 //     codex fold cached tokens into input_tokens, so cache_read is a
 //     subset that must be carved back out (see cacheReadInsideInput).
+//   - cache_write: OpenAI and codex count cache writes inside input_tokens
+//     as well, so cache_write is carved out too (see cacheWriteInsideInput).
+//     Every other provider keeps it standalone.
 //   - reasoning: OpenAI and codex nest reasoning inside output
 //     (completion) tokens, so it's carved out. Gemini reports thoughts as
 //     additive (output is just the candidate tokens) and Anthropic
 //     doesn't populate it, so for those reasoning stands alone (see
 //     reasoningInsideOutput).
-//
-// No provider the heuristic maps folds cache_write into input, so without
-// the inclusive marker cache_write always stands alone.
 //
 // For well-formed usage the buckets sum back to what the provider
 // reported: inclusive-marked usage input + output; provider-raw Anthropic
@@ -1264,6 +1264,9 @@ func disjointTokenUsage(u agento11y.TokenUsage, provider string) TokenBuckets {
 		b.FreshInput = nonNeg(b.FreshInput - b.CacheRead - b.CacheWrite)
 	case cacheReadInsideInput(provider):
 		b.FreshInput = nonNeg(b.FreshInput - b.CacheRead)
+		if cacheWriteInsideInput(provider) {
+			b.FreshInput = nonNeg(b.FreshInput - b.CacheWrite)
+		}
 	}
 	if reasoningInsideOutput(provider) {
 		b.Output = nonNeg(b.Output - b.Reasoning)
@@ -1294,6 +1297,21 @@ func cacheReadInsideInput(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "openai", "azure", "azure-openai", "azureopenai", "codex",
 		"gemini", "google", "googleai", "google-genai", "vertex", "vertexai", "google-vertex":
+		return true
+	default:
+		return false
+	}
+}
+
+// cacheWriteInsideInput reports whether the provider counts cache_write
+// tokens within input_tokens. OpenAI reports cache_write_tokens as part of
+// prompt_tokens/input_tokens, and codex usage comes from the Responses
+// API. Gemini reports no cache writes, and Anthropic keeps them separate.
+// Like cacheReadInsideInput, it only applies to usage without an
+// input-semantics marker.
+func cacheWriteInsideInput(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "openai", "azure", "azure-openai", "azureopenai", "codex":
 		return true
 	default:
 		return false

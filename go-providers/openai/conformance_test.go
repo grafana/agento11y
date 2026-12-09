@@ -79,6 +79,9 @@ func TestConformance_OpenAIResponsesSyncMapping(t *testing.T) {
 	if got := testkit.StringValue(t, exported, "usage", "cache_read_input_tokens"); got != "2" {
 		t.Fatalf("unexpected usage.cache_read_input_tokens: got %q want %q", got, "2")
 	}
+	if got := testkit.StringValue(t, exported, "usage", "cache_write_input_tokens"); got != "4" {
+		t.Fatalf("unexpected usage.cache_write_input_tokens: got %q want %q", got, "4")
+	}
 	if got := testkit.StringValue(t, exported, "input", 1, "role"); got != "MESSAGE_ROLE_TOOL" {
 		t.Fatalf("unexpected tool input role: got %q want %q", got, "MESSAGE_ROLE_TOOL")
 	}
@@ -146,6 +149,12 @@ func TestConformance_OpenAIResponsesStreamMapping(t *testing.T) {
 	}
 	if got := testkit.StringValue(t, exported, "usage", "total_tokens"); got != "26" {
 		t.Fatalf("unexpected usage.total_tokens: got %q want %q", got, "26")
+	}
+	if got := testkit.StringValue(t, exported, "usage", "cache_read_input_tokens"); got != "10" {
+		t.Fatalf("unexpected usage.cache_read_input_tokens: got %q want %q", got, "10")
+	}
+	if got := testkit.StringValue(t, exported, "usage", "cache_write_input_tokens"); got != "12" {
+		t.Fatalf("unexpected usage.cache_write_input_tokens: got %q want %q", got, "12")
 	}
 	if got := testkit.StringValue(t, exported, "input", 1, "parts", 0, "tool_result", "tool_call_id"); got != "call_weather" {
 		t.Fatalf("unexpected streamed tool_result.tool_call_id: got %q want %q", got, "call_weather")
@@ -272,7 +281,8 @@ func openAIResponsesResponse() *oresponses.Response {
 			OutputTokens: 20,
 			TotalTokens:  100,
 			InputTokensDetails: oresponses.ResponseUsageInputTokensDetails{
-				CachedTokens: 2,
+				CachedTokens:     2,
+				CacheWriteTokens: 4,
 			},
 			OutputTokensDetails: oresponses.ResponseUsageOutputTokensDetails{
 				ReasoningTokens: 3,
@@ -330,6 +340,10 @@ func openAIResponsesStreamSummary() ResponsesStreamSummary {
 						InputTokens:  20,
 						OutputTokens: 6,
 						TotalTokens:  26,
+						InputTokensDetails: oresponses.ResponseUsageInputTokensDetails{
+							CachedTokens:     10,
+							CacheWriteTokens: 12,
+						},
 					},
 				},
 			},
@@ -400,7 +414,8 @@ func TestConformance_ChatCompletionsSyncNormalization(t *testing.T) {
 			CompletionTokens: 42,
 			TotalTokens:      162,
 			PromptTokensDetails: osdk.CompletionUsagePromptTokensDetails{
-				CachedTokens: 8,
+				CachedTokens:     8,
+				CacheWriteTokens: 16,
 			},
 			CompletionTokensDetails: osdk.CompletionUsageCompletionTokensDetails{
 				ReasoningTokens: 5,
@@ -438,7 +453,7 @@ func TestConformance_ChatCompletionsSyncNormalization(t *testing.T) {
 	if generation.StopReason != "tool_calls" {
 		t.Fatalf("unexpected stop reason: %q", generation.StopReason)
 	}
-	if generation.Usage.TotalTokens != 162 || generation.Usage.CacheReadInputTokens != 8 || generation.Usage.ReasoningTokens != 5 {
+	if generation.Usage.TotalTokens != 162 || generation.Usage.CacheReadInputTokens != 8 || generation.Usage.CacheWriteInputTokens != 16 || generation.Usage.ReasoningTokens != 5 {
 		t.Fatalf("unexpected usage mapping: %#v", generation.Usage)
 	}
 	if generation.ThinkingEnabled == nil || !*generation.ThinkingEnabled {
@@ -617,7 +632,8 @@ func TestConformance_ResponsesSyncNormalization(t *testing.T) {
 			OutputTokens: 20,
 			TotalTokens:  100,
 			InputTokensDetails: oresponses.ResponseUsageInputTokensDetails{
-				CachedTokens: 2,
+				CachedTokens:     2,
+				CacheWriteTokens: 4,
 			},
 			OutputTokensDetails: oresponses.ResponseUsageOutputTokensDetails{
 				ReasoningTokens: 3,
@@ -645,7 +661,7 @@ func TestConformance_ResponsesSyncNormalization(t *testing.T) {
 	if generation.ThinkingEnabled == nil || !*generation.ThinkingEnabled {
 		t.Fatalf("expected thinking enabled true, got %v", generation.ThinkingEnabled)
 	}
-	if generation.Usage.TotalTokens != 100 || generation.Usage.CacheReadInputTokens != 2 || generation.Usage.ReasoningTokens != 3 {
+	if generation.Usage.TotalTokens != 100 || generation.Usage.CacheReadInputTokens != 2 || generation.Usage.CacheWriteInputTokens != 4 || generation.Usage.ReasoningTokens != 3 {
 		t.Fatalf("unexpected usage mapping: %#v", generation.Usage)
 	}
 	if len(generation.Output) != 2 {

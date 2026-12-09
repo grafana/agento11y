@@ -14,8 +14,10 @@ from agento11y.models import (
     GenerationMode,
     MessageRole,
     PartKind,
+    TokenInputSemantics,
 )
 from agento11y_litellm import Agento11yLiteLLMLogger, create_agento11y_litellm_logger
+from litellm.types.utils import Usage
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -1396,6 +1398,51 @@ def test_detailed_token_usage() -> None:
         assert gen.usage.cache_read_input_tokens == 30
         assert gen.usage.cache_write_input_tokens == 20
         assert gen.usage.reasoning_tokens == 15
+    finally:
+        client.shutdown()
+
+
+def test_detailed_token_usage_reads_litellm_usage_cache_writes() -> None:
+    """LiteLLM's Usage carries OpenAI cache writes and Anthropic cache creation under prompt_tokens_details."""
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    try:
+        handler = Agento11yLiteLLMLogger(client=client)
+        slo = _base_slo(prompt_tokens=100, completion_tokens=50, total_tokens=150)
+        usages = [
+            Usage(
+                prompt_tokens=100,
+                completion_tokens=50,
+                total_tokens=150,
+                prompt_tokens_details={"cached_tokens": 30, "cache_write_tokens": 20},
+            ),
+            Usage(
+                prompt_tokens=100,
+                completion_tokens=50,
+                total_tokens=150,
+                cache_read_input_tokens=30,
+                cache_creation_input_tokens=20,
+            ),
+        ]
+        for usage in usages:
+            response_obj = SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Hi"), finish_reason="stop")],
+                usage=usage,
+            )
+            handler.log_success_event(
+                kwargs=_make_kwargs(slo),
+                response_obj=response_obj,
+                start_time=_START,
+                end_time=_END,
+            )
+        client.flush()
+
+        generations = [g for request in exporter.requests for g in request.generations]
+        assert len(generations) == 2
+        for gen in generations:
+            assert gen.usage.cache_read_input_tokens == 30
+            assert gen.usage.cache_write_input_tokens == 20
+            assert gen.usage.input_semantics == TokenInputSemantics.INCLUSIVE
     finally:
         client.shutdown()
 
@@ -3013,7 +3060,7 @@ def test_responses_api_usage_details_mapped() -> None:
                 input_tokens=100,
                 output_tokens=50,
                 total_tokens=150,
-                input_tokens_details=SimpleNamespace(cached_tokens=64),
+                input_tokens_details=SimpleNamespace(cached_tokens=64, cache_write_tokens=16),
                 output_tokens_details=SimpleNamespace(reasoning_tokens=32),
             ),
         )
@@ -3029,7 +3076,9 @@ def test_responses_api_usage_details_mapped() -> None:
         assert gen.usage.input_tokens == 100
         assert gen.usage.output_tokens == 50
         assert gen.usage.cache_read_input_tokens == 64
+        assert gen.usage.cache_write_input_tokens == 16
         assert gen.usage.reasoning_tokens == 32
+        assert gen.usage.input_semantics == TokenInputSemantics.INCLUSIVE
     finally:
         client.shutdown()
 

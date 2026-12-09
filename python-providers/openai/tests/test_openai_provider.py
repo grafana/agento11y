@@ -715,7 +715,7 @@ _CHAT_STREAM_USAGE = {
     "prompt_tokens": 40,
     "completion_tokens": 12,
     "total_tokens": 52,
-    "prompt_tokens_details": {"cached_tokens": 8},
+    "prompt_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 6},
     "completion_tokens_details": {"reasoning_tokens": 4},
 }
 
@@ -766,6 +766,7 @@ def _assert_tool_stream_generation(generation) -> None:
     assert generation.usage.output_tokens == 12
     assert generation.usage.total_tokens == 52
     assert generation.usage.cache_read_input_tokens == 8
+    assert generation.usage.cache_write_input_tokens == 6
     assert generation.usage.reasoning_tokens == 4
     assert generation.stop_reason == "tool_calls"
     parts = generation.output[0].parts
@@ -900,6 +901,7 @@ def test_mappers_accept_openai_sdk_models() -> None:
     assert mapped_chat.stop_reason == "tool_calls"
     assert mapped_chat.output[0].parts[0].tool_call.name == "get_weather"
     assert mapped_chat.usage.cache_read_input_tokens == 8
+    assert mapped_chat.usage.cache_write_input_tokens == 6
     assert mapped_chat.usage.reasoning_tokens == 4
     response_artifact = next(a for a in mapped_chat.artifacts if a.kind.value == "response")
     assert b'"id":"chatcmpl-sdk"' in response_artifact.payload
@@ -938,7 +940,7 @@ def test_mappers_accept_openai_sdk_models() -> None:
                 "input_tokens": 80,
                 "output_tokens": 20,
                 "total_tokens": 100,
-                "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
+                "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 4},
                 "output_tokens_details": {"reasoning_tokens": 3},
             },
         }
@@ -948,4 +950,5 @@ def test_mappers_accept_openai_sdk_models() -> None:
     assert mapped_responses.stop_reason == "stop"
     assert mapped_responses.output[0].parts[0].text == "from the sdk"
     assert mapped_responses.usage.cache_read_input_tokens == 2
+    assert mapped_responses.usage.cache_write_input_tokens == 4
     assert mapped_responses.usage.reasoning_tokens == 3
