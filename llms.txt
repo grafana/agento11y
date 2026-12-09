@@ -268,6 +268,8 @@ Before adding an SDK, check whether the application already emits compatible Gen
 - Capture `gen_ai.input.messages` and `gen_ai.output.messages` as span attributes in the OTel GenAI message format. Content sent only as OTLP logs does not populate conversations.
 - Reuse `gen_ai.conversation.id` across calls in one conversation; without it, grouping falls back to the trace. Set `gen_ai.agent.name` on inference spans.
 - Preserve attributes through collectors and check sampling. Redact sensitive content before export.
+- To fill an agent's catalog prompt and tools, write `gen_ai.system_instructions` and `gen_ai.tool.definitions` as span attributes. Instrumentation writes them only when its content-capture setting puts content on spans. Without a declared `gen_ai.agent.version`, the catalog version falls back to a hash of the system prompt.
+- Agent pages read client metrics, so also configure a meter provider and OTLP metrics exporter with `metrics:write`. The model-call metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`) must carry `gen_ai.agent.name` and `gen_ai.agent.version` as metric attributes: agent pages filter on the name and group by the version. Semconv instrumentation does not add these attributes, so add them yourself to model-call operations only, not to `execute_tool`. A standalone Go `otelgenai` caller can set `Invocation.MetricAttributes`, or attach `otelhook.New()` with `WithEndHook` and set `Invocation.Vendor` to an `otelhook.Generation` with a unique `ID` per call; the hook then adds both from `AgentName` and `AgentVersion`.
 
 Do not add a second generation exporter for calls already recorded through this path. A framework's OTel exporter is not proof of compatibility; verify its actual span attributes and content. A missing Grafana framework adapter does not mean OTel is unsupported.
 
@@ -363,7 +365,7 @@ Return:
   - non-stream: `SYNC`
   - stream: `STREAM`
 - Raw provider artifacts are default OFF and only enabled for explicit debug opt-in.
-- Set stable `agent_name` and `agent_version` on generations and framework handlers. `agent_version` is optional for generation ingest, but it is required for version-level Performance charts because Agent Observability joins Prometheus metrics by the SDK-emitted `gen_ai.agent.version` label.
+- Set stable `agent_name` and `agent_version` on generations and framework handlers. `agent_version` is optional for generation ingest, but it is required for version-level Performance charts because Agent Observability groups client metrics by the `gen_ai.agent.version` metric label. The Grafana SDK adds that label; on the OpenTelemetry path you add it yourself (see "Choose OpenTelemetry or the Grafana SDK").
 
 ## OTel provider setup for the Grafana SDK
 
@@ -535,7 +537,7 @@ On generation and tool spans, capture or preserve these when available:
   - `agento11y.generation.id`
   - `gen_ai.conversation.id`
   - `gen_ai.agent.name`
-  - `gen_ai.agent.version` — required for per-version Performance charts; set SDK `agent_version`
+  - `gen_ai.agent.version` — required for per-version Performance charts; set SDK `agent_version`, or on the OpenTelemetry path put it on spans and on model-call client metrics
   - `agento11y.generation.parent_generation_ids`
   - `agento11y.sdk.name`
 - model:

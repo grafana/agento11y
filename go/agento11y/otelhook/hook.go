@@ -3,6 +3,12 @@
 // carries the agento11y.* attributes for the generation fields the Gen AI
 // semantic conventions do not define.
 //
+// The hook also adds gen_ai.agent.name, gen_ai.agent.version and
+// gen_ai.token.semantics to the invocation's client metrics, which otelgenai
+// leaves without agent identity. These are the dimensions the agent pages in
+// Grafana Cloud filter and group by, and the same ones the SDK's OTel export
+// mode adds.
+//
 // Message content reaches the hook already sanitized: the SDK runs
 // Config.GenerationSanitizer over the generation before the SDK builds the
 // invocation, so the hook adds attributes rather than re-running redaction.
@@ -17,10 +23,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 
 	"github.com/grafana/agento11y/go/agento11y/codec"
 	"github.com/grafana/agento11y/go/agento11y/contentcapture"
@@ -77,7 +85,8 @@ type Artifact struct {
 
 // Generation is the agento11y data an invocation carries for the hook. The
 // SDK attaches it as otelgenai.Invocation.Vendor; a caller driving otelgenai
-// directly can do the same.
+// directly can do the same. Attaching it also labels the invocation's client
+// metrics with the agent identity: see Hook.OnEnd.
 //
 // The fields are the ones the conventions cannot express. Everything the
 // conventions do define (model, usage, messages, finish reasons) stays on the
@@ -103,7 +112,9 @@ type Generation struct {
 	// Rejected suppresses the missing-ID error for validator-rejected spans.
 	Rejected bool
 	// InclusiveTokenSemantics marks that Usage.InputTokens on the invocation
-	// already includes both cache buckets.
+	// already includes both cache buckets. The hook then sets
+	// gen_ai.token.semantics=inclusive on the span and on the client metrics,
+	// except for a fetch_response operation.
 	InclusiveTokenSemantics bool
 }
 
@@ -119,6 +130,15 @@ func New() *Hook { return &Hook{} }
 //
 // capture gates the content-bearing attributes: the conversation title and the
 // raw artifacts.
+//
+// For an invocation whose Vendor is a Generation, OnEnd also appends to
+// inv.MetricAttributes, which End reads after the hooks run:
+// gen_ai.agent.name when AgentName is set, gen_ai.agent.version when
+// AgentVersion is set, and gen_ai.token.semantics=inclusive under the same
+// condition as the span attribute. It never writes into the caller's backing
+// array. Two kinds of recording get none of these dimensions: invocations
+// without a Vendor, such as standalone tool invocations, and the chunk timing
+// metrics that otelgenai.Handler.RecordChunk records before End.
 func (h *Hook) OnEnd(_ context.Context, inv *otelgenai.Invocation, capture otelgenai.CaptureMode) []attribute.KeyValue {
 	if inv == nil {
 		return nil
@@ -142,6 +162,7 @@ func (h *Hook) OnEnd(_ context.Context, inv *otelgenai.Invocation, capture otelg
 	if generation.ID == "" && !generation.Rejected {
 		otel.Handle(errors.New("agento11y otelhook: generation has no id, so the span carries no " + AttrGenerationID))
 	}
+	inv.MetricAttributes = appendMetricAttributes(inv, generation)
 	withContent := capture.SpanContent()
 
 	var attrs []attribute.KeyValue
@@ -204,6 +225,26 @@ func (h *Hook) OnEnd(_ context.Context, inv *otelgenai.Invocation, capture otelg
 		}
 	}
 	attrs = append(attrs, tagattr.Attributes(AttrTagPrefix, generation.DimensionalTags)...)
+	return attrs
+}
+
+// appendMetricAttributes returns inv.MetricAttributes with the agent identity
+// and token semantics dimensions appended. They are a subset of the client's
+// otelMetricAttributes with the same values, so a duplicate key from the client
+// carries the same value and the exported series do not change. Clipping the
+// slice makes append copy it rather than write into spare capacity the caller
+// owns.
+func appendMetricAttributes(inv *otelgenai.Invocation, generation Generation) []attribute.KeyValue {
+	attrs := slices.Clip(inv.MetricAttributes)
+	if generation.InclusiveTokenSemantics && inv.Operation != otelgenai.OperationFetchResponse {
+		attrs = append(attrs, attribute.String(AttrTokenSemantics, TokenSemanticsInclusive))
+	}
+	if inv.AgentName != "" {
+		attrs = append(attrs, semconv.GenAIAgentName(strings.Clone(inv.AgentName)))
+	}
+	if inv.AgentVersion != "" {
+		attrs = append(attrs, semconv.GenAIAgentVersion(strings.Clone(inv.AgentVersion)))
+	}
 	return attrs
 }
 
