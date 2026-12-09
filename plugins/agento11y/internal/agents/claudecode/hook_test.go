@@ -2978,3 +2978,62 @@ func TestHook_RedactsSubagentTranscriptSecrets(t *testing.T) {
 		t.Fatalf("redacted fields: prompt=%v tool=%v reply=%v (logs:\n%s\nbody:\n%s)", sawPrompt, sawTool, sawReply, logs, body)
 	}
 }
+
+// TestHook_ThinkingTextFollowsCaptureMode pins that the thinking text a
+// transcript carries reaches the export in content modes and is stripped
+// under metadata_only, while thinking_enabled stays in every mode.
+func TestHook_ThinkingTextFollowsCaptureMode(t *testing.T) {
+	const thinking = "weigh the two readings of the request"
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{"metadata_only", false},
+		{"no_tool_content", true},
+		{"full", true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+			envconfig.PinAliasEnvBlank(t)
+			var bodies []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "read body", http.StatusBadRequest)
+					return
+				}
+				bodies = append(bodies, string(body))
+				r.Body = io.NopCloser(strings.NewReader(string(body)))
+				acceptGenerationExport(w, r)
+			}))
+			defer server.Close()
+			setHookExportEnv(t, server.URL)
+			t.Setenv("AGENTO11Y_CONTENT_CAPTURE_MODE", tc.mode)
+
+			sessionID := "thinking-" + tc.mode
+			path := filepath.Join(dir, sessionID+".jsonl")
+			jsonl := strings.Join([]string{
+				buildHookUserJSONL(sessionID, "which one?"),
+				buildHookAssistantLineAt(sessionID, "req-think", "end_turn", hookFixtureTimestamp, []any{
+					map[string]any{"type": "thinking", "thinking": thinking, "signature": "sig"},
+					map[string]any{"type": "text", "text": "the first"},
+				}, 12),
+			}, "\n") + "\n"
+			if err := os.WriteFile(path, []byte(jsonl), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			runHookForTest(t, hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path})
+			if len(bodies) != 1 {
+				t.Fatalf("exports = %d, want 1", len(bodies))
+			}
+			if got := strings.Contains(bodies[0], thinking); got != tc.want {
+				t.Errorf("thinking text exported = %v, want %v; body=%s", got, tc.want, bodies[0])
+			}
+			if !strings.Contains(bodies[0], `"thinking_enabled":true`) {
+				t.Errorf("thinking_enabled missing from export: %s", bodies[0])
+			}
+		})
+	}
+}

@@ -22,6 +22,9 @@ import (
 const (
 	agentName       = "claude-code"
 	maxToolInputLen = mapperutil.MaxToolInputBytes
+	// maxThinkingLen caps one thinking block. A block can exceed 50 KB, and
+	// the result cap keeps a turn inside the SDK's payload limit the same way.
+	maxThinkingLen = mapperutil.MaxToolResultBytes
 	// maxTitleLen caps the conversation title.
 	maxTitleLen = 100
 )
@@ -940,10 +943,18 @@ func buildOutput(blocks []transcript.ContentBlock, r *redact.Redactor) []agento1
 			})
 
 		case "thinking":
-			// Omit content (can be 50KB+), just note presence
+			// A block with no reasoning text exports nothing;
+			// ThinkingEnabled still records that the model thought.
+			if strings.TrimSpace(block.Thinking) == "" {
+				continue
+			}
+			text := block.Thinking
+			if r != nil {
+				text = r.Thinking(text)
+			}
 			parts = append(parts, agento11y.Part{
 				Kind:     agento11y.PartKindThinking,
-				Thinking: "[thinking block omitted]",
+				Thinking: mapperutil.BoundText(text, maxThinkingLen),
 			})
 
 		case "tool_use":

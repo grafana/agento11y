@@ -79,9 +79,8 @@ type ContentBlock struct {
 	Name  string          `json:"name,omitempty"`
 	Input json.RawMessage `json:"input,omitempty"`
 	// Thinking holds the reasoning text of a "thinking" block, which Claude
-	// Code writes under its own key rather than under "text". The mapper does
-	// not export the text (a block can exceed 50 KB); the field exists so a
-	// decoded block reflects the on-disk shape.
+	// Code writes under its own key rather than under "text". It can be empty
+	// when the model returned no visible reasoning.
 	Thinking string `json:"thinking,omitempty"`
 }
 
