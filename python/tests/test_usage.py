@@ -103,7 +103,7 @@ class TestFromOpenAIChat:
             "total_tokens": 300,
             "prompt_tokens_details": {
                 "cached_tokens": 50,
-                "cache_creation_tokens": 20,
+                "cache_write_tokens": 20,
             },
             "completion_tokens_details": {
                 "reasoning_tokens": 30,
@@ -116,6 +116,34 @@ class TestFromOpenAIChat:
         assert usage.cache_read_input_tokens == 50
         assert usage.cache_write_input_tokens == 20
         assert usage.reasoning_tokens == 30
+        assert usage.input_semantics == TokenInputSemantics.INCLUSIVE
+
+    def test_cache_creation_tokens_fallback(self):
+        raw = {
+            "prompt_tokens": 200,
+            "completion_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 30, "cache_creation_tokens": 20},
+        }
+        usage = from_openai_chat(raw)
+        assert usage.cache_write_input_tokens == 20
+
+    def test_prefers_cache_write_tokens(self):
+        raw = {
+            "prompt_tokens": 200,
+            "completion_tokens": 100,
+            "prompt_tokens_details": {"cache_write_tokens": 20, "cache_creation_tokens": 7},
+        }
+        usage = from_openai_chat(raw)
+        assert usage.cache_write_input_tokens == 20
+
+    def test_explicit_zero_cache_write_not_overridden(self):
+        raw = {
+            "prompt_tokens": 200,
+            "completion_tokens": 100,
+            "prompt_tokens_details": {"cache_write_tokens": 0, "cache_creation_tokens": 7},
+        }
+        usage = from_openai_chat(raw)
+        assert usage.cache_write_input_tokens == 0
 
     def test_missing_detail_objects(self):
         raw = {
@@ -128,6 +156,7 @@ class TestFromOpenAIChat:
         assert usage.output_tokens == 100
         assert usage.total_tokens == 300
         assert usage.cache_read_input_tokens == 0
+        assert usage.cache_write_input_tokens == 0
         assert usage.reasoning_tokens == 0
 
     def test_total_autofill(self):
@@ -167,7 +196,11 @@ class TestFromOpenAIResponses:
             "input_tokens": 300,
             "output_tokens": 150,
             "total_tokens": 450,
-            "input_tokens_details": {"cached_tokens": 80},
+            "input_tokens_details": {
+                "cached_tokens": 80,
+                "cache_write_tokens": 30,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 10, "ttl_12h_tokens": 20},
+            },
             "output_tokens_details": {"reasoning_tokens": 40},
         }
         usage = from_openai_responses(raw)
@@ -175,7 +208,9 @@ class TestFromOpenAIResponses:
         assert usage.output_tokens == 150
         assert usage.total_tokens == 450
         assert usage.cache_read_input_tokens == 80
+        assert usage.cache_write_input_tokens == 30
         assert usage.reasoning_tokens == 40
+        assert usage.input_semantics == TokenInputSemantics.INCLUSIVE
 
     def test_missing_detail_objects(self):
         raw = {
@@ -185,6 +220,7 @@ class TestFromOpenAIResponses:
         }
         usage = from_openai_responses(raw)
         assert usage.cache_read_input_tokens == 0
+        assert usage.cache_write_input_tokens == 0
         assert usage.reasoning_tokens == 0
 
     def test_total_autofill(self):
@@ -289,11 +325,12 @@ class TestMapUsage:
             "input_tokens": 300,
             "output_tokens": 150,
             "total_tokens": 450,
-            "input_tokens_details": {"cached_tokens": 80},
+            "input_tokens_details": {"cached_tokens": 80, "cache_write_tokens": 30},
             "output_tokens_details": {"reasoning_tokens": 40},
         }
         usage = map_usage(raw)
         assert usage.cache_read_input_tokens == 80
+        assert usage.cache_write_input_tokens == 30
         assert usage.reasoning_tokens == 40
 
     def test_dispatches_anthropic(self):

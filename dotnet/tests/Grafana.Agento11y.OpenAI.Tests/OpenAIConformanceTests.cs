@@ -77,6 +77,7 @@ public sealed class OpenAIConformanceTests
         Assert.True(generation.ThinkingEnabled);
         Assert.Equal(162, generation.Usage.TotalTokens);
         Assert.Equal(8, generation.Usage.CacheReadInputTokens);
+        Assert.Equal(0, generation.Usage.CacheWriteInputTokens);
         Assert.Equal(5, generation.Usage.ReasoningTokens);
         Assert.Empty(generation.Artifacts);
         Assert.Contains(generation.Input, message => message.Role == MessageRole.Tool);
@@ -116,6 +117,76 @@ public sealed class OpenAIConformanceTests
         );
 
         Assert.Equal(3, generation.Artifacts.Count);
+    }
+
+    [Fact]
+    public void ChatCompletionsFromRequestResponse_MapsCacheWriteTokens()
+    {
+        var response = ReadChatCompletion(
+            """
+            {
+              "id": "chatcmpl_cache",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "gpt-5",
+              "choices": [
+                {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}
+              ],
+              "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 42,
+                "total_tokens": 162,
+                "prompt_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 16}
+              }
+            }
+            """
+        );
+
+        var generation = OpenAIGenerationMapper.ChatCompletionsFromRequestResponse(
+            "gpt-5",
+            [new UserChatMessage("hello")],
+            null,
+            response
+        );
+
+        Assert.Equal(120, generation.Usage.InputTokens);
+        Assert.Equal(8, generation.Usage.CacheReadInputTokens);
+        Assert.Equal(16, generation.Usage.CacheWriteInputTokens);
+        Assert.Equal(TokenInputSemantics.Inclusive, generation.Usage.InputSemantics);
+    }
+
+    [Fact]
+    public void ChatCompletionsFromStream_MapsCacheWriteTokensFromUsageChunk()
+    {
+        var summary = new OpenAIChatCompletionsStreamSummary();
+        summary.Updates.Add(ModelReaderWriter.Read<StreamingChatCompletionUpdate>(BinaryData.FromString(
+            """
+            {
+              "id": "chatcmpl_stream_cache",
+              "object": "chat.completion.chunk",
+              "created": 1,
+              "model": "gpt-5",
+              "choices": [],
+              "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 1,
+                "total_tokens": 51,
+                "prompt_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 6}
+              }
+            }
+            """
+        ))!);
+
+        var generation = OpenAIGenerationMapper.ChatCompletionsFromStream(
+            "gpt-5",
+            [new UserChatMessage("hello")],
+            null,
+            summary
+        );
+
+        Assert.Equal(GenerationMode.Stream, generation.Mode);
+        Assert.Equal(3, generation.Usage.CacheReadInputTokens);
+        Assert.Equal(6, generation.Usage.CacheWriteInputTokens);
     }
 
     [Fact]
@@ -177,7 +248,7 @@ public sealed class OpenAIConformanceTests
                 "input_tokens": 80,
                 "output_tokens": 20,
                 "total_tokens": 100,
-                "input_tokens_details": {"cached_tokens": 2},
+                "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 4},
                 "output_tokens_details": {"reasoning_tokens": 3}
               }
             }
@@ -206,6 +277,7 @@ public sealed class OpenAIConformanceTests
         Assert.True(generation.ThinkingEnabled);
         Assert.Equal(100, generation.Usage.TotalTokens);
         Assert.Equal(2, generation.Usage.CacheReadInputTokens);
+        Assert.Equal(4, generation.Usage.CacheWriteInputTokens);
         Assert.Equal(3, generation.Usage.ReasoningTokens);
         Assert.Empty(generation.Artifacts);
         Assert.Contains(generation.Input, message => message.Role == MessageRole.Tool);
@@ -324,6 +396,49 @@ public sealed class OpenAIConformanceTests
         Assert.Null(summary.FinalResponse);
         Assert.Contains(generation.Output, message => message.Parts.Any(part => (part.Text ?? string.Empty).Contains("hello world", StringComparison.Ordinal)));
         Assert.Contains(generation.Artifacts, artifact => artifact.Kind == ArtifactKind.ProviderEvent && artifact.Name == "openai.responses.stream_events");
+    }
+
+    [Fact]
+    public void ResponsesFromStream_MapsCacheWriteTokensFromCompletedEvent()
+    {
+        var summary = new OpenAIResponsesStreamSummary();
+        summary.Events.Add(ReadStreamingEvent(
+            """
+            {
+              "type": "response.completed",
+              "sequence_number": 1,
+              "response": {
+                "id": "resp_stream_cache",
+                "created_at": 1,
+                "model": "gpt-5",
+                "object": "response",
+                "output": [],
+                "parallel_tool_calls": false,
+                "tool_choice": "auto",
+                "tools": [],
+                "status": "completed",
+                "usage": {
+                  "input_tokens": 80,
+                  "output_tokens": 20,
+                  "total_tokens": 100,
+                  "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 12},
+                  "output_tokens_details": {"reasoning_tokens": 0}
+                }
+              }
+            }
+            """
+        ));
+
+        var generation = OpenAIGenerationMapper.ResponsesFromStream(
+            "gpt-5",
+            [ResponseItem.CreateUserMessageItem("hello")],
+            null,
+            summary
+        );
+
+        Assert.Equal(GenerationMode.Stream, generation.Mode);
+        Assert.Equal(10, generation.Usage.CacheReadInputTokens);
+        Assert.Equal(12, generation.Usage.CacheWriteInputTokens);
     }
 
     [Fact]
@@ -622,6 +737,11 @@ public sealed class OpenAIConformanceTests
 
         Assert.DoesNotContain("ChatCompletionAsync", publicStaticMethods);
         Assert.DoesNotContain("ChatCompletionStreamAsync", publicStaticMethods);
+    }
+
+    private static ChatCompletion ReadChatCompletion(string json)
+    {
+        return ModelReaderWriter.Read<ChatCompletion>(BinaryData.FromString(json))!;
     }
 
     private static ResponseResult ReadResponse(string json)

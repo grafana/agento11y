@@ -65,7 +65,8 @@ func TestFromRequestResponse(t *testing.T) {
 			CompletionTokens: 42,
 			TotalTokens:      162,
 			PromptTokensDetails: osdk.CompletionUsagePromptTokensDetails{
-				CachedTokens: 8,
+				CachedTokens:     8,
+				CacheWriteTokens: 16,
 			},
 			CompletionTokensDetails: osdk.CompletionUsageCompletionTokensDetails{
 				ReasoningTokens: 5,
@@ -122,6 +123,9 @@ func TestFromRequestResponse(t *testing.T) {
 	}
 	if generation.Usage.CacheReadInputTokens != 8 {
 		t.Fatalf("expected cached tokens 8, got %d", generation.Usage.CacheReadInputTokens)
+	}
+	if generation.Usage.CacheWriteInputTokens != 16 {
+		t.Fatalf("expected cache write tokens 16, got %d", generation.Usage.CacheWriteInputTokens)
 	}
 	if generation.Usage.ReasoningTokens != 5 {
 		t.Fatalf("expected reasoning tokens 5, got %d", generation.Usage.ReasoningTokens)
@@ -283,6 +287,10 @@ func TestFromStream(t *testing.T) {
 					PromptTokens:     20,
 					CompletionTokens: 5,
 					TotalTokens:      25,
+					PromptTokensDetails: osdk.CompletionUsagePromptTokensDetails{
+						CachedTokens:     3,
+						CacheWriteTokens: 6,
+					},
 				},
 			},
 		},
@@ -317,6 +325,9 @@ func TestFromStream(t *testing.T) {
 	}
 	if generation.Usage.TotalTokens != 25 {
 		t.Fatalf("expected total tokens 25, got %d", generation.Usage.TotalTokens)
+	}
+	if generation.Usage.CacheReadInputTokens != 3 || generation.Usage.CacheWriteInputTokens != 6 {
+		t.Fatalf("expected stream cache read 3 / write 6, got %#v", generation.Usage)
 	}
 	if generation.MaxTokens == nil || *generation.MaxTokens != 42 {
 		t.Fatalf("expected max tokens 42, got %v", generation.MaxTokens)
@@ -441,7 +452,8 @@ func TestResponsesFromRequestResponse(t *testing.T) {
 			OutputTokens: 20,
 			TotalTokens:  100,
 			InputTokensDetails: oresponses.ResponseUsageInputTokensDetails{
-				CachedTokens: 2,
+				CachedTokens:     2,
+				CacheWriteTokens: 4,
 			},
 			OutputTokensDetails: oresponses.ResponseUsageOutputTokensDetails{
 				ReasoningTokens: 3,
@@ -489,6 +501,9 @@ func TestResponsesFromRequestResponse(t *testing.T) {
 	}
 	if generation.Usage.CacheReadInputTokens != 2 {
 		t.Fatalf("expected cached tokens 2, got %d", generation.Usage.CacheReadInputTokens)
+	}
+	if generation.Usage.CacheWriteInputTokens != 4 {
+		t.Fatalf("expected cache write tokens 4, got %d", generation.Usage.CacheWriteInputTokens)
 	}
 	if generation.Usage.ReasoningTokens != 3 {
 		t.Fatalf("expected reasoning tokens 3, got %d", generation.Usage.ReasoningTokens)

@@ -788,13 +788,13 @@ def _build_llm_end_response(response: Any, *, model_name: str) -> dict[str, Any]
     return payload
 
 
-def _usage_payload(usage: Any) -> dict[str, int] | None:
+def _usage_payload(usage: Any) -> dict[str, Any] | None:
     if usage is None:
         return None
     prompt_tokens = _int_or_none(_read(usage, "input_tokens"))
     completion_tokens = _int_or_none(_read(usage, "output_tokens"))
     total_tokens = _int_or_none(_read(usage, "total_tokens"))
-    payload: dict[str, int] = {}
+    payload: dict[str, Any] = {}
     if prompt_tokens is not None:
         payload["prompt_tokens"] = prompt_tokens
     if completion_tokens is not None:
@@ -803,7 +803,24 @@ def _usage_payload(usage: Any) -> dict[str, int] | None:
         payload["total_tokens"] = total_tokens
     if not payload:
         return None
+    # map_usage reads this payload as Chat Completions usage, so the Responses
+    # detail objects are renamed to their chat names.
+    prompt_details = _token_details(_read(usage, "input_tokens_details"), ("cached_tokens", "cache_write_tokens"))
+    if prompt_details:
+        payload["prompt_tokens_details"] = prompt_details
+    completion_details = _token_details(_read(usage, "output_tokens_details"), ("reasoning_tokens",))
+    if completion_details:
+        payload["completion_tokens_details"] = completion_details
     return payload
+
+
+def _token_details(details: Any, keys: tuple[str, ...]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for key in keys:
+        value = _int_or_none(_read(details, key))
+        if value is not None:
+            out[key] = value
+    return out
 
 
 def _extract_openai_agents_output_text(response: Any) -> str:
