@@ -17,6 +17,8 @@ A framework missing from the Grafana SDK integration list can still work through
 4. Enable content capture in the instrumentation. Write `gen_ai.input.messages` and `gen_ai.output.messages` as span attributes in the OTel GenAI message format. Content sent only as OTLP logs does not populate conversations.
 5. Reuse `gen_ai.conversation.id` across calls in one conversation. Without it, each trace forms a separate conversation. Set `gen_ai.agent.name` on inference spans; otherwise the resource's `service.name` identifies the agent.
 6. Record token usage when available, using `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`. Flush the exporter at shutdown.
+7. To fill the agent catalog's system prompt and tools, write `gen_ai.system_instructions` and `gen_ai.tool.definitions` as span attributes. Instrumentation writes them only when its content-capture setting puts content on spans. The catalog version comes from `gen_ai.agent.version` on the span, or from a hash of the system prompt when no version is declared.
+8. For agent pages, also export client metrics. Configure a `MeterProvider` and an OTLP metrics exporter with a token that has `metrics:write`. Agent pages filter `gen_ai.client.operation.duration` and `gen_ai.client.token.usage` on `gen_ai.agent.name` and group them by `gen_ai.agent.version`. Semconv instrumentation does not put these attributes on metrics, so add both to the metrics of model calls yourself. Leave `execute_tool` metrics without them. In Go, a standalone `otelgenai` caller can set `Invocation.MetricAttributes`, or attach `otelhook.New()` with `otelgenai.WithEndHook` and set `Invocation.Vendor` to an `otelhook.Generation` with a unique `ID` per call; the hook then adds both attributes from `AgentName` and `AgentVersion`.
 
 Preserve these attributes through Alloy or your Collector. Spans dropped by application or collector sampling never reach Agent Observability. Remove secrets and sensitive content before export; Grafana SDK capture settings do not configure third-party instrumentation.
 
@@ -39,7 +41,7 @@ Agent Observability calculates generation cost at ingest from reported token usa
 
 1. Register the providers **before** constructing the agento11y client. The client resolves its tracer and meter once, at construction.
 2. Shut the providers down **after** `agento11y.shutdown()`, so the final flush has somewhere to go.
-3. Set `agent_name` (and ideally `agent_version`) on the client or handler. They become metric labels, and analytics views group by them.
+3. Set `agent_name` (and ideally `agent_version`) on the client or handler. The SDK adds them as labels to the client metrics it emits, and analytics views group by them. Semconv-only OpenTelemetry instrumentation does not add them; see [Send conversations through OpenTelemetry](#send-conversations-through-opentelemetry).
 
 You can hand providers to the client explicitly via config (`tracer` / `meter`) instead of registering them globally. Explicit providers win over the globals.
 
@@ -147,6 +149,7 @@ for resource_metrics in reader.get_metrics_data().resource_metrics:
 | OTel conversation has no prompt or response | Enable content capture and check the message span attributes; metrics and OTLP logs alone do not supply messages |
 | Calls split into separate conversations | Set the same `gen_ai.conversation.id` across traces for the conversation |
 | Conversations appear, client-metrics panels are empty | Check the `MeterProvider`, exporter, and `metrics:write` scope |
+| Agent page finds no metrics or hides its Performance tab | Client metrics lack the `gen_ai_agent_name` and `gen_ai_agent_version` labels. Check with `count by (gen_ai_agent_name, gen_ai_agent_version) (gen_ai_client_operation_duration_seconds_count{service_name="<service>"})`. A series without `gen_ai_agent_name` means the instrumentation does not add the agent attributes to model-call metrics |
 | Generation cost is missing | Check reported token usage, provider/model identity, and the applicable model price |
 | Analytics cannot be grouped by agent | `agent_name` is unset |
 | Companion spans or metrics do not arrive | Check provider initialization, OTLP endpoint, token scopes, and exporter errors |
