@@ -149,7 +149,7 @@ func TestHistoryIndependentAgentsSupportOTel(t *testing.T) {
 			assert.Contains(t, stdout, "Imported 1 turns from 1 sessions")
 			assert.Positive(t, traces.Load())
 			assert.Zero(t, generations.Load())
-			conversations, total, err := storage.ListConversations(local.ConversationListOptions{})
+			conversations, total, err := storage.ListConversations(context.Background(), local.ConversationListOptions{})
 			require.NoError(t, err)
 			require.Equal(t, 1, total)
 			stored, err := storage.ConversationDetail(conversations[0].ID)

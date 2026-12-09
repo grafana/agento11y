@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,7 +52,7 @@ type SearchHit struct {
 // every term at least once (an AND across terms). An empty or whitespace
 // query returns no hits without error, matching the endpoint contract.
 // limit ≤ 0 means no cap.
-func (s *Storage) SearchConversations(query string, limit int) ([]SearchHit, error) {
+func (s *Storage) SearchConversations(ctx context.Context, query string, limit int) ([]SearchHit, error) {
 	terms := searchTerms(query)
 	if len(terms) == 0 {
 		return nil, nil
@@ -70,6 +71,9 @@ func (s *Storage) SearchConversations(query string, limit int) ([]SearchHit, err
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".jsonl" {
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		hit, ok, n, err := searchConversationFile(filepath.Join(dir, e.Name()), terms)
 		skipped += n

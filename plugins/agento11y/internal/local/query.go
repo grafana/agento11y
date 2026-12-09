@@ -2,6 +2,7 @@ package local
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -287,7 +288,7 @@ type ConversationToolUsage struct {
 // modification time and last activity agree. An exact or faceted Sessions
 // request instead filters generation or reconciled tool observations before
 // Limit; it still returns each matching conversation's lifetime summary.
-func (s *Storage) ListConversations(opts ConversationListOptions) (page []ConversationSummary, total int, err error) {
+func (s *Storage) ListConversations(ctx context.Context, opts ConversationListOptions) (page []ConversationSummary, total int, err error) {
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, err
@@ -299,7 +300,7 @@ func (s *Storage) ListConversations(opts ConversationListOptions) (page []Conver
 	out := make([]ConversationSummary, 0, capacity)
 	var toolMatches map[string]toolMatch
 	if opts.Exact && (opts.Tool != nil || opts.Skill != nil) {
-		toolMatches, err = s.conversationExecutionMatches(opts)
+		toolMatches, err = s.conversationExecutionMatches(ctx, opts)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -312,6 +313,9 @@ func (s *Storage) ListConversations(opts ConversationListOptions) (page []Conver
 		// walks must inspect every conversation candidate before limiting.
 		if !opts.Since.IsZero() && opts.Tool == nil && opts.Skill == nil && f.modTime.Before(opts.Since) {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
@@ -365,25 +369,25 @@ type toolMatch struct {
 	first, last time.Time
 }
 
-func (s *Storage) conversationExecutionMatches(opts ConversationListOptions) (map[string]toolMatch, error) {
+func (s *Storage) conversationExecutionMatches(ctx context.Context, opts ConversationListOptions) (map[string]toolMatch, error) {
 	if opts.Skill != nil {
 		key := skillNameKey(*opts.Skill)
-		return s.conversationObservationMatches(opts.Since, opts.Before, opts.Workspace, func(observation toolObservation) bool {
+		return s.conversationObservationMatches(ctx, opts.Since, opts.Before, opts.Workspace, func(observation toolObservation) bool {
 			return key != "" && skillObservationName(observation) == key && nanosRepresentable(observation.Timestamp)
 		})
 	}
-	return s.conversationToolMatches(*opts.Tool, opts.Since, opts.Before, opts.Workspace)
+	return s.conversationToolMatches(ctx, *opts.Tool, opts.Since, opts.Before, opts.Workspace)
 }
 
-func (s *Storage) conversationToolMatches(tool string, since, before time.Time, workspace *string) (map[string]toolMatch, error) {
+func (s *Storage) conversationToolMatches(ctx context.Context, tool string, since, before time.Time, workspace *string) (map[string]toolMatch, error) {
 	key := toolNameKey(tool)
-	return s.conversationObservationMatches(since, before, workspace, func(observation toolObservation) bool {
+	return s.conversationObservationMatches(ctx, since, before, workspace, func(observation toolObservation) bool {
 		return key != "" && toolNameKey(observation.Name) == key
 	})
 }
 
-func (s *Storage) conversationObservationMatches(since, before time.Time, workspace *string, accepts func(toolObservation) bool) (map[string]toolMatch, error) {
-	observations, err := s.toolObservations()
+func (s *Storage) conversationObservationMatches(ctx context.Context, since, before time.Time, workspace *string, accepts func(toolObservation) bool) (map[string]toolMatch, error) {
+	observations, err := s.toolObservations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -439,7 +443,7 @@ func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummar
 // span can place outside its generation's period. Such a conversation is kept
 // with zero usage and the call times as its bounds, so the list and these
 // totals still count one set.
-func (s *Storage) ConversationMetrics(opts ConversationListOptions) ([]ConversationSummary, int, ConversationMetricsAggregate, error) {
+func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationListOptions) ([]ConversationSummary, int, ConversationMetricsAggregate, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, ConversationMetricsAggregate{}, err
@@ -447,7 +451,7 @@ func (s *Storage) ConversationMetrics(opts ConversationListOptions) ([]Conversat
 	out := make([]ConversationSummary, 0, len(files))
 	var toolMatches map[string]toolMatch
 	if opts.Tool != nil || opts.Skill != nil {
-		toolMatches, err = s.conversationExecutionMatches(opts)
+		toolMatches, err = s.conversationExecutionMatches(ctx, opts)
 		if err != nil {
 			return nil, 0, ConversationMetricsAggregate{}, err
 		}
@@ -459,6 +463,9 @@ func (s *Storage) ConversationMetrics(opts ConversationListOptions) ([]Conversat
 		// tool/skill-filtered walk must inspect every candidate, as the list does.
 		if !opts.Since.IsZero() && opts.Tool == nil && opts.Skill == nil && f.modTime.Before(opts.Since) {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, ConversationMetricsAggregate{}, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
@@ -625,7 +632,7 @@ func annotateBranchMergeStatus(rows []BranchAggregate) {
 // conversation facets are unset, membership and ordering use the same clipped
 // summaries as ConversationMetrics. Result failures remain attributed to their
 // call's generation timestamp.
-func (s *Storage) ToolUsage(opts ConversationListOptions) ([]ConversationToolUsage, error) {
+func (s *Storage) ToolUsage(ctx context.Context, opts ConversationListOptions) ([]ConversationToolUsage, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, err
@@ -640,6 +647,9 @@ func (s *Storage) ToolUsage(opts ConversationListOptions) ([]ConversationToolUsa
 	for _, f := range files {
 		if !opts.Since.IsZero() && f.modTime.Before(opts.Since) {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
@@ -993,7 +1003,7 @@ var tokenUsageIntervals = []time.Duration{
 // into their buckets, rather than concatenated first. Concatenating would
 // allocate the whole store's usage on every request, to produce a response
 // that newTokenUsageBuckets bounds by the bucket count.
-func (s *Storage) TokenUsagePoints(opts TokenUsageOptions) ([]TokenUsagePoint, time.Duration, error) {
+func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) ([]TokenUsagePoint, time.Duration, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, err
@@ -1009,6 +1019,9 @@ func (s *Storage) TokenUsagePoints(opts TokenUsageOptions) ([]TokenUsagePoint, t
 		// the walk without opening it.
 		if !opts.Since.IsZero() && f.modTime.Before(opts.Since) {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {

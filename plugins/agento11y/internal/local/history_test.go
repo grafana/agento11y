@@ -560,7 +560,7 @@ func TestHistoryOpenCodeV2RejectsUndiscoveredPath(t *testing.T) {
 func TestHistoryImportWarningSnapshots(t *testing.T) {
 	srv, _ := newTestServer(t)
 	run := ImportRun{RunID: "warnings", Status: importStatusRunning, Warnings: []string{"original"}}
-	require.True(t, srv.startImportRun(run, func() {}))
+	require.NoError(t, srv.startImportRun(run, func() {}, func() {}))
 	run.Warnings[0] = "changed input"
 	first, ok := srv.importRunState(run.RunID)
 	require.True(t, ok)
@@ -702,7 +702,7 @@ func TestHistoryImportRejectsASecondRun(t *testing.T) {
 
 	// Occupy the slot with a run that will not finish on its own.
 	blocked := ImportRun{RunID: "blocking-run", Agent: "claude-code", Status: importStatusRunning}
-	require.True(t, srv.startImportRun(blocked, func() {}))
+	require.NoError(t, srv.startImportRun(blocked, func() {}, func() {}))
 
 	resp := post(t, srv, "/api/v1/history:import", "application/json", `{"agent":"claude-code"}`)
 	assert.Equal(t, http.StatusConflict, resp.StatusCode)
@@ -711,6 +711,25 @@ func TestHistoryImportRejectsASecondRun(t *testing.T) {
 	state, ok := srv.importRunState("blocking-run")
 	require.True(t, ok, "the active run must survive a rejected second import")
 	assert.Equal(t, importStatusRunning, state.Status)
+}
+
+// TestHistoryImportRefusedAfterWaitImports covers an import requested while
+// teardown waits for imports. Joining a WaitGroup that is already being waited
+// on is a race, so the receiver refuses the import instead.
+func TestHistoryImportRefusedAfterWaitImports(t *testing.T) {
+	isolateHistoryState(t)
+	srv, _ := newHistoryServer(t)
+	srv.Close()
+	srv.waitImports()
+
+	resp := post(t, srv, "/api/v1/history:import", "application/json", `{"agent":"claude-code"}`)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	resp.Body.Close()
+
+	srv.importMu.Lock()
+	runs := len(srv.importRuns)
+	srv.importMu.Unlock()
+	assert.Zero(t, runs, "a refused import must not register a run")
 }
 
 // TestHistoryImportMatchesSelectionAgainstFreshDiscovery covers a stale plan:
@@ -858,7 +877,7 @@ func TestHistoryRunListIsBounded(t *testing.T) {
 	srv, _ := newTestServer(t)
 	for i := range historyRunHistory + 5 {
 		run := ImportRun{RunID: fmt.Sprintf("run-%d", i), Agent: "claude-code", Status: importStatusRunning}
-		require.True(t, srv.startImportRun(run, func() {}))
+		require.NoError(t, srv.startImportRun(run, func() {}, func() {}))
 		srv.updateImportRun(run.RunID, func(r *ImportRun) { r.Status = importStatusCompleted })
 	}
 	srv.importMu.Lock()

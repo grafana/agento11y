@@ -196,13 +196,13 @@ func TestSummaryCachePrunesDeletedFiles(t *testing.T) {
 			Usage:     agento11y.TokenUsage{InputTokens: 1},
 		}, "2026-08-03T10:00:01Z")
 	}
-	_, _, err := s.ListConversations(ConversationListOptions{})
+	_, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, s.summaries.entries, 2)
 
 	gone := filepath.Join(s.Dir(), ConversationsDir, "conv-B.jsonl")
 	require.NoError(t, os.Remove(gone))
-	_, _, err = s.ListConversations(ConversationListOptions{})
+	_, _, err = s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 
 	assert.Len(t, s.summaries.entries, 1)
@@ -346,16 +346,16 @@ func TestWarmSummaries(t *testing.T) {
 	for _, id := range []string{"conv-new", "conv-old"} {
 		blockConversationFile(t, s, id)
 	}
-	convs, _, err := s.ListConversations(ConversationListOptions{})
+	convs, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err, "a warmed store serves the list without opening a file")
 	assert.Len(t, convs, 2)
 
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 	require.NoError(t, err, "one warm fills the token projection too")
 	require.Len(t, points, 2)
 	assert.Equal(t, TokenBuckets{FreshInput: 4, Output: 1}, points[0].TokenBuckets)
 
-	again, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+	again, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 	require.NoError(t, err)
 	assert.Equal(t, points, again, "two identical requests return identical totals")
 	assert.Equal(t, []string{"conv-new", "conv-old"}, *decoded, "neither request decoded a file")
@@ -382,7 +382,7 @@ func TestWarmStartsOnFirstViewerRead(t *testing.T) {
 			Usage:     agento11y.TokenUsage{InputTokens: 1},
 		}, "2026-08-03T10:00:01Z")
 	}
-	srv.WarmSummariesOnFirstRead(context.Background())
+	srv.WarmSummariesOnFirstRead()
 	warm := srv.warmStore
 	var warms atomic.Int64
 	srv.warmStore = func() {
@@ -426,6 +426,6 @@ func TestWarmSummariesLeavesUndecodableFiles(t *testing.T) {
 	s.warmSummaries(context.Background())
 	assert.Empty(t, s.summaries.entries)
 
-	_, _, err := s.ListConversations(ConversationListOptions{})
+	_, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	assert.Error(t, err, "the unreadable file is reported, not served from a warm entry")
 }

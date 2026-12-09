@@ -124,7 +124,7 @@ func TestGenerationSpanSDKOpaqueBatchPersists(t *testing.T) {
 	require.ErrorIs(t, decoder.Decode(&extra), io.EOF)
 	reopened, err := NewStorage(dir)
 	require.NoError(t, err)
-	listed, total, err := reopened.ListConversations(ConversationListOptions{})
+	listed, total, err := reopened.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Equal(t, 1, total)
 	require.Len(t, listed, 1)
@@ -183,7 +183,7 @@ func TestGenerationSpanSDKCallErrorPersists(t *testing.T) {
 			}
 			reopened, err := NewStorage(dir)
 			require.NoError(t, err)
-			listed, _, err := reopened.ListConversations(ConversationListOptions{})
+			listed, _, err := reopened.ListConversations(context.Background(), ConversationListOptions{})
 			require.NoError(t, err)
 			require.Len(t, listed, 1)
 			require.Equal(t, tc.wantStatus, listed[0].Status)

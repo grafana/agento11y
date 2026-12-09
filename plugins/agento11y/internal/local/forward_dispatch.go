@@ -98,14 +98,14 @@ func (l *forwardLoader) syncDestinationsLocked(cfg forwardConfig) {
 			if runtime.fingerprint == fingerprint {
 				if policyNarrowed {
 					runtime.cancel()
-					runtime.ctx, runtime.cancel = context.WithCancel(context.Background())
+					runtime.ctx, runtime.cancel = context.WithCancel(l.ctx)
 				}
 				continue
 			}
 			l.retireDestinationLocked(runtime)
 		}
 		l.revision++
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(l.ctx)
 		l.runtimes[destination.name] = &forwardRuntime{
 			name: destination.name, fingerprint: fingerprint, revision: l.revision, firstSnapshot: cfg.snapshot,
 			ctx: ctx, cancel: cancel, legs: make(map[string]forwardLeg),

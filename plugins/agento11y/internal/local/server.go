@@ -71,6 +71,15 @@ type Server struct {
 	// uses the default.
 	eventPingInterval time.Duration
 
+	// ctx is the parent of the server's background work: the startup repair
+	// pass, the summary warm, history imports and forward dispatch. Close
+	// cancels it.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// background tracks the repair pass and the warm, so a teardown can wait
+	// for them.
+	background sync.WaitGroup
+
 	// warmStore fills the summary cache in the background. Serve sets it;
 	// a nil hook means no warming. warmOnce keeps the first viewer read the
 	// only trigger.
@@ -89,6 +98,14 @@ type Server struct {
 	// only: the ledger is the durable record of what was imported, so a run
 	// list that does not survive a restart costs nothing.
 	importRuns []*importRun
+	// runImportFn runs one import. Tests replace it to hold a run open.
+	runImportFn importRunner
+	// imports tracks running imports. An import exports into this server, so
+	// teardown waits for it before the HTTP server stops. Once importsClosed
+	// is set, a new import is refused rather than added to a WaitGroup that
+	// teardown already waits on.
+	imports       sync.WaitGroup
+	importsClosed bool
 }
 
 // NewServer builds a Server backed by the given storage. logger may be
@@ -124,15 +141,35 @@ func newServer(storage *Storage, logger *log.Logger, configPath, guardsPath stri
 		forward:      newForwardLoader(configPath, logger),
 		hub:          newEventHub(),
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.forward.ctx = s.ctx
+	s.runImportFn = s.runImport
 	s.mux = s.routes()
 	return s
 }
 
-// Close releases server resources. It closes the event hub so open SSE
-// connections return promptly instead of holding the HTTP shutdown
-// deadline. Safe to call more than once.
+// Close releases server resources. It cancels the server's background work
+// and closes the event hub, so open SSE connections return promptly instead
+// of holding the HTTP shutdown deadline. Safe to call more than once.
 func (s *Server) Close() {
+	s.cancel()
 	s.hub.closeAll()
+}
+
+// waitBackground waits for the repair pass and the summary warm. Call it after
+// Close, once no handler is running, because a handler starts the warm.
+func (s *Server) waitBackground() {
+	s.background.Wait()
+}
+
+// waitImports refuses new history imports and waits for the running ones. Call
+// it after Close, which cancels them, and while the HTTP server still serves,
+// so the last batch of each import can still reach this server.
+func (s *Server) waitImports() {
+	s.importMu.Lock()
+	s.importsClosed = true
+	s.importMu.Unlock()
+	s.imports.Wait()
 }
 
 // SetShutdown sets the function the shutdown endpoint calls after accepting a
@@ -142,13 +179,13 @@ func (s *Server) SetShutdown(shutdown func()) {
 }
 
 // WarmSummariesOnFirstRead arms the background summary-cache warm. The warm
-// starts once the first viewer read has answered, and stops when ctx is
-// done. Nothing warms before that read. Several commands start a daemon
+// starts once the first viewer read has answered, and stops when Close is
+// called. Nothing warms before that read. Several commands start a daemon
 // without opening the viewer: an agent session in local mode, `local start`,
 // `local restart`, `history import`. Warming at startup would make each of
 // them decode the whole store and hold it resident until the daemon exits.
-func (s *Server) WarmSummariesOnFirstRead(ctx context.Context) {
-	s.warmStore = func() { s.storage.warmSummaries(ctx) }
+func (s *Server) WarmSummariesOnFirstRead() {
+	s.warmStore = func() { s.storage.warmSummaries(s.ctx) }
 }
 
 // warmSummariesInBackground starts the warm the first time a viewer read
@@ -158,7 +195,7 @@ func (s *Server) warmSummariesInBackground() {
 	if s.warmStore == nil {
 		return
 	}
-	s.warmOnce.Do(func() { go s.warmStore() })
+	s.warmOnce.Do(func() { s.background.Go(s.warmStore) })
 }
 
 func (s *Server) routes() *http.ServeMux {
@@ -1158,7 +1195,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	exact := hasBefore || workspace != nil || tool != nil || skill != nil
 	facets.Limit, facets.Since, facets.Before = limit, since, before
 	facets.Workspace, facets.Tool, facets.Skill, facets.Exact = workspace, tool, skill, exact
-	convs, total, err := s.storage.ListConversations(facets)
+	convs, total, err := s.storage.ListConversations(r.Context(), facets)
 	if err != nil {
 		s.logger.Printf("local: list conversations: %v", err)
 		http.Error(w, "list conversations: "+err.Error(), http.StatusInternalServerError)
@@ -1276,7 +1313,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	hits, err := s.storage.SearchConversations(q, limit)
+	hits, err := s.storage.SearchConversations(r.Context(), q, limit)
 	if err != nil {
 		s.logger.Printf("local: search: %v", err)
 		http.Error(w, "search: "+err.Error(), http.StatusInternalServerError)
@@ -1332,7 +1369,7 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
-	points, used, err := s.storage.TokenUsagePoints(TokenUsageOptions{
+	points, used, err := s.storage.TokenUsagePoints(r.Context(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: workspace, Interval: interval,
 		Agent: r.URL.Query().Get("agent"),
 	})
@@ -1380,7 +1417,7 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 	}
 	facets.Limit, facets.Since, facets.Before = limit, since, before
 	facets.Workspace, facets.Tool, facets.Skill, facets.Order = workspace, tool, skill, order
-	rows, matched, aggregate, err := s.storage.ConversationMetrics(facets)
+	rows, matched, aggregate, err := s.storage.ConversationMetrics(r.Context(), facets)
 	if err != nil {
 		s.logger.Printf("local: conversation metrics: %v", err)
 		http.Error(w, "conversation metrics: "+err.Error(), http.StatusInternalServerError)
@@ -1455,7 +1492,7 @@ func (s *Server) handleToolMetrics(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := s.storage.ToolUsage(ConversationListOptions{
+	rows, err := s.storage.ToolUsage(r.Context(), ConversationListOptions{
 		Limit: limit, Since: since, Before: before, Workspace: workspace,
 	})
 	if err != nil {
@@ -1484,7 +1521,7 @@ func (s *Server) handleSkillsToolsMetrics(w http.ResponseWriter, r *http.Request
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
-	metrics, err := s.storage.SkillsToolsMetrics(ToolAnalyticsOptions{
+	metrics, err := s.storage.SkillsToolsMetrics(r.Context(), ToolAnalyticsOptions{
 		Since: since, Before: before, Workspace: workspace, Interval: interval,
 	})
 	if err != nil {

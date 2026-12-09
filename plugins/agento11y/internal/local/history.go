@@ -309,12 +309,7 @@ func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
 		Status:    importStatusPending,
 		StartedAt: s.now().Format(time.RFC3339Nano),
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	if !s.startImportRun(run, cancel) {
-		cancel()
-		http.Error(w, "an import is already running", http.StatusConflict)
-		return
-	}
+	ctx, cancel := context.WithCancel(s.ctx)
 
 	// The daemon imports into itself. history.NewTargetExporter recognises the
 	// loopback endpoint and gives the import full content plus the forward
@@ -325,26 +320,46 @@ func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
 		OTLPEndpoint: endpoint + "/otlp",
 		Headers:      map[string]string{history.ForwardMarkerHeader: "1"},
 	}
-	go s.runImport(ctx, cancel, run.RunID, agent, filter, body.SourcePaths, body.Force, target)
+	if err := s.startImportRun(run, cancel, func() {
+		s.runImportFn(ctx, cancel, run.RunID, agent, filter, body.SourcePaths, body.Force, target)
+	}); err != nil {
+		cancel()
+		code := http.StatusConflict
+		if errors.Is(err, errImportsClosed) {
+			code = http.StatusServiceUnavailable
+		}
+		http.Error(w, err.Error(), code)
+		return
+	}
 
 	s.writeJSON(w, http.StatusAccepted, map[string]any{"run_id": run.RunID, "status": run.Status})
 }
 
-// startImportRun registers a run if none is active. It returns false when one
-// already is, and the handler turns that into HTTP 409 rather than letting two
-// runs write the same ledger.
-func (s *Server) startImportRun(run ImportRun, cancel context.CancelFunc) bool {
+var (
+	errImportRunning = errors.New("an import is already running")
+	errImportsClosed = errors.New("the receiver is shutting down")
+)
+
+// startImportRun registers a run and starts start for it if no run is active.
+// It returns errImportRunning when one already is, and the handler turns that
+// into HTTP 409 rather than letting two runs write the same ledger. After
+// waitImports it returns errImportsClosed.
+func (s *Server) startImportRun(run ImportRun, cancel context.CancelFunc, start func()) error {
 	s.importMu.Lock()
 	defer s.importMu.Unlock()
+	if s.importsClosed {
+		return errImportsClosed
+	}
 	if s.activeImport != "" {
-		return false
+		return errImportRunning
 	}
 	s.activeImport = run.RunID
 	s.importRuns = append(s.importRuns, &importRun{state: run.snapshot(), cancel: cancel})
 	if len(s.importRuns) > historyRunHistory {
 		s.importRuns = s.importRuns[len(s.importRuns)-historyRunHistory:]
 	}
-	return true
+	s.imports.Go(start)
+	return nil
 }
 
 // updateImportRun applies mutate to a run and publishes the new state over the
@@ -391,6 +406,8 @@ func (s *Server) importRunState(runID string) (ImportRun, bool) {
 	}
 	return ImportRun{}, false
 }
+
+type importRunner func(ctx context.Context, cancel context.CancelFunc, runID string, agent history.AgentID, filter history.Filter, sourcePaths []string, force bool, target history.Target)
 
 // runImport executes one import off the request goroutine. The handler has
 // already returned a run ID, so every outcome is reported through run state and
