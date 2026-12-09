@@ -26,6 +26,10 @@ type Response struct {
 	Reason           string               `json:"reason,omitempty"`
 	TransformedInput *agento11y.HookInput `json:"transformed_input,omitempty"`
 	Evaluations      []Evaluation         `json:"evaluations"`
+	// Redactions counts the values each local pattern replaced in
+	// TransformedInput. It is set only on a local allow and never leaves the
+	// daemon: the guard log records it, the wire and `guards test` do not.
+	Redactions []RedactionCount `json:"-"`
 }
 
 // FromHookResponse copies an SDK response into the local wire shape. Effect

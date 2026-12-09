@@ -5,7 +5,7 @@ import { App } from '../internal/local/web/src/app';
 import type { LocalGuardsUpdate } from '../internal/local/web/src/settings-local-guards';
 import { type HistoryImport, SettingsSecurityView } from '../internal/local/web/src/settings-screen';
 import type { ConfigResponse, GuardPack, GuardsFile, Settings } from '../internal/local/web/src/types';
-import { metricsResponse } from './fixtures';
+import { guardEventsResponse, guardMetricsResponse, metricsResponse } from './fixtures';
 
 afterEach(() => {
   cleanup();
@@ -144,6 +144,8 @@ function setup(guardMode = 'failopen') {
     if (url.startsWith('/api/v1/metrics/tokens'))
       return Promise.resolve(jsonResponse({ interval_seconds: 10, points: [] }));
     if (url === 'https://models.dev/api.json') return Promise.resolve(jsonResponse({}));
+    if (url.startsWith('/api/v1/metrics/guards?')) return Promise.resolve(jsonResponse(guardMetricsResponse()));
+    if (url.startsWith('/api/v1/guards/events?')) return Promise.resolve(jsonResponse(guardEventsResponse()));
     throw new Error(`Unexpected request: ${url}`);
   });
   vi.stubGlobal('fetch', fetchMock);

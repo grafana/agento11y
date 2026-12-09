@@ -87,7 +87,7 @@ export interface ListSort {
 }
 
 interface DetailReturnState {
-  view?: 'analytics' | 'conversations';
+  view?: 'analytics' | 'conversations' | 'security';
   workspace?: string | null;
   returnPath?: string;
 }
@@ -1368,7 +1368,7 @@ export function App() {
   const openConv = (c: { id: string }) => {
     setShowSecurity(false);
     const returnState: DetailReturnState = {
-      view: view === 'analytics' ? 'analytics' : 'conversations',
+      view: view === 'analytics' ? 'analytics' : view === 'security' ? 'security' : 'conversations',
       workspace: view === 'conversations' ? workspace : null,
       returnPath: `${window.location.pathname}${window.location.search}`,
     };
@@ -1392,6 +1392,13 @@ export function App() {
     const state = window.history.state as DetailReturnState | null;
     setShowSettings(false);
     setSelectedID(null);
+    if (state?.view === 'security') {
+      // The query string carries the Security filters.
+      window.history.pushState({}, '', state.returnPath || '/security');
+      setShowAnalytics(false);
+      setShowSecurity(true);
+      return;
+    }
     if (state?.view === 'analytics') {
       const path = state.returnPath || analyticsPath('overview');
       window.history.pushState({}, '', path);
@@ -1475,6 +1482,8 @@ export function App() {
     }
   };
   const goSecurity = () => {
+    // A bare /security would drop the filters the page mirrors into the query.
+    if (view === 'security' && securityRouteActive()) return;
     window.history.pushState({}, '', '/security');
     setSelectedID(null);
     setShowAnalytics(false);
@@ -1565,9 +1574,14 @@ export function App() {
   const activeTab = view === 'security' || view === 'settings' || view === 'analytics' ? view : 'conversations';
   const detailReturnState = window.history.state as DetailReturnState | null;
   const detailReturnsToAnalytics = detailReturnState?.view === 'analytics';
+  const detailReturnsToSecurity = detailReturnState?.view === 'security';
   const detailBackHref =
     detailReturnState?.returnPath ||
-    (detailReturnsToAnalytics ? analyticsPath('overview') : conversationsPath(detailReturnState?.workspace ?? null));
+    (detailReturnsToAnalytics
+      ? analyticsPath('overview')
+      : detailReturnsToSecurity
+        ? '/security'
+        : conversationsPath(detailReturnState?.workspace ?? null));
 
   return (
     <div
@@ -1592,6 +1606,7 @@ export function App() {
           <SettingsSecurityView
             activeSection={view}
             onOpenSecurity={goSecurity}
+            onOpenConversation={openConv}
             history={history}
             config={config}
             configError={configErr}
@@ -1744,7 +1759,7 @@ export function App() {
             loading={loadingDetail}
             error={errDetail}
             backHref={detailBackHref}
-            backLabel={detailReturnsToAnalytics ? 'Analytics' : 'Sessions'}
+            backLabel={detailReturnsToAnalytics ? 'Analytics' : detailReturnsToSecurity ? 'Security' : 'Sessions'}
             onBack={backFromDetail}
           />
         )}

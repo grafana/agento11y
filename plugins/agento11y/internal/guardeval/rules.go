@@ -232,6 +232,9 @@ func compileGuardRules(raw []Rule) ([]CompiledRule, []error) {
 			errs = append(errs, fmt.Errorf("rule %q: %w", r.RuleID, err))
 			continue
 		}
+		if transform != nil {
+			transform.ruleID = r.RuleID
+		}
 
 		var (
 			evaluators []*compiledEvaluator
@@ -341,15 +344,16 @@ func compileTransform(cfg *TransformConfig) (*Transform, error) {
 			return nil, fmt.Errorf("transform.patterns[%d].regex: %w", i, err)
 		}
 		// Do not trim Replacement: padded and whitespace-only values are meaningful.
+		id := strings.TrimSpace(p.ID)
 		repl := p.Replacement
 		if repl == "" {
-			if id := strings.TrimSpace(p.ID); id != "" {
+			if id != "" {
 				repl = fmt.Sprintf("[REDACTED:%s]", id)
 			} else {
 				repl = "[REDACTED]"
 			}
 		}
-		patterns = append(patterns, compiledPattern{re: re, repl: repl})
+		patterns = append(patterns, compiledPattern{id: id, re: re, repl: repl})
 	}
 	return &Transform{patterns: patterns, jsonMode: cfg.JSONMode}, nil
 }

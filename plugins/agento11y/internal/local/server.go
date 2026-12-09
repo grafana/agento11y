@@ -187,12 +187,14 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/metrics/tokens", s.handleTokenMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/tools", s.handleToolMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/skills-tools", s.handleSkillsToolsMetrics)
+	mux.HandleFunc("GET /api/v1/metrics/guards", s.handleGuardMetrics)
 	mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
 	mux.HandleFunc("POST /api/v1/config:preview", s.handlePreviewConfig)
 	mux.HandleFunc("PUT /api/v1/config", s.handleSaveConfig)
 	mux.HandleFunc("PATCH /api/v1/config", s.handlePatchConfig)
 	mux.HandleFunc("GET /api/v1/guards", s.handleGetGuards)
 	mux.HandleFunc("PUT /api/v1/guards", s.handlePutGuards)
+	mux.HandleFunc("GET /api/v1/guards/events", s.handleGuardEvents)
 	mux.HandleFunc("GET /api/v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleConversationDetail(w, r, r.PathValue("id"))
 	})
@@ -713,6 +715,7 @@ func (s *Server) handleHookEvaluate(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
+	start := time.Now()
 	resp, localTransform, err := s.localEngine().EvaluateWithTransform(ctx, req)
 	if err != nil {
 		if isCallerAbort(err) {
@@ -721,33 +724,46 @@ func (s *Server) handleHookEvaluate(w http.ResponseWriter, r *http.Request) {
 		}
 		// A local timeout is an evaluation failure, not a Cloud fail-open: the
 		// ruleset did not finish, so the call is denied rather than relayed.
-		s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(guardeval.FromHookResponse(denyFromCloudError(body, err))))
+		resp = guardeval.FromHookResponse(denyFromCloudError(body, err))
+		s.answerHook(w, r, req, start, resp, resp, guardDecidedNone)
 		return
 	}
 	if resp.Action == agento11y.HookActionDeny {
-		s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(resp))
+		s.answerHook(w, r, req, start, resp, resp, guardDecidedLocal)
 		return
 	}
 
 	// Never chain a payload another daemon relayed here, which would loop.
-	if !isForwardedRequest(r) && cfg.hookURL != "" {
-		relayBody, redacted, prepareErr := prepareHookRelayBody(body, req, localTransform, s.logger)
-		if prepareErr != nil {
-			prepareErr = s.forward.recordHookFailure("prepare Cloud hook relay: %v", prepareErr)
-			if cfg.failOpen {
-				s.forward.recordFailOpen()
-			} else {
-				resp = guardeval.FromHookResponse(denyFromCloudError(body, prepareErr))
-			}
-		} else {
-			if redacted {
-				// AGENTO11Y_DEBUG only: confirms relay redaction without logging values.
-				s.logger.Printf("local guards: relaying a redacted body to Cloud")
-			}
-			s.chainHookEvaluate(ctx, cfg, body, relayBody, localTransform, &resp)
-		}
+	if isForwardedRequest(r) || cfg.hookURL == "" {
+		s.answerHook(w, r, req, start, resp, resp, guardDecidedLocal)
+		return
 	}
-	s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(resp))
+	// mergeCloudVerdict builds new slices, so a shallow copy keeps the local
+	// verdict for the guard record.
+	local := resp
+	relayBody, redacted, prepareErr := prepareHookRelayBody(body, req, localTransform, s.logger)
+	if prepareErr != nil {
+		prepareErr = s.forward.recordHookFailure("prepare Cloud hook relay: %v", prepareErr)
+		if cfg.failOpen {
+			s.forward.recordFailOpen()
+		} else {
+			resp = guardeval.FromHookResponse(denyFromCloudError(body, prepareErr))
+		}
+		s.answerHook(w, r, req, start, resp, local, guardDecidedNone)
+		return
+	}
+	if redacted {
+		// AGENTO11Y_DEBUG only: confirms relay redaction without logging values.
+		s.logger.Printf("local guards: relaying a redacted body to Cloud")
+	}
+	switch s.chainHookEvaluate(ctx, cfg, body, relayBody, localTransform, &resp) {
+	case cloudAborted:
+		s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(resp))
+	case cloudOK:
+		s.answerHook(w, r, req, start, resp, local, guardDecidedCloud)
+	default:
+		s.answerHook(w, r, req, start, resp, local, guardDecidedNone)
+	}
 }
 
 func prepareHookRelayBody(body []byte, req agento11y.HookEvaluateRequest, localTransform *guardeval.Transform, logger *log.Logger) ([]byte, bool, error) {
@@ -774,17 +790,17 @@ func prepareHookRelayBody(body []byte, req agento11y.HookEvaluateRequest, localT
 // uses whatever of ctx remains after local evaluation, so the two stages
 // share the agent's hook budget. On failure, fail-open keeps the local
 // verdict; fail-closed returns an evaluation-failure deny.
-func (s *Server) chainHookEvaluate(ctx context.Context, cfg forwardConfig, originalBody, body []byte, localTransform *guardeval.Transform, resp *guardeval.Response) {
+func (s *Server) chainHookEvaluate(ctx context.Context, cfg forwardConfig, originalBody, body []byte, localTransform *guardeval.Transform, resp *guardeval.Response) cloudResult {
 	timeout := time.Duration(cfg.timeoutMs) * time.Millisecond
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = time.Until(deadline)
 		if timeout <= 0 {
 			if cfg.failOpen {
 				s.forward.recordFailOpen()
-			} else {
-				*resp = guardeval.FromHookResponse(denyFromCloudError(originalBody, context.DeadlineExceeded))
+				return cloudFailOpen
 			}
-			return
+			*resp = guardeval.FromHookResponse(denyFromCloudError(originalBody, context.DeadlineExceeded))
+			return cloudFailClosed
 		}
 	}
 
@@ -792,20 +808,38 @@ func (s *Server) chainHookEvaluate(ctx context.Context, cfg forwardConfig, origi
 	switch {
 	case err == nil:
 		mergeCloudVerdict(resp, cloud, localTransform, s.logger)
+		return cloudOK
 	case isCallerAbort(err):
 		// The agent stopped waiting, so whatever this handler writes is not a
 		// verdict anything acted on. Leaving the counters alone here is the
 		// same call evaluateCloudHook makes for the failure ring: a count of
 		// abandoned waits would report unchecked allows that never happened.
+		return cloudAborted
 	case cfg.failOpen:
 		// The agent cannot tell this allow from a Cloud allow, so count it:
 		// the failure ring is cleared by the next success, and a guard that
 		// silently stopped enforcing would otherwise leave no trace.
 		s.forward.recordFailOpen()
+		return cloudFailOpen
 	default:
 		*resp = guardeval.FromHookResponse(denyFromCloudError(originalBody, err))
+		return cloudFailClosed
 	}
 }
+
+// cloudResult is how a Cloud hook call ended.
+type cloudResult int
+
+const (
+	// cloudOK merged a Cloud verdict.
+	cloudOK cloudResult = iota
+	// cloudAborted means the caller stopped waiting, so no verdict was acted on.
+	cloudAborted
+	// cloudFailOpen kept the local verdict without a Cloud answer.
+	cloudFailOpen
+	// cloudFailClosed replaced the verdict with an evaluation-failure deny.
+	cloudFailClosed
+)
 
 // mergeCloudVerdict folds a Cloud response into the local one. Cloud decides
 // the action, so its rule id and reason travel with it even when empty:

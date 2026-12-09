@@ -385,6 +385,7 @@ func Serve(ctx context.Context, dir string, port int, logger *log.Logger) error 
 	repairDone := make(chan struct{})
 	go func() {
 		defer close(repairDone)
+		storage.PruneGuardLog(time.Now().UTC(), guardLogRetention)
 		repairStoreOnStartup(repairCtx, storage, srv.hub)
 	}()
 	defer func() {
