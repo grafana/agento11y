@@ -90,6 +90,7 @@ Each generation records the message history Pydantic AI sent the model and the r
 - The unified `thinking` model setting, which the `Thinking` capability also sets, is recorded as the generation's thinking flag, and an effort level as `agento11y.gen_ai.request.thinking.level` metadata. Provider-specific thinking settings are not read.
 - The provider's response id is recorded as the generation's response id.
 - Token usage includes cache read and cache write tokens, and reasoning tokens: on Pydantic AI 2.58 and later whenever the model reports them, on earlier releases for OpenAI, xAI, and Google models, and on 1.x also for Gemini models.
+- Token usage is marked inclusive (`gen_ai.token.semantics="inclusive"`): input tokens include the cache read and cache write tokens, as Pydantic AI's `RequestUsage` reports them, so consumers count fresh input as input tokens minus both cache buckets.
 - A streamed request is recorded as a stream generation. Its time to first token is recorded for `run_stream()` and for a run with an `event_stream_handler`.
 
 ## Metadata and lineage

@@ -375,11 +375,13 @@ def _llm_result(response: ModelResponse, request_model_name: str) -> dict[str, A
 
 
 def _token_usage(usage: RequestUsage) -> dict[str, Any]:
+    # Pydantic AI's input_tokens already include both cache buckets, as LangChain's usage metadata
+    # does. The handler reads `input_token_details` as that inclusive shape and marks the usage so;
+    # flat Anthropic-named keys leave consumers to guess, and they add the cache tokens a second time.
     return {
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
-        "cache_read_input_tokens": usage.cache_read_tokens,
-        "cache_write_input_tokens": usage.cache_write_tokens,
+        "input_token_details": {"cache_read": usage.cache_read_tokens, "cache_creation": usage.cache_write_tokens},
         "output_token_details": {"reasoning": _reasoning_tokens(usage)},
     }
 
