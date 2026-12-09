@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
 import { securityRouteActive } from '../internal/local/web/src/routing';
-import { metricsResponse } from './fixtures';
+import { guardEventsResponse, guardMetricsResponse, metricsResponse } from './fixtures';
 
 function installFetch(responses: Record<string, () => Promise<Response>> = {}) {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
@@ -17,6 +17,8 @@ function installFetch(responses: Record<string, () => Promise<Response>> = {}) {
     if (url.startsWith('/api/v1/metrics/tokens')) body = { interval_seconds: 10, points: [] };
     if (url === '/api/v1/history/agents') body = { agents: [] };
     if (url === '/api/v1/history/offer') body = { offers: [] };
+    if (url.startsWith('/api/v1/metrics/guards?')) body = guardMetricsResponse();
+    if (url.startsWith('/api/v1/guards/events?')) body = guardEventsResponse();
     return Promise.resolve(new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } }));
   });
   vi.stubGlobal('fetch', fetchMock);

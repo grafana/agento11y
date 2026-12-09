@@ -1,14 +1,16 @@
 import { Markdown } from 'markdown-to-jsx';
 import type { CSSProperties, MutableRefObject, ReactNode, TableHTMLAttributes } from 'react';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { durationBetweenSeconds, formatDuration, formatTime, formatTokens, NO_VALUE } from './formatters';
 import { Notice } from './notices';
 import { generationIDFromHash, isPlainLeftClick } from './routing';
-import { agentColor, agentHosts, agentShort, HEADER_H, Icon, isSubagent, ModelPill } from './shell';
+import { agentColor, agentHosts, agentShort, Badge, HEADER_H, Icon, isSubagent, ModelPill } from './shell';
 import type {
   ConversationDetail,
   ConversationSummary,
   Generation,
+  GuardEvent,
+  GuardEventsResponse,
   Message,
   Part,
   PartKind,
@@ -50,6 +52,17 @@ function resultParts(messages: Message[] | undefined): ToolResult[] {
       (part): part is Part & { tool_result: ToolResult } => partKind(part) === 'tool_result' && !!part.tool_result,
     )
     .map((part) => part.tool_result);
+}
+
+/** Every recorded tool call of a conversation by its ID, for joining guard events. */
+export function toolCallsById(detail: ConversationDetail | null | undefined): Map<string, ToolCall> {
+  const out = new Map<string, ToolCall>();
+  for (const gen of detail?.generations || []) {
+    for (const call of outputCalls(gen)) {
+      if (call.id && !out.has(call.id)) out.set(call.id, call);
+    }
+  }
+  return out;
 }
 
 function outputCalls(gen: Generation | null | undefined): ToolCall[] {
@@ -285,9 +298,9 @@ function CappedBlock({ children, maxHeight = 180, preStyle }: CappedBlockProps) 
 }
 
 /** A tool call's recorded arguments: named arguments, or the raw string the host wrote. */
-type ToolCallInput = string | Record<string, unknown> | null;
+export type ToolCallInput = string | Record<string, unknown> | null;
 
-function toolCallArgPreview(input: ToolCallInput): string {
+export function toolCallArgPreview(input: ToolCallInput): string {
   if (!input) return '';
   if (typeof input === 'string') return input.length > 140 ? `${input.slice(0, 140)}…` : input;
   for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'cmd', 'name']) {
@@ -1445,12 +1458,102 @@ function FailureGlyph() {
   );
 }
 
+/** A session's guard events by tool call ID, oldest first, for ToolRow. A call checked twice keeps both. */
+const GuardVerdicts = createContext<Map<string, GuardEvent[]>>(new Map());
+
+function guardBlocked(event: GuardEvent): boolean {
+  return event.outcome === 'deny' || event.outcome === 'fail_closed';
+}
+
+/** The since for a session's guard events: UTC midnight of its first generation's day, minus one day. */
+function guardEventsSince(steps: Generation[]): string {
+  let first = 0;
+  for (const gen of steps) {
+    const ms = tsMs(gen.started_at);
+    if (ms > 0 && (first === 0 || ms < first)) first = ms;
+  }
+  if (first === 0) return '';
+  const day = new Date(first);
+  const since = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate()) - 24 * 60 * 60 * 1000;
+  return new Date(since).toISOString().replace('.000Z', 'Z');
+}
+
+function guardEventsFrom(body: Partial<GuardEventsResponse> | null | undefined): GuardEvent[] {
+  const sessions = Array.isArray(body?.sessions) ? body.sessions : [];
+  return sessions.flatMap((session) => (Array.isArray(session?.events) ? session.events : []));
+}
+
+function guardDecider(event: GuardEvent): string {
+  // none covers a local evaluation failure as well as a Cloud failure. Fail
+  // open follows only a Cloud failure, after the local rules ran.
+  if (event.outcome === 'fail_open') return 'No Cloud verdict';
+  if (event.decided_by === 'none') return 'No guard answered';
+  const ms = Math.round(Number(event.latency_ms) || 0);
+  return `${event.decided_by === 'cloud' ? 'Cloud' : 'Local'} guard · ${ms <= 0 ? '<1 ms' : `${ms} ms`}`;
+}
+
+function guardNote(event: GuardEvent): string {
+  const prompt = event.phase === 'preflight';
+  if (guardBlocked(event)) {
+    return prompt ? 'The agent was told the prompt was blocked.' : 'Not run. The agent was told the call was blocked.';
+  }
+  const notes: string[] = [];
+  if (event.outcome === 'fail_open')
+    notes.push('The Cloud guard gave no verdict and guards are set to fail open, so the call ran.');
+  const replaced = (event.redactions || []).reduce((sum, item) => sum + (Number(item?.count) || 0), 0);
+  if (replaced > 0) notes.push(`${replaced} ${replaced === 1 ? 'value' : 'values'} replaced before the call ran.`);
+  return notes.join(' ');
+}
+
+function GuardBadge({ event }: { event: GuardEvent }) {
+  const kind = guardBlocked(event)
+    ? { label: 'Blocked', tone: 'error' as const, icon: 'shield' }
+    : event.outcome === 'redact'
+      ? { label: 'Redacted', tone: 'warning' as const, icon: undefined }
+      : event.outcome === 'fail_open'
+        ? { label: 'Unchecked', tone: 'neutral' as const, icon: undefined }
+        : null;
+  if (!kind) return null;
+  const rule = event.rule_title || event.rule_id || (event.redactions || [])[0]?.rule_id || '';
+  return (
+    <span style={{ display: 'inline-flex', fontFamily: 'var(--fontFamily)' }}>
+      <Badge tone={kind.tone} icon={kind.icon} title={event.rule_id || undefined}>
+        {rule ? `${kind.label} · ${rule}` : kind.label}
+      </Badge>
+    </span>
+  );
+}
+
+function guardRank(event: GuardEvent): number {
+  if (guardBlocked(event)) return 3;
+  if (event.outcome === 'redact') return 2;
+  return event.outcome === 'fail_open' ? 1 : 0;
+}
+
+// The verdict a tool row is marked with: the most severe, the latest on a tie.
+function rowVerdict(events: GuardEvent[]): GuardEvent | undefined {
+  let marked: GuardEvent | undefined;
+  for (const event of events) {
+    if (!marked || guardRank(event) >= guardRank(marked)) marked = event;
+  }
+  return marked;
+}
+
+function guardAccent(event: GuardEvent | undefined): string {
+  if (!event) return 'transparent';
+  if (guardBlocked(event)) return 'var(--error-main)';
+  return event.outcome === 'redact' ? 'var(--warning-main)' : 'var(--border-medium)';
+}
+
 interface ToolRowProps {
   call: ToolCallRow;
   compact?: boolean;
 }
 
 function ToolRow({ call, compact = false }: ToolRowProps) {
+  const verdicts = useContext(GuardVerdicts);
+  const events = (call.id && verdicts.get(call.id)) || [];
+  const verdict = rowVerdict(events);
   const body = resultBody(call.result);
   const resolved = !!call.result;
   const lineCount = resolved ? (body ? body.split('\n').length : 0) : 0;
@@ -1481,8 +1584,8 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
           height: rowHeight,
           cursor: 'pointer',
           border: 'none',
-          borderBottom: '1px solid var(--border-weak)',
-          borderLeft: call.failed ? '2px solid var(--error-main)' : '2px solid transparent',
+          borderBottom: verdict ? 'none' : '1px solid var(--border-weak)',
+          borderLeft: `2px solid ${call.failed ? 'var(--error-main)' : guardAccent(verdict)}`,
           background: call.failed ? 'var(--tool-failed-bg)' : 'transparent',
           textAlign: 'left',
           fontFamily: 'var(--fontFamilyMonospace)',
@@ -1528,14 +1631,48 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
         </span>
         <span
           style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
             color: call.failed ? 'var(--error-text)' : 'var(--fg3)',
             fontSize: compact ? 10.5 : 11,
             whiteSpace: 'nowrap',
           }}
         >
+          {verdict && <GuardBadge event={verdict} />}
           {statusLabel}
         </span>
       </button>
+      {verdict && (
+        <div
+          style={{
+            display: 'grid',
+            gap: 4,
+            padding: compact ? '0 10px 6px 32px' : '0 12px 7px 36px',
+            borderBottom: '1px solid var(--border-weak)',
+            borderLeft: `2px solid ${call.failed ? 'var(--error-main)' : guardAccent(verdict)}`,
+            fontSize: 11.5,
+            color: 'var(--fg2)',
+          }}
+        >
+          {events.map((event, i) => {
+            const note = guardNote(event);
+            return (
+              <div
+                key={`${event.ts}|${i}`}
+                style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '2px 10px' }}
+              >
+                {/* The row header carries the only badge when there is one verdict. */}
+                {events.length > 1 && <GuardBadge event={event} />}
+                <span style={{ fontFamily: 'var(--fontFamilyMonospace)', fontSize: 11, color: 'var(--fg3)' }}>
+                  {guardDecider(event)}
+                </span>
+                {note && <span>{note}</span>}
+              </div>
+            );
+          })}
+        </div>
+      )}
       {open && (
         <div
           style={{
@@ -2572,10 +2709,67 @@ interface MetricsPanelProps {
   steps: Generation[];
   turns: TranscriptTurn[];
   metrics: TranscriptMetrics;
+  /** Guard events that match no stored tool call, such as preflight events. */
+  guardEvents: GuardEvent[];
   onJump: (id: string) => void;
 }
 
-function MetricsPanel({ conv, steps, turns, metrics, onJump }: MetricsPanelProps) {
+interface GuardsPanelProps {
+  events: GuardEvent[];
+}
+
+function GuardsPanel({ events }: GuardsPanelProps) {
+  return (
+    <PanelSection title="GUARDS" aside={`${events.length} ${events.length === 1 ? 'event' : 'events'}`}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {events.map((event, index) => {
+          const prompt = event.phase === 'preflight';
+          const names = (event.tool_calls || []).map((call) => call?.name || 'tool').join(', ');
+          const note = guardNote(event);
+          return (
+            <div
+              key={`${event.ts}:${index}`}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                padding: '8px 10px',
+                border: '1px solid var(--border-weak)',
+                borderRadius: 8,
+                background: 'var(--bg-canvas)',
+                fontSize: 11.5,
+                color: 'var(--fg2)',
+              }}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                <span
+                  style={{
+                    color: 'var(--fg1)',
+                    fontFamily: 'var(--fontFamilyMonospace)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {prompt ? 'Prompt' : names || 'tool'}
+                </span>
+                <GuardBadge event={event} />
+              </div>
+              <div style={{ fontFamily: 'var(--fontFamilyMonospace)', fontSize: 11, color: 'var(--fg3)' }}>
+                {new Date(event.ts).toLocaleDateString([], { month: 'short', day: 'numeric' })}, {formatTime(event.ts)}{' '}
+                · {guardDecider(event)}
+              </div>
+              <div style={{ color: 'var(--fg3)' }}>{prompt ? 'Prompt not recorded' : 'Input not recorded'}</div>
+              {note && <div>{note}</div>}
+            </div>
+          );
+        })}
+      </div>
+    </PanelSection>
+  );
+}
+
+function MetricsPanel({ conv, steps, turns, metrics, guardEvents, onJump }: MetricsPanelProps) {
   const maxToolCount = metrics.toolHistogram.reduce((max, item) => Math.max(max, item.count), 0) || 1;
   const host = agentHosts(conv.agents)[0] || '';
   const stats = [
@@ -2665,6 +2859,7 @@ function MetricsPanel({ conv, steps, turns, metrics, onJump }: MetricsPanelProps
       )}
       <TimelinePanel turns={turns} metrics={metrics} onJump={onJump} />
       <WorthALook steps={steps} turns={turns} metrics={metrics} onJump={onJump} />
+      {guardEvents.length > 0 && <GuardsPanel events={guardEvents} />}
       <PanelSection title="TOOLS USED">
         {metrics.toolHistogram.length === 0 ? (
           <div style={{ color: 'var(--fg3)', fontSize: 11.5 }}>No tools recorded.</div>
@@ -2752,6 +2947,52 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
   const turns = useMemo(() => buildTranscript(steps), [steps]);
   const metrics = useMemo(() => buildTranscriptMetrics(steps, turns), [steps, turns]);
   const jumpRef = useRef<(id: string) => void>(() => {});
+  const genCount = steps.length;
+  const guardSince = useMemo(() => guardEventsSince(steps), [steps]);
+  const [guardFetch, setGuardFetch] = useState<{ id: string; events: GuardEvent[] }>({ id: '', events: [] });
+  useEffect(() => {
+    const id = conv.id;
+    if (genCount === 0) {
+      setGuardFetch({ id, events: [] });
+      return;
+    }
+    const controller = new AbortController();
+    const params = new URLSearchParams({ conversation_id: id });
+    if (guardSince) params.set('since', guardSince);
+    fetch(`/api/v1/guards/events?${params}`, { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((body: Partial<GuardEventsResponse> | null) => setGuardFetch({ id, events: guardEventsFrom(body) }))
+      .catch(() => {
+        if (!controller.signal.aborted) setGuardFetch({ id, events: [] });
+      });
+    return () => controller.abort();
+  }, [conv.id, genCount, guardSince]);
+  const guards = useMemo(() => {
+    const events = guardFetch.id === conv.id ? guardFetch.events : [];
+    const calls = toolCallsById(detail);
+    const byCall = new Map<string, GuardEvent[]>();
+    const unmatched: GuardEvent[] = [];
+    let blocked = 0;
+    let redacted = 0;
+    for (const event of events) {
+      if (!event) continue;
+      if (guardBlocked(event)) blocked++;
+      else if (event.outcome === 'redact') redacted++;
+      let matched = false;
+      if (event.phase !== 'preflight') {
+        for (const call of event.tool_calls || []) {
+          if (call?.id && calls.has(call.id)) {
+            const list = byCall.get(call.id);
+            if (!list) byCall.set(call.id, [event]);
+            else if (!list.includes(event)) list.push(event);
+            matched = true;
+          }
+        }
+      }
+      if (!matched) unmatched.push(event);
+    }
+    return { byCall, unmatched, blocked, redacted };
+  }, [guardFetch, conv.id, detail]);
   const wallSec =
     metrics.wallMs > 0 ? metrics.wallMs / 1000 : durationBetweenSeconds(conv.started_at, conv.last_activity);
   const buttonStyle: CSSProperties = {
@@ -2844,6 +3085,12 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
         {(conv.models || []).map((model) => (
           <ModelPill key={model} name={model} />
         ))}
+        {guards.blocked > 0 && (
+          <Badge tone="error" icon="shield">
+            {`${guards.blocked} blocked`}
+          </Badge>
+        )}
+        {guards.redacted > 0 && <Badge tone="warning">{`${guards.redacted} redacted`}</Badge>}
         <span
           style={{
             fontSize: 12,
@@ -2884,7 +3131,11 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
               Loading…
             </div>
           )}
-          {!error && !loading && detail && <ConversationThread turns={turns} jumpRef={jumpRef} />}
+          {!error && !loading && detail && (
+            <GuardVerdicts.Provider value={guards.byCall}>
+              <ConversationThread turns={turns} jumpRef={jumpRef} />
+            </GuardVerdicts.Provider>
+          )}
         </main>
         {!error && !loading && detail && (
           <MetricsPanel
@@ -2892,6 +3143,7 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
             steps={steps}
             turns={turns}
             metrics={metrics}
+            guardEvents={guards.unmatched}
             onJump={(id) => jumpRef.current(id)}
           />
         )}

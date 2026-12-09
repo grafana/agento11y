@@ -2966,6 +2966,7 @@ function SettingsTabPanels({
 interface SettingsSecurityViewProps {
   activeSection: 'settings' | 'security';
   onOpenSecurity?: () => void;
+  onOpenConversation?: (c: { id: string }) => void;
   history: HistoryImport;
   config: ConfigResponse | null;
   configError: string | null;
@@ -2982,6 +2983,7 @@ interface SettingsSecurityViewProps {
 export function SettingsSecurityView({
   activeSection,
   onOpenSecurity,
+  onOpenConversation,
   history,
   config,
   configError,
@@ -3154,7 +3156,10 @@ export function SettingsSecurityView({
 
   const pageStyle = { paddingBottom: 110 };
   if (!form) {
-    if (activeSection === 'security') return <SecurityView localGuards={null} configError={configError} />;
+    // Both Security returns render SecurityView at the root, so GuardActivity
+    // keeps its state when the config arrives.
+    if (activeSection === 'security')
+      return <SecurityView localGuards={null} configError={configError} onOpenConversation={onOpenConversation} />;
     return (
       <PageShell maxWidth={1400} style={pageStyle}>
         {configError ? (
@@ -3411,6 +3416,7 @@ export function SettingsSecurityView({
     return (
       <SecurityView
         configError={configError}
+        onOpenConversation={onOpenConversation}
         localGuards={{
           data: guardsData,
           enabled: guardsEnabledPending ?? saved?.guards !== 'off',
