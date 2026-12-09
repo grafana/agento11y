@@ -47,6 +47,14 @@
           {
             "parts": [
               {
+                "thinking": "The user wants go files. The token [REDACTED:grafana-cloud-token] is not needed."
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          },
+          {
+            "parts": [
+              {
                 "tool_call": {
                   "id": "tu-1",
                   "input_json": "eyJhcGlfa2V5IjoiW1JFREFDVEVEOmpzb24tc2VjcmV0LWZpZWxkXSIsImNvbW1hbmQiOiJscyAqLmdvIn0=",
@@ -72,6 +80,7 @@
           "cwd": "/repo/app",
           "entrypoint": "cursor"
         },
+        "thinking_enabled": true,
         "tools": [
           {
             "name": "Bash",

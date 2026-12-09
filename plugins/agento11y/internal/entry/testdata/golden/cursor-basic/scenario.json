@@ -18,6 +18,20 @@
       "timestamp": "2026-05-01T12:00:01Z"
     },
     {
+      "hook_event_name": "afterAgentThought",
+      "conversation_id": "conv-cursor-1",
+      "generation_id": "gen-cursor-1-1-ab12",
+      "text": "The user wants go files. The token glc_thinkingsecret0123456789abc is not needed.",
+      "timestamp": "2026-05-01T12:00:01.500Z"
+    },
+    {
+      "hook_event_name": "afterAgentThought",
+      "conversation_id": "conv-cursor-1",
+      "generation_id": "gen-cursor-1",
+      "text": "The user wants go files. The token glc_thinkingsecret0123456789abc is not needed.",
+      "timestamp": "2026-05-01T12:00:01.600Z"
+    },
+    {
       "hook_event_name": "postToolUse",
       "conversation_id": "conv-cursor-1",
       "generation_id": "gen-cursor-1",
@@ -58,7 +72,8 @@
     "glc_abcdefghijklmnopqrstuvwxyz",
     "kR7fQ2wLmZ9xTb4vNc1JhY6s",
     "glc_toolresultsecret0123456789ab",
-    "glc_assistantsecret0123456789ab"
+    "glc_assistantsecret0123456789ab",
+    "glc_thinkingsecret0123456789abc"
   ],
   "invariants": {
     "export_count": 1,

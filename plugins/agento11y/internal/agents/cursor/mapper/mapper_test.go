@@ -1020,3 +1020,55 @@ func TestMapFragment_WorkingDirectoryTagFollowsCaptureMode(t *testing.T) {
 		})
 	}
 }
+
+// TestMapFragment_ThinkingText pins the thinking export: one thinking part per
+// stored block, redacted and bounded, ahead of the tool calls and text, and
+// dropped under metadata_only while ThinkingEnabled stays.
+func TestMapFragment_ThinkingText(t *testing.T) {
+	long := strings.Repeat("x", mapperutil.MaxThinkingBytes+10)
+	for _, tc := range []struct {
+		mode agento11y.ContentCaptureMode
+		want bool
+	}{
+		{agento11y.ContentCaptureModeFull, true},
+		{agento11y.ContentCaptureModeNoToolContent, true},
+		{agento11y.ContentCaptureModeMetadataOnly, false},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			frag := basicFragment(t)
+			frag.Thinking = []fragment.ThinkingSegment{{Text: "found " + testToken}, {Text: long}}
+
+			got := MapFragment(Inputs{Fragment: frag, ContentCapture: tc.mode, Now: fixedTime})
+
+			if got.Generation.ThinkingEnabled == nil || !*got.Generation.ThinkingEnabled {
+				t.Error("ThinkingEnabled not set")
+			}
+			var thinking []string
+			for _, msg := range got.Generation.Output {
+				for _, p := range msg.Parts {
+					if p.Kind == agento11y.PartKindThinking {
+						thinking = append(thinking, p.Thinking)
+					}
+				}
+			}
+			if !tc.want {
+				if len(thinking) != 0 {
+					t.Errorf("thinking exported in %s: %d parts", tc.mode, len(thinking))
+				}
+				return
+			}
+			if len(thinking) != 2 {
+				t.Fatalf("thinking parts = %d; want 2", len(thinking))
+			}
+			if thinking[0] != "found [REDACTED:grafana-cloud-token]" {
+				t.Errorf("thinking[0] = %q; want redacted", thinking[0])
+			}
+			if thinking[1] != strings.Repeat("x", mapperutil.MaxThinkingBytes)+" [truncated]" {
+				t.Errorf("thinking[1] = %d bytes; want bounded to %d plus marker", len(thinking[1]), mapperutil.MaxThinkingBytes)
+			}
+			if first := got.Generation.Output[0].Parts[0]; first.Kind != agento11y.PartKindThinking {
+				t.Errorf("first output part = %q; want thinking ahead of tool calls and text", first.Kind)
+			}
+		})
+	}
+}

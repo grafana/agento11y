@@ -635,6 +635,62 @@ func TestProcess_ThinkingEnabled(t *testing.T) {
 	}
 }
 
+func TestProcess_ThinkingText(t *testing.T) {
+	long := strings.Repeat("x", maxThinkingLen+10)
+	lines := []transcript.Line{
+		makeUserLine("think about this"),
+		makeAssistantLine("claude-sonnet-4-20250514", 50, []transcript.ContentBlock{
+			{Type: "thinking", Thinking: "the token glc_abcdefghijklmnopqrstuvwx looks leaked"},
+			{Type: "thinking", Thinking: "  "},
+			{Type: "thinking", Thinking: long},
+			{Type: "text", Text: "Here's my answer."},
+		}, "end_turn"),
+	}
+
+	gens, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-1"}, redact.New())
+	if len(gens) != 1 || len(gens[0].Output) != 1 {
+		t.Fatalf("got %d generations, want 1 with one output message", len(gens))
+	}
+	parts := gens[0].Output[0].Parts
+	if len(parts) != 3 {
+		t.Fatalf("got %d parts, want 2 thinking + text (empty block skipped)", len(parts))
+	}
+	if parts[0].Kind != agento11y.PartKindThinking || parts[0].Thinking != "the token [REDACTED:grafana-cloud-token] looks leaked" {
+		t.Errorf("parts[0] = %+v, want redacted thinking text", parts[0])
+	}
+	if parts[1].Kind != agento11y.PartKindThinking || parts[1].Thinking != strings.Repeat("x", maxThinkingLen)+" [truncated]" {
+		t.Errorf("parts[1] thinking = %d bytes, want bounded to %d plus marker", len(parts[1].Thinking), maxThinkingLen)
+	}
+	if parts[2].Kind != agento11y.PartKindText {
+		t.Errorf("parts[2].Kind = %q, want text", parts[2].Kind)
+	}
+	if gens[0].ThinkingEnabled == nil || !*gens[0].ThinkingEnabled {
+		t.Error("expected ThinkingEnabled to be true")
+	}
+}
+
+func TestProcess_EmptyThinkingKeepsPresenceFlag(t *testing.T) {
+	lines := []transcript.Line{
+		makeUserLine("think about this"),
+		makeAssistantLine("claude-sonnet-4-20250514", 50, []transcript.ContentBlock{
+			{Type: "thinking"},
+			{Type: "text", Text: "Here's my answer."},
+		}, "end_turn"),
+	}
+
+	gens, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-1"}, nil)
+	if len(gens) != 1 {
+		t.Fatal("expected 1 generation")
+	}
+	if gens[0].ThinkingEnabled == nil || !*gens[0].ThinkingEnabled {
+		t.Error("expected ThinkingEnabled to be true")
+	}
+	parts := gens[0].Output[0].Parts
+	if len(parts) != 1 || parts[0].Kind != agento11y.PartKindText {
+		t.Errorf("parts = %+v, want only the text part", parts)
+	}
+}
+
 func TestProcess_ContentCaptureRedaction(t *testing.T) {
 	lines := []transcript.Line{
 		makeUserLine("use token glc_abcdefghijklmnopqrstuvwx"),
