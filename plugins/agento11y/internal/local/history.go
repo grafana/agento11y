@@ -319,6 +319,8 @@ func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
 		Endpoint:     endpoint,
 		OTLPEndpoint: endpoint + "/otlp",
 		Headers:      map[string]string{history.ForwardMarkerHeader: "1"},
+		Lookup:       s.lookupEnv,
+		Getenv:       s.getenv,
 	}
 	if err := s.startImportRun(run, cancel, func() {
 		s.runImportFn(ctx, cancel, run.RunID, agent, filter, body.SourcePaths, body.Force, target)

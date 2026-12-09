@@ -210,6 +210,13 @@ type Options struct {
 	// Headers replaces the environment-derived header set when non-nil. An
 	// empty non-nil map sends no headers.
 	Headers map[string]string
+	// Lookup and Getenv replace the process environment for the generation
+	// transport and OTEL_SERVICE_NAME. Lookup resolves alias families and
+	// Getenv reads exact keys. Nil reads the process environment. The
+	// endpoint and headers that Endpoint and Headers leave unset still come
+	// from the process environment.
+	Lookup envconfig.Lookup
+	Getenv func(string) string
 }
 
 // Setup creates OTLP HTTP trace + metric providers from the environment.
@@ -232,6 +239,13 @@ func SetupWithOptions(ctx context.Context, instanceID string, opts Options) (*Pr
 	// Resolve through the shared validator, with explicit options replacing
 	// only their own alias families. This validates the effective destination,
 	// not a possibly absent or invalid ambient endpoint.
+	lookupEnv, getenv := opts.Lookup, opts.Getenv
+	if lookupEnv == nil {
+		lookupEnv = envconfig.LookupEnv
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	look := func(suffix string) (string, string, bool) {
 		if suffix == "PROTOCOL" && opts.GenerationProtocol != "" {
 			return string(opts.GenerationProtocol), "Options.GenerationProtocol", true
@@ -239,13 +253,13 @@ func SetupWithOptions(ctx context.Context, instanceID string, opts Options) (*Pr
 		if suffix == "OTEL_EXPORTER_OTLP_ENDPOINT" && strings.TrimSpace(opts.Endpoint) != "" {
 			return opts.Endpoint, "Options.Endpoint", true
 		}
-		return envconfig.LookupEnv(suffix)
+		return lookupEnv(suffix)
 	}
 	exact := func(key string) string {
 		if key == agento11y.EnvEnableExperimentalFeatures && opts.EnableExperimentalFeatures != nil {
 			return strconv.FormatBool(*opts.EnableExperimentalFeatures)
 		}
-		return os.Getenv(key)
+		return getenv(key)
 	}
 	protocol, err := envconfig.ResolveGenerationTransportWith(look, exact)
 	if err != nil {
@@ -265,7 +279,11 @@ func SetupWithOptions(ctx context.Context, instanceID string, opts Options) (*Pr
 	if os.Getenv("OTEL_SERVICE_NAME") == "" {
 		// sdkresource.Default() reads OTEL_SERVICE_NAME once per process and
 		// caches the result, so the name goes on the resource directly.
-		attrs = append(attrs, semconv.ServiceName(DefaultServiceName))
+		name := strings.TrimSpace(getenv("OTEL_SERVICE_NAME"))
+		if name == "" {
+			name = DefaultServiceName
+		}
+		attrs = append(attrs, semconv.ServiceName(name))
 	}
 	res, err := sdkresource.Merge(
 		sdkresource.Default(),

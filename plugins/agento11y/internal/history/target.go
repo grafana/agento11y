@@ -27,6 +27,15 @@ type Target struct {
 	// OTLPHeaders overrides just the collector headers when non-nil.
 	Headers     map[string]string
 	OTLPHeaders map[string]string
+	// Lookup and Getenv replace the process environment for the settings a
+	// Target leaves unset, such as AGENTO11Y_PROTOCOL, the experimental
+	// opt-in and OTEL_SERVICE_NAME. Lookup resolves alias families and Getenv
+	// reads exact keys. Nil reads the process environment. The process
+	// environment always supplies the ambient OTLP endpoint that fills an
+	// empty OTLPEndpoint, the ENDPOINT and INSECURE that fill an empty
+	// Endpoint, and the SDK client's own settings, such as USER_ID and TAGS.
+	Lookup envconfig.Lookup
+	Getenv func(string) string
 
 	// The frozen copy is private so callers cannot change a constructed
 	// exporter's ledger identity by editing its public Target fields.
@@ -60,6 +69,7 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 		return out, nil
 	}
 	t := cloneTarget(target)
+	lookupEnv, getenv := t.envReaders()
 	t.OTLPEndpoint = strings.TrimSpace(t.OTLPEndpoint)
 	t.Endpoint = t.endpoint()
 	if t.Endpoint == "" {
@@ -68,7 +78,7 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 	local := envconfig.IsLocalEndpoint(t.Endpoint)
 	requestedProtocol := string(t.Protocol)
 	if requestedProtocol == "" {
-		requestedProtocol = envconfig.Getenv("PROTOCOL")
+		requestedProtocol, _, _ = lookupEnv("PROTOCOL")
 	}
 	if t.OTLPEndpoint == "" && (local || strings.EqualFold(strings.TrimSpace(requestedProtocol), "otel")) {
 		// HTTP backfills must not add old usage to ambient Cloud metrics.
@@ -86,7 +96,7 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 		return Target{}, errors.New("history: local imports require a loopback OTLP endpoint")
 	}
 	if t.EnableExperimentalFeatures == nil {
-		t.EnableExperimentalFeatures = new(envconfig.ParseBool(os.Getenv(agento11y.EnvEnableExperimentalFeatures)))
+		t.EnableExperimentalFeatures = new(envconfig.ParseBool(getenv(agento11y.EnvEnableExperimentalFeatures)))
 	}
 	look := func(suffix string) (string, string, bool) {
 		switch suffix {
@@ -97,7 +107,7 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 		case "OTEL_EXPORTER_OTLP_ENDPOINT":
 			return t.OTLPEndpoint, "Target.OTLPEndpoint", t.OTLPEndpoint != ""
 		}
-		return envconfig.LookupEnv(suffix)
+		return lookupEnv(suffix)
 	}
 	exact := func(key string) string {
 		if key == agento11y.EnvEnableExperimentalFeatures {
@@ -114,10 +124,10 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 		return Target{}, err
 	}
 	if strings.TrimSpace(t.TenantID) == "" {
-		t.TenantID = envconfig.Getenv("AUTH_TENANT_ID")
+		t.TenantID, _, _ = lookupEnv("AUTH_TENANT_ID")
 	}
 	if strings.TrimSpace(t.AuthToken) == "" {
-		t.AuthToken = envconfig.Getenv("AUTH_TOKEN")
+		t.AuthToken, _, _ = lookupEnv("AUTH_TOKEN")
 	}
 	t.TenantID = strings.TrimSpace(t.TenantID)
 	t.AuthToken = strings.TrimSpace(t.AuthToken)
@@ -125,7 +135,8 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 		return Target{}, errors.New("history: no credentials configured for import (Cloud requires tenant identity; HTTP also requires an API token; run `agento11y login` or use --local)")
 	}
 	if t.Headers == nil {
-		t.Headers = envconfig.ParseExtraTags(envconfig.Getenv("HEADERS"))
+		headers, _, _ := lookupEnv("HEADERS")
+		t.Headers = envconfig.ParseExtraTags(headers)
 	}
 	if t.Headers == nil {
 		t.Headers = map[string]string{}
@@ -134,10 +145,12 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 		if target.Headers != nil {
 			t.OTLPHeaders = maps.Clone(t.Headers)
 		} else {
-			t.OTLPHeaders = otel.ExporterHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"), t.TenantID, envconfig.Getenv("OTEL_AUTH_TOKEN"), t.AuthToken)
+			otelToken, _, _ := lookupEnv("OTEL_AUTH_TOKEN")
+			t.OTLPHeaders = otel.ExporterHeaders(getenv("OTEL_EXPORTER_OTLP_HEADERS"), t.TenantID, otelToken, t.AuthToken)
 		}
 	}
-	mode := envconfig.ResolveContentMode(logger)
+	modeValue, modeKey, _ := lookupEnv("CONTENT_CAPTURE_MODE")
+	mode := envconfig.ResolveContentModeValue(logger, modeKey, modeValue)
 	if strings.TrimSpace(t.ContentMode) != "" {
 		mode = envconfig.ResolveContentModeValue(logger, "", t.ContentMode)
 	}
@@ -156,6 +169,19 @@ func ResolveTarget(target Target, logger *log.Logger) (Target, error) {
 	frozen := cloneTarget(t)
 	t.resolved = &frozen
 	return t, nil
+}
+
+// envReaders returns the lookups ResolveTarget and the exporter read unset
+// settings through.
+func (t Target) envReaders() (envconfig.Lookup, func(string) string) {
+	lookupEnv, getenv := t.Lookup, t.Getenv
+	if lookupEnv == nil {
+		lookupEnv = envconfig.LookupEnv
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return lookupEnv, getenv
 }
 
 func localHeaders(explicit map[string]string) map[string]string {

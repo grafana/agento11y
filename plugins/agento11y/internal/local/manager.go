@@ -434,6 +434,10 @@ type serveOptions struct {
 	// configPath is the config.env the server reads. Empty means
 	// dotenv.FilePath().
 	configPath string
+	// env replaces the process environment for the server's environment
+	// settings when non-nil. It is a resolved environment, as dotenv.Resolve
+	// returns it.
+	env map[string]string
 }
 
 type runningServer struct {
@@ -490,6 +494,9 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 	}
 	serveCtx, stopServe := context.WithCancel(ctx)
 	srv := NewServer(storage, logger, configPath)
+	if opts.env != nil {
+		srv.useEnv(opts.env)
+	}
 	srv.SetShutdown(stopServe)
 	requestsCtx, cancelRequests := context.WithCancel(context.Background())
 	rs := &runningServer{
