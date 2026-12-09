@@ -47,6 +47,14 @@ type AssistantSegment struct {
 	Timestamp string `json:"timestamp,omitempty"`
 }
 
+// ThinkingSegment is one completed thinking block from afterAgentThought, in
+// arrival order. It is stored only in the content modes that keep assistant
+// text.
+type ThinkingSegment struct {
+	Text      string `json:"text"`
+	Timestamp string `json:"timestamp,omitempty"`
+}
+
 // TokenCounts are observed in afterAgentResponse and stop. Stop's counts
 // reflect the full turn (including cache + tool rounds) and overwrite any
 // earlier afterAgentResponse counts.
@@ -66,6 +74,7 @@ type Fragment struct {
 	UserPrompt      string             `json:"userPrompt,omitempty"`
 	TokenUsage      *TokenCounts       `json:"tokenUsage,omitempty"`
 	ThinkingPresent bool               `json:"thinkingPresent,omitempty"`
+	Thinking        []ThinkingSegment  `json:"thinking,omitempty"`
 	StartedAt       string             `json:"startedAt,omitempty"`
 	LastEventAt     string             `json:"lastEventAt,omitempty"`
 	Model           string             `json:"model,omitempty"`

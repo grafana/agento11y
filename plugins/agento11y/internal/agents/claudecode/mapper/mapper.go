@@ -22,9 +22,7 @@ import (
 const (
 	agentName       = "claude-code"
 	maxToolInputLen = mapperutil.MaxToolInputBytes
-	// maxThinkingLen caps one thinking block. A block can exceed 50 KB, and
-	// the result cap keeps a turn inside the SDK's payload limit the same way.
-	maxThinkingLen = mapperutil.MaxToolResultBytes
+	maxThinkingLen  = mapperutil.MaxThinkingBytes
 	// maxTitleLen caps the conversation title.
 	maxTitleLen = 100
 )

@@ -19,6 +19,11 @@ const MaxToolInputBytes = 4096
 // far more of a result than an evaluator or a reviewer reads.
 const MaxToolResultBytes = 1 << 20
 
+// MaxThinkingBytes bounds one thinking block on export. A block can exceed
+// 50 KB, and the tool result cap keeps a turn inside the SDK's payload limit
+// the same way.
+const MaxThinkingBytes = MaxToolResultBytes
+
 // BoundJSON returns raw unchanged when it is at most limit bytes. A longer
 // payload is cut on a UTF-8 boundary and returned as a JSON string ending in
 // " [truncated]", so the field stays valid JSON. The type changes from

@@ -1,8 +1,8 @@
 // Package mapper turns the on-disk Fragment + Session + StopPayload into a
 // agento11y Generation suitable for emission via the Go SDK. Every content
-// field it exports — conversation title, user prompt, assistant text, tool
-// arguments, tool results and the stop error — goes through internal/redact
-// first. The mapper is the only redaction boundary for the generation
+// field it exports — conversation title, user prompt, assistant text,
+// thinking, tool arguments, tool results and the stop error — goes through
+// internal/redact first. The mapper is the only redaction boundary for the generation
 // export: the emit client sets no GenerationSanitizer, so nothing downstream
 // scrubs. Tool spans take a separate path and are redacted in hook/emit.go.
 package mapper
@@ -391,6 +391,21 @@ func buildMessages(frag *fragment.Fragment, mode agento11y.ContentCaptureMode, r
 				agento11y.TextPart(prompt),
 			},
 		})
+	}
+
+	// Thinking blocks, in arrival order, ahead of the tool calls and text
+	// they led to. The hook stores them only in the modes that keep text.
+	if mode != agento11y.ContentCaptureModeMetadataOnly && len(frag.Thinking) > 0 {
+		var parts []agento11y.Part
+		for _, seg := range frag.Thinking {
+			if strings.TrimSpace(seg.Text) == "" {
+				continue
+			}
+			parts = append(parts, agento11y.ThinkingPart(mapperutil.BoundText(red.Thinking(seg.Text), mapperutil.MaxThinkingBytes)))
+		}
+		if len(parts) > 0 {
+			output = append(output, agento11y.Message{Role: agento11y.RoleAssistant, Parts: parts})
+		}
 	}
 
 	// Tool calls + results, interleaved per agento11y's convention:
