@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.24.0] - 2026-12-09
+
+### Features
+
+- **providers**: map OpenAI cache-write tokens in all five SDKs (#1231)
+- **pydantic-ai**: record thinking, reasoning tokens, response ids and run conversation ids (#1167)
+
+### Bug Fixes
+
+- **sdk-python**: keep discard() out of OTel generation metrics (#1204)
+- **deps**: update Renovate dependency and security PRs (#1183)
+- **python**: never give a graph root the conversation of another root (#1112)
+- **litellm**: make client.flush() and client.shutdown() wait for pending LiteLLM callbacks (#1149)
+- **sdk-python**: map Anthropic usage with output_tokens_details via the Anthropic path (#1141)
+- **langchain**: record .stream() calls as STREAM with time to first token (#1128)
+- **pydantic-ai**: record tool calls, tool results, thinking and retries (#1126)
+
 ## [0.23.0] - 2026-11-16
 
 ### Bug Fixes
