@@ -91,6 +91,15 @@ func LookupMap(env map[string]string, suffix string) (value, key string, ok bool
 	return "", "", false
 }
 
+// LocalMode reports whether the LOCAL family turns local mode on, which sends
+// hook generations to the local receiver. Hooks pass LookupEnv after
+// dotenv.ApplyEnv; a program that hosts the receiver passes a lookup over
+// dotenv.Resolve, so both make the same decision.
+func LocalMode(look Lookup) bool {
+	value, _, _ := look("LOCAL")
+	return ParseBool(value)
+}
+
 // Getenv returns the resolved branded value, or "" when neither spelling is
 // set.
 func Getenv(suffix string) string {

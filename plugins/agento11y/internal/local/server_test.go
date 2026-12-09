@@ -3822,6 +3822,34 @@ func writeDevViewerSource(t *testing.T, source string) string {
 	return dir
 }
 
+// TestServer_UseEnv covers a server whose settings come from a resolved
+// environment that the process environment does not hold.
+func TestServer_UseEnv(t *testing.T) {
+	srv, _ := newTestServer(t)
+	web := writeDevViewer(t, "from-env")
+	require.NoError(t, os.WriteFile(filepath.Join(web, "app.css"), []byte(".from-env{}"), 0o600))
+	srv.useEnv(map[string]string{
+		"AGENTO11Y_LOCAL_ALLOWED_HOSTS": "viewer.test",
+		"SIGIL_LOCAL_ALLOWED_HOSTS":     "viewer.test",
+		"SIGIL_LOCAL_WEB_DIR":           web,
+	})
+
+	get := func(host, path string) *httptest.ResponseRecorder {
+		req := newLocalRequest(http.MethodGet, path, nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
+	}
+	assert.Equal(t, http.StatusOK, get("viewer.test", "/healthz").Code)
+	assert.Equal(t, http.StatusForbidden, get("other.test", "/healthz").Code)
+
+	bundle := get("127.0.0.1:8765", "/assets/app.js")
+	require.Equal(t, http.StatusOK, bundle.Code)
+	assert.Contains(t, bundle.Body.String(), `"from-env"`)
+	assert.Equal(t, ".from-env{}", get("127.0.0.1:8765", "/assets/app.css").Body.String())
+}
+
 // TestServer_Forwarding_ToggleOffStopsForwarding covers the config.env write
 // path end to end for the case the daemon's own environment disagrees: `local
 // serve` materializes config.env into its process env at boot, so a deleted key

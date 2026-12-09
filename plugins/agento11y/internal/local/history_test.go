@@ -995,6 +995,39 @@ func testHistoryImportNeverForwardsToCloud(t *testing.T, protocol string) {
 	}
 }
 
+// TestHistoryImportReadsTheServerEnvironment covers a server whose settings
+// come from useEnv: the import takes its transport from there, not from the
+// process environment.
+func TestHistoryImportReadsTheServerEnvironment(t *testing.T) {
+	isolateHistoryState(t)
+	clearForwardEnv(t)
+	srv, _ := newTestServer(t)
+	srv.useEnv(map[string]string{
+		"AGENTO11Y_PROTOCOL":                     "otel",
+		"SIGIL_PROTOCOL":                         "otel",
+		"AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": "true",
+	})
+	var traces, generationHTTP atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/otlp/v1/traces":
+			traces.Add(1)
+		case "/api/v1/generations:export":
+			generationHTTP.Add(1)
+		}
+		srv.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	srv.SetLocalEndpoint(ts.URL)
+	writeHistoryTranscript(t, "sess-env", 2, time.Now().Add(-2*time.Hour))
+
+	run := waitForTerminalRun(t, srv, startImport(t, srv, `{"agent":"claude-code"}`))
+	require.Equal(t, importStatusCompleted, run.Status, run.Error)
+	require.Equal(t, 2, run.Imported)
+	assert.Positive(t, traces.Load(), "the import must export over OTLP")
+	assert.Zero(t, generationHTTP.Load(), "the import must not export HTTP generations")
+}
+
 // TestHistoryImportRecreatesTheConversationsDirectory covers the store
 // recovering from its directory being removed while the daemon runs.
 func TestHistoryImportRecreatesTheConversationsDirectory(t *testing.T) {

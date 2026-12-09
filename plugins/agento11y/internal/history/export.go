@@ -161,6 +161,8 @@ func NewTargetExporter(ctx context.Context, target Target, logger *log.Logger) (
 			EnableExperimentalFeatures: t.EnableExperimentalFeatures,
 			Endpoint:                   t.OTLPEndpoint,
 			Headers:                    otlpHeaders(t.OTLPHeaders),
+			Lookup:                     t.Lookup,
+			Getenv:                     t.Getenv,
 		})
 		if err != nil {
 			return nil, nil, err

@@ -180,6 +180,8 @@ The daemon always stores full session content locally. It forwards full generati
 
 Manage the app with `agento11y local start|open|status|stop|restart`. `agento11y local open` starts the receiver if needed, prints its address, and tries to open the app.
 
+A Go program can host the receiver in its own process with the `github.com/grafana/agento11y/plugins/agento11y/localreceiver` package. Then `agento11y local status` reports the PID of the program that hosts the receiver, and `agento11y local stop` asks that program to stop it.
+
 ### Forward to extra destinations
 
 The local daemon can forward each live payload to the existing connection from `config.env`, named `primary`, and up to three extra destinations (four total). `primary` is reserved, even when disabled. This applies only to daemon forwarding; direct export and `--no-local` are unchanged.

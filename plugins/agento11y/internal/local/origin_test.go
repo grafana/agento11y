@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -344,7 +345,7 @@ func TestAllowedHostsFromEnv(t *testing.T) {
 	t.Setenv("AGENTO11Y_LOCAL_ALLOWED_HOSTS", " Space-8765.App.GitHub.Dev:8765, proxy.example.com:443, ,SPACE-8765.APP.GITHUB.DEV ")
 	t.Setenv("SIGIL_LOCAL_ALLOWED_HOSTS", "legacy.example.com")
 
-	assert.Equal(t, []string{"space-8765.app.github.dev", "proxy.example.com", "space-8765.app.github.dev"}, allowedHostsFromEnv())
+	assert.Equal(t, []string{"space-8765.app.github.dev", "proxy.example.com", "space-8765.app.github.dev"}, allowedHostsFromEnv(envconfig.LookupEnv))
 }
 
 func TestServerServeHTTPChecksRequestOrigin(t *testing.T) {

@@ -63,10 +63,15 @@ type Server struct {
 	guardsDigest [sha256.Size]byte
 	guardsEngine *guardeval.Engine
 	allowedHosts []string
-	mux          *http.ServeMux
-	forward      *forwardLoader
-	hub          *eventHub
-	shutdown     func()
+	// lookupEnv and getenv read the settings that come from the environment:
+	// the allowed hosts, LOCAL_WEB_DIR and the history import's transport.
+	// They read the process environment unless useEnv replaces them.
+	lookupEnv envconfig.Lookup
+	getenv    func(string) string
+	mux       *http.ServeMux
+	forward   *forwardLoader
+	hub       *eventHub
+	shutdown  func()
 	// eventPingInterval overrides defaultEventPingInterval for tests; zero
 	// uses the default.
 	eventPingInterval time.Duration
@@ -132,20 +137,31 @@ func newServer(storage *Storage, logger *log.Logger, configPath, guardsPath stri
 	}
 	guardConfig := guardeval.Config{RulesPath: guardsPath, Logger: logger}
 	s := &Server{
-		storage:      storage,
-		logger:       logger,
-		configPath:   configPath,
-		guards:       guardConfig,
-		allowedHosts: allowedHostsFromEnv(),
-		now:          func() time.Time { return time.Now().UTC() },
-		forward:      newForwardLoader(configPath, logger),
-		hub:          newEventHub(),
+		storage:    storage,
+		logger:     logger,
+		configPath: configPath,
+		guards:     guardConfig,
+		lookupEnv:  envconfig.LookupEnv,
+		getenv:     os.Getenv,
+		now:        func() time.Time { return time.Now().UTC() },
+		forward:    newForwardLoader(configPath, logger),
+		hub:        newEventHub(),
 	}
+	s.allowedHosts = allowedHostsFromEnv(s.lookupEnv)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.forward.ctx = s.ctx
 	s.runImportFn = s.runImport
 	s.mux = s.routes()
 	return s
+}
+
+// useEnv makes the server read its environment settings from env, a resolved
+// environment as dotenv.Resolve returns it, instead of the process
+// environment. Call it before the server handles a request.
+func (s *Server) useEnv(env map[string]string) {
+	s.lookupEnv = func(suffix string) (string, string, bool) { return envconfig.LookupMap(env, suffix) }
+	s.getenv = func(key string) string { return env[key] }
+	s.allowedHosts = allowedHostsFromEnv(s.lookupEnv)
 }
 
 // Close releases server resources. It cancels the server's background work
@@ -323,8 +339,8 @@ func documentCSP(nonce string) string {
 // at the web/ source dir, so the frontend can be iterated on with a
 // browser reload instead of a Go rebuild. Unset returns the embedded copy.
 // Dev-only convenience — no caching, no file watching.
-func devAsset(name string, embedded []byte) []byte {
-	dir, _, ok := envconfig.LookupEnv("LOCAL_WEB_DIR")
+func (s *Server) devAsset(name string, embedded []byte) []byte {
+	dir, _, ok := s.lookupEnv("LOCAL_WEB_DIR")
 	if !ok {
 		return embedded
 	}
@@ -336,7 +352,7 @@ func devAsset(name string, embedded []byte) []byte {
 
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	nonce := rand.Text()
-	body := devAsset("index.html", indexHTML)
+	body := s.devAsset("index.html", indexHTML)
 	if !bytes.Contains(body, []byte(noncePlaceholder)) {
 		s.logger.Printf("local: index.html missing CSP nonce placeholder %q", noncePlaceholder)
 	}
@@ -356,7 +372,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleAppCSS(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(devAsset("app.css", appCSS))
+	_, _ = w.Write(s.devAsset("app.css", appCSS))
 }
 
 // handleAppJS serves the compiled viewer. A compile error is reported as a 500
@@ -364,7 +380,7 @@ func (s *Server) handleAppCSS(w http.ResponseWriter, _ *http.Request) {
 // send whoever edited the source looking at the browser console for a runtime
 // fault that is not there.
 func (s *Server) handleAppJS(w http.ResponseWriter, _ *http.Request) {
-	bundle, err := viewerBundle()
+	bundle, err := viewerBundle(s.lookupEnv)
 	if err != nil {
 		s.logger.Printf("local: viewer bundle failed: %v", err)
 		http.Error(w, "viewer bundle failed:\n"+err.Error(), http.StatusInternalServerError)

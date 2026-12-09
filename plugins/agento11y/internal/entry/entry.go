@@ -663,7 +663,7 @@ var (
 // receiver is already healthy. When local.ReceiverSupported reports false,
 // the configured endpoint is left in place.
 func applyLocalHookEnv(logger *log.Logger) {
-	if !envconfig.ParseBool(envconfig.Getenv("LOCAL")) {
+	if !envconfig.LocalMode(envconfig.LookupEnv) {
 		return
 	}
 	if !hookLocalReceiverSupported() {

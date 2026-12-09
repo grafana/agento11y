@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
 func TestHasCredentials(t *testing.T) {
@@ -361,6 +363,168 @@ func TestApplyEnvAliasFamilies(t *testing.T) {
 			}
 			if got := os.Getenv(legacy); got != tc.want {
 				t.Fatalf("%s = %q, want %q", legacy, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestResolveMatchesApplyEnv pins Resolve to ApplyEnv: a host that reads
+// config.env through Resolve must see what a hook sees after ApplyEnv.
+func TestResolveMatchesApplyEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		os   map[string]string
+		file string
+		// want holds the keys the case is about. The whole maps must match too.
+		want map[string]string
+	}{
+		{
+			name: "shell legacy beats file preferred",
+			os:   map[string]string{"SIGIL_ENDPOINT": "os-legacy"},
+			file: "AGENTO11Y_ENDPOINT=file-preferred\n",
+			want: map[string]string{"AGENTO11Y_ENDPOINT": "os-legacy", "SIGIL_ENDPOINT": "os-legacy"},
+		},
+		{
+			name: "file legacy fills both spellings",
+			file: "SIGIL_LOCAL=yes\n",
+			want: map[string]string{"AGENTO11Y_LOCAL": "yes", "SIGIL_LOCAL": "yes"},
+		},
+		{
+			name: "blank shell value falls through to the file",
+			os:   map[string]string{"AGENTO11Y_LOCAL_ALLOWED_HOSTS": "  "},
+			file: "SIGIL_LOCAL_ALLOWED_HOSTS=viewer.test\n",
+			want: map[string]string{"AGENTO11Y_LOCAL_ALLOWED_HOSTS": "viewer.test", "SIGIL_LOCAL_ALLOWED_HOSTS": "viewer.test"},
+		},
+		{
+			name: "shell value is trimmed when materialized",
+			os:   map[string]string{"AGENTO11Y_PROTOCOL": " otel "},
+			want: map[string]string{"AGENTO11Y_PROTOCOL": "otel", "SIGIL_PROTOCOL": "otel"},
+		},
+		{
+			// LOCAL_WEB_DIR is not an alias family, so each spelling takes the
+			// file value only where the shell leaves it empty.
+			name: "web dir shell legacy and file preferred",
+			os:   map[string]string{"SIGIL_LOCAL_WEB_DIR": "/shell"},
+			file: "AGENTO11Y_LOCAL_WEB_DIR=/file\n",
+			want: map[string]string{"AGENTO11Y_LOCAL_WEB_DIR": "/file", "SIGIL_LOCAL_WEB_DIR": "/shell"},
+		},
+		{
+			name: "web dir shell preferred and file legacy",
+			os:   map[string]string{"AGENTO11Y_LOCAL_WEB_DIR": "/shell"},
+			file: "SIGIL_LOCAL_WEB_DIR=/file\n",
+			want: map[string]string{"AGENTO11Y_LOCAL_WEB_DIR": "/shell", "SIGIL_LOCAL_WEB_DIR": "/file"},
+		},
+		{
+			name: "web dir shell wins over the same spelling",
+			os:   map[string]string{"AGENTO11Y_LOCAL_WEB_DIR": "/shell"},
+			file: "AGENTO11Y_LOCAL_WEB_DIR=/file\n",
+			want: map[string]string{"AGENTO11Y_LOCAL_WEB_DIR": "/shell", "SIGIL_LOCAL_WEB_DIR": ""},
+		},
+		{
+			name: "exact key from the file",
+			file: "OTEL_SERVICE_NAME=from-file\nAGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true\n",
+			want: map[string]string{"OTEL_SERVICE_NAME": "from-file", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": "true"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", dir)
+			envconfig.PinAliasEnvBlank(t)
+			for _, k := range []string{"AGENTO11Y_LOCAL_WEB_DIR", "SIGIL_LOCAL_WEB_DIR", "OTEL_SERVICE_NAME", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES"} {
+				t.Setenv(k, "")
+			}
+			for k, v := range tc.os {
+				t.Setenv(k, v)
+			}
+			cfgDir := filepath.Join(dir, "agento11y")
+			if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(cfgDir, "config.env"), []byte(tc.file), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+
+			resolved := Resolve(os.Environ(), LoadDotenv(FilePath(), nil))
+			ApplyEnv(nil)
+			applied := Resolve(os.Environ(), nil)
+
+			for k, want := range tc.want {
+				if got := resolved[k]; got != want {
+					t.Errorf("Resolve()[%s] = %q, want %q", k, got, want)
+				}
+				if got := os.Getenv(k); got != want {
+					t.Errorf("after ApplyEnv %s = %q, want %q", k, got, want)
+				}
+			}
+			if !reflect.DeepEqual(resolved, applied) {
+				t.Errorf("Resolve() differs from the environment ApplyEnv leaves\nResolve:  %v\nApplyEnv: %v", resolved, applied)
+			}
+		})
+	}
+}
+
+func TestResolveDoesNotChangeTheEnvironment(t *testing.T) {
+	t.Setenv("AGENTO11Y_AUTH_TOKEN", "")
+	t.Setenv("SIGIL_AUTH_TOKEN", "")
+	got := Resolve(os.Environ(), map[string]string{"AGENTO11Y_AUTH_TOKEN": "test-token"})
+	if got["SIGIL_AUTH_TOKEN"] != "test-token" {
+		t.Fatalf("Resolve()[SIGIL_AUTH_TOKEN] = %q, want test-token", got["SIGIL_AUTH_TOKEN"])
+	}
+	if v := os.Getenv("AGENTO11Y_AUTH_TOKEN"); v != "" {
+		t.Fatalf("Resolve set AGENTO11Y_AUTH_TOKEN=%q in the process environment", v)
+	}
+}
+
+func TestResolveEnvironEdgeCases(t *testing.T) {
+	cases := []struct {
+		name     string
+		environ  []string
+		file     map[string]string
+		foldCase bool
+		want     map[string]string
+	}{
+		{
+			name:    "first entry of a repeated key wins, as os.Getenv",
+			environ: []string{"OTEL_SERVICE_NAME=first", "OTEL_SERVICE_NAME=second"},
+			want:    map[string]string{"OTEL_SERVICE_NAME": "first"},
+		},
+		{
+			name:    "entries without a key are skipped",
+			environ: []string{"=C:=C:\\", "NOEQUALS", "OTEL_SERVICE_NAME=svc"},
+			want:    map[string]string{"OTEL_SERVICE_NAME": "svc"},
+		},
+		{
+			name:    "case matters without folding",
+			environ: []string{"AGENTO11Y_LOCAL=false"},
+			file:    map[string]string{"AGENTO11Y_Local": "true"},
+			want:    map[string]string{"AGENTO11Y_LOCAL": "false", "SIGIL_LOCAL": "false", "AGENTO11Y_Local": "true"},
+		},
+		{
+			name:     "shell value beats a mixed-case file key when folding",
+			environ:  []string{"agento11y_local=false"},
+			file:     map[string]string{"AGENTO11Y_Local": "true"},
+			foldCase: true,
+			want:     map[string]string{"AGENTO11Y_LOCAL": "false", "SIGIL_LOCAL": "false"},
+		},
+		{
+			name:     "mixed-case file key joins its alias family when folding",
+			file:     map[string]string{"Sigil_Local": "yes"},
+			foldCase: true,
+			want:     map[string]string{"AGENTO11Y_LOCAL": "yes", "SIGIL_LOCAL": "yes"},
+		},
+		{
+			name:     "upper-case file key wins over its mixed-case spelling",
+			file:     map[string]string{"otel_service_name": "lower", "OTEL_SERVICE_NAME": "upper", "Otel_Service_Name": "mixed"},
+			foldCase: true,
+			want:     map[string]string{"OTEL_SERVICE_NAME": "upper"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolve(tc.environ, tc.file, tc.foldCase)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("resolve() = %v, want %v", got, tc.want)
 			}
 		})
 	}
