@@ -360,13 +360,13 @@ Find these values at `https://<your-grafana>.grafana.net/a/grafana-agento11y-app
 
 ### Generation transport
 
-The shared Go CLI exports generations as OpenTelemetry (OTel) spans by default. Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and authentication for an endpoint that supports Agent Observability generation ingestion. For HTTP export, set `AGENTO11Y_PROTOCOL=http` in the environment or `config.env` before setup.
+The shared Go CLI exports generations as OpenTelemetry (OTel) spans by default. Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and authentication for an endpoint that supports Agent Observability generation ingestion. For HTTP export, run `agento11y login --protocol http`, or set `AGENTO11Y_PROTOCOL=http` in `config.env`.
 
 Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HTTP:
 
 - With the default `metadata_only`, generations omit message and tool-definition documents, including roles. HTTP keeps a reduced structure.
 - `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
-- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector.
+- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
 OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
@@ -400,6 +400,7 @@ agento11y login --endpoint https://agento11y-prod-<region>.grafana.net --tenant 
 | `--token value` | access-policy token with the `sigil:write` scope |
 | `--token-stdin` | read the token from stdin; requires `--endpoint` and `--tenant`, or an `--env-file` that sets them |
 | `--otlp-endpoint url` | OTLP endpoint for default Go generations, traces, and metrics |
+| `--protocol http\|otel` | generation transport to save: `http` writes `AGENTO11Y_PROTOCOL=http` and makes the OTLP endpoint optional; `otel` deletes a saved protocol, so the OTel default applies. It wins over a block's `AGENTO11Y_PROTOCOL` |
 | `--env-file path` | read an environment block from a file, or from stdin when the path is `-`, and save its settings; login names on stderr any key it does not take (see below) |
 | `--no-verify` | write the file without checking the credentials |
 | `--yes` | save even when the check fails |
@@ -419,7 +420,7 @@ agento11y login --env-file team.env
 op document get agento11y-cloud-env | agento11y login --env-file -
 ```
 
-Login takes the settings it knows from the block. The credentials and OTLP lines connect to the stack. The preferences the login form asks about (content capture, session tags, guards, and automatic tags) become the form's answers, so after a paste you see them and can change them before saving. A block cannot preset guards off, fail-open, or the guard timeout, but you can still choose any of them in the form. A block's stack URL is used unless you already chose a stack in that run. Login also saves `AGENTO11Y_PROTOCOL`, `AGENTO11Y_OTEL_AUTH_TOKEN`, `AGENTO11Y_EXPORT_TIMEOUT_MS`, `AGENTO11Y_INSECURE`, `AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_INSECURE`, `AGENTO11Y_REDACT_INPUT_MESSAGES`, `AGENTO11Y_AUTO_UPDATE`, `AGENTO11Y_ANONYMOUS_USAGE_STATS`, `AGENTO11Y_DEBUG`, `AGENTO11Y_THEME`, `AGENTO11Y_USER_ID_SOURCE`, and `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES`, within the limits in the table below, and once the file is written it names each saved key on stderr. Login ignores the setup page's `AGENTO11Y_PROTOCOL=http` and `AGENTO11Y_AUTH_MODE=basic` lines, so they do not replace a saved choice or the OTel default. To keep HTTP, set `AGENTO11Y_PROTOCOL=http` in `config.env`. `AGENTO11Y_OTEL_AUTH_TOKEN` carries the export credential, so like the OTLP headers it is dropped when `--tenant`, `--token`, or `--otlp-endpoint` replaces the block's value, or when the block has no OTLP endpoint of its own. A block chooses the stack its users report to and nothing else that leaves their machines. Login skips these keys, names each one on stderr with its reason, and exits 0:
+Login takes the settings it knows from the block. The credentials and OTLP lines connect to the stack. The preferences the login form asks about (content capture, session tags, guards, and automatic tags) become the form's answers, so after a paste you see them and can change them before saving. A block cannot preset guards off, fail-open, or the guard timeout, but you can still choose any of them in the form. A block's stack URL is used unless you already chose a stack in that run. Login also saves `AGENTO11Y_PROTOCOL`, `AGENTO11Y_OTEL_AUTH_TOKEN`, `AGENTO11Y_EXPORT_TIMEOUT_MS`, `AGENTO11Y_INSECURE`, `AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_INSECURE`, `AGENTO11Y_REDACT_INPUT_MESSAGES`, `AGENTO11Y_AUTO_UPDATE`, `AGENTO11Y_ANONYMOUS_USAGE_STATS`, `AGENTO11Y_DEBUG`, `AGENTO11Y_THEME`, `AGENTO11Y_USER_ID_SOURCE`, and `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES`, within the limits in the table below, and once the file is written it names each saved key on stderr. Login ignores the setup page's `AGENTO11Y_PROTOCOL=http` and `AGENTO11Y_AUTH_MODE=basic` lines, so they do not replace a saved choice or the OTel default. To keep HTTP, pass `--protocol http` or set `AGENTO11Y_PROTOCOL=http` in `config.env`. `AGENTO11Y_OTEL_AUTH_TOKEN` carries the export credential, so like the OTLP headers it is dropped when `--tenant`, `--token`, or `--otlp-endpoint` replaces the block's value, or when the block has no OTLP endpoint of its own. A block chooses the stack its users report to and nothing else that leaves their machines. Login skips these keys, names each one on stderr with its reason, and exits 0:
 
 | Key | Why login skips it |
 |---|---|
@@ -557,7 +558,7 @@ Doctor checks the selected transport and destination. A successful probe does no
 
 With HTTP capture, conversations can arrive while analytics stays empty. Check the OTLP endpoint and metrics/traces scopes.
 
-Plain `agento11y doctor` exits 1 when the selected transport is not configured.
+Plain `agento11y doctor` exits 1 when a configured pipeline or the config is broken. With nothing configured, it warns, names `agento11y login`, and exits 0.
 For onboarding checks and unattended rollout, `--require-cloud` also fails
 local-only capture and requires a complete, healthy Cloud connection:
 

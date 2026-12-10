@@ -341,10 +341,27 @@ func TestCollectConversations(t *testing.T) {
 			wantMsg:    "no HTTP fallback",
 		},
 		{
-			name:       "OTel requires an endpoint",
+			name:       "OTel without an endpoint is unconfigured",
 			osEnv:      map[string]string{"AGENTO11Y_PROTOCOL": "otel", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": "true"},
+			wantHealth: HealthWarn,
+			wantMsg:    "not configured",
+		},
+		{
+			name:       "default OTel unconfigured",
+			wantHealth: HealthWarn,
+			wantMsg:    "agento11y login",
+		},
+		{
+			name:       "API credentials without OTLP endpoint",
+			osEnv:      map[string]string{"AGENTO11Y_ENDPOINT": "http://127.0.0.1:1", "AGENTO11Y_AUTH_TENANT_ID": "1", "AGENTO11Y_AUTH_TOKEN": "x"},
 			wantHealth: HealthError,
-			wantMsg:    "valid configured HTTP(S) OTLP base endpoint",
+			wantMsg:    "OTLP base endpoint",
+		},
+		{
+			name:       "OTLP token alone without OTLP endpoint",
+			osEnv:      map[string]string{"AGENTO11Y_OTEL_AUTH_TOKEN": "x"},
+			wantHealth: HealthError,
+			wantMsg:    "OTLP base endpoint",
 		},
 		{
 			name:       "invalid protocol cannot use HTTP credentials",
@@ -2624,6 +2641,54 @@ func TestRun(t *testing.T) {
 			},
 		},
 		{name: "fully configured exits 0", osEnv: healthy, stub: true, wantCode: 0},
+		{
+			name:     "unconfigured exits 0",
+			stub:     true,
+			wantCode: 0,
+			check: func(t *testing.T, stdout string) {
+				if !strings.Contains(stdout, "agento11y login") {
+					t.Fatalf("output does not name agento11y login:\n%s", stdout)
+				}
+				if strings.Contains(stdout, "misconfigured") {
+					t.Fatalf("unconfigured machine reported as misconfigured:\n%s", stdout)
+				}
+			},
+		},
+		{
+			name:     "unconfigured json warns",
+			args:     []string{"--json"},
+			stub:     true,
+			wantCode: 0,
+			check: func(t *testing.T, stdout string) {
+				var report Report
+				if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+					t.Fatalf("invalid JSON: %v", err)
+				}
+				if report.Conversations.Health != HealthWarn || !strings.Contains(strings.Join(report.Conversations.Messages, " "), "agento11y login") {
+					t.Fatalf("conversations = %+v, want a warning that names agento11y login", report.Conversations)
+				}
+				if report.Config.Health != HealthOK {
+					t.Fatalf("config = %+v, want ok", report.Config)
+				}
+			},
+		},
+		{name: "unconfigured with --require-cloud exits 1", args: []string{"--require-cloud"}, stub: true, wantCode: 1},
+		{
+			name:     "API credentials without OTLP endpoint exits 1",
+			args:     []string{"--json"},
+			osEnv:    mergeEnv(convOnly, map[string]string{"AGENTO11Y_PROTOCOL": ""}),
+			stub:     true,
+			wantCode: 1,
+			check: func(t *testing.T, stdout string) {
+				var report Report
+				if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+					t.Fatalf("invalid JSON: %v", err)
+				}
+				if report.Conversations.Health != HealthError || !strings.Contains(strings.Join(report.Conversations.Messages, " "), "OTLP base endpoint") {
+					t.Fatalf("conversations = %+v, want the OTLP endpoint error", report.Conversations)
+				}
+			},
+		},
 		{name: "bad flag exits 2", args: []string{"--bogus"}, wantCode: 2},
 	}
 	for _, tc := range tests {

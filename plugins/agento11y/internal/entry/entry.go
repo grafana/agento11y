@@ -546,7 +546,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		if args[0] == "codex" {
 			hasCredentials = codexconfig.HasCredentials()
 		}
-		if needsLauncherLogin(localEnv, protocol, hasCredentials) {
+		if needsLauncherLogin(localEnv, protocol, hasCredentials, fileEnv) {
 			result, err := loginRun(context.Background(), login.RunOpts{
 				Stderr:             stderr,
 				Logger:             logger,
@@ -555,17 +555,22 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 				KeepLocalSetting:   keepLocalSetting,
 				GenerationProtocol: protocol,
 			})
+			fallback := "continuing without capture"
+			if protocol == agento11y.GenerationExportProtocolOTel && otel.EndpointFromEnv() != "" {
+				// Hooks still fall back to a shell-only OTLP endpoint.
+				fallback = "sessions go to the collector in OTEL_EXPORTER_OTLP_ENDPOINT"
+			}
 			switch {
 			case err == nil, errors.Is(err, login.ErrNotInteractive):
 				// either succeeded or no TTY; continue.
 			case errors.Is(err, login.ErrAborted):
-				_, _ = fmt.Fprintln(stderr, "agento11y: setup aborted; continuing without capture")
+				_, _ = fmt.Fprintf(stderr, "agento11y: setup aborted; %s\n", fallback)
 			case errors.Is(err, login.ErrNotVerified):
 				logger.Printf("auto-login: %v", err)
-				_, _ = fmt.Fprintln(stderr, "agento11y: credentials not saved; continuing without capture")
+				_, _ = fmt.Fprintf(stderr, "agento11y: credentials not saved; %s\n", fallback)
 			default:
 				logger.Printf("auto-login: %v", err)
-				_, _ = fmt.Fprintf(stderr, "agento11y: setup failed (%v); continuing without capture\n", err)
+				_, _ = fmt.Fprintf(stderr, "agento11y: setup failed (%v); %s\n", err, fallback)
 			}
 			if err == nil && result.UsesLocalDaemon {
 				endpoint, otlp, localErr := setupLocalLaunch(stderr, "", protocol)
@@ -751,7 +756,7 @@ func resetLocalHookStartFailureForTest() {
 
 type loginFlags struct {
 	endpoint, tenant, token, otlpEndpoint string
-	envFile                               string
+	envFile, protocol                     string
 	tokenStdin, noVerify, assumeYes       bool
 }
 
@@ -763,6 +768,7 @@ func newLoginFlags() (*flag.FlagSet, *loginFlags) {
 	fs.StringVar(&opts.token, "token", "", "access-policy token with the sigil:write scope")
 	fs.BoolVar(&opts.tokenStdin, "token-stdin", false, "read the token from stdin; requires --endpoint and --tenant, or an --env-file that sets them. Cannot be combined with --token.")
 	fs.StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "OTLP endpoint")
+	fs.StringVar(&opts.protocol, "protocol", "", "generation transport to save: http, or otel for the default")
 	fs.BoolVar(&opts.noVerify, "no-verify", false, "skip the credential check")
 	fs.BoolVar(&opts.assumeYes, "yes", false, "save even when the check fails")
 	fs.StringVar(&opts.envFile, "env-file", "", "read an environment block from `path` (- for stdin) and save its settings; login names on stderr any key it does not take")
@@ -788,6 +794,14 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		return
 	}
 
+	saveProtocol := agento11y.GenerationExportProtocol(strings.ToLower(strings.TrimSpace(opts.protocol)))
+	switch saveProtocol {
+	case "", agento11y.GenerationExportProtocolHTTP, agento11y.GenerationExportProtocolOTel:
+	default:
+		usageError(stderr, "login", fmt.Sprintf("--protocol must be http or otel, got %q", opts.protocol))
+		exit(2)
+		return
+	}
 	if opts.envFile == "-" && opts.tokenStdin {
 		usageError(stderr, "login", "--env-file - and --token-stdin both read stdin; pass one")
 		exit(2)
@@ -835,6 +849,7 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		TenantID:         opts.tenant,
 		Token:            opts.token,
 		OTLPEndpoint:     opts.otlpEndpoint,
+		SaveProtocol:     saveProtocol,
 		Block:            block,
 		SkipVerify:       opts.noVerify,
 		AssumeYes:        opts.assumeYes,
@@ -971,7 +986,7 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	// dotenv must run before InitLogger so SIGIL_DEBUG=true set only in
 	// $XDG_CONFIG_HOME/agento11y/config.env still enables file logging, and
 	// before HasCredentials so dotenv-supplied credentials are visible.
-	dotenv.ApplyEnv(nil)
+	fileEnv := dotenv.ApplyEnv(nil)
 	logger, closeLog := cli.InitLogger("grok-build")
 	defer closeLog()
 
@@ -1011,7 +1026,7 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	// Chain setup when it is missing. login.Run returns ErrNotInteractive when
 	// stdin is not a TTY (CI, piped input); in that case we leave setup for later.
 	// A failed or aborted login never fails the install: the hook is already wired.
-	if !localMode && needsLauncherLogin(nil, protocol, dotenv.HasCredentials()) {
+	if !localMode && needsLauncherLogin(nil, protocol, dotenv.HasCredentials(), fileEnv) {
 		result, err := loginRun(context.Background(), login.RunOpts{
 			Stderr:             stderr,
 			Logger:             logger,
@@ -1463,14 +1478,22 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 	return forwarded, localEnv, noLocalFlag, protocol, true
 }
 
-func needsLauncherLogin(localEnv *local.LaunchEnv, protocol agento11y.GenerationExportProtocol, hasCredentials bool) bool {
+func needsLauncherLogin(localEnv *local.LaunchEnv, protocol agento11y.GenerationExportProtocol, hasCredentials bool, fileEnv map[string]string) bool {
 	if localEnv != nil {
 		return false
 	}
 	if protocol == agento11y.GenerationExportProtocolOTel {
-		return otel.EndpointFromEnv() == ""
+		return savedOTLPEndpoint(fileEnv) == ""
 	}
 	return !hasCredentials
+}
+
+// savedOTLPEndpoint applies login's rule: a raw OTEL_EXPORTER_OTLP_ENDPOINT
+// exported only in the shell may belong to another collector, so it is not a
+// saved connection. Call after dotenv.ApplyEnv, which merges the branded keys
+// from config.env into the process env.
+func savedOTLPEndpoint(fileEnv map[string]string) string {
+	return cmp.Or(envconfig.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), strings.TrimSpace(fileEnv["OTEL_EXPORTER_OTLP_ENDPOINT"]))
 }
 
 // Pi and OpenCode live capture supports only HTTP, so an unset protocol

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agentinstall"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/opencode"
@@ -920,6 +921,7 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 		name                 string
 		protocol             string
 		collector            string
+		rawCollector         string
 		creds                bool
 		local                bool
 		invalidLocal         bool
@@ -943,6 +945,7 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 		{name: "none compatibility ready", protocol: "none", creds: true},
 		{name: "OTLP-only default ready", collector: "http://127.0.0.1:4318"},
 		{name: "explicit OTel ready", protocol: "otel", collector: "http://127.0.0.1:4318"},
+		{name: "shell OTEL_EXPORTER_OTLP_ENDPOINT still offers setup", rawCollector: "http://127.0.0.1:4318", loginErr: login.ErrNotInteractive, wantLoginCalls: 1, wantOfferLocal: true, wantOfferLocalDaemon: true},
 		{name: "cancelled OTel setup preserves install", creds: true, loginErr: login.ErrAborted, wantLoginCalls: 1, wantOfferLocal: true, wantOfferLocalDaemon: true, wantStderr: "setup aborted"},
 		{name: "skips login when local mode is persisted", local: true},
 		{
@@ -974,7 +977,7 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateDotenvHome(t)
-			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.rawCollector)
 			t.Setenv("AGENTO11Y_PROTOCOL", tc.protocol)
 			t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", tc.collector)
 			if tc.local {
@@ -1916,10 +1919,10 @@ func TestRun_DoctorSubcommand(t *testing.T) {
 		wantExit      *int // nil = no exit
 		wantStdoutHas string
 	}{
-		{name: "default OTel requires OTLP", argv: []string{"doctor"}, wantExit: new(1), wantStdoutHas: "OTLP base endpoint"},
+		{name: "default OTel unconfigured exits 0", argv: []string{"doctor"}, wantStdoutHas: "agento11y login"},
 		{name: "explicit HTTP unconfigured exits 0", argv: []string{"doctor"}, env: map[string]string{"AGENTO11Y_PROTOCOL": "http"}, wantStdoutHas: "agento11y doctor"},
 		{name: "require Cloud fails when unconfigured", argv: []string{"doctor", "--require-cloud"}, wantExit: new(1), wantStdoutHas: "Cloud requirement failed"},
-		{name: "json mode emits sections", argv: []string{"doctor", "--json"}, wantExit: new(1), wantStdoutHas: `"conversations"`},
+		{name: "json mode emits sections", argv: []string{"doctor", "--json"}, wantStdoutHas: `"conversations"`},
 		{
 			name:     "conversations set but no OTLP exits 1",
 			argv:     []string{"doctor"},
@@ -2697,6 +2700,31 @@ func TestRun_LoginSubcommandFlags(t *testing.T) {
 			wantStderr: []string{"no token"},
 		},
 		{
+			name: "protocol http",
+			args: []string{"login", "--protocol", "http", "--endpoint", "http://127.0.0.1:1", "--tenant", "1", "--token", "x", "--no-verify"},
+			wantOpts: &login.RunOpts{
+				Endpoint: "http://127.0.0.1:1", TenantID: "1", Token: "x", SkipVerify: true,
+				SaveProtocol: agento11y.GenerationExportProtocolHTTP,
+				ShowNextStep: true, OfferLocal: true, OfferLocalDaemon: true,
+			},
+		},
+		{
+			name: "protocol in upper case",
+			args: []string{"login", "--protocol", "OTEL", "--endpoint", "http://127.0.0.1:1", "--tenant", "1", "--token", "x", "--no-verify"},
+			wantOpts: &login.RunOpts{
+				Endpoint: "http://127.0.0.1:1", TenantID: "1", Token: "x", SkipVerify: true,
+				SaveProtocol: agento11y.GenerationExportProtocolOTel,
+				ShowNextStep: true, OfferLocal: true, OfferLocalDaemon: true,
+			},
+		},
+		{
+			// grpc and none are SDK compatibility values, not choices to save.
+			name:       "protocol grpc",
+			args:       []string{"login", "--protocol", "grpc"},
+			wantExit:   new(2),
+			wantStderr: []string{"--protocol must be http or otel"},
+		},
+		{
 			name:       "positional argument",
 			args:       []string{"login", "unexpected"},
 			wantExit:   new(2),
@@ -2785,7 +2813,8 @@ func TestRun_LoginSubcommandFlags(t *testing.T) {
 			if got.Endpoint != want.Endpoint || got.TenantID != want.TenantID || got.Token != want.Token ||
 				got.OTLPEndpoint != want.OTLPEndpoint || got.SkipVerify != want.SkipVerify ||
 				got.AssumeYes != want.AssumeYes || got.ShowNextStep != want.ShowNextStep ||
-				got.OfferLocal != want.OfferLocal || got.OfferLocalDaemon != want.OfferLocalDaemon {
+				got.OfferLocal != want.OfferLocal || got.OfferLocalDaemon != want.OfferLocalDaemon ||
+				got.SaveProtocol != want.SaveProtocol {
 				t.Errorf("RunOpts =\n%+v\nwant\n%+v", *got, want)
 			}
 		})
