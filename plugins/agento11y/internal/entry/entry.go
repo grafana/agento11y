@@ -735,7 +735,7 @@ func resetLocalHookStartFailureForTest() {
 
 type loginFlags struct {
 	endpoint, tenant, token, otlpEndpoint string
-	envFile                               string
+	envFile, protocol                     string
 	tokenStdin, noVerify, assumeYes       bool
 }
 
@@ -747,6 +747,7 @@ func newLoginFlags() (*flag.FlagSet, *loginFlags) {
 	fs.StringVar(&opts.token, "token", "", "access-policy token with the sigil:write scope")
 	fs.BoolVar(&opts.tokenStdin, "token-stdin", false, "read the token from stdin; requires --endpoint and --tenant, or an --env-file that sets them. Cannot be combined with --token.")
 	fs.StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "OTLP endpoint")
+	fs.StringVar(&opts.protocol, "protocol", "", "generation transport to save: http, or otel for the default")
 	fs.BoolVar(&opts.noVerify, "no-verify", false, "skip the credential check")
 	fs.BoolVar(&opts.assumeYes, "yes", false, "save even when the check fails")
 	fs.StringVar(&opts.envFile, "env-file", "", "read an environment block from `path` (- for stdin) and save its settings; login names on stderr any key it does not take")
@@ -772,6 +773,14 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		return
 	}
 
+	saveProtocol := agento11y.GenerationExportProtocol(strings.ToLower(strings.TrimSpace(opts.protocol)))
+	switch saveProtocol {
+	case "", agento11y.GenerationExportProtocolHTTP, agento11y.GenerationExportProtocolOTel:
+	default:
+		usageError(stderr, "login", fmt.Sprintf("--protocol must be http or otel, got %q", opts.protocol))
+		exit(2)
+		return
+	}
 	if opts.envFile == "-" && opts.tokenStdin {
 		usageError(stderr, "login", "--env-file - and --token-stdin both read stdin; pass one")
 		exit(2)
@@ -819,6 +828,7 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		TenantID:         opts.tenant,
 		Token:            opts.token,
 		OTLPEndpoint:     opts.otlpEndpoint,
+		SaveProtocol:     saveProtocol,
 		Block:            block,
 		SkipVerify:       opts.noVerify,
 		AssumeYes:        opts.assumeYes,

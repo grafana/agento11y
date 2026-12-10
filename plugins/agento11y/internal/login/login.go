@@ -271,6 +271,12 @@ type RunOpts struct {
 	// selected. It is never saved or exported into the process environment.
 	GenerationProtocol agento11y.GenerationExportProtocol
 
+	// SaveProtocol is the transport `agento11y login --protocol` saves, http
+	// or otel. It also selects the transport for this run, ahead of
+	// GenerationProtocol. otel deletes the saved key rather than writing it,
+	// because pi and opencode refuse an explicit otel.
+	SaveProtocol agento11y.GenerationExportProtocol
+
 	// Endpoint, TenantID, Token, and OTLPEndpoint are values the command
 	// line supplied. They are not prompted for, and they outrank the process
 	// environment and the existing dotenv file. Supplying Endpoint, TenantID,
@@ -434,7 +440,8 @@ func Run(ctx context.Context, opts RunOpts) (Result, error) {
 			existing[envconfig.LegacyKey("LOCAL_FORWARD")],
 		),
 		savedProtocol:    existing["SIGIL_PROTOCOL"],
-		protocolOverride: opts.GenerationProtocol,
+		protocolOverride: cmp.Or(opts.SaveProtocol, opts.GenerationProtocol),
+		saveProtocol:     opts.SaveProtocol,
 		endpoint:         cmp.Or(fixed.endpoint, existing["SIGIL_ENDPOINT"]),
 		tenantID:         cmp.Or(fixed.tenantID, existing["SIGIL_AUTH_TENANT_ID"]),
 		token:            fixed.token,
@@ -499,6 +506,11 @@ func Run(ctx context.Context, opts RunOpts) (Result, error) {
 		if v.localMode {
 			return enableLocalMode(configPath, opts)
 		}
+	}
+	if v.saveProtocol != "" {
+		// The flag replaces the block's PROTOCOL, so stderr must not name it
+		// as set from the block.
+		delete(v.blockSettings, envconfig.PreferredKey("PROTOCOL"))
 	}
 
 	if _, err := v.protocol(); err != nil {
@@ -586,17 +598,23 @@ func shouldOfferLocalDaemon(askUser, requested, supported, keepLocalSetting bool
 }
 
 func enableLocalMode(configPath string, opts RunOpts) (Result, error) {
-	updates := envconfig.ExpandAliases(map[string]string{
+	updates := map[string]string{
 		envconfig.LegacyKey("LOCAL"):                  "true",
 		envconfig.LegacyKey("LOCAL_FORWARD"):          "false",
 		envconfig.LegacyKey(envconfig.AutoTagsSuffix): "true",
-	})
+	}
+	setSavedProtocol(updates, opts.SaveProtocol)
+	updates = envconfig.ExpandAliases(updates)
 	if err := dotenv.WriteDotenv(configPath, updates, opts.Logger); err != nil {
 		return Result{}, err
 	}
-	envconfig.SetBothEnv("LOCAL", "true")
-	envconfig.SetBothEnv("LOCAL_FORWARD", "false")
-	envconfig.SetBothEnv(envconfig.AutoTagsSuffix, "true")
+	for key, value := range updates {
+		if value == "" {
+			_ = os.Unsetenv(key)
+			continue
+		}
+		_ = os.Setenv(key, value)
+	}
 	fmt.Fprintln(opts.Stderr, clihelp.New(opts.Stderr).Success("Sessions will be captured on this machine."))
 	return Result{LocalMode: true, UsesLocalDaemon: true}, nil
 }
@@ -2206,9 +2224,12 @@ const (
 // buildUpdates can be unit-tested without driving the huh TUI.
 type formValues struct {
 	// savedProtocol is the shell or config.env AGENTO11Y_PROTOCOL;
-	// protocolOverride is RunOpts.GenerationProtocol. protocol() resolves them.
+	// protocolOverride is RunOpts.SaveProtocol, else RunOpts.GenerationProtocol.
+	// protocol() resolves them.
 	savedProtocol    string
 	protocolOverride agento11y.GenerationExportProtocol
+	// saveProtocol is RunOpts.SaveProtocol; buildUpdates saves it.
+	saveProtocol agento11y.GenerationExportProtocol
 	// otelToken and otelInsecure are what hooks will read after the save.
 	// Run sets them just before verifyCredentials.
 	otelToken           string
@@ -2365,11 +2386,26 @@ func buildUpdates(v formValues, keepLocalSetting bool) map[string]string {
 		}
 	}
 	maps.Copy(updates, v.blockSettings)
+	setSavedProtocol(updates, v.saveProtocol)
 	out := envconfig.ExpandAliases(updates)
 	if v.stackURL != "" {
 		out[stackURLKey] = v.stackURL
 	}
 	return out
+}
+
+// setSavedProtocol records the --protocol choice in updates: http is written,
+// otel deletes the key so the default applies, and no flag leaves the file's
+// value alone.
+func setSavedProtocol(updates map[string]string, protocol agento11y.GenerationExportProtocol) {
+	switch protocol {
+	case agento11y.GenerationExportProtocolHTTP:
+		updates[envconfig.PreferredKey("PROTOCOL")] = string(protocol)
+	case agento11y.GenerationExportProtocolOTel:
+		updates[envconfig.PreferredKey("PROTOCOL")] = ""
+	case agento11y.GenerationExportProtocolGRPC, agento11y.GenerationExportProtocolNone:
+		// SDK compatibility values; `agento11y login` refuses them.
+	}
 }
 
 // autoTagNamesValue renders the selected names as the allowlist to persist,
