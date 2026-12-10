@@ -366,7 +366,7 @@ Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HT
 
 - With the default `metadata_only`, generations omit message and tool-definition documents, including roles. HTTP keeps a reduced structure.
 - `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
-- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector.
+- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y cursor install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
 OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
@@ -557,7 +557,7 @@ Doctor checks the selected transport and destination. A successful probe does no
 
 With HTTP capture, conversations can arrive while analytics stays empty. Check the OTLP endpoint and metrics/traces scopes.
 
-Plain `agento11y doctor` exits 1 when the selected transport is not configured.
+Plain `agento11y doctor` exits 1 when a configured pipeline or the config is broken. With nothing configured, it warns, names `agento11y login`, and exits 0.
 For onboarding checks and unattended rollout, `--require-cloud` also fails
 local-only capture and requires a complete, healthy Cloud connection:
 

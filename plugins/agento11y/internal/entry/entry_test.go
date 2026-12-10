@@ -908,6 +908,7 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 		name                 string
 		protocol             string
 		collector            string
+		rawCollector         string
 		creds                bool
 		local                bool
 		invalidLocal         bool
@@ -931,6 +932,7 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 		{name: "none compatibility ready", protocol: "none", creds: true},
 		{name: "OTLP-only default ready", collector: "http://127.0.0.1:4318"},
 		{name: "explicit OTel ready", protocol: "otel", collector: "http://127.0.0.1:4318"},
+		{name: "shell OTEL_EXPORTER_OTLP_ENDPOINT still offers setup", rawCollector: "http://127.0.0.1:4318", loginErr: login.ErrNotInteractive, wantLoginCalls: 1, wantOfferLocal: true, wantOfferLocalDaemon: true},
 		{name: "cancelled OTel setup preserves install", creds: true, loginErr: login.ErrAborted, wantLoginCalls: 1, wantOfferLocal: true, wantOfferLocalDaemon: true, wantStderr: "setup aborted"},
 		{name: "skips login when local mode is persisted", local: true},
 		{
@@ -962,7 +964,7 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateDotenvHome(t)
-			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.rawCollector)
 			t.Setenv("AGENTO11Y_PROTOCOL", tc.protocol)
 			t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", tc.collector)
 			if tc.local {
@@ -1875,10 +1877,10 @@ func TestRun_DoctorSubcommand(t *testing.T) {
 		wantExit      *int // nil = no exit
 		wantStdoutHas string
 	}{
-		{name: "default OTel requires OTLP", argv: []string{"doctor"}, wantExit: new(1), wantStdoutHas: "OTLP base endpoint"},
+		{name: "default OTel unconfigured exits 0", argv: []string{"doctor"}, wantStdoutHas: "agento11y login"},
 		{name: "explicit HTTP unconfigured exits 0", argv: []string{"doctor"}, env: map[string]string{"AGENTO11Y_PROTOCOL": "http"}, wantStdoutHas: "agento11y doctor"},
 		{name: "require Cloud fails when unconfigured", argv: []string{"doctor", "--require-cloud"}, wantExit: new(1), wantStdoutHas: "Cloud requirement failed"},
-		{name: "json mode emits sections", argv: []string{"doctor", "--json"}, wantExit: new(1), wantStdoutHas: `"conversations"`},
+		{name: "json mode emits sections", argv: []string{"doctor", "--json"}, wantStdoutHas: `"conversations"`},
 		{
 			name:     "conversations set but no OTLP exits 1",
 			argv:     []string{"doctor"},

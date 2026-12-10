@@ -33,6 +33,25 @@ func requestedProtocol(osEnv, fileEnv map[string]string) string {
 	return string(protocol)
 }
 
+// otelUnconfigured reports a machine that selects OTel and has no OTLP
+// endpoint and no API credentials: setup has not run, so nothing is broken yet.
+// Credentials without an endpoint are an upgrade from HTTP, which stays an error.
+func otelUnconfigured(osEnv, fileEnv map[string]string) bool {
+	protocol, err := envconfig.SelectGenerationTransportWith(func(suffix string) (string, string, bool) {
+		r := resolveFamily(suffix, osEnv, fileEnv)
+		return r.value, r.key, r.set
+	})
+	if err != nil || protocol != agento11y.GenerationExportProtocolOTel || generationEndpoint(osEnv, fileEnv).set {
+		return false
+	}
+	for _, suffix := range []string{"ENDPOINT", "AUTH_TENANT_ID", "AUTH_TOKEN", "OTEL_AUTH_TOKEN"} {
+		if resolveFamily(suffix, osEnv, fileEnv).set {
+			return false
+		}
+	}
+	return true
+}
+
 func resolveGenerationTransport(osEnv, fileEnv map[string]string) (agento11y.GenerationExportProtocol, error) {
 	return envconfig.ResolveGenerationTransportWith(func(suffix string) (string, string, bool) {
 		if suffix == "OTEL_EXPORTER_OTLP_ENDPOINT" {
@@ -161,7 +180,7 @@ func generationProbeTarget(osEnv, fileEnv map[string]string) otel.ProbeTarget {
 
 func runGenerationOTelProbe(ctx context.Context, r *Report, osEnv, fileEnv map[string]string) {
 	sec := &r.Conversations
-	if sec.Health == HealthError {
+	if sec.Health == HealthError || !sec.Endpoint.Set {
 		return
 	}
 	target := generationProbeTarget(osEnv, fileEnv)
