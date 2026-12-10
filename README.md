@@ -8,7 +8,7 @@
 
 ## Coding agent observability
 
-Capture sessions from the coding agents you already use — Grok Build (formerly Cursor), Claude Code, Codex, Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity, experimental Kiro CLI, and others — so you can observe usage, cost, tokens, and tools across all of them in one place.
+Capture sessions from the coding agents you already use — Claude Code, Codex, Grok Build (formerly Cursor), Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity, experimental Kiro CLI, and others — so you can observe usage, cost, tokens, and tools across all of them in one place.
 
 For Hermes, use its separate [Python plugin guide](plugins/hermes/README.md). The shared launcher does not support Hermes.
 
