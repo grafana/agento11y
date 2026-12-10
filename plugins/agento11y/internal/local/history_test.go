@@ -52,6 +52,9 @@ func isolateHistoryState(t *testing.T) string {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
 	t.Setenv("OPENCODE_DB", "")
 	t.Setenv("HOME", dir)
+	// os.UserHomeDir reads USERPROFILE on Windows, and the Codex importer
+	// finds its root through it.
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(dir, "claude"))
 	return dir
 }
@@ -625,7 +628,9 @@ func writeHistoryCodexRollout(t *testing.T, sessionID string, lastActivity time.
 			},
 		})
 	day := lastActivity.UTC()
-	path := filepath.Join(os.Getenv("HOME"), ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"),
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	path := filepath.Join(home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"),
 		"rollout-"+day.Format("2006-01-02T15-04-05")+"-"+sessionID+".jsonl")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
