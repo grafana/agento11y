@@ -134,7 +134,7 @@ describe('HistoryImportBanner', () => {
   });
 
   // Dismissing with no agent silences every offer, which is what "Not now"
-  // means on a banner that shows one agent at a time.
+  // means on a banner that offers every agent at once.
   it('dismisses every offer from Not now', () => {
     const history = historyImport();
     render(<HistoryImportBanner history={history} />);
