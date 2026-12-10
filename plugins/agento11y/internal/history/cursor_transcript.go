@@ -25,7 +25,8 @@ import (
 // ~/.cursor/projects/<project-slug>/agent-transcripts/<uuid>/<uuid>.jsonl.
 // Cursor publishes no schema for them. The shapes below were recovered from
 // current builds: a user/assistant role line, optional turn_ended, and no
-// tool results, model, or usage.
+// tool results, model, or usage. Grok Build's session store has the model; see
+// grokSessionModel.
 
 const (
 	cursorAgentTranscriptsDir = "agent-transcripts"
@@ -420,6 +421,7 @@ func (c *cursorImporter) turnsTranscript(ctx context.Context, sess SessionPrevie
 			importer:  c,
 			sess:      sess,
 			sessionID: sessionID,
+			model:     grokSessionModel(ctx, grokSessionStorePath(sess.SourcePath, sessionID)),
 			workspace: sess.Workspace,
 			title:     c.transcriptTitle(ctx, sess.SourcePath),
 			untitled:  sessionID,
@@ -504,6 +506,8 @@ type cursorTranscriptReplay struct {
 	importer  *cursorImporter
 	sess      SessionPreview
 	sessionID string
+	// model is the session's model from its Grok Build store, or "".
+	model     string
 	workspace string
 	window    cursorWindows
 	yield     func(HistoricalGeneration, error) bool
@@ -583,6 +587,7 @@ func (r *cursorTranscriptReplay) open(line cursorTranscriptLine) {
 			ConversationID: r.sessionID,
 			GenerationID:   fallbackTurnID(r.emitted),
 			UserPrompt:     prompt,
+			Model:          r.model,
 		},
 		typed: typed,
 		dated: dated,
@@ -665,7 +670,7 @@ func (r *cursorTranscriptReplay) emit() bool {
 		ApproxStartedAt:   approxTimes,
 		ApproxCompletedAt: approxTimes,
 		ApproxUsage:       true,
-		MissingModel:      true,
+		MissingModel:      r.model == "",
 		Notes:             append([]string{cursorNoteMissingTurnID}, turn.notes...),
 	}
 	stop := turn.stop

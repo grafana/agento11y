@@ -78,9 +78,11 @@ const (
 //
 // The store records no per-turn timestamp field, no per-turn token usage, and
 // only a session-wide model name. Transcripts record neither model nor usage,
-// and tool results are absent. Every turn is therefore marked ApproxUsage and
-// MissingModel; store.db turns are also ApproxStartedAt/ApproxCompletedAt, and
-// transcript turns are those only when no <timestamp> wrapper dated them.
+// and tool results are absent; a transcript turn takes a session-wide model
+// from Grok Build's session store instead (see grokSessionModel). Every turn is
+// therefore marked ApproxUsage, and MissingModel when no model was found;
+// store.db turns are also ApproxStartedAt/ApproxCompletedAt, and transcript
+// turns are those only when no <timestamp> wrapper dated them.
 //
 // A store.db turn is dated from the provider IDs its messages carry (see
 // cursor_clock.go). A turn whose provider issues IDs with no time in them, and
