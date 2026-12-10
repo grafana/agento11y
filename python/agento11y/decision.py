@@ -359,12 +359,16 @@ class DecisionRecorder:
         return decision_link(self._id, self.span_context)
 
     def __enter__(self) -> DecisionRecorder:
-        self._context_tokens.append(otel_context.attach(trace.set_span_in_context(self._span)))
+        token = otel_context.attach(trace.set_span_in_context(self._span))
+        with self._lock:
+            self._context_tokens.append(token)
         return self
 
     def __exit__(self, exc_type, exc, _tb) -> bool:
-        if self._context_tokens:
-            otel_context.detach(self._context_tokens.pop())
+        with self._lock:
+            token = self._context_tokens.pop() if self._context_tokens else None
+        if token is not None:
+            otel_context.detach(token)
         if exc is not None:
             with self._lock:
                 has_error = self._call_error is not None
@@ -595,6 +599,7 @@ class DecisionRecorder:
                     _METRIC_ATTR_TYPE: q.type,
                     _METRIC_ATTR_ROLE: q.role,
                     _ATTR_ANSWERED_BY: answered_by,
+                    **tags,
                 }
                 client._decision_answers_counter.add(
                     1, attributes={**attrs, _METRIC_ATTR_ANSWER: _metric_answer(q, answer)}
@@ -817,7 +822,13 @@ def _record_decision_outcome(client: Client, outcome: DecisionOutcome) -> Decisi
 
 def _record_outcome_metric(client: Client, name: str, outcome: str, reason_code: str) -> None:
     client._decision_outcomes_counter.add(
-        1, attributes={_ATTR_NAME: name, _ATTR_OUTCOME: outcome, _ATTR_REASON_CODE: reason_code}
+        1,
+        attributes={
+            _ATTR_NAME: name,
+            _ATTR_OUTCOME: outcome,
+            _ATTR_REASON_CODE: reason_code,
+            **client._client_tag_attributes(),
+        },
     )
 
 

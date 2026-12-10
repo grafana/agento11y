@@ -520,6 +520,74 @@ func TestDecisionRecorderLifecycle(t *testing.T) {
 	}
 }
 
+// TestDecisionTags checks that client tags and context tags reach the decision
+// span, the outcome span, and every decision metric, as they do for generations.
+func TestDecisionTags(t *testing.T) {
+	client, spans, reader, _ := newDecisionTestClient(t, true, ContentCaptureModeDefault, func(c *Config) {
+		c.Tags = map[string]string{"team": "core"}
+	})
+	ctx := WithTag(context.Background(), "mode", "shadow")
+	_, rec := client.StartDecision(ctx, DecisionStart{
+		Name: "agent.followup_gate", Provider: "example-decider",
+		Questions: []DecisionQuestion{{Key: "act", Type: DecisionPredicate}},
+	})
+	rec.SetResult(DecisionEnd{Results: []DecisionResult{{Key: "act", Bool: new(true), Probability: new(0.8)}}, Outcome: "acted"})
+	rec.End()
+	if err := client.RecordDecisionOutcome(ctx, DecisionOutcome{DecisionID: rec.ID(), Name: "agent.followup_gate", Outcome: "acted"}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []attribute.KeyValue{attribute.String("agento11y.tag.team", "core"), attribute.String("agento11y.tag.mode", "shadow")}
+	hasTags := func(set attribute.Set) bool {
+		for _, kv := range want {
+			if v, ok := set.Value(kv.Key); !ok || v != kv.Value {
+				return false
+			}
+		}
+		return true
+	}
+	if ended := spans.Ended(); len(ended) != 2 {
+		t.Fatalf("got %d spans, want the decision and the outcome span", len(ended))
+	}
+	for _, s := range spans.Ended() {
+		if !hasTags(attribute.NewSet(s.Attributes()...)) {
+			t.Errorf("span %q attributes = %v, want the client and context tags", s.Name(), s.Attributes())
+		}
+	}
+
+	var collected metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &collected); err != nil {
+		t.Fatal(err)
+	}
+	points := map[string]int{}
+	for _, sm := range collected.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			var sets []attribute.Set
+			switch data := m.Data.(type) {
+			case metricdata.Sum[int64]:
+				for _, dp := range data.DataPoints {
+					sets = append(sets, dp.Attributes)
+				}
+			case metricdata.Histogram[float64]:
+				for _, dp := range data.DataPoints {
+					sets = append(sets, dp.Attributes)
+				}
+			}
+			for _, set := range sets {
+				points[m.Name]++
+				if !hasTags(set) {
+					t.Errorf("metric %s attributes = %v, want the client and context tags", m.Name, set.ToSlice())
+				}
+			}
+		}
+	}
+	for _, name := range []string{metricOperationDuration, metricDecisionAnswers, metricDecisionProbability, metricDecisionOutcomes} {
+		if points[name] == 0 {
+			t.Errorf("metric %s has no data points", name)
+		}
+	}
+}
+
 // TestDecisionContentCapture checks that every content field of a decision
 // follows the mode set per call, then the mode of the parent generation in
 // ctx, then the resolver and the client default.

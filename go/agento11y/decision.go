@@ -225,6 +225,7 @@ type DecisionRecorder struct {
 	seed        DecisionStart
 	plan        decisionPlan
 	startedAt   time.Time
+	tags        map[string]string // client tags merged with the start context tags
 	redact      bool
 	truncated   bool
 	tooLarge    bool
@@ -378,7 +379,9 @@ func (c *Client) StartDecision(ctx context.Context, start DecisionStart) (contex
 	mode := c.resolveOTelContentCaptureMode(resolveToolContentCaptureMode(seed.ContentCapture, ctxMode, ctxSet, clientDefault))
 	redact := mode == ContentCaptureModeMetadataOnly || mode == ContentCaptureModeFullWithMetadataSpans
 
-	rec := &DecisionRecorder{client: c, id: id, seed: seed, plan: plan, startedAt: startedAt, redact: redact}
+	// Context tags (WithTag/WithTags) apply as they do for generations and tool executions.
+	tags := mergeTags(c.config.Tags, TagsFromContext(ctx))
+	rec := &DecisionRecorder{client: c, id: id, seed: seed, plan: plan, startedAt: startedAt, redact: redact, tags: tags}
 	if len(plan.questions) > 0 {
 		questions := encodeDecisionQuestions(plan.questions, !redact)
 		if len(questions) > decisionMaxJSONBytes && !redact {
@@ -409,7 +412,7 @@ func (c *Client) StartDecision(ctx context.Context, start DecisionStart) (contex
 		trace.WithTimestamp(startedAt),
 		trace.WithAttributes(attrs...),
 	)
-	setSpanTagAttributes(span, c.config.Tags)
+	setSpanTagAttributes(span, tags)
 	rec.ctx = callCtx
 	rec.span = span
 	rec.spanContext = span.SpanContext()
@@ -703,8 +706,9 @@ func (c *Client) RecordDecisionOutcome(ctx context.Context, outcome DecisionOutc
 		tracer = otel.Tracer(instrumentationName)
 	}
 	spanCtx, span := tracer.Start(ctx, decisionOutcomeSpan+" "+name, opts...)
-	setSpanTagAttributes(span, c.config.Tags)
-	c.recordDecisionOutcomeMetric(spanCtx, name, value, reasonCode)
+	tags := mergeTags(c.config.Tags, TagsFromContext(ctx))
+	setSpanTagAttributes(span, tags)
+	c.recordDecisionOutcomeMetric(spanCtx, metricTagAttributes(tags), name, value, reasonCode)
 	span.End(trace.WithTimestamp(at))
 	return nil
 }
@@ -1029,7 +1033,7 @@ func (c *Client) recordDecisionMetrics(
 ) {
 	metricCtx := metricExemplarContext(ctx)
 	identity := metricIdentityAttributes(r.seed.Provider, r.seed.Model, r.seed.AgentName, r.seed.AgentVersion)
-	tags := c.clientTagMetricAttributes()
+	tags := metricTagAttributes(r.tags)
 	operation := metricStringAttribute(spanAttrOperationName, decisionOperationName)
 	name := metricStringAttribute(spanAttrDecisionName, r.plan.name)
 	answered := metricStringAttribute(spanAttrDecisionAnsweredBy, string(answeredBy))
@@ -1057,13 +1061,13 @@ func (c *Client) recordDecisionMetrics(
 	}
 	for _, res := range results {
 		q := r.plan.questions[res.question]
-		attrs := []attribute.KeyValue{
+		attrs := append([]attribute.KeyValue{
 			name,
 			metricStringAttribute(metricAttrDecisionQuestionKey, q.Key),
 			metricStringAttribute(metricAttrDecisionQuestionType, string(q.Type)),
 			metricStringAttribute(metricAttrDecisionQuestionRole, string(q.Role)),
 			answered,
-		}
+		}, tags...)
 		if c.instruments.decisionAnswers != nil {
 			answer := metricStringAttribute(metricAttrDecisionAnswer, decisionMetricAnswer(q, res.DecisionResult))
 			c.instruments.decisionAnswers.Add(metricCtx, 1, metric.WithAttributes(append(attrs, answer)...))
@@ -1073,19 +1077,20 @@ func (c *Client) recordDecisionMetrics(
 		}
 	}
 	if outcome != "" {
-		c.recordDecisionOutcomeMetric(ctx, r.plan.name, outcome, reasonCode)
+		c.recordDecisionOutcomeMetric(ctx, tags, r.plan.name, outcome, reasonCode)
 	}
 }
 
-func (c *Client) recordDecisionOutcomeMetric(ctx context.Context, name, outcome, reasonCode string) {
+func (c *Client) recordDecisionOutcomeMetric(ctx context.Context, tags []attribute.KeyValue, name, outcome, reasonCode string) {
 	if c.instruments.decisionOutcomes == nil {
 		return
 	}
-	c.instruments.decisionOutcomes.Add(metricExemplarContext(ctx), 1, metric.WithAttributes(
+	attrs := append([]attribute.KeyValue{
 		metricStringAttribute(spanAttrDecisionName, name),
 		metricStringAttribute(spanAttrDecisionOutcome, outcome),
 		metricStringAttribute(spanAttrDecisionReasonCode, reasonCode),
-	))
+	}, tags...)
+	c.instruments.decisionOutcomes.Add(metricExemplarContext(ctx), 1, metric.WithAttributes(attrs...))
 }
 
 // decisionMetricAnswer returns the low-cardinality answer label of a result.

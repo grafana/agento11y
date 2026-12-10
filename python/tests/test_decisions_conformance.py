@@ -288,6 +288,42 @@ _MD = ContentCaptureMode.METADATA_ONLY
 _FULL = ContentCaptureMode.FULL
 
 
+def test_decision_client_tags() -> None:
+    """Client tags reach the decision span, the outcome span, and every decision metric."""
+
+    client, exporter, reader = _client(tags={"team": "core"})
+    try:
+        start = DecisionStart(
+            name="agent.followup_gate", provider="example-decider", questions=[DecisionQuestion.predicate("act")]
+        )
+        with client.start_decision(start) as rec:
+            rec.set_result(
+                DecisionEnd(results=[DecisionResult.predicate("act", True, probability=0.8)], outcome="acted")
+            )
+        assert (
+            client.record_decision_outcome(
+                DecisionOutcome(decision_id=rec.id, name="agent.followup_gate", outcome="acted")
+            )
+            is None
+        )
+        spans = exporter.get_finished_spans()
+        assert len(spans) == 2
+        for span in spans:
+            assert span.attributes.get("agento11y.tag.team") == "core", span.name
+        points = _points(reader)
+        for name in (
+            "gen_ai.client.operation.duration",
+            "agento11y.decision.answers",
+            "agento11y.decision.answer.probability",
+            "agento11y.decision.outcomes",
+        ):
+            assert points.get(name), name
+            for point in points[name]:
+                assert point.attributes.get("agento11y.tag.team") == "core", name
+    finally:
+        client.shutdown()
+
+
 @pytest.mark.parametrize(
     ("client_mode", "resolver", "context_mode", "call_mode", "want_content"),
     [

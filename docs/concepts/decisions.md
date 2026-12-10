@@ -194,6 +194,8 @@ Question keys, types, roles, subjects, option and level labels, values, probabil
 | `agento11y.decision.answer.probability` | histogram, `1` | The same without `agento11y.decision.answer` |
 | `agento11y.decision.outcomes` | counter, `{outcome}` | `agento11y.decision.name`, `agento11y.decision.outcome`, `agento11y.decision.reason_code` |
 
+Every decision metric, the decision span, and the outcome span also carry the client tags as `agento11y.tag.<key>` attributes. In Go, tags added to the context with `WithTag` or `WithTags` are included too, as for generations. Tags become metric attributes, so keep their values low-cardinality. The per-decision `Tags` field is sent only on the span, as `agento11y.decision.tags`, and is not a metric attribute.
+
 `agento11y.decision.answer` is the choice label, `true` or `false`, or the score label. Skipped answers count as `_skipped`, refused answers as `_refused`, and labels outside the first 32 declared labels as `_other`. Subjects are never metric attributes.
 
 With the default OTLP to Prometheus translation, these PromQL queries show the answer mix and the share of fallback answers:
