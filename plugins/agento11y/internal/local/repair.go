@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"path/filepath"
 	"time"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
 )
 
 // storeMeta records what a daemon has already done to the store on disk.
@@ -63,7 +65,7 @@ func repairStoreOnStartup(ctx context.Context, s *Storage, hub *eventHub) {
 	}
 	switch {
 	case err == nil:
-	case errors.Is(err, errLockBusy):
+	case errors.Is(err, filelock.ErrBusy):
 		s.logf("local: another daemon holds %s, leaving the modification-time pass to it", RepairLockFile)
 	case errors.Is(err, context.Canceled):
 		s.logf("local: modification-time pass stopped at shutdown, the next start repeats it")
@@ -93,11 +95,11 @@ func repairStoreModTimes(ctx context.Context, s *Storage) (bool, error) {
 
 	// More than one daemon can share a store, and two passes stamping the
 	// same files would fight over the per-file lock for no gain.
-	lock, err := acquireFileLock(filepath.Join(s.Dir(), RepairLockFile), false)
+	lock, err := filelock.Acquire(filepath.Join(s.Dir(), RepairLockFile), false)
 	if err != nil {
 		return false, err
 	}
-	defer lock.release()
+	defer lock.Release()
 
 	// The daemon that held the lock may have finished the pass since the
 	// read above.

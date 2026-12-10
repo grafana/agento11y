@@ -30,6 +30,9 @@ const (
 
 	StatusFile = "server.json"
 	LockFile   = "server.lock"
+	// ServeLockFile is held by a receiver for as long as it serves the store.
+	// The OS drops the lock when the process dies.
+	ServeLockFile = "serve.lock"
 
 	// StoreFile records what the daemon has already done to the store on
 	// disk, so the modification-time pass over every conversation file runs

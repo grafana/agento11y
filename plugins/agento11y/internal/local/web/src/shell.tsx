@@ -210,6 +210,49 @@ function Wordmark() {
   );
 }
 
+export type BadgeTone = 'error' | 'warning' | 'neutral';
+
+interface BadgeProps {
+  tone: BadgeTone;
+  icon?: string;
+  title?: string;
+  children: React.ReactNode;
+}
+
+const BADGE_TONES: Record<BadgeTone, { color: string; background: string }> = {
+  error: { color: 'var(--error-text)', background: 'var(--error-transparent)' },
+  warning: { color: 'var(--warning-text)', background: 'var(--warning-transparent)' },
+  neutral: { color: 'var(--fg2)', background: 'transparent' },
+};
+
+/** A small status label, such as a guard outcome. It uses only existing colour tokens. */
+export function Badge({ tone, icon, title, children }: BadgeProps) {
+  const colors = BADGE_TONES[tone];
+  return (
+    <span
+      title={title}
+      data-tone={tone}
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 4,
+        padding: '1px 7px',
+        border: tone === 'neutral' ? '1px solid var(--border-medium)' : '1px solid transparent',
+        borderRadius: 2,
+        background: colors.background,
+        color: colors.color,
+        fontSize: 11,
+        fontWeight: 500,
+        lineHeight: '16px',
+        whiteSpace: 'nowrap',
+      }}
+    >
+      {icon && <Icon name={icon} size={11} />}
+      {children}
+    </span>
+  );
+}
+
 interface ModelPillProps {
   name: string;
   dot?: string;

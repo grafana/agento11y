@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -468,5 +470,249 @@ func TestEnsureRunning_ConcurrentCallersSpawnOnce(t *testing.T) {
 
 	if got := spawns.Load(); got != 1 {
 		t.Errorf("spawns = %d, want 1 (file lock should serialise EnsureRunning)", got)
+	}
+}
+
+func startTestServer(t *testing.T, dir string) *runningServer {
+	t.Helper()
+	rs, err := startServer(context.Background(), dir, 0, nil, serveOptions{configPath: filepath.Join(t.TempDir(), "config.env")})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		rs.stop()
+		require.NoError(t, rs.wait())
+	})
+	return rs
+}
+
+func TestStartServer_RefusesAHeldStore(t *testing.T) {
+	dir := t.TempDir()
+	first := startTestServer(t, dir)
+
+	second, err := startServer(context.Background(), dir, 0, nil, serveOptions{configPath: filepath.Join(t.TempDir(), "config.env")})
+	require.ErrorContains(t, err, "another receiver serves")
+	require.Nil(t, second)
+
+	status, err := LoadStatus(dir)
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	assert.Equal(t, first.status, *status, "the refused start must not touch the first receiver's status")
+	assert.True(t, serveLockHeld(dir))
+}
+
+// TestServeLock_OutlastsAProbe covers a start or a probe that meets another
+// probe of serve.lock. A probe holds the lock for a moment only, so it must not
+// count as a receiver.
+func TestServeLock_OutlastsAProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		check func(t *testing.T, dir string)
+	}{
+		{name: "a start takes the lock", check: func(t *testing.T, dir string) {
+			lock, err := acquireServeLock(dir)
+			require.NoError(t, err)
+			lock.Release()
+		}},
+		{name: "a probe finds the lock free", check: func(t *testing.T, dir string) {
+			assert.False(t, serveLockHeld(dir))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			probe, err := filelock.Acquire(filepath.Join(dir, ServeLockFile), false)
+			require.NoError(t, err)
+			time.AfterFunc(10*time.Millisecond, probe.Release)
+			tc.check(t, dir)
+		})
+	}
+}
+
+// TestRemoveStaleStatus covers Stop's status removal, which must not delete a
+// record while a receiver holds serve.lock: that receiver writes the record.
+func TestRemoveStaleStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		held       bool
+		wantStatus bool
+	}{
+		{name: "removes the record when no receiver serves"},
+		{name: "keeps the record while a receiver holds serve.lock", held: true, wantStatus: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.held {
+				lock, err := acquireServeLock(dir)
+				require.NoError(t, err)
+				t.Cleanup(lock.Release)
+			}
+			stale := Status{PID: 999999, Port: 1, Endpoint: "http://127.0.0.1:1", StartedAt: "2026-12-09T00:00:00Z"}
+			require.NoError(t, SaveStatus(dir, stale))
+
+			require.NoError(t, removeStaleStatus(dir, stale))
+
+			_, err := os.Stat(filepath.Join(dir, StatusFile))
+			if tc.wantStatus {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
+// TestRunningServer_TeardownJoinsBackgroundWork stops a receiver while a
+// history import and a forward delivery are running. wait must cancel both and
+// return only after they have, and only then free the serve lock. The import
+// exports into the receiver, so the receiver must still serve it after the
+// cancel.
+func TestRunningServer_TeardownJoinsBackgroundWork(t *testing.T) {
+	isolateHistoryState(t)
+	dir := t.TempDir()
+	rs := startTestServer(t, dir)
+
+	importStarted := make(chan struct{})
+	var importReturned, importReached atomic.Bool
+	rs.srv.runImportFn = func(ctx context.Context, cancel context.CancelFunc, _ string, _ history.AgentID, _ history.Filter, _ []string, _ bool, target history.Target) {
+		defer cancel()
+		close(importStarted)
+		<-ctx.Done()
+		// Return well after ctx ends, so a wait that does not join the import
+		// fails the importReturned check.
+		time.Sleep(100 * time.Millisecond)
+		client := http.Client{Timeout: 2 * time.Second}
+		if resp, err := client.Get(target.Endpoint + "/healthz"); err == nil {
+			_ = resp.Body.Close()
+			importReached.Store(resp.StatusCode == http.StatusOK)
+		}
+		importReturned.Store(true)
+	}
+
+	delivering, release := make(chan struct{}, 1), make(chan struct{})
+	// The handler holds the request until cleanup. Only the client side
+	// cancels it, which is what teardown has to do.
+	destination := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		delivering <- struct{}{}
+		<-release
+	}))
+	t.Cleanup(destination.Close)
+	t.Cleanup(func() { close(release) })
+	cfg := dispatchTestConfig(dispatchTestDestination("blocked", destination.URL))
+	rs.srv.forward.dispatchGenerations(cfg, []json.RawMessage{json.RawMessage(`{"id":"generation"}`)})
+	awaitDispatch(t, delivering)
+
+	postLocal := func(path, body string) {
+		t.Helper()
+		resp, err := http.Post(rs.status.Endpoint+path, "application/json", strings.NewReader(body))
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusAccepted, resp.StatusCode, path)
+	}
+	postLocal("/api/v1/history:import", `{"agent":"claude-code"}`)
+	select {
+	case <-importStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("import did not start")
+	}
+	postLocal("/api/v1/shutdown", "{}")
+
+	done := make(chan error, 1)
+	go func() { done <- rs.wait() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	// The delivery's own timeout is 10 s, so returning sooner shows that
+	// teardown cancelled it.
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not return")
+	}
+
+	assert.True(t, importReturned.Load(), "wait returned before the import goroutine")
+	assert.True(t, importReached.Load(), "the cancelled import could not reach the receiver")
+	leg := rs.srv.forward.destinationStatuses(cfg)[0].Legs[forwardLabelGenerations]
+	assert.EqualValues(t, 1, leg.Failed, "wait returned before the delivery finished")
+	assert.False(t, serveLockHeld(dir))
+	_, err := os.Stat(filepath.Join(dir, StatusFile))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestRunningServer_TeardownKeepsAnotherReceiversStatus(t *testing.T) {
+	dir := t.TempDir()
+	rs := startTestServer(t, dir)
+	newer := Status{PID: 999999, Port: 1, Endpoint: "http://127.0.0.1:1", StartedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	require.NoError(t, SaveStatus(dir, newer))
+
+	rs.stop()
+	require.NoError(t, rs.wait())
+
+	status, err := LoadStatus(dir)
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	assert.Equal(t, newer, *status)
+	assert.False(t, serveLockHeld(dir))
+}
+
+func TestEnsureRunning_LockWaitEndsWithContext(t *testing.T) {
+	dir := t.TempDir()
+	held, err := filelock.Acquire(filepath.Join(dir, LockFile), false)
+	require.NoError(t, err)
+	t.Cleanup(held.Release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	status, err := ensureRunning(ctx, dir, nil, func(context.Context, string, *log.Logger) (*Status, error) {
+		t.Error("started a receiver while another holder keeps the start lock")
+		return nil, fmt.Errorf("unexpected start")
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Nil(t, status)
+	assert.Less(t, time.Since(begin), time.Second)
+}
+
+// TestRunningServer_TeardownEndsLongReads holds a request open the way a long
+// viewer read does, stopping only when its context ends. Teardown must end that
+// context once the HTTP drain is over instead of waiting for the handler. A
+// closed connection cancels a GET's context by itself, but not the context of a
+// request whose body is still unread, so only the server's base context ends
+// the second case.
+func TestRunningServer_TeardownEndsLongReads(t *testing.T) {
+	for name, send := range map[string]func(url string) (*http.Response, error){
+		"GET": http.Get,
+		"POST with an unread body": func(url string) (*http.Response, error) {
+			return http.Post(url, "application/json", strings.NewReader(`{"pad":"`+strings.Repeat("x", 1<<20)+`"}`))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			rs := startTestServer(t, dir)
+			reading := make(chan struct{})
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/v1/read", func(_ http.ResponseWriter, r *http.Request) {
+				close(reading)
+				<-r.Context().Done()
+			})
+			rs.srv.mux = mux
+			go func() {
+				if resp, err := send(rs.status.Endpoint + "/api/v1/read"); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			select {
+			case <-reading:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the read did not start")
+			}
+
+			rs.stop()
+			done := make(chan error, 1)
+			go func() { done <- rs.wait() }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(drainTimeout + 2*time.Second):
+				t.Fatal("wait did not end the read after the drain")
+			}
+			assert.False(t, serveLockHeld(dir))
+		})
 	}
 }

@@ -96,8 +96,8 @@ var (
 // way of pointing the variable somewhere wrong ends in the same esbuild
 // message about a missing entry point, which on its own says nothing about
 // where the daemon looked.
-func viewerBundle() ([]byte, error) {
-	if dir, key, ok := envconfig.LookupEnv("LOCAL_WEB_DIR"); ok {
+func viewerBundle(lookupEnv envconfig.Lookup) ([]byte, error) {
+	if dir, key, ok := lookupEnv("LOCAL_WEB_DIR"); ok {
 		src := filepath.Join(dir, "src")
 		bundle, err := buildViewerBundle(os.DirFS(src))
 		if err != nil {

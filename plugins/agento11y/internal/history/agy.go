@@ -134,12 +134,7 @@ func (agyImporter) Turns(ctx context.Context, p SessionPreview) iter.Seq2[Histor
 			}
 			switch s.Type {
 			case "USER_INPUT":
-				prompt = ""
-				if body, ok := strings.CutPrefix(s.Content, "<USER_REQUEST>\n"); ok {
-					if text, _, ok := strings.Cut(body, "\n</USER_REQUEST>"); ok {
-						prompt = text
-					}
-				}
+				prompt = transcript.UserRequest(s.Content)
 			case "PLANNER_RESPONSE":
 				if strings.TrimSpace(s.Model) == "" || s.Created.IsZero() {
 					continue

@@ -35,6 +35,28 @@ func TestParseBool(t *testing.T) {
 	}
 }
 
+func TestLocalMode(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{name: "unset", want: false},
+		{name: "yes", env: map[string]string{"AGENTO11Y_LOCAL": "yes"}, want: true},
+		{name: "on under the legacy spelling", env: map[string]string{"SIGIL_LOCAL": "on"}, want: true},
+		{name: "preferred false beats legacy true", env: map[string]string{"AGENTO11Y_LOCAL": "false", "SIGIL_LOCAL": "true"}, want: false},
+		{name: "typo", env: map[string]string{"AGENTO11Y_LOCAL": "ture"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			look := func(suffix string) (string, string, bool) { return LookupMap(tc.env, suffix) }
+			if got := LocalMode(look); got != tc.want {
+				t.Errorf("LocalMode() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestParseBoolValue covers the whole whitelist, which the README documents as
 // the accepted values for AGENTO11Y_LOCAL, and the ok flag callers use to tell
 // an unrecognised value from a false one.

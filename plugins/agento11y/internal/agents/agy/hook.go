@@ -20,6 +20,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
@@ -36,9 +37,12 @@ type hookEvent struct {
 	Event        string   `json:"hookEventName"`
 	Conversation string   `json:"conversationId"`
 	Transcript   string   `json:"transcriptPath"`
-	Prompt       string   `json:"lastUserInput"`
-	CWD          string   `json:"cwd"`
-	Reason       string   `json:"terminationReason"`
+	Artifacts    string   `json:"artifactDirectoryPath"`
+	FullyIdle    *bool    `json:"fullyIdle"`
+	surface      surface
+	Prompt       string `json:"lastUserInput"`
+	CWD          string `json:"cwd"`
+	Reason       string `json:"terminationReason"`
 }
 
 type step = transcript.Step[toolCall]
@@ -49,13 +53,27 @@ type toolCall struct {
 	execution *execution
 }
 
-// The Stop transcript contains the whole conversation. Only emit model calls
-// following the last user message, including when the user resumes a session.
-func latestCalls(r io.Reader, observed map[int]execution) ([]step, error) {
+// invocation is one model call with the turn context its export needs.
+type invocation struct {
+	step
+	turn   int       // user messages up to and including this call's turn
+	first  bool      // first call after the user message
+	prompt string    // the turn's user request, set on the first call
+	ended  time.Time // latest step timestamp before the next call or user message
+}
+
+// transcriptCalls reads every model call that follows a user message. The
+// Stop transcript contains the whole conversation, so capture picks the
+// calls to export from its checkpoint.
+func transcriptCalls(r io.Reader, observed map[int]execution) ([]invocation, error) {
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 64<<10), 16<<20)
-	var calls []step
-	active := false
+	var calls []invocation
+	var prompt string
+	turn := 0
+	// current is the latest call, which may not be exported, so a tool step
+	// never attaches to an earlier call.
+	var current *invocation
 	for scan.Scan() {
 		if len(bytes.TrimSpace(scan.Bytes())) == 0 {
 			continue
@@ -66,21 +84,57 @@ func latestCalls(r io.Reader, observed map[int]execution) ([]step, error) {
 		}
 		switch item.Type {
 		case "USER_INPUT":
-			active = true
-			calls = nil
+			turn++
+			prompt = transcript.UserRequest(item.Content)
+			current = nil
 		case "PLANNER_RESPONSE":
-			if active && strings.TrimSpace(item.Model) != "" && !item.Created.IsZero() {
-				calls = append(calls, item)
+			// A call that cannot be exported keeps the previous one as the
+			// owner of later tool steps, as before.
+			if turn == 0 || strings.TrimSpace(item.Model) == "" || item.Created.IsZero() {
+				continue
 			}
+			first := len(calls) == 0 || calls[len(calls)-1].turn != turn
+			call := invocation{step: item, turn: turn, first: first, ended: item.Created}
+			if first {
+				call.prompt = prompt
+			}
+			calls = append(calls, call)
+			current = &calls[len(calls)-1]
 		default:
-			if rec, ok := observed[item.Index]; ok && len(calls) > 0 {
-				attachExecution(calls[len(calls)-1].Calls, rec, item)
+			if current == nil {
+				continue
+			}
+			if item.Created.After(current.ended) {
+				current.ended = item.Created
+			}
+			if rec, ok := observed[item.Index]; ok {
+				attachExecution(current.Calls, rec, item)
 			}
 		}
 	}
 	return calls, scan.Err()
 }
 
+// pendingFrom returns the index of the first call capture may export. With
+// a checkpoint, that is the oldest call, and capture skips the ones the
+// checkpoint covers. A Stop that failed or was skipped is then sent by the
+// next one, as the Claude Code hook resends from its saved offset. Without a
+// checkpoint, for example for a resumed session whose state was cleaned up,
+// only the latest turn is sent, not the whole history.
+func pendingFrom(calls []invocation, last int) int {
+	if last >= 0 || len(calls) == 0 {
+		return 0
+	}
+	latest := calls[len(calls)-1].turn
+	for i, call := range calls {
+		if call.turn == latest {
+			return i
+		}
+	}
+	return 0
+}
+
+// Hook handles capture from the global hook group.
 func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	// An empty JSON object leaves the host's stop decision alone.
 	defer func() { _, _ = io.WriteString(stdout, "{}\n") }()
@@ -92,6 +146,18 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	if event.Conversation == "" {
 		return nil
 	}
+	// The data paths name the client. The CLI sends them under
+	// antigravity-cli; an event without them is treated as the CLI's, as
+	// before desktop capture existed. IDE sessions are not captured.
+	client := eventSurface(event.Transcript, event.Artifacts)
+	switch client {
+	case ideSurface:
+		return nil
+	case "":
+		client = cliSurface
+	case cliSurface, desktopSurface:
+	}
+	event.surface = client
 	if event.Event == "PostToolUse" {
 		if err := rememberTool(event); err != nil {
 			logger.Printf("agy: capture tool: %v", err)
@@ -101,12 +167,35 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	if event.Event != "Stop" || event.Transcript == "" {
 		return nil
 	}
+	if client == desktopSurface && (eventSurface(event.Transcript) != desktopSurface || (event.FullyIdle != nil && !*event.FullyIdle)) {
+		return nil
+	}
+	// Without a home directory the path stays as sent, and opening it fails
+	// in capture, which logs the error like every other capture failure.
+	if home, err := os.UserHomeDir(); err == nil {
+		event.Transcript = expandHome(event.Transcript, home)
+	}
+	// The 22 seconds cover waiting for a concurrent Stop and this export.
 	ctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
-	if err := capture(ctx, event, logger); err != nil {
+	if err := captureExclusive(ctx, event, logger); err != nil {
 		logger.Printf("agy: capture: %v", err)
 	}
 	return nil
+}
+
+// captureExclusive serialises Stop exports for one conversation, so two Stop
+// hooks do not send the same calls. The lock is separate from the session
+// lock, so PostToolUse can still record results during an export. The
+// kernel releases it if the host kills this process. A Stop that gives up
+// waiting loses nothing: the next one exports from the checkpoint.
+func captureExclusive(ctx context.Context, e hookEvent, logger *log.Logger) error {
+	lock, err := filelock.AcquireContext(ctx, e.statePath()+".capture.lock")
+	if err != nil {
+		return fmt.Errorf("wait for concurrent export: %w", err)
+	}
+	defer lock.Release()
+	return capture(ctx, e, logger)
 }
 
 func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
@@ -115,23 +204,26 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 		return err
 	}
 	defer f.Close()
-	// The lock is held only to read a snapshot and to record each confirmed
-	// step. Exporting under it would block PostToolUse in other processes,
-	// which wait 2s, and a killed export would leave the lock behind.
+	// The session lock is held only to read a snapshot and to record each
+	// confirmed step. Exporting under it would block PostToolUse in other
+	// processes, which wait 2s, and a killed export would leave the lock
+	// behind. captureExclusive holds a kernel lock for the export instead.
 	var snap session
-	if err := updateSession(e.Conversation, func(state *session, _ string) error {
+	if err := updateSession(e.statePath(), func(state *session, _ string) error {
 		snap = *state
 		return nil
 	}); err != nil {
 		return err
 	}
-	calls, err := latestCalls(f, snap.Tools)
+	calls, err := transcriptCalls(f, snap.Tools)
 	if err != nil || len(calls) == 0 {
 		return err
 	}
 	if calls[len(calls)-1].Index <= snap.Last {
 		return nil
 	}
+	from := pendingFrom(calls, snap.Last)
+	latestTurn := calls[len(calls)-1].turn
 	mode := envconfig.ResolveContentMode(logger)
 	protocol, err := envconfig.ResolveGenerationTransport()
 	if err != nil {
@@ -156,18 +248,27 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 	}
 	defer shutdown(client.Shutdown)
 	dest := history.AgyLiveDestination()
-	for i, s := range calls {
+	for i := from; i < len(calls); i++ {
+		call := calls[i]
+		s := call.step
 		if s.Index <= snap.Last {
 			continue
 		}
-		end := time.Now().UTC()
-		reason := e.Reason
-		if i+1 < len(calls) {
-			end = calls[i+1].Created
-			reason = ""
+		end, reason := time.Now().UTC(), e.Reason
+		switch {
+		case i+1 < len(calls) && calls[i+1].turn == call.turn:
+			end, reason = calls[i+1].Created, ""
+		case i+1 < len(calls):
+			// The next user message says nothing about when this call
+			// ended, which can be hours earlier.
+			end, reason = call.ended, ""
 		}
-		start, gen := mapStep(e, s, i == 0, end, reason, mode, envconfig.ResolveRedactInput(logger))
-		if i > 0 {
+		turnEvent := e
+		if call.turn != latestTurn || turnEvent.Prompt == "" {
+			turnEvent.Prompt = call.prompt
+		}
+		start, gen := mapStep(turnEvent, s, call.first, end, reason, mode, envconfig.ResolveRedactInput(logger))
+		if !call.first && i > 0 {
 			gen.Input = toolResults(calls[i-1].Calls, mode)
 		}
 		var callErr error
@@ -181,7 +282,7 @@ func capture(ctx context.Context, e hookEvent, logger *log.Logger) error {
 			return err
 		}
 		last := i+1 == len(calls)
-		if err := updateSession(e.Conversation, func(state *session, path string) error {
+		if err := updateSession(e.statePath(), func(state *session, path string) error {
 			state.Last = max(state.Last, s.Index)
 			if state.Exported == nil {
 				state.Exported = map[string]map[int]bool{}
@@ -217,12 +318,16 @@ func shutdown(fn func(context.Context) error) {
 
 func mapStep(e hookEvent, s step, first bool, end time.Time, reason string, mode agento11y.ContentCaptureMode, redactPrompt bool) (agento11y.GenerationStart, agento11y.Generation) {
 	version := envconfig.ResolveAgentVersion("")
+	builtInTags := tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD, ContentCapture: mode})
+	if e.surface != "" {
+		builtInTags["agy.surface"] = string(e.surface)
+	}
 	start := agento11y.GenerationStart{
-		ID:             transcript.GenerationID(e.Conversation, s.Index),
+		ID:             e.generationID(s.Index),
 		ConversationID: e.Conversation, AgentName: envconfig.ResolveAgentName("agy"), AgentVersion: version, EffectiveVersion: version,
 		Model: s.ModelRef(), Mode: agento11y.GenerationModeSync,
 		OperationName: "generateText", StartedAt: s.Created, ContentCapture: mode,
-		Tags: tags.Build(tags.BuiltinInputs{Entrypoint: "agy", Cwd: e.CWD, ContentCapture: mode}),
+		Tags: builtInTags,
 	}
 	if end.Before(s.Created) {
 		end = s.Created

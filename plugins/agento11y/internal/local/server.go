@@ -63,13 +63,27 @@ type Server struct {
 	guardsDigest [sha256.Size]byte
 	guardsEngine *guardeval.Engine
 	allowedHosts []string
-	mux          *http.ServeMux
-	forward      *forwardLoader
-	hub          *eventHub
-	shutdown     func()
+	// lookupEnv and getenv read the settings that come from the environment:
+	// the allowed hosts, LOCAL_WEB_DIR and the history import's transport.
+	// They read the process environment unless useEnv replaces them.
+	lookupEnv envconfig.Lookup
+	getenv    func(string) string
+	mux       *http.ServeMux
+	forward   *forwardLoader
+	hub       *eventHub
+	shutdown  func()
 	// eventPingInterval overrides defaultEventPingInterval for tests; zero
 	// uses the default.
 	eventPingInterval time.Duration
+
+	// ctx is the parent of the server's background work: the startup repair
+	// pass, the summary warm, history imports and forward dispatch. Close
+	// cancels it.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// background tracks the repair pass and the warm, so a teardown can wait
+	// for them.
+	background sync.WaitGroup
 
 	// warmStore fills the summary cache in the background. Serve sets it;
 	// a nil hook means no warming. warmOnce keeps the first viewer read the
@@ -89,6 +103,14 @@ type Server struct {
 	// only: the ledger is the durable record of what was imported, so a run
 	// list that does not survive a restart costs nothing.
 	importRuns []*importRun
+	// runImportFn runs one import. Tests replace it to hold a run open.
+	runImportFn importRunner
+	// imports tracks running imports. An import exports into this server, so
+	// teardown waits for it before the HTTP server stops. Once importsClosed
+	// is set, a new import is refused rather than added to a WaitGroup that
+	// teardown already waits on.
+	imports       sync.WaitGroup
+	importsClosed bool
 }
 
 // NewServer builds a Server backed by the given storage. logger may be
@@ -115,24 +137,55 @@ func newServer(storage *Storage, logger *log.Logger, configPath, guardsPath stri
 	}
 	guardConfig := guardeval.Config{RulesPath: guardsPath, Logger: logger}
 	s := &Server{
-		storage:      storage,
-		logger:       logger,
-		configPath:   configPath,
-		guards:       guardConfig,
-		allowedHosts: allowedHostsFromEnv(),
-		now:          func() time.Time { return time.Now().UTC() },
-		forward:      newForwardLoader(configPath, logger),
-		hub:          newEventHub(),
+		storage:    storage,
+		logger:     logger,
+		configPath: configPath,
+		guards:     guardConfig,
+		lookupEnv:  envconfig.LookupEnv,
+		getenv:     os.Getenv,
+		now:        func() time.Time { return time.Now().UTC() },
+		forward:    newForwardLoader(configPath, logger),
+		hub:        newEventHub(),
 	}
+	s.allowedHosts = allowedHostsFromEnv(s.lookupEnv)
+	s.ctx, s.cancel = context.WithCancel(context.Background())
+	s.forward.ctx = s.ctx
+	s.runImportFn = s.runImport
 	s.mux = s.routes()
 	return s
 }
 
-// Close releases server resources. It closes the event hub so open SSE
-// connections return promptly instead of holding the HTTP shutdown
-// deadline. Safe to call more than once.
+// useEnv makes the server read its environment settings from env, a resolved
+// environment as dotenv.Resolve returns it, instead of the process
+// environment. Call it before the server handles a request.
+func (s *Server) useEnv(env map[string]string) {
+	s.lookupEnv = func(suffix string) (string, string, bool) { return envconfig.LookupMap(env, suffix) }
+	s.getenv = func(key string) string { return env[key] }
+	s.allowedHosts = allowedHostsFromEnv(s.lookupEnv)
+}
+
+// Close releases server resources. It cancels the server's background work
+// and closes the event hub, so open SSE connections return promptly instead
+// of holding the HTTP shutdown deadline. Safe to call more than once.
 func (s *Server) Close() {
+	s.cancel()
 	s.hub.closeAll()
+}
+
+// waitBackground waits for the repair pass and the summary warm. Call it after
+// Close, once no handler is running, because a handler starts the warm.
+func (s *Server) waitBackground() {
+	s.background.Wait()
+}
+
+// waitImports refuses new history imports and waits for the running ones. Call
+// it after Close, which cancels them, and while the HTTP server still serves,
+// so the last batch of each import can still reach this server.
+func (s *Server) waitImports() {
+	s.importMu.Lock()
+	s.importsClosed = true
+	s.importMu.Unlock()
+	s.imports.Wait()
 }
 
 // SetShutdown sets the function the shutdown endpoint calls after accepting a
@@ -142,13 +195,13 @@ func (s *Server) SetShutdown(shutdown func()) {
 }
 
 // WarmSummariesOnFirstRead arms the background summary-cache warm. The warm
-// starts once the first viewer read has answered, and stops when ctx is
-// done. Nothing warms before that read. Several commands start a daemon
+// starts once the first viewer read has answered, and stops when Close is
+// called. Nothing warms before that read. Several commands start a daemon
 // without opening the viewer: an agent session in local mode, `local start`,
 // `local restart`, `history import`. Warming at startup would make each of
 // them decode the whole store and hold it resident until the daemon exits.
-func (s *Server) WarmSummariesOnFirstRead(ctx context.Context) {
-	s.warmStore = func() { s.storage.warmSummaries(ctx) }
+func (s *Server) WarmSummariesOnFirstRead() {
+	s.warmStore = func() { s.storage.warmSummaries(s.ctx) }
 }
 
 // warmSummariesInBackground starts the warm the first time a viewer read
@@ -158,7 +211,7 @@ func (s *Server) warmSummariesInBackground() {
 	if s.warmStore == nil {
 		return
 	}
-	s.warmOnce.Do(func() { go s.warmStore() })
+	s.warmOnce.Do(func() { s.background.Go(s.warmStore) })
 }
 
 func (s *Server) routes() *http.ServeMux {
@@ -187,12 +240,14 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/metrics/tokens", s.handleTokenMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/tools", s.handleToolMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/skills-tools", s.handleSkillsToolsMetrics)
+	mux.HandleFunc("GET /api/v1/metrics/guards", s.handleGuardMetrics)
 	mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
 	mux.HandleFunc("POST /api/v1/config:preview", s.handlePreviewConfig)
 	mux.HandleFunc("PUT /api/v1/config", s.handleSaveConfig)
 	mux.HandleFunc("PATCH /api/v1/config", s.handlePatchConfig)
 	mux.HandleFunc("GET /api/v1/guards", s.handleGetGuards)
 	mux.HandleFunc("PUT /api/v1/guards", s.handlePutGuards)
+	mux.HandleFunc("GET /api/v1/guards/events", s.handleGuardEvents)
 	mux.HandleFunc("GET /api/v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleConversationDetail(w, r, r.PathValue("id"))
 	})
@@ -284,8 +339,8 @@ func documentCSP(nonce string) string {
 // at the web/ source dir, so the frontend can be iterated on with a
 // browser reload instead of a Go rebuild. Unset returns the embedded copy.
 // Dev-only convenience — no caching, no file watching.
-func devAsset(name string, embedded []byte) []byte {
-	dir, _, ok := envconfig.LookupEnv("LOCAL_WEB_DIR")
+func (s *Server) devAsset(name string, embedded []byte) []byte {
+	dir, _, ok := s.lookupEnv("LOCAL_WEB_DIR")
 	if !ok {
 		return embedded
 	}
@@ -297,7 +352,7 @@ func devAsset(name string, embedded []byte) []byte {
 
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	nonce := rand.Text()
-	body := devAsset("index.html", indexHTML)
+	body := s.devAsset("index.html", indexHTML)
 	if !bytes.Contains(body, []byte(noncePlaceholder)) {
 		s.logger.Printf("local: index.html missing CSP nonce placeholder %q", noncePlaceholder)
 	}
@@ -317,7 +372,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleAppCSS(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
-	_, _ = w.Write(devAsset("app.css", appCSS))
+	_, _ = w.Write(s.devAsset("app.css", appCSS))
 }
 
 // handleAppJS serves the compiled viewer. A compile error is reported as a 500
@@ -325,7 +380,7 @@ func (s *Server) handleAppCSS(w http.ResponseWriter, _ *http.Request) {
 // send whoever edited the source looking at the browser console for a runtime
 // fault that is not there.
 func (s *Server) handleAppJS(w http.ResponseWriter, _ *http.Request) {
-	bundle, err := viewerBundle()
+	bundle, err := viewerBundle(s.lookupEnv)
 	if err != nil {
 		s.logger.Printf("local: viewer bundle failed: %v", err)
 		http.Error(w, "viewer bundle failed:\n"+err.Error(), http.StatusInternalServerError)
@@ -713,6 +768,7 @@ func (s *Server) handleHookEvaluate(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
+	start := time.Now()
 	resp, localTransform, err := s.localEngine().EvaluateWithTransform(ctx, req)
 	if err != nil {
 		if isCallerAbort(err) {
@@ -721,33 +777,46 @@ func (s *Server) handleHookEvaluate(w http.ResponseWriter, r *http.Request) {
 		}
 		// A local timeout is an evaluation failure, not a Cloud fail-open: the
 		// ruleset did not finish, so the call is denied rather than relayed.
-		s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(guardeval.FromHookResponse(denyFromCloudError(body, err))))
+		resp = guardeval.FromHookResponse(denyFromCloudError(body, err))
+		s.answerHook(w, r, req, start, resp, resp, guardDecidedNone)
 		return
 	}
 	if resp.Action == agento11y.HookActionDeny {
-		s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(resp))
+		s.answerHook(w, r, req, start, resp, resp, guardDecidedLocal)
 		return
 	}
 
 	// Never chain a payload another daemon relayed here, which would loop.
-	if !isForwardedRequest(r) && cfg.hookURL != "" {
-		relayBody, redacted, prepareErr := prepareHookRelayBody(body, req, localTransform, s.logger)
-		if prepareErr != nil {
-			prepareErr = s.forward.recordHookFailure("prepare Cloud hook relay: %v", prepareErr)
-			if cfg.failOpen {
-				s.forward.recordFailOpen()
-			} else {
-				resp = guardeval.FromHookResponse(denyFromCloudError(body, prepareErr))
-			}
-		} else {
-			if redacted {
-				// AGENTO11Y_DEBUG only: confirms relay redaction without logging values.
-				s.logger.Printf("local guards: relaying a redacted body to Cloud")
-			}
-			s.chainHookEvaluate(ctx, cfg, body, relayBody, localTransform, &resp)
-		}
+	if isForwardedRequest(r) || cfg.hookURL == "" {
+		s.answerHook(w, r, req, start, resp, resp, guardDecidedLocal)
+		return
 	}
-	s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(resp))
+	// mergeCloudVerdict builds new slices, so a shallow copy keeps the local
+	// verdict for the guard record.
+	local := resp
+	relayBody, redacted, prepareErr := prepareHookRelayBody(body, req, localTransform, s.logger)
+	if prepareErr != nil {
+		prepareErr = s.forward.recordHookFailure("prepare Cloud hook relay: %v", prepareErr)
+		if cfg.failOpen {
+			s.forward.recordFailOpen()
+		} else {
+			resp = guardeval.FromHookResponse(denyFromCloudError(body, prepareErr))
+		}
+		s.answerHook(w, r, req, start, resp, local, guardDecidedNone)
+		return
+	}
+	if redacted {
+		// AGENTO11Y_DEBUG only: confirms relay redaction without logging values.
+		s.logger.Printf("local guards: relaying a redacted body to Cloud")
+	}
+	switch s.chainHookEvaluate(ctx, cfg, body, relayBody, localTransform, &resp) {
+	case cloudAborted:
+		s.writeJSON(w, http.StatusOK, encodeHookEvaluateResponse(resp))
+	case cloudOK:
+		s.answerHook(w, r, req, start, resp, local, guardDecidedCloud)
+	default:
+		s.answerHook(w, r, req, start, resp, local, guardDecidedNone)
+	}
 }
 
 func prepareHookRelayBody(body []byte, req agento11y.HookEvaluateRequest, localTransform *guardeval.Transform, logger *log.Logger) ([]byte, bool, error) {
@@ -774,17 +843,17 @@ func prepareHookRelayBody(body []byte, req agento11y.HookEvaluateRequest, localT
 // uses whatever of ctx remains after local evaluation, so the two stages
 // share the agent's hook budget. On failure, fail-open keeps the local
 // verdict; fail-closed returns an evaluation-failure deny.
-func (s *Server) chainHookEvaluate(ctx context.Context, cfg forwardConfig, originalBody, body []byte, localTransform *guardeval.Transform, resp *guardeval.Response) {
+func (s *Server) chainHookEvaluate(ctx context.Context, cfg forwardConfig, originalBody, body []byte, localTransform *guardeval.Transform, resp *guardeval.Response) cloudResult {
 	timeout := time.Duration(cfg.timeoutMs) * time.Millisecond
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = time.Until(deadline)
 		if timeout <= 0 {
 			if cfg.failOpen {
 				s.forward.recordFailOpen()
-			} else {
-				*resp = guardeval.FromHookResponse(denyFromCloudError(originalBody, context.DeadlineExceeded))
+				return cloudFailOpen
 			}
-			return
+			*resp = guardeval.FromHookResponse(denyFromCloudError(originalBody, context.DeadlineExceeded))
+			return cloudFailClosed
 		}
 	}
 
@@ -792,20 +861,38 @@ func (s *Server) chainHookEvaluate(ctx context.Context, cfg forwardConfig, origi
 	switch {
 	case err == nil:
 		mergeCloudVerdict(resp, cloud, localTransform, s.logger)
+		return cloudOK
 	case isCallerAbort(err):
 		// The agent stopped waiting, so whatever this handler writes is not a
 		// verdict anything acted on. Leaving the counters alone here is the
 		// same call evaluateCloudHook makes for the failure ring: a count of
 		// abandoned waits would report unchecked allows that never happened.
+		return cloudAborted
 	case cfg.failOpen:
 		// The agent cannot tell this allow from a Cloud allow, so count it:
 		// the failure ring is cleared by the next success, and a guard that
 		// silently stopped enforcing would otherwise leave no trace.
 		s.forward.recordFailOpen()
+		return cloudFailOpen
 	default:
 		*resp = guardeval.FromHookResponse(denyFromCloudError(originalBody, err))
+		return cloudFailClosed
 	}
 }
+
+// cloudResult is how a Cloud hook call ended.
+type cloudResult int
+
+const (
+	// cloudOK merged a Cloud verdict.
+	cloudOK cloudResult = iota
+	// cloudAborted means the caller stopped waiting, so no verdict was acted on.
+	cloudAborted
+	// cloudFailOpen kept the local verdict without a Cloud answer.
+	cloudFailOpen
+	// cloudFailClosed replaced the verdict with an evaluation-failure deny.
+	cloudFailClosed
+)
 
 // mergeCloudVerdict folds a Cloud response into the local one. Cloud decides
 // the action, so its rule id and reason travel with it even when empty:
@@ -927,8 +1014,12 @@ type configResponse struct {
 	// StackURL is the stack `agento11y login` was pointed at, read back so the
 	// connect flow can prefill its setup-page link. It is read-only: it is not
 	// part of Settings, so a save never writes or deletes it.
-	StackURL      string        `json:"stackUrl"`
-	ForwardStatus forwardStatus `json:"forwardStatus"`
+	StackURL string `json:"stackUrl"`
+	// Generation transport is read-only status, resolved even with forwarding
+	// off. Read or selection failures leave the protocol empty, not defaulted.
+	GenerationProtocol      string        `json:"generationProtocol"`
+	GenerationProtocolError string        `json:"generationProtocolError"`
+	ForwardStatus           forwardStatus `json:"forwardStatus"`
 	// LocalGuards reports local-rule posture separately from Cloud forwarding;
 	// either can be active without the other.
 	LocalGuards localGuardsStatus `json:"localGuards"`
@@ -955,7 +1046,7 @@ type configPatchRequest struct {
 // handleGetConfig hydrates Settings from the current config.env and returns
 // them with a rendered preview. Only the page-managed keys are exposed.
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
-	s.writeConfigResponse(w, dotenv.LoadDotenv(s.configPath, s.logger))
+	s.writeConfigResponse(w)
 }
 
 // stackURLFrom reads the saved stack URL. STACK_URL has no alias family:
@@ -1003,7 +1094,7 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	// Re-read so the response reflects the normalised on-disk state (dropped
 	// defaults, deleted keys), which the client adopts as its saved snapshot.
-	s.writeConfigResponse(w, dotenv.LoadDotenv(s.configPath, s.logger))
+	s.writeConfigResponse(w)
 }
 
 func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
@@ -1039,13 +1130,29 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "patch config: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.writeConfigResponse(w, dotenv.LoadDotenv(s.configPath, s.logger))
+	s.writeConfigResponse(w)
 }
 
-// writeConfigResponse renders the whole response from one config.env snapshot,
-// so the settings, the preview and the stack URL cannot come from separate
-// reads of a file another writer is changing.
-func (s *Server) writeConfigResponse(w http.ResponseWriter, env map[string]string) {
+// writeConfigResponse renders settings, preview, stack URL and protocol from
+// one config.env snapshot. Read and protocol errors are status data: they must
+// not turn an already-persisted settings save into an HTTP failure.
+func (s *Server) writeConfigResponse(w http.ResponseWriter) {
+	env, readErr := dotenv.ReadDotenv(s.configPath, s.logger)
+	var protocol, protocolError string
+	if readErr != nil {
+		protocolError = "read config: " + readErr.Error()
+	} else {
+		reader := envReader{file: env}
+		selected, err := envconfig.SelectGenerationTransportWith(func(suffix string) (string, string, bool) {
+			value, key := reader.family(suffix)
+			return value, key, key != ""
+		})
+		if err != nil {
+			protocolError = err.Error()
+		} else {
+			protocol = string(selected)
+		}
+	}
 	settings := ParseSettings(env)
 	preview, err := dotenv.RenderManaged(settings.previewUpdates())
 	if err != nil {
@@ -1053,12 +1160,14 @@ func (s *Server) writeConfigResponse(w http.ResponseWriter, env map[string]strin
 		return
 	}
 	s.writeJSON(w, http.StatusOK, configResponse{
-		Settings:      settings,
-		Preview:       string(preview),
-		Path:          displayConfigPath(s.configPath),
-		StackURL:      stackURLFrom(env),
-		ForwardStatus: s.forward.status(),
-		LocalGuards:   s.localGuardsStatus(),
+		Settings:                settings,
+		Preview:                 string(preview),
+		Path:                    displayConfigPath(s.configPath),
+		StackURL:                stackURLFrom(env),
+		GenerationProtocol:      protocol,
+		GenerationProtocolError: protocolError,
+		ForwardStatus:           s.forward.status(),
+		LocalGuards:             s.localGuardsStatus(),
 	})
 }
 
@@ -1124,7 +1233,7 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	exact := hasBefore || workspace != nil || tool != nil || skill != nil
 	facets.Limit, facets.Since, facets.Before = limit, since, before
 	facets.Workspace, facets.Tool, facets.Skill, facets.Exact = workspace, tool, skill, exact
-	convs, total, err := s.storage.ListConversations(facets)
+	convs, total, err := s.storage.ListConversations(r.Context(), facets)
 	if err != nil {
 		s.logger.Printf("local: list conversations: %v", err)
 		http.Error(w, "list conversations: "+err.Error(), http.StatusInternalServerError)
@@ -1242,7 +1351,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	hits, err := s.storage.SearchConversations(q, limit)
+	hits, err := s.storage.SearchConversations(r.Context(), q, limit)
 	if err != nil {
 		s.logger.Printf("local: search: %v", err)
 		http.Error(w, "search: "+err.Error(), http.StatusInternalServerError)
@@ -1298,7 +1407,7 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
-	points, used, err := s.storage.TokenUsagePoints(TokenUsageOptions{
+	points, used, err := s.storage.TokenUsagePoints(r.Context(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: workspace, Interval: interval,
 		Agent: r.URL.Query().Get("agent"),
 	})
@@ -1346,7 +1455,7 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 	}
 	facets.Limit, facets.Since, facets.Before = limit, since, before
 	facets.Workspace, facets.Tool, facets.Skill, facets.Order = workspace, tool, skill, order
-	rows, matched, aggregate, err := s.storage.ConversationMetrics(facets)
+	rows, matched, aggregate, err := s.storage.ConversationMetrics(r.Context(), facets)
 	if err != nil {
 		s.logger.Printf("local: conversation metrics: %v", err)
 		http.Error(w, "conversation metrics: "+err.Error(), http.StatusInternalServerError)
@@ -1421,7 +1530,7 @@ func (s *Server) handleToolMetrics(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := s.storage.ToolUsage(ConversationListOptions{
+	rows, err := s.storage.ToolUsage(r.Context(), ConversationListOptions{
 		Limit: limit, Since: since, Before: before, Workspace: workspace,
 	})
 	if err != nil {
@@ -1450,7 +1559,7 @@ func (s *Server) handleSkillsToolsMetrics(w http.ResponseWriter, r *http.Request
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
-	metrics, err := s.storage.SkillsToolsMetrics(ToolAnalyticsOptions{
+	metrics, err := s.storage.SkillsToolsMetrics(r.Context(), ToolAnalyticsOptions{
 		Since: since, Before: before, Workspace: workspace, Interval: interval,
 	})
 	if err != nil {

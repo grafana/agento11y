@@ -55,7 +55,7 @@ var lookPath = exec.LookPath
 // agentProbes is the detection/probe table. Grok Build (formerly Cursor) is
 // hook-based and its effective version is the shared agento11y binary's.
 var agentProbes = []agentProbe{
-	{name: "agy", bin: "agy", status: agy.Status, configBased: true, notInstalledLabel: "not configured", note: "current workspace hooks"},
+	{name: "agy", bin: "agy", status: agy.Status, configBased: true, notInstalledLabel: "not configured", note: "global hooks for the Antigravity CLI and desktop app"},
 	{name: "kiro", bin: "kiro-cli", status: kiro.Status, configBased: true, notInstalledLabel: "not configured", note: "experimental; current workspace hooks"},
 	{name: "claude", bin: "claude", status: claudecode.Status, configBased: true},
 	{name: "codex", bin: "codex", status: codex.Status},

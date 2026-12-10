@@ -10,7 +10,10 @@ import (
 	"bufio"
 	"io"
 	"log"
+	"maps"
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -56,8 +59,22 @@ func HasCredentials() bool {
 }
 
 // ApplyEnv loads the dotenv file (see FilePath) and merges it into the
-// process environment. Supported alias families resolve source-first,
-// spelling-second:
+// process environment by the rules of Resolve. Returns the parsed dotenv map
+// for callers that need to introspect (tests).
+func ApplyEnv(logger *log.Logger) map[string]string {
+	fileEnv := LoadDotenv(FilePath(), logger)
+	for k, v := range Resolve(os.Environ(), fileEnv) {
+		if os.Getenv(k) != v {
+			_ = os.Setenv(k, v)
+		}
+	}
+	return fileEnv
+}
+
+// Resolve returns the environment that merging file into environ leaves,
+// without changing the process environment. environ holds KEY=value entries,
+// as os.Environ returns them, and file is a parsed dotenv map. Supported alias
+// families resolve source-first, spelling-second:
 //
 //	shell AGENTO11Y_* > shell SIGIL_* > file AGENTO11Y_* > file SIGIL_*
 //
@@ -66,10 +83,32 @@ func HasCredentials() bool {
 // child processes (including old binaries that only read SIGIL_*) observe one
 // consistent value. Blank or whitespace-only values count as unset at every
 // step. Keys outside the alias registry keep the old exact-key semantics:
-// the file value is applied only where the OS env is empty. Returns the
-// parsed dotenv map for callers that need to introspect (tests).
-func ApplyEnv(logger *log.Logger) map[string]string {
-	fileEnv := LoadDotenv(FilePath(), logger)
+// the file value is applied only where the OS env is empty.
+//
+// On Windows, keys from both sources are upper-cased, because variable names
+// there do not depend on case.
+func Resolve(environ []string, file map[string]string) map[string]string {
+	return resolve(environ, file, runtime.GOOS == "windows")
+}
+
+func resolve(environ []string, file map[string]string, foldCase bool) map[string]string {
+	if foldCase {
+		file = upperKeys(file)
+	}
+	out := make(map[string]string, len(environ)+len(file))
+	for _, kv := range environ {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		if foldCase {
+			k = strings.ToUpper(k)
+		}
+		// os.Getenv returns the first entry for a key that appears twice.
+		if _, seen := out[k]; !seen {
+			out[k] = v
+		}
+	}
 
 	aliasKeys := map[string]bool{}
 	for _, suffix := range envconfig.AliasSuffixes {
@@ -78,33 +117,40 @@ func ApplyEnv(logger *log.Logger) map[string]string {
 		aliasKeys[preferred] = true
 		aliasKeys[legacy] = true
 
-		winner, found := "", false
 		for _, candidate := range []string{
-			strings.TrimSpace(os.Getenv(preferred)),
-			strings.TrimSpace(os.Getenv(legacy)),
-			strings.TrimSpace(fileEnv[preferred]),
-			strings.TrimSpace(fileEnv[legacy]),
+			strings.TrimSpace(out[preferred]),
+			strings.TrimSpace(out[legacy]),
+			strings.TrimSpace(file[preferred]),
+			strings.TrimSpace(file[legacy]),
 		} {
 			if candidate != "" {
-				winner, found = candidate, true
+				out[preferred], out[legacy] = candidate, candidate
 				break
 			}
 		}
-		if found {
-			envconfig.SetBothEnv(suffix, winner)
-		}
 	}
 
-	for k, v := range fileEnv {
-		if aliasKeys[k] {
+	for k, v := range file {
+		if aliasKeys[k] || strings.TrimSpace(out[k]) != "" {
 			continue
 		}
-		if strings.TrimSpace(os.Getenv(k)) != "" {
-			continue
-		}
-		_ = os.Setenv(k, v)
+		out[k] = v
 	}
-	return fileEnv
+	return out
+}
+
+// upperKeys returns file with upper-case keys. When two keys differ only in
+// case, the first in sorted order wins, which is the upper-case spelling when
+// the file has it. So the result does not depend on map order.
+func upperKeys(file map[string]string) map[string]string {
+	out := make(map[string]string, len(file))
+	for _, k := range slices.Sorted(maps.Keys(file)) {
+		u := strings.ToUpper(k)
+		if _, taken := out[u]; !taken {
+			out[u] = file[k]
+		}
+	}
+	return out
 }
 
 // LoadDotenv parses the file at path, ignoring read errors: a missing,

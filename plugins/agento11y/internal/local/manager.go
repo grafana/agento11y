@@ -13,9 +13,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
 )
 
 // Status describes the running local receiver daemon.
@@ -107,6 +109,37 @@ func RemoveStatus(dir string) error {
 	return nil
 }
 
+// removeStatusIf deletes the status file only when it still records the
+// receiver s describes, so a receiver that finishes, or a Stop that races a
+// hook, cannot delete the status of a newer receiver.
+func removeStatusIf(dir string, s Status) error {
+	current, err := LoadStatus(dir)
+	if err != nil || current == nil {
+		return err
+	}
+	if current.PID != s.PID || current.StartedAt != s.StartedAt {
+		return nil
+	}
+	return RemoveStatus(dir)
+}
+
+// removeStaleStatus is removeStatusIf for Stop, which does not hold the serve
+// lock. A receiver writes its status only while it holds that lock, so Stop
+// takes the lock for the check and the delete. A receiver that starts in
+// between cannot write its status. While a receiver holds the lock, the
+// status file belongs to it, and nothing is removed.
+func removeStaleStatus(dir string, s Status) error {
+	lock, err := tryServeLock(dir)
+	if errors.Is(err, filelock.ErrBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	return removeStatusIf(dir, s)
+}
+
 // IsRunning probes the recorded daemon. Returns the status when the
 // process exists and the HTTP endpoint responds, otherwise nil.
 func IsRunning(dir string) (*Status, error) {
@@ -131,6 +164,12 @@ func IsRunning(dir string) (*Status, error) {
 // exclusive flock on dir/LockFile so a race between two `--local`
 // launches (or `agento11y local start`) cannot spawn duplicate daemons.
 func EnsureRunning(ctx context.Context, dir string, logger *log.Logger) (*Status, error) {
+	return ensureRunning(ctx, dir, logger, startDaemonFn)
+}
+
+// ensureRunning is EnsureRunning with the receiver launcher passed in as start.
+// It returns ctx's error when ctx ends while it waits for the start lock.
+func ensureRunning(ctx context.Context, dir string, logger *log.Logger, start func(ctx context.Context, dir string, logger *log.Logger) (*Status, error)) (*Status, error) {
 	if s, err := IsRunning(dir); err != nil {
 		return nil, err
 	} else if s != nil {
@@ -139,11 +178,11 @@ func EnsureRunning(ctx context.Context, dir string, logger *log.Logger) (*Status
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir: %w", err)
 	}
-	lock, err := acquireDaemonLock(dir)
+	lock, err := acquireDaemonLock(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.release()
+	defer lock.Release()
 	// Re-check inside the lock — a concurrent caller may have just
 	// finished spawning a healthy daemon while we were waiting.
 	if s, err := IsRunning(dir); err != nil {
@@ -151,17 +190,18 @@ func EnsureRunning(ctx context.Context, dir string, logger *log.Logger) (*Status
 	} else if s != nil {
 		return s, nil
 	}
+	// A record that Stop or removeStaleStatus keeps belongs to the receiver
+	// that holds serve.lock.
 	if s, err := LoadStatus(dir); err != nil {
 		return nil, err
 	} else if s != nil && pidAlive(s.PID) {
 		if _, err := Stop(dir); err != nil {
 			return nil, err
 		}
+	} else if s != nil {
+		_ = removeStaleStatus(dir, *s)
 	}
-
-	// Stale or missing — clean up and start.
-	_ = RemoveStatus(dir)
-	return startDaemonFn(ctx, dir, logger)
+	return start(ctx, dir, logger)
 }
 
 // startDaemonFn is a test seam — production points at startDaemon,
@@ -247,8 +287,10 @@ const drainTimeout = 3 * time.Second
 // stopTimeout bounds how long Stop waits for the daemon to exit.
 const stopTimeout = drainTimeout + 2*time.Second
 
-// Stop asks the recorded daemon to exit after verifying its identity. It
-// returns (false, nil) if no matching process is running. A dead health
+// Stop asks the recorded daemon to exit after verifying its identity. If the
+// recorded PID is not a live agento11y daemon, Stop sends no signal and
+// stopHost decides the result: (false, nil) for a stale record, (true, nil)
+// once a host releases serve.lock. A dead health
 // endpoint does not prevent termination because the daemon may be wedged.
 // Identity and timeout errors leave the status file in place.
 func Stop(dir string) (bool, error) {
@@ -264,8 +306,7 @@ func Stop(dir string) (bool, error) {
 		return false, fmt.Errorf("identify recorded daemon pid %d: %w", s.PID, err)
 	}
 	if proc == nil {
-		_ = RemoveStatus(dir)
-		return false, nil
+		return stopHost(dir, *s)
 	}
 	defer proc.close()
 
@@ -276,14 +317,14 @@ func Stop(dir string) (bool, error) {
 		graceDeadline := time.Now().Add(stopTimeout)
 		for time.Now().Before(graceDeadline) {
 			if !proc.alive() {
-				_ = RemoveStatus(dir)
+				_ = removeStaleStatus(dir, *s)
 				return true, nil
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
 	if !proc.alive() {
-		_ = RemoveStatus(dir)
+		_ = removeStaleStatus(dir, *s)
 		return true, nil
 	}
 	if err := proc.terminate(); err != nil {
@@ -297,12 +338,55 @@ func Stop(dir string) (bool, error) {
 	deadline := time.Now().Add(stopTimeout)
 	for time.Now().Before(deadline) {
 		if !proc.alive() {
-			_ = RemoveStatus(dir)
+			_ = removeStaleStatus(dir, *s)
 			return true, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false, fmt.Errorf("daemon (pid %d) did not exit within %s", s.PID, stopTimeout)
+}
+
+// stopHost stops a receiver whose recorded PID is not an agento11y daemon,
+// such as an app that runs the receiver in its own process. That process does
+// not exit when the receiver stops, so Stop sends it no signal and waits for
+// serve.lock instead. A free lock means the record is stale.
+func stopHost(dir string, s Status) (bool, error) {
+	if !pidAlive(s.PID) || !serveLockHeld(dir) {
+		_ = removeStaleStatus(dir, s)
+		return false, nil
+	}
+	if endpointAlive(s.Endpoint) {
+		var refused *shutdownRefusedError
+		if err := requestShutdown(s.Endpoint); errors.As(err, &refused) {
+			// A reply other than 202 comes from something that is not a
+			// receiver, so the record is stale. While serve.lock is held,
+			// the holder replaces the record, so it stays.
+			_ = removeStaleStatus(dir, s)
+			return false, nil
+		}
+	}
+	// Without a live endpoint, or when the POST got no reply, the host may
+	// already be draining, so only the wait is left.
+	deadline := time.Now().Add(stopTimeout)
+	for serveLockHeld(dir) {
+		if !time.Now().Before(deadline) {
+			return false, fmt.Errorf("receiver in pid %d did not release %s within %s", s.PID, ServeLockFile, stopTimeout)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = removeStaleStatus(dir, s)
+	return true, nil
+}
+
+// shutdownRefusedError reports a reply other than 202 to POST
+// /api/v1/shutdown.
+type shutdownRefusedError struct {
+	url  string
+	code int
+}
+
+func (e *shutdownRefusedError) Error() string {
+	return fmt.Sprintf("POST %s returned HTTP %d", e.url, e.code)
 }
 
 func requestShutdown(endpoint string) error {
@@ -325,7 +409,7 @@ func requestShutdown(endpoint string) error {
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("POST %s returned HTTP %d", req.URL, resp.StatusCode)
+		return &shutdownRefusedError{url: req.URL.String(), code: resp.StatusCode}
 	}
 	return nil
 }
@@ -337,83 +421,196 @@ func requestShutdown(endpoint string) error {
 // restarts. Writes the status file and blocks until ctx is done or a
 // SIGTERM is received.
 func Serve(ctx context.Context, dir string, port int, logger *log.Logger) error {
-	storage, err := NewStorage(dir)
+	rs, err := startServer(ctx, dir, port, logger, serveOptions{})
 	if err != nil {
 		return err
 	}
+	return rs.wait()
+}
+
+// serveOptions holds the settings that differ by host. The zero value is what
+// `agento11y local serve` uses.
+type serveOptions struct {
+	// configPath is the config.env the server reads. Empty means
+	// dotenv.FilePath().
+	configPath string
+	// env replaces the process environment for the server's environment
+	// settings when non-nil. It is a resolved environment, as dotenv.Resolve
+	// returns it.
+	env map[string]string
+}
+
+type runningServer struct {
+	dir     string
+	status  Status
+	srv     *Server
+	httpSrv *http.Server
+	lock    *filelock.Lock
+
+	// ctx is done once shutdown starts: the caller's ctx ended, or a client
+	// sent POST /api/v1/shutdown.
+	ctx      context.Context
+	stop     context.CancelFunc
+	serveErr chan error
+
+	// cancelRequests ends every request context. Teardown calls it once the
+	// HTTP drain is over, so a hook evaluation in the drain still finishes
+	// and a long viewer read stops at its next file.
+	cancelRequests context.CancelFunc
+
+	// requests tracks running handlers. The handlers that store generations
+	// call persistGenerations, which takes no context, so a handler can
+	// outlive the HTTP drain. Once closing is
+	// set, a late request is refused rather than added to a WaitGroup that
+	// teardown already waits on.
+	requestsMu sync.Mutex
+	closing    bool
+	requests   sync.WaitGroup
+
+	waitOnce sync.Once
+	waitErr  error
+}
+
+// startServer starts a receiver on dir and returns once it serves and its
+// status file exists. It fails when another receiver holds dir's serve lock.
+func startServer(ctx context.Context, dir string, port int, logger *log.Logger, opts serveOptions) (*runningServer, error) {
+	storage, err := NewStorage(dir)
+	if err != nil {
+		return nil, err
+	}
+	lock, err := acquireServeLock(dir)
+	if err != nil {
+		return nil, err
+	}
 	listener, err := listenLocal(port)
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		lock.Release()
+		return nil, fmt.Errorf("listen: %w", err)
 	}
 	actualPort := listener.Addr().(*net.TCPAddr).Port
+	configPath := opts.configPath
+	if configPath == "" {
+		configPath = dotenv.FilePath()
+	}
 	serveCtx, stopServe := context.WithCancel(ctx)
-	defer stopServe()
-	srv := NewServer(storage, logger, dotenv.FilePath())
+	srv := NewServer(storage, logger, configPath)
+	if opts.env != nil {
+		srv.useEnv(opts.env)
+	}
 	srv.SetShutdown(stopServe)
-	httpSrv := &http.Server{
-		Handler:           srv,
+	requestsCtx, cancelRequests := context.WithCancel(context.Background())
+	rs := &runningServer{
+		dir:            dir,
+		srv:            srv,
+		lock:           lock,
+		ctx:            serveCtx,
+		stop:           stopServe,
+		cancelRequests: cancelRequests,
+		status: Status{
+			PID:       os.Getpid(),
+			Port:      actualPort,
+			Endpoint:  fmt.Sprintf("http://127.0.0.1:%d", actualPort),
+			StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		},
+		serveErr: make(chan error, 1),
+	}
+	rs.httpSrv = &http.Server{
+		Handler:           rs,
 		ReadHeaderTimeout: 5 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return requestsCtx },
 	}
 
-	status := Status{
-		PID:       os.Getpid(),
-		Port:      actualPort,
-		Endpoint:  fmt.Sprintf("http://127.0.0.1:%d", actualPort),
-		StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
-	}
 	// A history import exports through this same address, so the server has to
 	// know it. The port is only settled once the listener exists.
-	srv.SetLocalEndpoint(status.Endpoint)
+	srv.SetLocalEndpoint(rs.status.Endpoint)
 	// The summary cache starts empty, so without this the viewer decodes the
 	// whole store one request at a time after a restart.
-	srv.WarmSummariesOnFirstRead(serveCtx)
-	if err := SaveStatus(dir, status); err != nil {
+	srv.WarmSummariesOnFirstRead()
+	if err := SaveStatus(dir, rs.status); err != nil {
+		stopServe()
+		cancelRequests()
+		srv.Close()
 		_ = listener.Close()
-		return fmt.Errorf("save status: %w", err)
+		lock.Release()
+		return nil, fmt.Errorf("save status: %w", err)
 	}
-	defer func() { _ = RemoveStatus(dir) }()
 
 	if logger != nil {
-		logger.Printf("local: serving on %s (dir=%s)", status.Endpoint, dir)
+		logger.Printf("local: serving on %s (dir=%s)", rs.status.Endpoint, dir)
 	}
 
 	// The pass starts only after the status file exists: the process that
 	// spawned this daemon waits 5 seconds for that file, and stamping a large
 	// store takes longer. On the way out the pass stops at the next file, so
 	// waiting for it costs one file scan.
-	repairCtx, cancelRepair := context.WithCancel(serveCtx)
-	repairDone := make(chan struct{})
-	go func() {
-		defer close(repairDone)
-		repairStoreOnStartup(repairCtx, storage, srv.hub)
-	}()
-	defer func() {
-		cancelRepair()
-		<-repairDone
-	}()
+	srv.background.Go(func() {
+		storage.PruneGuardLog(time.Now().UTC(), guardLogRetention)
+		repairStoreOnStartup(srv.ctx, storage, srv.hub)
+	})
 
-	serveErr := make(chan error, 1)
 	go func() {
-		err := httpSrv.Serve(listener)
+		err := rs.httpSrv.Serve(listener)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
+			rs.serveErr <- err
 			return
 		}
-		serveErr <- nil
+		rs.serveErr <- nil
 	}()
+	return rs, nil
+}
 
-	select {
-	case <-serveCtx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
-		defer cancel()
-		// Close the event hub first so open SSE streams return immediately
-		// instead of holding the shutdown deadline open.
-		srv.Close()
-		_ = httpSrv.Shutdown(shutdownCtx)
-		return nil
-	case err := <-serveErr:
-		return err
+// ServeHTTP passes a request to the server until teardown has drained the HTTP
+// server, and answers 503 after that.
+func (rs *runningServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rs.requestsMu.Lock()
+	if rs.closing {
+		rs.requestsMu.Unlock()
+		http.Error(w, "the receiver is shutting down", http.StatusServiceUnavailable)
+		return
 	}
+	rs.requests.Add(1)
+	rs.requestsMu.Unlock()
+	defer rs.requests.Done()
+	rs.srv.ServeHTTP(w, r)
+}
+
+// wait blocks until the receiver stops, then tears it down. When it returns,
+// no goroutine the receiver started is running, the status file it wrote is
+// gone and the serve lock is free. Later calls return the first result.
+func (rs *runningServer) wait() error {
+	rs.waitOnce.Do(func() {
+		select {
+		case <-rs.ctx.Done():
+		case rs.waitErr = <-rs.serveErr:
+		}
+		rs.teardown()
+	})
+	return rs.waitErr
+}
+
+func (rs *runningServer) teardown() {
+	// Cancelling both contexts stops the repair pass, the summary warm,
+	// history imports and forward deliveries. Close also closes the event
+	// hub, so open SSE streams return instead of holding the drain open.
+	rs.stop()
+	rs.srv.Close()
+	// A history import exports into this server, so its last batch needs the
+	// HTTP server. Wait for the import before the drain closes the listener.
+	rs.srv.waitImports()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	if err := rs.httpSrv.Shutdown(shutdownCtx); err != nil {
+		_ = rs.httpSrv.Close()
+	}
+	cancel()
+	rs.cancelRequests()
+	rs.requestsMu.Lock()
+	rs.closing = true
+	rs.requestsMu.Unlock()
+	rs.requests.Wait()
+	rs.srv.forward.wait()
+	rs.srv.waitBackground()
+	_ = removeStatusIf(rs.dir, rs.status)
+	rs.lock.Release()
 }
 
 // looksLikeTestBinary reports whether path is a Go test binary. `go test` names

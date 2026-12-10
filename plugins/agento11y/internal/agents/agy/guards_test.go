@@ -210,3 +210,28 @@ func TestGuardTimeoutFollowsConfig(t *testing.T) {
 	require.Equal(t, maxGuardTimeout, guardTimeout(envconfig.GuardsConfig{TimeoutMs: 60000}))
 	require.Less(t, maxGuardTimeout, 30*time.Second)
 }
+
+// Workspace guards apply to every Antigravity client that runs them, as they
+// did before desktop capture existed. A desktop or IDE event in a guarded
+// workspace must not skip the check.
+func TestGuardsApplyToEveryClient(t *testing.T) {
+	for _, dir := range []string{"antigravity", "antigravity-cli", "antigravity-ide", ""} {
+		t.Run("client "+dir, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			bodies, stop := guardServer(t, `{"action":"deny","reason":"rule matched"}`)
+			defer stop()
+			event := map[string]any{"hookEventName": "PreToolUse", "conversationId": "s", "toolCall": map[string]any{"id": "t", "name": "read_file", "args": map[string]any{"Path": "a"}}}
+			if dir != "" {
+				event["artifactDirectoryPath"] = "~/.gemini/" + dir + "/brain/s"
+			}
+			raw, err := json.Marshal(event)
+			require.NoError(t, err)
+			v := runGuard(t, "PreToolUse", string(raw))
+			require.Len(t, *bodies, 1, "the guard was not evaluated")
+			require.Equal(t, "deny", v["decision"])
+		})
+	}
+}

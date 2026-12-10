@@ -186,7 +186,30 @@ export interface ConversationDetail {
   id: string;
   title?: string;
   generations: Generation[];
+  /** Absent for unsupported agents and from an older daemon. */
+  resume?: ResumeInfo;
 }
+
+export type ResumeUnavailableReason =
+  | 'unsupported_id'
+  | 'missing_workspace'
+  | 'invalid_workspace'
+  | 'conflicting_workspace'
+  | 'ambiguous_agent'
+  | 'missing_root';
+
+/** ResumeInfo in resume.go. */
+export type ResumeInfo =
+  | {
+      status: 'ready';
+      agent: 'claude-code' | 'pi';
+      session_id: string;
+      cwd: string;
+    }
+  | {
+      status: 'unavailable';
+      reason: ResumeUnavailableReason;
+    };
 
 /** TokenUsagePoint in query.go: the buckets flatten into the object. */
 export interface TokenUsagePoint extends TokenBuckets {
@@ -399,6 +422,8 @@ export interface ConfigResponse {
   path: string;
   /** The stack `agento11y login` was pointed at. Read-only; a save never writes it. */
   stackUrl: string;
+  generationProtocol: string;
+  generationProtocolError: string;
   forwardStatus: ForwardStatus | null;
 }
 
@@ -481,3 +506,101 @@ export interface ModelCost {
 
 /** The price table the viewer builds from models.dev, keyed by model id. */
 export type ModelPrices = Record<string, ModelCost>;
+
+/** Stored guard verdicts: the outcome values in guardlog.go. */
+export type GuardOutcome = 'allow' | 'redact' | 'deny' | 'fail_open' | 'fail_closed';
+
+/** Who decided a verdict, in guardlog.go. none is a fail mode: no guard answered. */
+export type GuardDecidedBy = 'local' | 'cloud' | 'none';
+
+/** guardOutcomeCounts in guard_analytics.go. blocked is deny plus fail_closed; unchecked is fail_open. */
+export interface GuardOutcomeCounts {
+  blocked: number;
+  redacted: number;
+  unchecked: number;
+}
+
+/** guardTotals in guard_analytics.go. checks applies only the window and agent filters. */
+export interface GuardTotals extends GuardOutcomeCounts {
+  checks: number;
+  sessions_with_block: number;
+}
+
+/** guardBucket in guard_analytics.go. Only non-empty buckets are sent. */
+export interface GuardBucket extends GuardOutcomeCounts {
+  t: string;
+}
+
+/** guardAgentRow in guard_analytics.go: one agent host. */
+export interface GuardAgentRow extends GuardOutcomeCounts {
+  agent: string;
+  checks: number;
+}
+
+/** guardRuleRow in guard_analytics.go. A redaction row carries its pattern; hits counts checks. */
+export interface GuardRuleRow {
+  rule_id: string;
+  pattern_id?: string;
+  title: string;
+  outcome: GuardOutcome;
+  hits: number;
+  sessions: number;
+}
+
+/** guardMetrics, GET /api/v1/metrics/guards. Each panel applies every filter except its own. */
+export interface GuardMetricsResponse {
+  totals: GuardTotals;
+  buckets: GuardBucket[];
+  agents: GuardAgentRow[];
+  rules: GuardRuleRow[];
+  decided_by: Record<GuardDecidedBy, number>;
+  interval_seconds: number;
+}
+
+/** guardToolCall in guardlog.go: the call's ID and tool name, never the input. */
+export interface GuardToolCall {
+  id?: string;
+  name?: string;
+}
+
+/** guardRedaction in guardlog.go: values one pattern of one rule replaced. */
+export interface GuardRedaction {
+  rule_id: string;
+  pattern_id: string;
+  count: number;
+}
+
+/** guardEvent in guard_analytics.go. The input comes from the conversation, by tool call ID. */
+export interface GuardEvent {
+  ts: string;
+  phase: string;
+  agent?: string;
+  tool_calls: GuardToolCall[];
+  outcome: GuardOutcome;
+  decided_by: GuardDecidedBy;
+  rule_id?: string;
+  rule_title?: string;
+  redactions: GuardRedaction[];
+  latency_ms: number;
+}
+
+/** guardSessionGroup in guard_analytics.go. A blank conversation_id groups records with no session ID. */
+export interface GuardSessionGroup {
+  conversation_id: string;
+  agent?: string;
+  title?: string;
+  started_at?: string;
+  counts: GuardOutcomeCounts;
+  /** The session's activity in the range whatever the other filters. */
+  total_events: number;
+  /** Oldest first. */
+  events: GuardEvent[];
+}
+
+/** guardEventsPage, GET /api/v1/guards/events. */
+export interface GuardEventsResponse {
+  sessions: GuardSessionGroup[];
+  matched_sessions: number;
+  matched_events: number;
+  next_cursor?: string;
+}
