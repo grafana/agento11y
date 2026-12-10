@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.21.0] - 2026-12-10
+
+### Features
+
+- **sdk**: add experimental decision spans to the Go and Python SDKs (#1247)
+- **sdk-go**: label otelhook client metrics with agent identity (#1236)
+- **providers**: map OpenAI cache-write tokens in all five SDKs (#1231)
+- **sdk-go**: emit context tags on tool execution spans and metrics (#1224)
+
+### Bug Fixes
+
+- **deps**: update Renovate dependency and security PRs (#1183)
+- **sdk-go**: build examples from Config{} so AGENTO11Y_* env applies (#1147)
+
 ## [0.20.1] - 2026-11-17
 
 ### Bug Fixes
