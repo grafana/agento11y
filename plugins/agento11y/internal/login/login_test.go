@@ -995,6 +995,59 @@ func TestBuildUpdates(t *testing.T) {
 				"SIGIL_GUARDS_ENABLED":               "false",
 			},
 		},
+		{
+			name: "protocol flag http is written over the block's",
+			in: formValues{
+				endpoint:      "https://sigil.example.com",
+				tenantID:      "123",
+				token:         "glc_abc",
+				saveProtocol:  agento11y.GenerationExportProtocolHTTP,
+				blockSettings: map[string]string{"AGENTO11Y_PROTOCOL": "otel"},
+			},
+			want: map[string]string{
+				"SIGIL_ENDPOINT":                    "https://sigil.example.com",
+				"SIGIL_AUTH_TENANT_ID":              "123",
+				"SIGIL_AUTH_TOKEN":                  "glc_abc",
+				"SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT": "",
+				"AGENTO11Y_PROTOCOL":                "http",
+			},
+		},
+		{
+			// An explicit otel would stop pi and opencode from starting, so
+			// the default is restored by deleting the key.
+			name: "protocol flag otel deletes the key",
+			in: formValues{
+				endpoint:     "https://sigil.example.com",
+				tenantID:     "123",
+				token:        "glc_abc",
+				otelEndpoint: "http://127.0.0.1:4318",
+				saveProtocol: agento11y.GenerationExportProtocolOTel,
+			},
+			want: map[string]string{
+				"SIGIL_ENDPOINT":                    "https://sigil.example.com",
+				"SIGIL_AUTH_TENANT_ID":              "123",
+				"SIGIL_AUTH_TOKEN":                  "glc_abc",
+				"SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
+				"AGENTO11Y_PROTOCOL":                "",
+			},
+		},
+		{
+			name: "no protocol flag keeps the block's protocol",
+			in: formValues{
+				endpoint:      "https://sigil.example.com",
+				tenantID:      "123",
+				token:         "glc_abc",
+				otelEndpoint:  "http://127.0.0.1:4318",
+				blockSettings: map[string]string{"AGENTO11Y_PROTOCOL": "otel"},
+			},
+			want: map[string]string{
+				"SIGIL_ENDPOINT":                    "https://sigil.example.com",
+				"SIGIL_AUTH_TENANT_ID":              "123",
+				"SIGIL_AUTH_TOKEN":                  "glc_abc",
+				"SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318",
+				"AGENTO11Y_PROTOCOL":                "otel",
+			},
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -2891,22 +2944,7 @@ func TestRun_ProbeResolvesInsecureLikeExporter(t *testing.T) {
 }
 
 func TestEnableLocalMode(t *testing.T) {
-	envconfig.PinAliasEnvBlank(t)
-	envconfig.SetBothEnv("LOCAL_FORWARD", "true")
-	path := writeDotenv(t, "AGENTO11Y_LOCAL_FORWARD=true\nSIGIL_LOCAL_FORWARD=true\n")
-	var stderr bytes.Buffer
-
-	result, err := enableLocalMode(path, RunOpts{Stderr: &stderr})
-	if err != nil {
-		t.Fatalf("enableLocalMode: %v", err)
-	}
-	if !result.LocalMode {
-		t.Error("LocalMode = false, want true")
-	}
-	if !result.UsesLocalDaemon {
-		t.Error("UsesLocalDaemon = false, want true")
-	}
-	want := map[string]string{
+	base := map[string]string{
 		"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true",
 		"AGENTO11Y_LOCAL":                  "true",
 		"AGENTO11Y_LOCAL_FORWARD":          "false",
@@ -2914,16 +2952,59 @@ func TestEnableLocalMode(t *testing.T) {
 		"SIGIL_LOCAL":                      "true",
 		"SIGIL_LOCAL_FORWARD":              "false",
 	}
-	if got := dotenv.LoadDotenv(path, nil); !reflect.DeepEqual(got, want) {
-		t.Errorf("saved config = %v, want %v", got, want)
-	}
-	for key, value := range want {
-		if got := os.Getenv(key); got != value {
-			t.Errorf("%s = %q, want %q", key, got, value)
-		}
-	}
-	if !strings.Contains(stderr.String(), "captured on this machine") {
-		t.Errorf("stderr does not confirm the local destination:\n%s", stderr.String())
+	for _, tc := range []struct {
+		name         string
+		file         string
+		saveProtocol agento11y.GenerationExportProtocol
+		extra        map[string]string
+	}{
+		{name: "no protocol flag"},
+		{
+			name:         "protocol flag http",
+			saveProtocol: agento11y.GenerationExportProtocolHTTP,
+			extra:        map[string]string{"AGENTO11Y_PROTOCOL": "http", "SIGIL_PROTOCOL": "http"},
+		},
+		{
+			name:         "protocol flag otel deletes saved http",
+			file:         "AGENTO11Y_PROTOCOL=http\nSIGIL_PROTOCOL=http\n",
+			saveProtocol: agento11y.GenerationExportProtocolOTel,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			envconfig.SetBothEnv("LOCAL_FORWARD", "true")
+			path := writeDotenv(t, "AGENTO11Y_LOCAL_FORWARD=true\nSIGIL_LOCAL_FORWARD=true\n"+tc.file)
+			var stderr bytes.Buffer
+
+			result, err := enableLocalMode(path, RunOpts{Stderr: &stderr, SaveProtocol: tc.saveProtocol})
+			if err != nil {
+				t.Fatalf("enableLocalMode: %v", err)
+			}
+			if !result.LocalMode {
+				t.Error("LocalMode = false, want true")
+			}
+			if !result.UsesLocalDaemon {
+				t.Error("UsesLocalDaemon = false, want true")
+			}
+			want := maps.Clone(base)
+			maps.Copy(want, tc.extra)
+			if got := dotenv.LoadDotenv(path, nil); !reflect.DeepEqual(got, want) {
+				t.Errorf("saved config = %v, want %v", got, want)
+			}
+			for _, key := range []string{"AGENTO11Y_PROTOCOL", "SIGIL_PROTOCOL"} {
+				if _, ok := want[key]; !ok {
+					want[key] = ""
+				}
+			}
+			for key, value := range want {
+				if got := os.Getenv(key); got != value {
+					t.Errorf("%s = %q, want %q", key, got, value)
+				}
+			}
+			if !strings.Contains(stderr.String(), "captured on this machine") {
+				t.Errorf("stderr does not confirm the local destination:\n%s", stderr.String())
+			}
+		})
 	}
 }
 
@@ -3405,8 +3486,11 @@ func TestRun_GenerationReadiness(t *testing.T) {
 		savedProtocol        string
 		env                  map[string]string
 		override             agento11y.GenerationExportProtocol
+		saveProtocol         agento11y.GenerationExportProtocol
 		yes                  bool
 		wantErr              string
+		// wantDeleted expects both PROTOCOL keys gone from the file.
+		wantDeleted bool
 	}{
 		{name: "implicit OTel requires endpoint even without verification", wantErr: "OTLP base endpoint"},
 		{name: "API-only block requires OTLP", block: blockCreds, wantErr: "OTLP base endpoint"},
@@ -3434,6 +3518,15 @@ func TestRun_GenerationReadiness(t *testing.T) {
 		{name: "query rejected", endpoint: "http://127.0.0.1:4318?secret=value", wantErr: "OTLP base endpoint"},
 		{name: "fragment rejected", endpoint: "http://127.0.0.1:4318#traces", wantErr: "OTLP base endpoint"},
 		{name: "bad port rejected", endpoint: "http://127.0.0.1:65536", wantErr: "invalid port"},
+		{name: "shell HTTP is not saved", env: map[string]string{"AGENTO11Y_PROTOCOL": "http"}},
+		{name: "setup block HTTP is not saved", block: blockCreds + "AGENTO11Y_PROTOCOL=http\n", endpoint: "http://127.0.0.1:4318"},
+		{name: "flag HTTP with setup block HTTP needs no OTLP", block: blockCreds + "AGENTO11Y_PROTOCOL=http\n", saveProtocol: agento11y.GenerationExportProtocolHTTP, savedProtocol: "http"},
+		{name: "flag HTTP over saved OTel", file: "AGENTO11Y_PROTOCOL=otel\n", saveProtocol: agento11y.GenerationExportProtocolHTTP, savedProtocol: "http"},
+		{name: "flag HTTP over block OTel", block: blockCreds + "AGENTO11Y_PROTOCOL=otel\n", saveProtocol: agento11y.GenerationExportProtocolHTTP, savedProtocol: "http"},
+		{name: "flag HTTP over caller OTel", override: agento11y.GenerationExportProtocolOTel, saveProtocol: agento11y.GenerationExportProtocolHTTP, savedProtocol: "http"},
+		{name: "flag OTel deletes saved HTTP", file: "AGENTO11Y_PROTOCOL=http\nSIGIL_PROTOCOL=http\n", endpoint: "http://127.0.0.1:4318", saveProtocol: agento11y.GenerationExportProtocolOTel, wantDeleted: true},
+		{name: "flag OTel requires endpoint", saveProtocol: agento11y.GenerationExportProtocolOTel, wantErr: "pass --otlp-endpoint"},
+		{name: "flag OTel over saved HTTP requires endpoint", file: "AGENTO11Y_PROTOCOL=http\n", saveProtocol: agento11y.GenerationExportProtocolOTel, wantErr: "pass --otlp-endpoint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearSeededEnv(t)
@@ -3444,10 +3537,11 @@ func TestRun_GenerationReadiness(t *testing.T) {
 			}
 			path := writeDotenv(t, tc.file)
 			beforeProtocol := os.Getenv("AGENTO11Y_PROTOCOL")
+			var stderr bytes.Buffer
 			_, err := Run(context.Background(), RunOpts{
-				ConfigPath: path, Stdin: nonTTYStdin(t),
+				ConfigPath: path, Stdin: nonTTYStdin(t), Stderr: &stderr,
 				Endpoint: "http://127.0.0.1:1", TenantID: "123", Token: "test-token",
-				OTLPEndpoint: tc.endpoint, GenerationProtocol: tc.override, Block: tc.block,
+				OTLPEndpoint: tc.endpoint, GenerationProtocol: tc.override, SaveProtocol: tc.saveProtocol, Block: tc.block,
 				SkipVerify: !tc.yes, AssumeYes: tc.yes,
 				Probe: func(context.Context, string, string, string, bool) *doctor.ProbeResult {
 					t.Fatal("required-field validation must precede verification")
@@ -3468,11 +3562,20 @@ func TestRun_GenerationReadiness(t *testing.T) {
 			if os.Getenv("AGENTO11Y_PROTOCOL") != cmp.Or(tc.savedProtocol, beforeProtocol) {
 				t.Fatal("caller override changed process protocol")
 			}
+			if tc.saveProtocol != "" && strings.Contains(stderr.String(), "AGENTO11Y_PROTOCOL") {
+				t.Errorf("stderr names AGENTO11Y_PROTOCOL as set from the block:\n%s", stderr.String())
+			}
 			before, _ := dotenv.ParseDotenv(strings.NewReader(tc.file))
 			after := dotenv.LoadDotenv(path, nil)
 			for _, key := range []string{"AGENTO11Y_PROTOCOL", "SIGIL_PROTOCOL"} {
 				if tc.savedProtocol != "" {
 					before[key] = tc.savedProtocol
+				}
+				if tc.wantDeleted {
+					if _, ok := after[key]; ok {
+						t.Errorf("saved %s = %q, want it deleted", key, after[key])
+					}
+					continue
 				}
 				if before[key] != after[key] {
 					t.Errorf("saved %s changed from %q to %q", key, before[key], after[key])
