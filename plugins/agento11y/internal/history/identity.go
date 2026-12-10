@@ -42,7 +42,7 @@ func (r SourceRef) identityHash() string {
 	if r.TurnIDStable && r.TurnID != "" {
 		turnIndex = ""
 	}
-	return hashFields(string(r.Agent), r.SessionID, r.SourcePath, turnIndex, r.TurnID)
+	return hashFields(r.Agent.stableKey(), r.SessionID, r.SourcePath, turnIndex, r.TurnID)
 }
 
 // Collision reports a mapped conversation ID claimed by more than one source.

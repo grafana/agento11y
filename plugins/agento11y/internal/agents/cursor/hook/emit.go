@@ -19,11 +19,11 @@ import (
 )
 
 // otelInstrumentationName is the OTel instrumentation scope name attached
-// to every span and metric this agent emits. Renamed from "sigil-cursor"
-// when the three agent plugins consolidated into one binary; dashboards
-// that previously filtered on "sigil-cursor" need to update to
-// "agento11y.cursor".
-const otelInstrumentationName = "agento11y.cursor"
+// to every span and metric this agent emits. It was "sigil-cursor" before
+// the agent plugins consolidated into one binary, then "agento11y.cursor"
+// until Cursor was renamed Grok Build. Dashboards that filter on the scope
+// need to update to "agento11y.grok-build".
+const otelInstrumentationName = "agento11y.grok-build"
 
 // setupOTelIfConfigured builds OTel providers when an OTLP endpoint is set
 // (SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT). The OTel
@@ -64,7 +64,7 @@ func clientOptions(p Payload, session *fragment.Session, cfg config.Config, prov
 		InstrumentationName: otelInstrumentationName,
 		ContentCapture:      cfg.ContentCapture,
 		Providers:           providers,
-		UserAgent:           useragent.For("cursor"),
+		UserAgent:           useragent.For(mapper.AgentName),
 		UserID:              userID,
 		Tags: autotag.FromEnv(autotag.Inputs{
 			Cwd:    autoTagWorkspaceRoot(p, session),

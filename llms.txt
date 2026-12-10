@@ -4,7 +4,7 @@ You are a coding agent. The user wants help with [Grafana Agent observability](h
 
 There are two distinct things this file covers. Pick the path that matches the request before doing anything else.
 
-- Path A, [Monitor a coding agent](#path-a-monitor-a-coding-agent): the user wants telemetry from Claude Code, Codex, Copilot CLI, Cursor, OpenCode, Pi, Vibe, Google Antigravity, or experimental Kiro CLI sent to Grafana Agent observability. They are not changing application code.
+- Path A, [Monitor a coding agent](#path-a-monitor-a-coding-agent): the user wants telemetry from Claude Code, Codex, Copilot CLI, Grok Build (formerly Cursor), OpenCode, Pi, Vibe, Google Antigravity, or experimental Kiro CLI sent to Grafana Agent observability. They are not changing application code.
 - Path B, [Instrument an LLM app or agent](#path-b-instrument-an-llm-app-or-agent): the user wants their own code (an app, agent, framework pipeline) to send generations to Grafana Agent observability.
 
 If you cannot tell, ask one clarifying question and stop.
@@ -82,7 +82,7 @@ A binary older than that command prints `agento11y: unknown agent "skills"` and 
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [`plugins/claude-code/`](https://github.com/grafana/agento11y/tree/main/plugins/claude-code) | Shared `agento11y` Go binary, plugin name `agento11y-claude-code` |
 | [Codex](https://developers.openai.com/codex) | [`plugins/codex/`](https://github.com/grafana/agento11y/tree/main/plugins/codex) | Shared `agento11y` Go binary via hooks |
 | [Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli) | [`plugins/copilot/`](https://github.com/grafana/agento11y/tree/main/plugins/copilot) | Shared `agento11y` Go binary via hooks |
-| [Cursor](https://cursor.com) | [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) | Shared `agento11y` Go binary via hooks |
+| [Grok Build](https://grok.com/product/build) (formerly Cursor) | [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) | Shared `agento11y` Go binary via hooks |
 | [OpenCode](https://opencode.ai) | [`plugins/opencode/`](https://github.com/grafana/agento11y/tree/main/plugins/opencode) | Independent npm package `@grafana/agento11y-opencode`, installed by `agento11y opencode`; supports OpenCode 1.3.13 to 1.x and 2.0.22 to 2.x |
 | [Pi](https://github.com/earendil-works/pi) | [`plugins/pi/`](https://github.com/grafana/agento11y/tree/main/plugins/pi) | Independent npm package `@grafana/agento11y-pi` |
 | Google Antigravity | [`plugins/agy/`](https://github.com/grafana/agento11y/tree/main/plugins/agy) | CLI and desktop capture from one global hook group, prompt and tool guards, CLI history import |
@@ -103,7 +103,7 @@ The script installs to `~/.local/bin`; `go install` puts the binary in `go env G
 
 Launch your agent with `agento11y <agent>`, where `<agent>` is `agy`, `claude`, `codex`, `copilot`, `opencode`, `pi`, `vibe`, or `kiro`. A first launch asks where sessions go, with two options: **Local only**, and **Grafana Cloud**. **Local only** needs no Cloud credentials, starts the local receiver, and does not forward sessions. **Grafana Cloud** continues to the credential questions. Its interactive preferences include **Local web UI**. The question starts on **Yes** by default and remembers an earlier answer. **Yes** keeps a full local copy and forwards a Cloud copy. **No** sends directly to Cloud without a local copy. The launcher asks nothing when local mode is already on (`--local` or `AGENTO11Y_LOCAL=true`) or when stdin is not a terminal. The same destination and local web UI choices are available on every supported platform.
 
-Cursor has no launcher because it is a GUI app. After installing the binary, wire its hooks once with `agento11y cursor install`. The command merges into `~/.cursor/hooks.json`, and asks the same first-run destination question under the same conditions. **Local only** there takes effect on the next Cursor hook, because the install does not start the receiver itself. `agento11y cursor uninstall` removes the hooks. See [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) for details.
+Grok Build (formerly Cursor) has no launcher because it is a GUI app. After installing the binary, wire its hooks once with `agento11y grok-build install` (`agento11y cursor install` still works as an alias). The command merges into `~/.cursor/hooks.json`, which Grok Build still reads, and asks the same first-run destination question under the same conditions. **Local only** there takes effect on the next Grok Build hook, because the install does not start the receiver itself. `agento11y grok-build uninstall` removes the hooks. Generations export with `agent_name` `grok-build`; releases before the rename used `cursor`, so set `AGENTO11Y_AGENT_NAME=cursor` to keep dashboards or guard rules that filter on the old name. See [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) for details.
 
 To skip the prompt, pass the values as flags:
 
@@ -134,9 +134,9 @@ Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HT
 
 - With the default `metadata_only`, generations omit message and tool-definition documents, including roles. HTTP keeps a reduced structure.
 - `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
-- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y cursor install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
+- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
+OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
@@ -233,7 +233,7 @@ Coding-agent plugins default to `metadata_only`: model, tokens, tool names, reco
 
 Accepted values depend on the plugin surface:
 
-- Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity, Kiro (shared `agento11y` binary), OpenCode (`@grafana/agento11y-opencode`), and Pi (`@grafana/agento11y-pi`): `full`, `no_tool_content`, `metadata_only`, `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only`.
+- Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro (shared `agento11y` binary), OpenCode (`@grafana/agento11y-opencode`), and Pi (`@grafana/agento11y-pi`): `full`, `no_tool_content`, `metadata_only`, `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only`.
 
 Unknown values fall back to `metadata_only` with a warning. Direct OTel upgrades `full_with_metadata_spans` to `full`, including content in generation spans. Capture modes choose which fields ship, not whether the shipped fields are scrubbed.
 
@@ -326,7 +326,7 @@ To attach custom key/values, pick the mechanism by where it must show up. See [`
 
 Coding-agent plugins (Path A) add one opt-in switch on top: `AGENTO11Y_AUTO_CODING_AGENT_TAGS=true` resolves the session's user, repository, and branch and attaches them as **client tags**, so they do become metric labels (`agento11y_tag_user`, `agento11y_tag_repo`, `agento11y_tag_git_branch`). `AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo` narrows that to some of the names and defaults to all of them; on its own, with the switch off, it does nothing. The switch is off by default, a key already set in `AGENTO11Y_TAGS` wins, and neither variable exists in the SDKs. Two consequences to state before recommending it: the `user` value is commonly a work email address that then lives in Prometheus labels for the metric retention period, and cardinality is the product of users, repositories, and branches, with branch names growing without bound. Suggest `user,repo` before all three.
 
-Coding-agent account discovery is local-only. Claude uses its selected config-directory account file, Codex uses existing `auth.json` email fields, and Cursor uses saved session email before current hook email. Other hosts have no account-email lookup. Discovery makes no provider requests, refreshes no credentials, and runs no host account commands. See [local account identity sources](https://github.com/grafana/agento11y/blob/main/docs/concepts/tags-and-metadata.md#local-account-identity-sources).
+Coding-agent account discovery is local-only. Claude uses its selected config-directory account file, Codex uses existing `auth.json` email fields, and Grok Build uses saved session email before current hook email. Other hosts have no account-email lookup. Discovery makes no provider requests, refreshes no credentials, and runs no host account commands. See [local account identity sources](https://github.com/grafana/agento11y/blob/main/docs/concepts/tags-and-metadata.md#local-account-identity-sources).
 
 Automatic user-tag precedence is explicit `TAGS[user]`, explicit `USER_ID`, host account identity, then absent, so an automatic `user` tag is the session's user ID cut to its first 128 characters. Earlier versions fell back to the OS username; set `AGENTO11Y_USER_ID` to keep a `user` label for agents without account identity. An explicit `user` tag stays independent of identity. Disabling automatic tags does not disable account identity. `AGENTO11Y_USER_ID` accepts arbitrary identifiers, including pseudonyms; set the same value across plugins to unify attribution.
 

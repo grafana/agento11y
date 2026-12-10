@@ -79,7 +79,7 @@
     "export_count": 1,
     "generations": 1,
     "any_generation": [
-      "\"agent_name\":\"cursor\"",
+      "\"agent_name\":\"grok-build\"",
       "\"conversation_id\":\"conv-cursor-1\"",
       "\"name\":\"gpt-5-cursor\"",
       "\"provider\":\"openai\""

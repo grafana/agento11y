@@ -912,11 +912,11 @@ func TestMapFragment_EntrypointTag(t *testing.T) {
 		ContentCapture: agento11y.ContentCaptureModeFull,
 		Now:            fixedTime,
 	})
-	if got.Generation.Tags["entrypoint"] != "cursor" {
-		t.Fatalf("Generation.Tags[entrypoint] = %q; want cursor", got.Generation.Tags["entrypoint"])
+	if got.Generation.Tags["entrypoint"] != "grok-build" {
+		t.Fatalf("Generation.Tags[entrypoint] = %q; want grok-build", got.Generation.Tags["entrypoint"])
 	}
-	if got.Start.Tags["entrypoint"] != "cursor" {
-		t.Fatalf("Start.Tags[entrypoint] = %q; want cursor", got.Start.Tags["entrypoint"])
+	if got.Start.Tags["entrypoint"] != "grok-build" {
+		t.Fatalf("Start.Tags[entrypoint] = %q; want grok-build", got.Start.Tags["entrypoint"])
 	}
 }
 

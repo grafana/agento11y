@@ -33,7 +33,7 @@ agento11y doctor v0.22.0
 Coding agents
   claude:             installed v0.3.0
   codex:              not found on PATH
-  cursor:             detected v0.22.0 (hook-based; configured in Cursor settings)
+  grok-build:         detected v0.22.0 (hook-based; formerly Cursor)
 
 ! local forwarding has warnings; see Local forwarding above
 

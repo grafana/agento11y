@@ -26,6 +26,11 @@ type agentProbe struct {
 	name string
 	// bin is the executable looked up on PATH.
 	bin string
+	// altBins are further names for the same host, tried in order when bin is
+	// not on PATH. Grok Build ships its command as grok-build (grokbuild on
+	// Linux), and older installs only have the cursor one from before the
+	// rename.
+	altBins []string
 	// status is the package's read-only install probe.
 	status statusFn
 	// configBased is true when status reads install state from files and needs
@@ -47,8 +52,8 @@ type agentProbe struct {
 // Test seam.
 var lookPath = exec.LookPath
 
-// agentProbes is the detection/probe table. Cursor is hook-based and its
-// effective version is the shared agento11y binary's.
+// agentProbes is the detection/probe table. Grok Build (formerly Cursor) is
+// hook-based and its effective version is the shared agento11y binary's.
 var agentProbes = []agentProbe{
 	{name: "agy", bin: "agy", status: agy.Status, configBased: true, notInstalledLabel: "not configured", note: "global hooks for the Antigravity CLI and desktop app"},
 	{name: "kiro", bin: "kiro-cli", status: kiro.Status, configBased: true, notInstalledLabel: "not configured", note: "experimental; current workspace hooks"},
@@ -61,10 +66,10 @@ var agentProbes = []agentProbe{
 	{name: "opencode", bin: "opencode", status: opencode.Status, configBased: true},
 	{name: "pi", bin: "pi", status: pi.Status, configBased: true},
 	{name: "vibe", bin: "vibe", status: vibe.Status, configBased: true, notInstalledLabel: "not configured", note: "hook-based"},
-	{name: "cursor", bin: "cursor", status: func(context.Context) (bool, string, error) {
+	{name: "grok-build", bin: "grok-build", altBins: []string{"grokbuild", "cursor"}, status: func(context.Context) (bool, string, error) {
 		installed, err := cursorinstall.Status()
 		return installed, "", err
-	}, configBased: true, fallbackVersion: true, notInstalledLabel: "not configured", note: "hook-based; configured in Cursor settings"},
+	}, configBased: true, fallbackVersion: true, notInstalledLabel: "not configured", note: "hook-based; formerly Cursor"},
 }
 
 // defaultCollectAgents runs the PATH sweep and per-agent read-only status
@@ -82,6 +87,12 @@ func probeAgent(ctx context.Context, probe agentProbe, binaryVersion string) Age
 	// the install state undetermined.
 	a := AgentStatus{Name: probe.name, Install: InstallStateUnknown, Note: probe.note, notInstalledLabel: probe.notInstalledLabel}
 	_, lookErr := lookPath(probe.bin)
+	for _, bin := range probe.altBins {
+		if lookErr == nil {
+			break
+		}
+		_, lookErr = lookPath(bin)
+	}
 	a.OnPath = lookErr == nil
 
 	// Keep the nil-status behaviour for test probes and future integrations

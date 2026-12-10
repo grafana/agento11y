@@ -34,7 +34,7 @@ func promptStateDir() string {
 }
 
 func promptStatePath(agent AgentID) string {
-	return filepath.Join(promptStateDir(), xdg.SafeComponent(string(agent))+".json")
+	return filepath.Join(promptStateDir(), xdg.SafeComponent(agent.stableKey())+".json")
 }
 
 // ShouldOfferPrompt reports whether the viewer should offer to import an

@@ -440,6 +440,6 @@ func disambiguateCollidedConversation(gen *HistoricalGeneration, collided map[co
 	}
 	gen.Source.SharedGenerationID = ""
 	gen.Gen.ConversationID = "histconv-" + hashFields(
-		string(gen.Source.Agent), conversationID, sess.SourcePath,
+		gen.Source.Agent.stableKey(), conversationID, sess.SourcePath,
 	)[:24]
 }

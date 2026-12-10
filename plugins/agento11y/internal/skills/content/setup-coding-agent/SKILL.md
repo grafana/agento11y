@@ -2,7 +2,7 @@
 name: setup-coding-agent
 description: >-
   Set up Grafana Agent observability for a coding agent (Claude Code, Codex,
-  Copilot CLI, Cursor, OpenCode, pi, Vibe, Google Antigravity, or experimental Kiro CLI) with the agento11y binary:
+  Copilot CLI, Grok Build (formerly Cursor), OpenCode, pi, Vibe, Google Antigravity, or experimental Kiro CLI) with the agento11y binary:
   install it, save credentials, wire the agent, verify a session reaches
   Grafana Cloud, and diagnose a broken pipeline. Use when the user says "set
   up agento11y", "monitor my coding agent", "agento11y doctor says something
@@ -62,10 +62,10 @@ Branch on these fields. The JSON also reports auto-update state:
 | `analytics.status` | The OTLP metrics and traces pipeline. | `error`: Troubleshooting |
 | `agents[]` | One entry per coding agent, with `install_state` and `on_path`. | target agent `not_installed`: Step 4 |
 
-Cursor is hook-based. `install_state: installed` means every agento11y Cursor
-hook is present in `~/.cursor/hooks.json`; `not_installed` means one or more is
-absent. Run `agento11y cursor install` when the user wants Cursor wired;
-re-running it is safe.
+Grok Build (formerly Cursor) is hook-based; doctor reports it as `grok-build`.
+`install_state: installed` means every agento11y hook is in `~/.cursor/hooks.json`;
+`not_installed` means one or more is absent. Run `agento11y grok-build install`
+when the user wants it wired; re-running it is safe.
 
 `agento11y doctor` exits 1 when conversations, analytics, or config is in
 `error`. The agent list never fails the command: an agent the user does not have
@@ -220,18 +220,18 @@ the agento11y hooks. Codex does not export turns until the user completes this
 manual step, and doctor cannot detect whether they did.
 Launch Vibe through `agento11y vibe` to enable experimental hooks in the child process.
 
-**Cursor is the exception.** It is a GUI application with no launcher, so wire
-it directly:
+**Grok Build (formerly Cursor) is the exception.** It is a GUI application with
+no launcher, so wire it directly:
 
 ```sh
-agento11y cursor install     # merges the hook into ~/.cursor/hooks.json
-agento11y cursor uninstall   # removes it
+agento11y grok-build install     # merges the hook into ~/.cursor/hooks.json
+agento11y grok-build uninstall   # removes it
 ```
 
-On macOS and Linux, re-run `agento11y cursor install` after moving the binary;
-Cursor's hook stores its absolute path.
+`agento11y cursor` still works as an alias. On macOS and Linux, re-run
+`agento11y grok-build install` after moving the binary; the hook stores its absolute path.
 
-For managed macOS deployment, after the administrator has placed the connection file for the target user, use `agento11y claude install --json` and `agento11y cursor install`; neither launches a host. `missing_host` for Claude means rerun after Claude Code is installed for that user.
+For managed macOS deployment, after the administrator has placed the connection file for the target user, use `agento11y claude install --json` and `agento11y grok-build install`; neither launches a host. `missing_host` for Claude means rerun after Claude Code is installed for that user.
 
 Arguments after `--` go to the underlying CLI unchanged:
 
@@ -272,7 +272,7 @@ With HTTP capture, conversations can work while analytics stays empty. Check the
 - `file`: the config path and whether it exists.
 - `content capture`: the effective mode and its source. Invalid values fall back to `metadata_only`; the section message names the variable to fix.
 - `guards`: `disabled`, or `enabled` with timeout and Cloud fail-open/closed. **local rules** names `guards.toml`; **local guard checks** reports Cloud relay.
-- Coding agents: one row per agent. `not found on PATH` means doctor cannot find that CLI. `on PATH, plugin not installed` can mean never installed, removed, or installed for another scope. `install state unknown` means the read-only probe could not determine the state. Cursor has no install probe: the human row says `detected <version>` when present; only JSON reports unknown. Installation state does not confirm that the user trusted Codex hooks.
+- Coding agents: one row per agent. `not found on PATH` means doctor cannot find that CLI. `on PATH, plugin not installed` can mean never installed, removed, or installed for another scope. `install state unknown` means the read-only probe could not determine the state. Grok Build has no install probe: the human row says `detected <version>` when present; only JSON reports unknown. Installation state does not confirm that the user trusted Codex hooks.
 
 ### Status codes
 
@@ -346,9 +346,9 @@ Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HT
 
 - With the default `metadata_only`, generations omit message and tool-definition documents, including roles. HTTP keeps a reduced structure.
 - `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
-- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y cursor install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
+- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
+OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
@@ -362,8 +362,8 @@ every generation the launched session produces, and merges onto (and overrides)
 agento11y claude --tag project=hackathon --tag team=ai -- --resume
 ```
 
-Every CLI launcher accepts it. Cursor has no launcher; set `AGENTO11Y_TAGS` in
-the config file for Cursor sessions.
+Every CLI launcher accepts it. Grok Build has no launcher; set `AGENTO11Y_TAGS`
+in the config file for Grok Build sessions.
 
 ### Automatic tags
 
@@ -375,7 +375,7 @@ it enables all three names.
 
 | Name | Tag key | Resolved from |
 | --- | --- | --- |
-| `user` | `user` | `AGENTO11Y_USER_ID`, then Claude's selected config-directory account file, Codex's `auth.json` email, or Cursor's saved session email before current hook email. Without either, no `user` tag is attached |
+| `user` | `user` | `AGENTO11Y_USER_ID`, then Claude's selected config-directory account file, Codex's `auth.json` email, or Grok Build's saved session email before current hook email. Without either, no `user` tag is attached |
 | `repo` | `repo` | Full namespace from the checkout's `origin` remote, or the checkout directory name |
 | `branch` | `git.branch` | Checked-out branch, or a short commit SHA on detached HEAD |
 
@@ -384,7 +384,7 @@ already in `AGENTO11Y_TAGS` wins, an unresolved value leaves its key off, and an
 unsupported name is logged and skipped. In Prometheus these arrive as
 `agento11y_tag_user`, `agento11y_tag_repo`, and `agento11y_tag_git_branch`.
 
-Warn the user before enabling this. For Claude Code, Codex, and Cursor, `user` can be a work email address retained as a Prometheus label.
+Warn the user before enabling this. For Claude Code, Codex, and Grok Build, `user` can be a work email address retained as a Prometheus label.
 Each value combination creates a time series, and branch names are unbounded. Start with `user,repo`.
 Doctor shows repo and branch but cannot read a host's signed-in identity; set `AGENTO11Y_USER_ID` when the user value must be known before launch.
 
@@ -412,7 +412,7 @@ Cloud skill trace visibility requires retained tool and generation spans in Temp
 
 `agento11y <agent> --local`, **Local only**, or **Local web UI = Yes** routes launcher runs and agento11y hooks through the local daemon. The daemon stores full generation content in its JSONL store. It forwards full content only when `AGENTO11Y_CONTENT_CAPTURE_MODE=full`; every other selected mode becomes `metadata_only` for Cloud.
 **Local only** does not forward. **Local web UI = No** sends directly to Cloud without a local copy. `--no-local` uses Cloud once without changing either saved alias family. The launcher prints the viewer URL. Manage the daemon with `agento11y local start|open|status|stop|restart`.
-Local mode is available on every supported platform. A launcher starts the receiver in the same invocation; a saved choice from Cursor install applies to the next hook.
+Local mode is available on every supported platform. A launcher starts the receiver in the same invocation; a saved choice from Grok Build install applies to the next hook.
 With `AGENTO11Y_GUARDS_ENABLED=true`, evaluate `guards.toml` next to `config.env`. `reject = true` blocks on match; `shell_command` is for shell policies. Fail-open is Cloud-only. For pack selection, configuration, and testing, follow `agento11y skills show setup-local-guards`.
 
 Local **Analytics > Skills** counts all retained calls marked with a skill name, including loads, resource reads, commands, and failures. Case and namespace remain distinct. **Tools** and **Skills** overlap; never add their counts together.
@@ -459,7 +459,7 @@ For an offline dry run, use `agento11y guards test 'rm -rf ~/.ssh'`. It does not
 ### History import
 
 Until an import runs, the viewer and Grafana Cloud hold only sessions captured after installation.
-`agento11y history import` backfills sessions `agy`, `claude-code`, `codex`, `cursor`, `opencode`, or `pi` already wrote to disk. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
+`agento11y history import` backfills sessions `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, or `pi` already wrote to disk. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
 An import sends generations and backdated trace spans but no metrics, so dashboards built on the `gen_ai.client.*` metrics leave imported history out.
 
 ```sh
