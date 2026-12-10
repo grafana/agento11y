@@ -811,10 +811,11 @@ func (r *Report) exitCode() int {
 	return 0
 }
 
-// exitCodeFor fails for invalid pipeline/config settings, including a missing
-// OTLP endpoint with the default OTel transport. --require-cloud additionally
-// requires configured, healthy Cloud pipelines rather than local-only capture
-// or an unconfigured explicit HTTP transport.
+// exitCodeFor fails for invalid pipeline/config settings, including API
+// credentials without an OTLP endpoint under OTel. A machine with nothing
+// configured only warns. --require-cloud additionally requires configured,
+// healthy Cloud pipelines rather than local-only capture or an unconfigured
+// transport.
 func (r *Report) exitCodeFor(opts Options) int {
 	if r.exitCode() != 0 {
 		return 1
@@ -902,6 +903,11 @@ func endpointShapeMessage(key, target string) (msg string, fatal bool) {
 }
 
 func collectConversations(osEnv, fileEnv map[string]string) ConversationsSection {
+	if otelUnconfigured(osEnv, fileEnv) {
+		return ConversationsSection{Protocol: "otel", Health: HealthWarn, Messages: []string{
+			"not configured — run `agento11y login` or set AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT",
+		}}
+	}
 	protocol, err := resolveGenerationTransport(osEnv, fileEnv)
 	if err != nil {
 		return ConversationsSection{Protocol: requestedProtocol(osEnv, fileEnv), Health: HealthError, Messages: []string{err.Error(), "generation export is disabled; no HTTP fallback"}}
@@ -1359,7 +1365,7 @@ func collectConfig(osEnv, fileEnv map[string]string) ConfigSection {
 	sec.GenerationProtocol = resolveFamily("PROTOCOL", osEnv, fileEnv).envValue()
 	sec.ExperimentalFeatures = resolveEnv("AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES", osEnv, fileEnv).envValue()
 	sec.ExperimentalEnabled = envconfig.ParseBool(sec.ExperimentalFeatures.Value)
-	if _, err := resolveGenerationTransport(osEnv, fileEnv); err != nil {
+	if _, err := resolveGenerationTransport(osEnv, fileEnv); err != nil && !otelUnconfigured(osEnv, fileEnv) {
 		sec.Health = HealthError
 		sec.Messages = append(sec.Messages, err.Error())
 	}

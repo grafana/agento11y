@@ -25,15 +25,18 @@ import (
 func TestRun_LauncherGenerationTransport(t *testing.T) {
 	for _, agent := range []string{"claude", "codex", "copilot", "vibe", "agy", "kiro", "pi", "opencode"} {
 		for _, tt := range []struct {
-			name, protocol, optIn, collector, wantError string
-			credentials, legacy, localMode, fromFile    bool
-			wantLogin                                   int
+			name, protocol, optIn, collector, rawCollector, wantError string
+			credentials, legacy, localMode, fromFile                  bool
+			wantLogin                                                 int
 		}{
 			{name: "API-only config needs default setup", credentials: true, wantLogin: 1},
 			{name: "first run", wantLogin: 1},
 			{name: "default OTLP without API credentials", collector: "http://127.0.0.1:4318"},
 			{name: "whitespace default", protocol: "  ", collector: "http://127.0.0.1:4318"},
 			{name: "default OTel config file", collector: "http://127.0.0.1:4318", fromFile: true},
+			{name: "shell-only raw endpoint offers setup", rawCollector: "http://127.0.0.1:4318", wantLogin: 1},
+			{name: "shell-only raw endpoint with API credentials offers setup", rawCollector: "http://127.0.0.1:4318", credentials: true, wantLogin: 1},
+			{name: "raw endpoint in config file", rawCollector: "http://127.0.0.1:4318", fromFile: true},
 			{name: "explicit HTTP", protocol: "http", credentials: true},
 			{name: "HTTP ignores unused collector", protocol: "http", credentials: true, collector: "grpc://127.0.0.1:4317"},
 			{name: "HTTP still asks for setup", protocol: "http", wantLogin: 1},
@@ -56,7 +59,7 @@ func TestRun_LauncherGenerationTransport(t *testing.T) {
 			t.Run(agent+"/"+tt.name, func(t *testing.T) {
 				isolateDotenvHome(t)
 				t.Setenv("AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES", tt.optIn)
-				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tt.rawCollector)
 				key := envconfig.PreferredKey("PROTOCOL")
 				if tt.legacy {
 					key = envconfig.LegacyKey("PROTOCOL")
@@ -68,7 +71,8 @@ func TestRun_LauncherGenerationTransport(t *testing.T) {
 					t.Setenv(key, "")
 					t.Setenv("AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES", "")
 					t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", "")
-					writeHistoryConfig(t, "AGENTO11Y_PROTOCOL="+tt.protocol+"\nAGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES="+tt.optIn+"\nAGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT="+tt.collector+"\n")
+					t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+					writeHistoryConfig(t, "AGENTO11Y_PROTOCOL="+tt.protocol+"\nAGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES="+tt.optIn+"\nAGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT="+tt.collector+"\nOTEL_EXPORTER_OTLP_ENDPOINT="+tt.rawCollector+"\n")
 				}
 				if tt.credentials {
 					t.Setenv("AGENTO11Y_ENDPOINT", "http://127.0.0.1:8765")
@@ -164,9 +168,13 @@ func TestRun_LauncherCollectorAliases(t *testing.T) {
 					t.Fatal("collector validation must not start a daemon")
 					return nil, nil
 				}))
+				logins := 0
 				withStubLoginRun(t, func(context.Context, login.RunOpts) (login.Result, error) {
-					t.Fatal("supplied collector must be used or rejected, never repaired by setup")
-					return login.Result{}, nil
+					if key != "OTEL_EXPORTER_OTLP_ENDPOINT" {
+						t.Fatal("supplied collector must be used or rejected, never repaired by setup")
+					}
+					logins++
+					return login.Result{}, login.ErrNotInteractive
 				})
 				launches := 0
 				withStubLauncher(t, "claude", func(context.Context, []string, *local.LaunchEnv, io.Reader, io.Writer, io.Writer, *log.Logger, string) error {
@@ -178,8 +186,15 @@ func TestRun_LauncherCollectorAliases(t *testing.T) {
 				if !tt.wantErr {
 					require.Nil(t, code, "stderr=%s", stderr.String())
 					assert.Equal(t, 1, launches)
+					wantLogins := 0
+					if key == "OTEL_EXPORTER_OTLP_ENDPOINT" {
+						// A shell-only raw endpoint is not a saved connection.
+						wantLogins = 1
+					}
+					assert.Equal(t, wantLogins, logins)
 				} else {
 					assert.Zero(t, launches)
+					assert.Zero(t, logins)
 					assert.Empty(t, envconfig.Getenv("TAGS"), "invalid collector must fail before tag side effects")
 					require.NotNil(t, code)
 					assert.Equal(t, 1, *code)
@@ -196,17 +211,26 @@ func TestRun_LauncherCollectorAliases(t *testing.T) {
 // stops never blocks the host launch.
 func TestRun_LauncherSetupKeepsHostLaunch(t *testing.T) {
 	for _, tt := range []struct {
-		name     string
-		setupErr error
+		name, rawCollector string
+		setupErr           error
+		wantStderr         []string
+		wantNoStderr       []string
 	}{
 		{name: "setup provides collector"},
-		{name: "cancelled setup", setupErr: login.ErrAborted},
+		{name: "cancelled setup", setupErr: login.ErrAborted, wantStderr: []string{"continuing without capture"}},
 		{name: "noninteractive setup", setupErr: login.ErrNotInteractive},
-		{name: "failed setup", setupErr: errors.New("offline")},
+		{name: "failed setup", setupErr: errors.New("offline"), wantStderr: []string{"continuing without capture"}},
+		{
+			name:         "cancelled setup names shell collector",
+			rawCollector: "http://127.0.0.1:4318",
+			setupErr:     login.ErrAborted,
+			wantStderr:   []string{"setup aborted", "OTEL_EXPORTER_OTLP_ENDPOINT"},
+			wantNoStderr: []string{"continuing without capture", "127.0.0.1:4318"},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			isolateDotenvHome(t)
-			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tt.rawCollector)
 			t.Setenv("AGENTO11Y_ENDPOINT", "https://api.example.com")
 			t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "tenant")
 			t.Setenv("AGENTO11Y_AUTH_TOKEN", "token")
@@ -232,6 +256,12 @@ func TestRun_LauncherSetupKeepsHostLaunch(t *testing.T) {
 			assert.Equal(t, 1, logins)
 			require.Nil(t, code, "stderr=%s", stderr.String())
 			assert.Equal(t, 1, launches)
+			for _, want := range tt.wantStderr {
+				assert.Contains(t, stderr.String(), want)
+			}
+			for _, unwanted := range tt.wantNoStderr {
+				assert.NotContains(t, stderr.String(), unwanted)
+			}
 		})
 	}
 }
