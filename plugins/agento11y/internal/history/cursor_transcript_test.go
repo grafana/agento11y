@@ -463,7 +463,7 @@ func TestCursorTranscriptCopyKeepsGenerationIDs(t *testing.T) {
 
 func TestCursorWorkspaceFromGrokBuildTranscriptPath(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setHomeDir(t, home)
 	work := filepath.Join(home, "work")
 	if err := os.MkdirAll(work, 0o750); err != nil {
 		t.Fatal(err)
