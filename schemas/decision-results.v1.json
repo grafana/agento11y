@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/grafana/agento11y/main/schemas/decision-results.v1.json",
+  "title": "agento11y.decision.results (experimental, version 1)",
+  "description": "Answers of one decision span, one entry per asked question. key, subject, and type must match a question in agento11y.decision.questions; labels in value and distribution must be declared options or levels. JSON Schema cannot check those cross-attribute rules, so consumers check them separately.",
+  "type": "array",
+  "maxItems": 32,
+  "items": { "$ref": "#/$defs/result" },
+  "$defs": {
+    "probability": { "type": "number", "minimum": 0, "maximum": 1 },
+    "lowName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_.:-]*$"
+    },
+    "distribution": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 255,
+      "propertyNames": { "minLength": 1, "maxLength": 64 },
+      "additionalProperties": { "$ref": "#/$defs/probability" }
+    },
+    "answerFields": {
+      "anyOf": [
+        { "required": ["value"] },
+        { "required": ["level"] },
+        { "required": ["probability"] },
+        { "required": ["distribution"] }
+      ]
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "type"],
+      "properties": {
+        "key": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "enum": ["predicate", "choice", "score"] },
+        "value": { "type": ["boolean", "string", "number"] },
+        "level": { "type": "integer", "minimum": 0, "maximum": 254 },
+        "probability": { "$ref": "#/$defs/probability" },
+        "distribution": { "$ref": "#/$defs/distribution" },
+        "skipped": { "type": "boolean" },
+        "skip_reason": { "$ref": "#/$defs/lowName" },
+        "refused": { "type": "boolean" },
+        "refusal": { "type": "string", "description": "Content. An empty string under metadata_only capture." },
+        "reasoning": { "type": "string", "description": "Content. Dropped under metadata_only capture." }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["skipped"], "properties": { "skipped": { "const": true } } },
+          "then": {
+            "not": { "anyOf": [
+              { "$ref": "#/$defs/answerFields" },
+              { "required": ["refused"], "properties": { "refused": { "const": true } } }
+            ] }
+          }
+        },
+        {
+          "if": { "required": ["refused"], "properties": { "refused": { "const": true } } },
+          "then": { "not": { "$ref": "#/$defs/answerFields" } }
+        },
+        {
+          "if": { "required": ["refusal"] },
+          "then": { "required": ["refused"], "properties": { "refused": { "const": true } } }
+        },
+        {
+          "if": { "required": ["skip_reason"] },
+          "then": { "required": ["skipped"], "properties": { "skipped": { "const": true } } }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "predicate" } },
+            "not": { "anyOf": [
+              { "required": ["skipped"], "properties": { "skipped": { "const": true } } },
+              { "required": ["refused"], "properties": { "refused": { "const": true } } }
+            ] }
+          },
+          "then": {
+            "required": ["value"],
+            "properties": {
+              "value": { "type": "boolean" },
+              "distribution": { "propertyNames": { "enum": ["true", "false"] } }
+            },
+            "not": { "required": ["level"] }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "choice" } },
+            "not": { "anyOf": [
+              { "required": ["skipped"], "properties": { "skipped": { "const": true } } },
+              { "required": ["refused"], "properties": { "refused": { "const": true } } }
+            ] }
+          },
+          "then": {
+            "required": ["value"],
+            "properties": { "value": { "type": "string", "minLength": 1, "maxLength": 64 } },
+            "not": { "required": ["level"] }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "score" } },
+            "not": { "anyOf": [
+              { "required": ["skipped"], "properties": { "skipped": { "const": true } } },
+              { "required": ["refused"], "properties": { "refused": { "const": true } } }
+            ] }
+          },
+          "then": {
+            "required": ["level"],
+            "properties": { "value": { "type": "number", "minimum": 0, "maximum": 254 } }
+          }
+        }
+      ]
+    }
+  }
+}

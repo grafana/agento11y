@@ -168,6 +168,7 @@ The getting-started quickstarts each make a real LLM call and record the generat
 |-------|---------|
 | Go | [`examples/getting-started/go/`](examples/getting-started/go/) |
 | Go hooks and guards | [`examples/getting-started/go-hooks/`](examples/getting-started/go-hooks/) |
+| Go decision spans (experimental, no LLM call) | [`examples/getting-started/go-decisions/`](examples/getting-started/go-decisions/) |
 | Python | [`examples/getting-started/python/`](examples/getting-started/python/) |
 | Python hooks and guards | [`examples/getting-started/python-hooks/`](examples/getting-started/python-hooks/) |
 | Python (multi-agent) | [`examples/getting-started/python-multi-agent/`](examples/getting-started/python-multi-agent/) |

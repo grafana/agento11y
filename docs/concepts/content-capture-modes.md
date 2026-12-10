@@ -42,6 +42,18 @@ Go, Python, and JS export workflow steps through their own gRPC/HTTP ingest chan
 
 A framework adapter step, such as a LangGraph node captured with `capture_workflow_steps=True`, carries the graph state, which usually includes the conversation messages and tool results. `no_tool_content` does not remove tool results from that state. Use `metadata_only` to keep the state out of the ingest channel. The generation sanitizer does not run on workflow steps.
 
+### Decision spans (experimental)
+
+[Decision spans](./decisions.md) have no export other than the span.
+
+| Mode | Decision span |
+| --- | --- |
+| `full`, `no_tool_content` | `agento11y.decision.input`, question prompts, result reasoning, refusal text, and the call error event are included. |
+| `metadata_only` | Input, prompts, reasoning, refusal text, and the call error event are dropped. A refused answer keeps `"refused": true` with `"refusal": ""`. |
+| `full_with_metadata_spans` | Same as `metadata_only`. With experimental OTel generation export, the SDK resolves this mode to `full`. |
+
+Question keys, roles, subjects, option and level labels, values, probabilities, and distributions are metadata in every mode. They also become metric attributes and stored values, so keep user content out of them.
+
 ### Skill and process attribute privacy
 
 [Skill loads, resource reads, and commands](./tool-call-vs-tool-execution.md#tracing-skill-loads-resource-reads-and-commands) use these additional fields:
@@ -132,6 +144,10 @@ Tool executions:
 
 - Go, Python, Java, and .NET: per-tool `ContentCapture` / `content_capture` > parent generation's resolved mode (or Python's public capture-mode scope) > resolver return value > client-level setting.
 - JS/TS: per-tool `contentCapture` > resolver return value > client-level setting. The JS SDK does not propagate capture mode through async context.
+
+Decisions (experimental):
+
+- Go and Python: per-decision `ContentCapture` / `content_capture` > parent generation's resolved mode (or Python's `with_content_capture_mode(...)`) > resolver return value > client-level setting. This is the same order as tool executions.
 
 Embeddings:
 

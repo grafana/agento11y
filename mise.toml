@@ -397,7 +397,7 @@ run = "uv run --locked --exact --python \"$PYTHON_BIN\" --extra dev --extra otel
 
 [tasks."test:py:sdk-conformance"]
 description = "Run Python SDK core conformance tests"
-run = "uv run --python \"$PYTHON_BIN\" --with '.[dev]' --directory python pytest tests/test_conformance.py"
+run = "uv run --python \"$PYTHON_BIN\" --with '.[dev]' --directory python pytest tests/test_conformance.py tests/test_decisions_conformance.py"
 
 [tasks."test:py:sdk-hooks-conformance"]
 description = "Run the Python SDK hook tests: wire fixtures and guard behavior"
