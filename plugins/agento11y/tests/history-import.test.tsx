@@ -506,6 +506,26 @@ describe('importing every agent at once', () => {
     expect(history.start).toHaveBeenCalledWith('', {});
   });
 
+  it('tells an agent whose sources could not be read from one with no history', async () => {
+    const warning = 'codex: discovery failed: permission denied';
+    const body = allAgentsPlan();
+    body.warnings = [warning];
+    body.agents = (body.agents || []).map((a) =>
+      a.agent === 'codex' ? { ...a, sessions: 0, turns: 0, warnings: [warning] } : a,
+    );
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(body)));
+    render(<SettingsHistoryTab history={multiAgentHistory()} />);
+
+    const byAgent = await screen.findByRole('list', { name: 'Sessions by agent' });
+    const rows = within(byAgent)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent);
+    expect(rows).toContain('Codex · could not be read (see warnings)');
+    expect(rows).toContain('Pi · nothing found');
+    const warnings = screen.getByRole('list', { name: 'Scan warnings' });
+    expect(within(warnings).getByText(warning)).toBeTruthy();
+  });
+
   it('keeps a single registered agent selected by name', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(plan('2020-01-10T12:00:00Z', 1))));
     render(<SettingsHistoryTab history={settingsHistory()} />);

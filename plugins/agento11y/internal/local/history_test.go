@@ -679,6 +679,8 @@ func TestHistoryPlanWithoutAnAgentCoversEveryAgent(t *testing.T) {
 	assert.Equal(t, 2, byAgent["claude-code"].Turns)
 	assert.Equal(t, "Claude Code", byAgent["claude-code"].DisplayName)
 	assert.Equal(t, 1, byAgent["codex"].Sessions)
+	assert.NotNil(t, byAgent["codex"].Warnings, "warnings must encode as a list, not null")
+	assert.Empty(t, byAgent["codex"].Warnings)
 
 	require.Len(t, got.Items, 2)
 	assert.Equal(t, "codex", got.Items[0].Agent, "sessions are most recent first across agents")

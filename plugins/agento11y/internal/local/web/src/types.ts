@@ -472,6 +472,8 @@ export interface HistoryPlanAgent {
   sessions: number;
   turns: number;
   approx_turns: boolean;
+  /** Discovery warnings for this agent's sources. */
+  warnings?: string[];
 }
 
 /**

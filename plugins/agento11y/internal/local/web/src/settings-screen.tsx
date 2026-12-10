@@ -2944,17 +2944,43 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
               textAlign: 'right',
             }}
           >
-            {plan.agents.map((item) => (
-              <li key={item.agent} style={{ color: item.sessions > 0 ? 'var(--fg2)' : 'var(--fg3)' }}>
-                {item.display_name || item.agent}
-                {' · '}
-                {item.sessions > 0
-                  ? `${formatInteger(item.sessions)} sessions · ${item.approx_turns ? 'about ' : ''}${formatInteger(item.turns)} turns`
-                  : 'nothing found'}
-              </li>
-            ))}
+            {plan.agents.map((item) => {
+              // An agent that found nothing because its sources could not be
+              // read says so, rather than looking like one with no history.
+              const unreadable = item.sessions === 0 && !!item.warnings?.length;
+              return (
+                <li
+                  key={item.agent}
+                  style={{
+                    color: unreadable ? 'var(--warning-text)' : item.sessions > 0 ? 'var(--fg2)' : 'var(--fg3)',
+                  }}
+                >
+                  {item.display_name || item.agent}
+                  {' · '}
+                  {item.sessions > 0
+                    ? `${formatInteger(item.sessions)} sessions · ${item.approx_turns ? 'about ' : ''}${formatInteger(item.turns)} turns`
+                    : unreadable
+                      ? 'could not be read (see warnings)'
+                      : 'nothing found'}
+                </li>
+              );
+            })}
           </ul>
         </SettingRow>
+      )}
+      {!!plan?.warnings?.length && !loadingPlan && (
+        <div style={{ padding: '0 0 12px' }}>
+          <Notice kind="warning" title="Scan warnings">
+            <ul
+              aria-label="Scan warnings"
+              style={{ margin: 0, paddingLeft: 20, fontSize: 12, overflowWrap: 'anywhere' }}
+            >
+              {plan.warnings.map((warning, index) => (
+                <li key={index}>{warning}</li>
+              ))}
+            </ul>
+          </Notice>
+        </div>
       )}
       <SettingRow
         label="Import"
