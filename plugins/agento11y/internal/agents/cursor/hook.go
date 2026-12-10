@@ -87,6 +87,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		return nil
 	}
 	logger.Printf("dispatch: event=%s", event)
+	payload = hook.Normalize(payload, logger)
 
 	cfg := config.Load(logger)
 

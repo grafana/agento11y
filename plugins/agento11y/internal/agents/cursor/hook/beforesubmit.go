@@ -69,6 +69,7 @@ func capturePrompt(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Print("beforeSubmitPrompt: no generation_id yet — skipping fragment")
 		return
 	}
+	openTurn(p.ConversationID, p.GenerationID, logger)
 	ts := p.ResolvedTimestamp()
 	keepPrompt := cfg.ContentCapture == agento11y.ContentCaptureModeFull ||
 		cfg.ContentCapture == agento11y.ContentCaptureModeNoToolContent

@@ -1,0 +1,241 @@
+[
+  {
+    "path": "/api/v1/generations:export",
+    "generations": [
+      {
+        "agent_name": "cursor",
+        "completed_at": "\u003cNORMALIZED\u003e",
+        "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+        "id": "55551a17-0000-4000-8000-000000000001",
+        "input": [
+          {
+            "parts": [
+              {
+                "text": "read README.md and tell me its first line"
+              }
+            ],
+            "role": "MESSAGE_ROLE_USER"
+          },
+          {
+            "parts": [
+              {
+                "tool_result": {
+                  "content_json": "eyJtYXRjaGVzIjpbIlJFQURNRS5tZCJdfQ==",
+                  "name": "Grep",
+                  "tool_call_id": "call-1\nfc_1_0"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_TOOL"
+          },
+          {
+            "parts": [
+              {
+                "tool_result": {
+                  "content_json": "eyJleGl0X2NvZGUiOjAsInN0ZG91dCI6IlJFQURNRS5tZFxuIn0=",
+                  "name": "Shell",
+                  "tool_call_id": "7025f6b5-0000-4000-8000-000000000003"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_TOOL"
+          },
+          {
+            "parts": [
+              {
+                "tool_result": {
+                  "content_json": "eyJjb250ZW50IjoiIyBEZW1vIn0=",
+                  "name": "Read",
+                  "tool_call_id": "call-2\nfc_2_0"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_TOOL"
+          }
+        ],
+        "metadata": {
+          "agento11y.conversation.title": "read README.md and tell me its first line",
+          "agento11y.sdk.content_capture_mode": "full",
+          "agento11y.sdk.name": "sdk-go",
+          "agento11y.user.id": "test-user"
+        },
+        "mode": "GENERATION_MODE_SYNC",
+        "model": {
+          "name": "grok-4.7",
+          "provider": "x-ai"
+        },
+        "operation_name": "generateText",
+        "output": [
+          {
+            "parts": [
+              {
+                "thinking": "I should find the README."
+              },
+              {
+                "thinking": "Now read it."
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          },
+          {
+            "parts": [
+              {
+                "tool_call": {
+                  "id": "call-1\nfc_1_0",
+                  "input_json": "eyJwYXR0ZXJuIjoiUkVBRE1FIn0=",
+                  "name": "Grep"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          },
+          {
+            "parts": [
+              {
+                "tool_call": {
+                  "id": "7025f6b5-0000-4000-8000-000000000003",
+                  "input_json": "eyJjb21tYW5kIjoibHMifQ==",
+                  "name": "Shell"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          },
+          {
+            "parts": [
+              {
+                "tool_call": {
+                  "id": "call-2\nfc_2_0",
+                  "input_json": "eyJwYXRoIjoiUkVBRE1FLm1kIn0=",
+                  "name": "Read"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          },
+          {
+            "parts": [
+              {
+                "text": "The first line is \"# Demo\"."
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          }
+        ],
+        "response_model": "grok-4.7",
+        "started_at": "\u003cNORMALIZED\u003e",
+        "stop_reason": "completed",
+        "tags": {
+          "cwd": "/repo/app",
+          "entrypoint": "cursor"
+        },
+        "thinking_enabled": true,
+        "tools": [
+          {
+            "name": "Grep",
+            "type": "function"
+          },
+          {
+            "name": "Read",
+            "type": "function"
+          },
+          {
+            "name": "Shell",
+            "type": "function"
+          }
+        ],
+        "usage": {}
+      }
+    ]
+  },
+  {
+    "path": "/api/v1/generations:export",
+    "generations": [
+      {
+        "agent_name": "cursor",
+        "completed_at": "\u003cNORMALIZED\u003e",
+        "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+        "id": "8bf66c61-0000-4000-8000-000000000002",
+        "input": [
+          {
+            "parts": [
+              {
+                "text": "and the second line?"
+              }
+            ],
+            "role": "MESSAGE_ROLE_USER"
+          },
+          {
+            "parts": [
+              {
+                "tool_result": {
+                  "content_json": "eyJjb250ZW50IjoiIyBEZW1vXG5IZWxsbyJ9",
+                  "name": "Read",
+                  "tool_call_id": "call-3\nfc_3_0"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_TOOL"
+          }
+        ],
+        "metadata": {
+          "agento11y.conversation.title": "read README.md and tell me its first line",
+          "agento11y.sdk.content_capture_mode": "full",
+          "agento11y.sdk.name": "sdk-go",
+          "agento11y.user.id": "test-user"
+        },
+        "mode": "GENERATION_MODE_SYNC",
+        "model": {
+          "name": "grok-4.7",
+          "provider": "x-ai"
+        },
+        "operation_name": "generateText",
+        "output": [
+          {
+            "parts": [
+              {
+                "thinking": "Read again."
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          },
+          {
+            "parts": [
+              {
+                "tool_call": {
+                  "id": "call-3\nfc_3_0",
+                  "input_json": "eyJwYXRoIjoiUkVBRE1FLm1kIn0=",
+                  "name": "Read"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          },
+          {
+            "parts": [
+              {
+                "text": "The second line is \"Hello\"."
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          }
+        ],
+        "response_model": "grok-4.7",
+        "started_at": "\u003cNORMALIZED\u003e",
+        "stop_reason": "completed",
+        "tags": {
+          "cwd": "/repo/app",
+          "entrypoint": "cursor"
+        },
+        "thinking_enabled": true,
+        "tools": [
+          {
+            "name": "Read",
+            "type": "function"
+          }
+        ],
+        "usage": {}
+      }
+    ]
+  }
+]
