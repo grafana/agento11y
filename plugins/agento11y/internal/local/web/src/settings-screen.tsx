@@ -125,10 +125,14 @@ export function useHistoryImport(liveRun: ImportRunView | null | undefined): His
   // A run event for the run this hook started replaces its state. An event
   // for another run (a second viewer tab, the CLI) is adopted too: there
   // is one import at a time, so it is the one to show.
+  //
+  // Offers reload once the run stops, however it stopped: a run over several
+  // agents answers each agent's offer as that agent finishes, so a run
+  // cancelled or failed partway has already answered some of them.
   useEffect(() => {
     if (!liveRun) return;
     setRun(liveRun);
-    if (liveRun.status === 'completed') loadOffers();
+    if (liveRun.status && !importRunIsActive(liveRun)) loadOffers();
   }, [liveRun, loadOffers]);
 
   const start = useCallback((agent: string, body: Record<string, unknown> = {}) => {

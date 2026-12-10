@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localDateStartISO } from '../internal/local/web/src/history-date-picker';
 import {
@@ -6,6 +6,7 @@ import {
   HistoryImportBanner,
   type ImportRunView,
   SettingsHistoryTab,
+  useHistoryImport,
 } from '../internal/local/web/src/settings-screen';
 import type { HistoryOffer, HistoryPlan } from '../internal/local/web/src/types';
 
@@ -547,5 +548,29 @@ describe('importing every agent at once', () => {
       'Claude Code: 4 imported · 0 already imported · 0 failed',
       'Codex: 1 imported · 1 already imported · 0 failed',
     ]);
+  });
+});
+
+describe('useHistoryImport', () => {
+  // A run over several agents answers each agent's offer as that agent
+  // finishes, so a run that stops early has still changed the offers.
+  it.each(['completed', 'cancelled', 'failed'])('reloads the offers once a run is %s', async (status) => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) =>
+      Promise.resolve(response(String(input).includes('/offer') ? { offers: [] } : { agents: [] })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const offerCalls = () => fetchMock.mock.calls.filter(([input]) => String(input).includes('/offer')).length;
+
+    const view = renderHook(({ live }) => useHistoryImport(live), {
+      initialProps: { live: null as ImportRunView | null },
+    });
+    await waitFor(() => expect(offerCalls()).toBe(1));
+
+    view.rerender({ live: run({ status: 'running' }) });
+    await act(async () => {});
+    expect(offerCalls()).toBe(1);
+
+    view.rerender({ live: run({ status }) });
+    await waitFor(() => expect(offerCalls()).toBe(2));
   });
 });
