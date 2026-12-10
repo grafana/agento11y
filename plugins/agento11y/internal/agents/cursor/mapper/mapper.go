@@ -229,12 +229,13 @@ func resolveModel(frag *fragment.Fragment) (provider, catalogName, responseModel
 	return provider, catalogName, responseModel
 }
 
-// cursorGrokEffortSuffixes are thinking/speed tiers Cursor appends to hosted
-// Grok SKUs (`cursor-grok-4.6-high-fast`, and current composers' `grok-4.7-high`).
-// Longest overlapping suffixes first: "-xhigh-fast" must precede "-high-fast"
-// (otherwise xhigh-fast strips to grok-*-x) and "-high-fast" must precede "-high".
-// Bare "-fast" is omitted: xAI ships models named grok-*-fast.
-var cursorGrokEffortSuffixes = []string{
+// cursorEffortSuffixes are thinking/speed tiers Cursor appends to model
+// slugs (`cursor-grok-4.6-high-fast`, `gpt-6.2-sol-medium`,
+// `gemini-4-neon-high`). Longest overlapping suffixes first: "-xhigh-fast"
+// must precede "-high-fast" (otherwise xhigh-fast strips to grok-*-x) and
+// "-high-fast" must precede "-high". Bare "-fast" is omitted: vendors ship
+// models named grok-*-fast and claude-*-fast.
+var cursorEffortSuffixes = []string{
 	"-xhigh-fast",
 	"-extra-high-fast",
 	"-high-fast",
@@ -248,32 +249,29 @@ var cursorGrokEffortSuffixes = []string{
 }
 
 // canonicalizeCursorModel maps a Cursor composer slug onto the catalog name
-// Agent Observability prices against. Hosted Grok SKUs often carry an effort
-// tier, with or without a "cursor-" prefix; stripping both yields grok-4.7
-// from grok-4.7-high and grok-4.5 from cursor-grok-4.5-high-fast. Names that
-// are not Grok SKUs are returned unchanged.
+// Agent Observability prices against: grok-4.5 from cursor-grok-4.5-high-fast,
+// gpt-6.2-sol from gpt-6.2-sol-medium, gemini-4-neon from gemini-4-neon-high.
+// Only hosted Grok SKUs carry the "cursor-" prefix. The effort tier is kept
+// when what precedes it has no version digit, because catalog ids such as
+// mistral-medium end in a tier word.
 func canonicalizeCursorModel(name string) string {
 	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return trimmed
-	}
 	lower := strings.ToLower(trimmed)
 	const cursorPrefix = "cursor-"
-	rest := trimmed
-	restLower := lower
-	if strings.HasPrefix(lower, cursorPrefix) {
-		rest = trimmed[len(cursorPrefix):]
-		restLower = lower[len(cursorPrefix):]
+	if strings.HasPrefix(lower, cursorPrefix) && strings.Contains(lower[len(cursorPrefix):], "grok") {
+		trimmed = trimmed[len(cursorPrefix):]
+		lower = lower[len(cursorPrefix):]
 	}
-	if !strings.Contains(restLower, "grok") {
-		return trimmed
-	}
-	for _, suffix := range cursorGrokEffortSuffixes {
-		if strings.HasSuffix(restLower, suffix) {
-			return rest[:len(rest)-len(suffix)]
+	for _, suffix := range cursorEffortSuffixes {
+		if !strings.HasSuffix(lower, suffix) {
+			continue
 		}
+		if base := trimmed[:len(trimmed)-len(suffix)]; strings.ContainsAny(base, "0123456789") {
+			return base
+		}
+		break
 	}
-	return rest
+	return trimmed
 }
 
 // conversationTitle is the human-readable list label for this turn. The

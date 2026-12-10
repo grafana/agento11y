@@ -509,7 +509,20 @@ func TestCanonicalizeCursorModel(t *testing.T) {
 		{"claude-opus-4-8-thinking-max", "claude-opus-4-8-thinking-max"},
 		{"composer-2.5-fast", "composer-2.5-fast"},
 		{"gpt-5-cursor", "gpt-5-cursor"},
-		{"cursor-composer-2.5-fast", "cursor-composer-2.5-fast"}, // not grok
+		{"gpt-6.2-sol-medium", "gpt-6.2-sol"},
+		{"gpt-5.6-sol-xhigh", "gpt-5.6-sol"},
+		{"gpt-6.2-astra-high-fast", "gpt-6.2-astra"},
+		{"gemini-4-neon-high", "gemini-4-neon"},
+		{"muse-wonder-1.0-high", "muse-wonder-1.0"},
+		{"claude-opus-5-5-high", "claude-opus-5-5"},
+		{"o3-mini-high", "o3-mini"},
+		{"gpt-6.2-sol", "gpt-6.2-sol"},                           // already a catalog id
+		{"gpt-6.2-sol-healthcare", "gpt-6.2-sol-healthcare"},     // catalog variant, not an effort tier
+		{"gpt-5.6-sol-pro", "gpt-5.6-sol-pro"},                   // catalog variant, not an effort tier
+		{"claude-opus-5-5-fast", "claude-opus-5-5-fast"},         // Anthropic's own *-fast SKU
+		{"mistral-medium", "mistral-medium"},                     // tier word is the model name
+		{"claw-high", "claw-high"},                               // tier word is the model name
+		{"cursor-composer-2.5-fast", "cursor-composer-2.5-fast"}, // cursor- prefix is Grok-only
 		{"", ""},
 		{"  cursor-grok-4.6-high-fast  ", "grok-4.6"},
 	}
@@ -588,6 +601,22 @@ func TestMapFragment_CanonicalizesCursorGrokForPricing(t *testing.T) {
 			wantProvider: "xai",
 			wantName:     "grok-4.5",
 			wantResponse: "cursor-grok-4.5-high-fast",
+		},
+		{
+			name:         "gpt effort slug",
+			model:        "gpt-6.2-sol-medium",
+			provider:     "cursor",
+			wantProvider: "openai",
+			wantName:     "gpt-6.2-sol",
+			wantResponse: "gpt-6.2-sol-medium",
+		},
+		{
+			name:         "gemini effort slug",
+			model:        "gemini-4-neon-high",
+			provider:     "cursor",
+			wantProvider: "gemini",
+			wantName:     "gemini-4-neon",
+			wantResponse: "gemini-4-neon-high",
 		},
 		{
 			name:         "claude composer slug is unchanged",

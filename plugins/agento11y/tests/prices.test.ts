@@ -9,9 +9,9 @@ import {
 } from '../internal/local/web/src/formatters';
 import type { ModelPrices, TokenBuckets, TokenUsagePoint } from '../internal/local/web/src/types';
 
-// Cursor records a Grok turn under an id of its own, with the reasoning effort
-// and the speed tier appended. models.dev prices the xAI model, so the id has
-// to be canonicalized before the lookup or the turn prices to nothing.
+// Cursor records a turn under an id of its own, with the reasoning effort
+// and the speed tier appended. models.dev prices the vendor model, so the id
+// has to be canonicalized before the lookup or the turn prices to nothing.
 
 const prices: ModelPrices = {
   'grok-4.6': { input: 2, output: 6, cache_read: 0.5 },
@@ -32,7 +32,24 @@ describe('canonicalizePriceModel', () => {
     expect(canonicalizePriceModel('grok-4.7-medium-fast')).toBe('grok-4.7');
   });
 
+  it('strips the effort suffix off any versioned Cursor id', () => {
+    expect(canonicalizePriceModel('gpt-6.2-sol-medium')).toBe('gpt-6.2-sol');
+    expect(canonicalizePriceModel('gpt-5.6-sol-xhigh')).toBe('gpt-5.6-sol');
+    expect(canonicalizePriceModel('gpt-6.2-astra-high-fast')).toBe('gpt-6.2-astra');
+    expect(canonicalizePriceModel('gemini-4-neon-high')).toBe('gemini-4-neon');
+    expect(canonicalizePriceModel('muse-wonder-1.0-high')).toBe('muse-wonder-1.0');
+    expect(canonicalizePriceModel('claude-opus-5-5-high')).toBe('claude-opus-5-5');
+  });
+
   it('leaves every other id alone', () => {
+    expect(canonicalizePriceModel('gpt-6.2-sol')).toBe('gpt-6.2-sol');
+    expect(canonicalizePriceModel('gpt-6.2-sol-healthcare')).toBe('gpt-6.2-sol-healthcare');
+    expect(canonicalizePriceModel('gpt-5.6-sol-pro')).toBe('gpt-5.6-sol-pro');
+    expect(canonicalizePriceModel('gpt-5-cursor')).toBe('gpt-5-cursor');
+    expect(canonicalizePriceModel('claude-opus-5-5-fast')).toBe('claude-opus-5-5-fast');
+    expect(canonicalizePriceModel('mistral-medium')).toBe('mistral-medium');
+    expect(canonicalizePriceModel('claw-high')).toBe('claw-high');
+    expect(canonicalizePriceModel('cursor-composer-2.5-fast')).toBe('cursor-composer-2.5-fast');
     expect(canonicalizePriceModel('grok-4.6')).toBe('grok-4.6');
     expect(canonicalizePriceModel('grok-4.7')).toBe('grok-4.7');
     expect(canonicalizePriceModel('grok-4.1-fast')).toBe('grok-4.1-fast');
@@ -50,6 +67,14 @@ describe('liveModelCost', () => {
     expect(liveModelCost(prices, 'grok-4.7-medium')).toEqual(prices['grok-4.7']);
   });
 
+  it('prefers an exact catalog id that ends in a tier word', () => {
+    const tiered: ModelPrices = {
+      'o3-mini-high': { input: 9, output: 9 },
+      'o3-mini': { input: 1, output: 4 },
+    };
+    expect(liveModelCost(tiered, 'o3-mini-high')).toEqual(tiered['o3-mini-high']);
+  });
+
   it('returns null when the canonical id is not priced either', () => {
     expect(liveModelCost(prices, 'cursor-grok-4.5-high-fast')).toBeNull();
   });
@@ -60,6 +85,12 @@ describe('conversationCost', () => {
     expect(conversationCost({ models: ['grok-4.6'], token_buckets: buckets }, prices)).toBe(2);
     expect(conversationCost({ models: ['cursor-grok-4.6-high-fast'], token_buckets: buckets }, prices)).toBe(2);
     expect(conversationCost({ models: ['grok-4.7-high'], token_buckets: buckets }, prices)).toBe(2);
+  });
+
+  it('prices a Cursor GPT effort slug at the bare model rate', () => {
+    const gptPrices: ModelPrices = { 'gpt-6.2-sol': { input: 2, output: 10, cache_read: 0.1 } };
+    expect(liveModelCost(gptPrices, 'gpt-6.2-sol-medium')).toEqual(gptPrices['gpt-6.2-sol']);
+    expect(conversationCost({ models: ['gpt-6.2-sol-medium'], token_buckets: buckets }, gptPrices)).toBe(2);
   });
 
   it('reports no cost when the catalog is empty', () => {
