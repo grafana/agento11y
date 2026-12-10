@@ -527,6 +527,19 @@ The existing `no_tool_content` arguments/results opt-in remains unchanged and do
 SDKs emit the standard skill-name key, not `agento11y.skill.name`; a skill name does not by itself identify a load.
 See [field names and applicability](https://github.com/grafana/agento11y/blob/main/docs/concepts/tool-call-vs-tool-execution.md#api-fields-and-applicability) and [privacy rules](https://github.com/grafana/agento11y/blob/main/docs/concepts/content-capture-modes.md#skill-and-process-attribute-privacy).
 
+## Decision spans (experimental)
+
+Use decision spans for a model call that answers structured questions instead of producing text: a predicate (true or false), a choice (one of 2 to 255 declared options), or a score (one level on a declared scale). Only the Go and Python SDKs have this API.
+
+- Do not enable decision spans unless the user asks for them. They need `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true` (Go also accepts `Config.EnableExperimentalFeatures`), and the Agent Observability backend must support decision spans first. A backend without that support rejects them, and a rejected span can cause other spans in the same export to be dropped.
+- Go: `ctx, rec := client.StartDecision(ctx, agento11y.DecisionStart{...})`, `defer rec.End()`, then `rec.SetResult(agento11y.DecisionEnd{...})` or `rec.SetCallError(err)`. Python: `with client.start_decision(DecisionStart(...)) as rec: rec.set_result(DecisionEnd(...))`.
+- Required start fields: `Name` (low-cardinality, `^[a-z0-9][a-z0-9_.:-]*$`), `Provider`, and 1 to 32 questions. Each question has a `Key`, a `Type`, and a `Role` (`primary` by default, `shadow`, or `auxiliary`).
+- Set `AnsweredBy` to `fallback`, `policy`, or `cache` when the decision model did not answer. Start the fallback model call with the returned context so it becomes a child generation.
+- Link work that the decision starts with `agento11y.DecisionLink(id, spanContext)` (Python `decision_link`). Record late outcomes with `RecordDecisionOutcome` (Python `record_decision_outcome`).
+- Decisions are spans only, so register the tracer and meter providers first. Option and level labels and subjects are metadata in every capture mode and become metric attributes; never put user content in them.
+
+See [decisions](https://github.com/grafana/agento11y/blob/main/docs/concepts/decisions.md) for the API, the span contract, and the metrics.
+
 ## Telemetry fields to prioritize
 
 On generation and tool spans, capture or preserve these when available:

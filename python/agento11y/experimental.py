@@ -20,10 +20,14 @@ ENV_ENABLE_EXPERIMENTAL_FEATURES = "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES"
 class ExperimentalFeature(str, Enum):
     CLOUD_TRIAL_EVALUATION = "cloud trial evaluation"
     OTEL_GENERATION_EXPORT = "otel generation export"
+    DECISIONS = "decisions"
 
 
 FEATURE_CLOUD_TRIAL_EVALUATION = ExperimentalFeature.CLOUD_TRIAL_EVALUATION.value
 FEATURE_OTEL_GENERATION_EXPORT = ExperimentalFeature.OTEL_GENERATION_EXPORT.value
+# Decision spans: Client.start_decision and Client.record_decision_outcome. They do
+# not need FEATURE_OTEL_GENERATION_EXPORT.
+FEATURE_DECISIONS = ExperimentalFeature.DECISIONS.value
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
@@ -45,6 +49,7 @@ __all__ = [
     "ENV_ENABLE_EXPERIMENTAL_FEATURES",
     "ExperimentalFeature",
     "FEATURE_CLOUD_TRIAL_EVALUATION",
+    "FEATURE_DECISIONS",
     "FEATURE_OTEL_GENERATION_EXPORT",
     "experimental_features_enabled",
     "require_experimental",

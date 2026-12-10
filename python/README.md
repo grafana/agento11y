@@ -376,6 +376,23 @@ with client.start_streaming_generation(
     rec.set_result(output=[assistant_text_message("partial stream summary")])
 ```
 
+## Decision Spans (experimental)
+
+Use `start_decision(...)` for a model call that answers structured questions: a predicate, a choice, or a score. Decisions emit OTel spans and SDK metrics only. They need `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true`, and the Agent Observability backend must support decision spans before you send them to Grafana Cloud. See [Decisions](../docs/concepts/decisions.md).
+
+```python
+from agento11y import DecisionEnd, DecisionQuestion, DecisionResult, DecisionStart
+
+start = DecisionStart(
+    name="agent.followup_gate",
+    provider="example-decider",
+    model="decider-1",
+    questions=[DecisionQuestion.choice("verdict", ["now", "later", "never"])],
+)
+with client.start_decision(start) as rec:
+    rec.set_result(DecisionEnd(results=[DecisionResult.choice("verdict", "later", probability=0.71)]))
+```
+
 ## Embedding Observability
 
 Use `start_embedding(...)` for embedding API calls. Embedding recording emits OTel spans and SDK metrics only, and does not enqueue generation exports.
@@ -1170,6 +1187,7 @@ Core client and lifecycle:
 - `Client.start_generation(...)`
 - `Client.start_streaming_generation(...)`
 - `Client.start_tool_execution(...)`
+- `Client.start_decision(...)`, `Client.record_decision_outcome(...)`, `decision_link(...)` (experimental)
 - `Client.flush()`
 - `Client.shutdown()`
 

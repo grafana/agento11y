@@ -767,6 +767,25 @@ TraceQL examples:
 - `traces{gen_ai.operation.name="embeddings" && gen_ai.request.model="text-embedding-3-small"}`
 - `traces{gen_ai.operation.name="embeddings" && error.type!=""}`
 
+## Decision spans (experimental)
+
+Use `StartDecision` for a model call that answers structured questions: a predicate, a choice, or a score. Decisions emit OTel spans and SDK metrics only. They need the experimental opt-in, and the Agent Observability backend must support decision spans before you send them to Grafana Cloud. See [Decisions](../docs/concepts/decisions.md) and the runnable [`examples/getting-started/go-decisions/`](../examples/getting-started/go-decisions/).
+
+```go
+ctx, rec := client.StartDecision(ctx, agento11y.DecisionStart{
+	Name:     "agent.followup_gate",
+	Provider: "example-decider",
+	Model:    "decider-1",
+	Questions: []agento11y.DecisionQuestion{
+		{Key: "verdict", Type: agento11y.DecisionChoice, Options: []string{"now", "later", "never"}},
+	},
+})
+defer rec.End()
+rec.SetResult(agento11y.DecisionEnd{
+	Results: []agento11y.DecisionResult{{Key: "verdict", Choice: "later", Probability: new(0.71)}},
+})
+```
+
 ## Provider wrappers
 
 Provider modules are documented wrapper-first for ergonomics and include explicit-flow alternatives.
