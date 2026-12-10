@@ -20,9 +20,9 @@ import (
 
 func init() {
 	Register(AgentSpec{
-		ID:          AgentCursor,
-		DisplayName: "Cursor",
-		Aliases:     []string{"cursor-agent"},
+		ID:          AgentGrokBuild,
+		DisplayName: "Grok Build (formerly Cursor)",
+		Aliases:     []string{"cursor", "cursor-agent"},
 	}, func() Importer { return &cursorImporter{} })
 }
 
@@ -68,8 +68,11 @@ const (
 //   - ~/.cursor/chats/<workspace-hash>/<session-uuid>/store.db — the older
 //     SQLite content-addressed store; decoding lives in [chatstore]
 //   - ~/.cursor/projects/<project-slug>/agent-transcripts/<uuid>/<uuid>.jsonl —
-//     the JSONL transcripts current Cursor builds write; decoding lives in
+//     the JSONL transcripts later Cursor builds write; decoding lives in
 //     cursor_transcript.go
+//   - ~/.grok/agent-host-daemon/projects/<project-slug>/agent-transcripts/... —
+//     the same transcripts after the Grok Build rename, which copies the
+//     ~/.cursor ones there and writes new sessions only there
 //
 // Both paths group messages into turns and hand each turn to the live [mapper].
 //
@@ -112,6 +115,7 @@ func (c *cursorImporter) Roots() []string {
 	return []string{
 		filepath.Join(base, "chats"),
 		filepath.Join(base, "projects"),
+		filepath.Join(home, ".grok", "agent-host-daemon", "projects"),
 	}
 }
 
@@ -124,7 +128,7 @@ func (c *cursorImporter) Match(path string) bool {
 	if filepath.Base(path) == cursorStoreName {
 		return true
 	}
-	return isCursorParentTranscript(path)
+	return isCursorParentTranscript(path) && !cursorTranscriptShadowed(path)
 }
 
 func (c *cursorImporter) clock() time.Time {
@@ -180,7 +184,7 @@ func (c *cursorImporter) Preview(ctx context.Context, path string) (SessionPrevi
 
 	sessionID := firstNonEmptyString(meta.AgentID, cursorSessionIDFromPath(path))
 	p := SessionPreview{
-		Agent:     AgentCursor,
+		Agent:     AgentGrokBuild,
 		SessionID: sessionID,
 		// The title is the session ID: a preview must not surface prompt text,
 		// and Cursor's own session name is user-facing text Cursor derives from the
@@ -827,7 +831,7 @@ func (r *cursorReplay) emit() bool {
 	r.previousEnd = end
 
 	src := SourceRef{
-		Agent:      AgentCursor,
+		Agent:      AgentGrokBuild,
 		SessionID:  r.sessionID,
 		SourcePath: r.sess.SourcePath,
 		TurnIndex:  r.emitted,

@@ -67,7 +67,7 @@ Three steps run per tagged release, and none of them creates a tag on the releas
 
 | Plugin dir | What it actually is |
 |------------|---------------------|
-| `plugins/agento11y/` | The shared Go binary, installed as `agento11y` (`brew install grafana/grafana/agento11y`; the old `sigil` name still works but will be removed). Has subcommands `agy`, `claude`, `codex`, `copilot`, `cursor`, `opencode`, `pi`, `vibe`, `login`, `doctor`, `local`, `history`, `skills`, `help`. This is also what consumers use. |
+| `plugins/agento11y/` | The shared Go binary, installed as `agento11y` (`brew install grafana/grafana/agento11y`; the old `sigil` name still works but will be removed). Has subcommands `agy`, `claude`, `codex`, `copilot`, `grok-build` (alias `cursor`; Cursor was renamed Grok Build), `opencode`, `pi`, `vibe`, `login`, `doctor`, `local`, `history`, `skills`, `help`. This is also what consumers use. |
 | `plugins/claude-code/`, `plugins/codex/`, `plugins/copilot/`, `plugins/cursor/` | Thin glue: hook scripts and READMEs that wire the host agent to the shared `agento11y` binary. No independent code paths. |
 | `plugins/opencode/` | Independent npm package `@grafana/agento11y-opencode`. Runs in-process inside opencode through its TypeScript plugin API; `agento11y opencode` installs and launches it. |
 | `plugins/hermes/` | Python package `agento11y-hermes`, module `agento11y_hermes`. Runs in-process through Hermes's `agento11y` plugin entry point. Publishes with the Python SDKs from `python-sdks-publish.yml`. No shared launcher/login/config/local mode. See `plugins/hermes/README.md` for setup. |

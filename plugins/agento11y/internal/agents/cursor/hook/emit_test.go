@@ -27,7 +27,7 @@ import (
 
 // buildClient passes the cursor User-Agent token to the emit package; this guards the
 // wiring end to end through a real export request.
-func TestEmitGenerationSendsCursorUserAgent(t *testing.T) {
+func TestEmitGenerationSendsGrokBuildUserAgent(t *testing.T) {
 	var gotUA string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUA = r.Header.Get("User-Agent")
@@ -78,8 +78,8 @@ func TestEmitGenerationSendsCursorUserAgent(t *testing.T) {
 	}
 	_ = client.Shutdown(ctx)
 
-	if !strings.HasPrefix(gotUA, "agento11y-plugin-cursor/") {
-		t.Fatalf("User-Agent = %q, want agento11y-plugin-cursor/ prefix", gotUA)
+	if !strings.HasPrefix(gotUA, "agento11y-plugin-grok-build/") {
+		t.Fatalf("User-Agent = %q, want agento11y-plugin-grok-build/ prefix", gotUA)
 	}
 }
 

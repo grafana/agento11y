@@ -139,7 +139,7 @@ func TestRun(t *testing.T) {
 
 			var stdout bytes.Buffer
 			require.NoError(t, Run(&stdout, io.Discard, nopLogger()))
-			assert.Contains(t, stdout.String(), "wired Cursor hooks at")
+			assert.Contains(t, stdout.String(), "wired Grok Build hooks at")
 
 			got := readEntries(t, hooksPath(home))
 
@@ -321,7 +321,7 @@ func TestUninstall(t *testing.T) {
 
 		var stdout bytes.Buffer
 		require.NoError(t, Uninstall(&stdout, io.Discard, nopLogger()))
-		assert.Contains(t, stdout.String(), "removed Cursor hooks from")
+		assert.Contains(t, stdout.String(), "removed Grok Build hooks from")
 
 		got := readEntries(t, hooksPath(home))
 		assert.Equal(t, []string{superconductor}, got["sessionStart"])
@@ -359,7 +359,7 @@ func TestUninstall(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, string(first), string(second))
-		assert.Contains(t, stdout.String(), "no Cursor hooks to remove")
+		assert.Contains(t, stdout.String(), "no Grok Build hooks to remove")
 		assert.Equal(t, []string{superconductor}, readEntries(t, hooksPath(home))["sessionStart"])
 	})
 
@@ -369,7 +369,7 @@ func TestUninstall(t *testing.T) {
 
 		var stdout bytes.Buffer
 		require.NoError(t, Uninstall(&stdout, io.Discard, nopLogger()))
-		assert.Contains(t, stdout.String(), "no Cursor hooks to remove")
+		assert.Contains(t, stdout.String(), "no Grok Build hooks to remove")
 		_, err := os.Stat(hooksPath(home))
 		assert.True(t, os.IsNotExist(err), "uninstall must not create the file")
 	})
@@ -434,6 +434,10 @@ func TestIsOursHook(t *testing.T) {
 		{"${CURSOR_PLUGIN_ROOT}/scripts/run.sh", true},
 		{"/opt/homebrew/bin/sigil.exe cursor hook", true},
 		{"  /opt/homebrew/bin/sigil cursor hook  ", true},
+		{"/opt/homebrew/bin/agento11y grok-build hook", true},
+		{"'/Users/me/with space/bin/agento11y' grok-build hook", true},
+		{"/usr/bin/notagento11y grok-build hook", false},
+		{"grok-build hook", false},
 		{"/usr/bin/notsigil cursor hook", false},
 		{"/opt/homebrew/bin/sigil claude hook", false},
 		{"/Users/me/.superconductor/hooks/cursor-notify.sh", false},

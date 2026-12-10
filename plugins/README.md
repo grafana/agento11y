@@ -34,7 +34,7 @@ The command was renamed from `sigil`; the old name still works but will be remov
 
 Launch with `agento11y <agent>`, where `<agent>` is `agy`, `claude`, `codex`, `copilot`, `opencode`, `pi`, or `vibe`. A first launch asks where sessions go, saves the answer to `~/.config/agento11y/config.env`, then installs the agent plugin or extension and launches the agent. **Grafana Cloud** continues to the credential questions. **Local only** sets `AGENTO11Y_LOCAL=true` and starts the local receiver for that launch. The launcher asks nothing when local mode is already on (`--local` or `AGENTO11Y_LOCAL=true`) or when stdin is not a terminal. The destination question also needs macOS or Linux, with no destination and no credentials saved yet; Windows cannot run the local receiver, so its flow starts at the Cloud questions.
 
-Cursor has no launcher; see [`cursor/README.md`](cursor/README.md) for setup.
+Grok Build (formerly Cursor) has no launcher; see [`cursor/README.md`](cursor/README.md) for setup.
 
 ## All plugins
 
@@ -44,7 +44,7 @@ Cursor has no launcher; see [`cursor/README.md`](cursor/README.md) for setup.
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [`claude-code/`](claude-code/) | Available |
 | [Codex](https://developers.openai.com/codex) | [`codex/`](codex/) | Experimental |
 | [Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli/using-github-copilot-in-the-cli) | [`copilot/`](copilot/) | Experimental |
-| [Cursor](https://cursor.com) | [`cursor/`](cursor/) | Available |
+| [Grok Build](https://grok.com/product/build) (formerly Cursor) | [`cursor/`](cursor/) | Available |
 | [OpenCode](https://opencode.ai) | [`opencode/`](opencode/) | Available |
 | [Pi](https://github.com/earendil-works/pi) | [`pi/`](pi/) | Available |
 | [Vibe](https://github.com/mistralai/mistral-vibe) | [`vibe/`](vibe/) | Experimental |
@@ -60,4 +60,4 @@ The [Hermes installation guide](hermes/README.md#install) explains migration fro
 
 ## Configuration
 
-Plugins backed by the `agento11y` launcher share one config file at `~/.config/agento11y/config.env`. If you only have the old `~/.config/sigil/config.env`, that file is read and updated instead. The launcher creates or updates it on first run; `agento11y login` re-runs the same prompt later. On macOS and Linux the prompt starts by asking where sessions go, when no destination and no credentials are saved; a rerun with saved credentials skips that question. The Grafana Cloud path asks for your Grafana stack, prints that stack's coding-agent setup page, and tries to open it in a browser. The credentials are then filled from the environment block you paste back. The stack is saved, so a later run offers it back and you press Enter. The same values can be passed as `--endpoint`, `--tenant`, and `--token` (or `--token-stdin`). An environment block can also be passed with `--env-file`. All of these outrank the prompt and let login run where there is no terminal to prompt on. Cursor has no launcher, so register its plugin in-app and run `agento11y login` once for the shared config.
+Plugins backed by the `agento11y` launcher share one config file at `~/.config/agento11y/config.env`. If you only have the old `~/.config/sigil/config.env`, that file is read and updated instead. The launcher creates or updates it on first run; `agento11y login` re-runs the same prompt later. On macOS and Linux the prompt starts by asking where sessions go, when no destination and no credentials are saved; a rerun with saved credentials skips that question. The Grafana Cloud path asks for your Grafana stack, prints that stack's coding-agent setup page, and tries to open it in a browser. The credentials are then filled from the environment block you paste back. The stack is saved, so a later run offers it back and you press Enter. The same values can be passed as `--endpoint`, `--tenant`, and `--token` (or `--token-stdin`). An environment block can also be passed with `--env-file`. All of these outrank the prompt and let login run where there is no terminal to prompt on. Grok Build has no launcher, so run `agento11y grok-build install` (or register its plugin in-app) and run `agento11y login` once for the shared config.

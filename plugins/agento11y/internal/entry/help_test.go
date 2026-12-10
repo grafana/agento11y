@@ -14,7 +14,7 @@ import (
 )
 
 func TestPublicHelpPages(t *testing.T) {
-	paths := []string{"", "help", "login", "doctor", "guards", "guards test", "agents", "agents reconcile", "cursor", "cursor install", "cursor uninstall", "local", "local start", "local open", "local status", "local stop", "local restart", "history", "history import", "skills", "skills list", "skills show", "skills get", "claude eval", "claude eval import", "claude install", "copilot install", "opencode install", "pi install", "harbor", "harbor run", "harbor export"}
+	paths := []string{"", "help", "login", "doctor", "guards", "guards test", "agents", "agents reconcile", "grok-build", "grok-build install", "grok-build uninstall", "cursor", "cursor install", "cursor uninstall", "local", "local start", "local open", "local status", "local stop", "local restart", "history", "history import", "skills", "skills list", "skills show", "skills get", "claude eval", "claude eval import", "claude install", "copilot install", "opencode install", "pi install", "harbor", "harbor run", "harbor export"}
 	for name := range launchers {
 		paths = append(paths, name)
 	}
@@ -48,7 +48,7 @@ func TestPublicHelpPages(t *testing.T) {
 			}
 		})
 	}
-	for _, path := range []string{"local serve", "codex install", "vibe install", "history search", "history show", "cursor hook"} {
+	for _, path := range []string{"local serve", "codex install", "vibe install", "history search", "history show", "cursor hook", "grok-build hook"} {
 		if _, ok := helpPage(path); ok {
 			t.Errorf("unexpected public page for %q", path)
 		}
@@ -132,7 +132,7 @@ func TestHelpArgumentOwnership(t *testing.T) {
 }
 
 func TestUsageAndEmptyGroups(t *testing.T) {
-	for _, path := range []string{"", "local", "history", "skills", "agents", "cursor", "claude eval", "harbor"} {
+	for _, path := range []string{"", "local", "history", "skills", "agents", "grok-build", "cursor", "claude eval", "harbor"} {
 		t.Run("empty/"+path, func(t *testing.T) {
 			var out, errOut bytes.Buffer
 			code := withExit(t, func() { run(strings.Fields(path), unreadableHelpInput{}, &out, &errOut) })
@@ -157,6 +157,8 @@ func TestUsageAndEmptyGroups(t *testing.T) {
 		{[]string{"local", "restart", "extra"}, "local restart"},
 		{[]string{"cursor", "install", "extra"}, "cursor install"},
 		{[]string{"cursor", "uninstall", "extra"}, "cursor uninstall"},
+		{[]string{"grok-build", "install", "extra"}, "grok-build install"},
+		{[]string{"grok-build", "uninstall", "extra"}, "grok-build uninstall"},
 		{[]string{"help", "local", "missing"}, "local"},
 		{[]string{"help", "history", "import", "missing"}, "history import"},
 		{[]string{"help", "nonsense"}, ""},

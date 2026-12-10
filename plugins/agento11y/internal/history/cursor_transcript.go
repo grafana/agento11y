@@ -43,6 +43,49 @@ var cursorUserRoleMarker = []byte(`"role":"user"`)
 // under agent-transcripts. Subagent files live under .../subagents/ and are
 // not sessions of their own. The parent layout is always
 // <uuid>/<uuid>.jsonl: the directory name equals the file stem.
+// The projects directories transcripts live under. Cursor wrote them under
+// ~/.cursor/projects. Grok Build copies them into ~/.grok/agent-host-daemon/
+// projects on first launch, keeping each relative path and the file bytes, and
+// writes every new session there only.
+const (
+	cursorProjectsMarker = "/.cursor/projects/"
+	grokProjectsMarker   = "/.grok/agent-host-daemon/projects/"
+)
+
+// swapProjectsMarker returns path with the from projects directory replaced by
+// the to one, or false when path is not under from.
+func swapProjectsMarker(path, from, to string) (string, bool) {
+	before, rest, ok := strings.Cut(filepath.ToSlash(path), from)
+	if !ok {
+		return "", false
+	}
+	return filepath.FromSlash(before + to + rest), true
+}
+
+// cursorTranscriptShadowed reports whether a ~/.cursor transcript also exists
+// under Grok Build's projects directory. Grok Build's copy is the one it keeps
+// writing, so discovery skips the ~/.cursor one rather than preview and import
+// the session twice.
+func cursorTranscriptShadowed(path string) bool {
+	moved, ok := swapProjectsMarker(path, cursorProjectsMarker, grokProjectsMarker)
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(moved)
+	return err == nil
+}
+
+// cursorTranscriptIdentityPath is the source path a transcript's turns are
+// keyed by. A Grok Build transcript is keyed by the ~/.cursor path it was
+// copied from, so a session imported before the move keeps its generation IDs
+// and ledger keys, and a re-import sends only the turns added since.
+func cursorTranscriptIdentityPath(path string) string {
+	if legacy, ok := swapProjectsMarker(path, grokProjectsMarker, cursorProjectsMarker); ok {
+		return legacy
+	}
+	return path
+}
+
 func isCursorParentTranscript(path string) bool {
 	if !strings.HasSuffix(path, ".jsonl") {
 		return false
@@ -94,7 +137,7 @@ func (c *cursorImporter) previewTranscript(ctx context.Context, path string) (Se
 	}
 
 	p := SessionPreview{
-		Agent:          AgentCursor,
+		Agent:          AgentGrokBuild,
 		SessionID:      sessionID,
 		Title:          sessionID,
 		Workspace:      cursorWorkspaceFromTranscriptPath(path),
@@ -165,14 +208,17 @@ func cursorTimestampFromLine(raw []byte) time.Time {
 }
 
 // cursorWorkspaceFromTranscriptPath recovers a workspace path from the project
-// slug Cursor encodes as the directory under ~/.cursor/projects. The slug is
+// slug Cursor encodes as the directory under ~/.cursor/projects, or Grok Build
+// under ~/.grok/agent-host-daemon/projects. The slug is
 // the absolute workspace path with every '/' replaced by '-'. When a folder
 // name itself contains a hyphen the mapping is lossy; this returns empty
 // rather than inventing a path.
 func cursorWorkspaceFromTranscriptPath(path string) string {
 	slash := filepath.ToSlash(path)
-	const marker = "/.cursor/projects/"
-	_, rest, ok := strings.Cut(slash, marker)
+	_, rest, ok := strings.Cut(slash, cursorProjectsMarker)
+	if !ok {
+		_, rest, ok = strings.Cut(slash, grokProjectsMarker)
+	}
 	if !ok {
 		return ""
 	}
@@ -608,9 +654,9 @@ func (r *cursorTranscriptReplay) emit() bool {
 	r.previousEnd = end
 
 	src := SourceRef{
-		Agent:      AgentCursor,
+		Agent:      AgentGrokBuild,
 		SessionID:  r.sessionID,
-		SourcePath: r.sess.SourcePath,
+		SourcePath: cursorTranscriptIdentityPath(r.sess.SourcePath),
 		TurnIndex:  r.emitted,
 		TurnID:     turn.frag.GenerationID,
 	}

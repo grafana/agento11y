@@ -3,7 +3,7 @@
     "path": "/api/v1/generations:export",
     "generations": [
       {
-        "agent_name": "cursor",
+        "agent_name": "grok-build",
         "agent_version": "\u003cNORMALIZED\u003e",
         "completed_at": "\u003cNORMALIZED\u003e",
         "conversation_id": "conv-cursor-1",
@@ -78,7 +78,7 @@
         "stop_reason": "completed",
         "tags": {
           "cwd": "/repo/app",
-          "entrypoint": "cursor"
+          "entrypoint": "grok-build"
         },
         "thinking_enabled": true,
         "tools": [

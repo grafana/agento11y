@@ -39,10 +39,28 @@ const (
 	AgentAgy        AgentID = "agy"
 	AgentClaudeCode AgentID = "claude-code"
 	AgentCodex      AgentID = "codex"
-	AgentCursor     AgentID = "cursor"
+	AgentGrokBuild  AgentID = "grok-build"
 	AgentOpenCode   AgentID = "opencode"
 	AgentPi         AgentID = "pi"
 )
+
+// renamedAgentKeys holds the ID an agent had before a rename, for the keys
+// that must not move with the name: the deterministic generation ID, the
+// ledger key, and the ledger path. Grok Build was imported as "cursor" before
+// Cursor was renamed, so re-importing a session after the rename finds the
+// turns it already sent instead of sending them again under new IDs.
+var renamedAgentKeys = map[AgentID]string{
+	AgentGrokBuild: "cursor",
+}
+
+// stableKey is the agent's ID as it appears in generation IDs and ledger
+// keys and paths.
+func (a AgentID) stableKey() string {
+	if key, ok := renamedAgentKeys[a]; ok {
+		return key
+	}
+	return string(a)
+}
 
 // SourceRef locates a single historical turn on disk. It is content-free: it
 // carries identity (which session, file, and turn) but never prompt, response,
