@@ -52,6 +52,9 @@ func isolateHistoryState(t *testing.T) string {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
 	t.Setenv("OPENCODE_DB", "")
 	t.Setenv("HOME", dir)
+	// os.UserHomeDir reads USERPROFILE on Windows, and the Codex importer
+	// finds its root through it.
+	t.Setenv("USERPROFILE", dir)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(dir, "claude"))
 	return dir
 }
@@ -589,7 +592,6 @@ func TestHistoryPlanRejectsBadInput(t *testing.T) {
 		name string
 		path string
 	}{
-		{name: "no agent", path: "/api/v1/history/plan"},
 		{name: "unknown agent", path: "/api/v1/history/plan?agent=aider"},
 		{name: "bad since", path: "/api/v1/history/plan?agent=claude-code&since=yesterday"},
 		{name: "bad max_sessions", path: "/api/v1/history/plan?agent=claude-code&max_sessions=-1"},
@@ -599,6 +601,165 @@ func TestHistoryPlanRejectsBadInput(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, getJSON(t, srv, tt.path, nil))
 		})
 	}
+}
+
+// writeHistoryCodexRollout writes a one-turn Codex rollout under the isolated
+// HOME and returns its path.
+func writeHistoryCodexRollout(t *testing.T, sessionID string, lastActivity time.Time) string {
+	t.Helper()
+	record := func(at time.Time, typ string, payload map[string]any) string {
+		data, err := json.Marshal(map[string]any{"timestamp": at.UTC().Format(time.RFC3339), "type": typ, "payload": payload})
+		require.NoError(t, err)
+		return string(data) + "\n"
+	}
+	start := lastActivity.Add(-time.Minute)
+	body := record(start, "session_meta", map[string]any{"id": sessionID, "cwd": "/work/repo"}) +
+		record(start, "turn_context", map[string]any{"turn_id": "turn-1", "cwd": "/work/repo", "model": "gpt-5.5"}) +
+		record(start.Add(time.Second), "event_msg", map[string]any{"type": "user_message", "message": "run the tests"}) +
+		record(lastActivity, "response_item", map[string]any{
+			"type": "message", "role": "assistant",
+			"content": []map[string]any{{"type": "output_text", "text": "The tests pass."}},
+		}) +
+		record(lastActivity, "event_msg", map[string]any{
+			"type": "token_count",
+			"info": map[string]any{
+				"total_token_usage": map[string]any{"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+				"last_token_usage":  map[string]any{"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+			},
+		})
+	day := lastActivity.UTC()
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	path := filepath.Join(home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"),
+		"rollout-"+day.Format("2006-01-02T15-04-05")+"-"+sessionID+".jsonl")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	require.NoError(t, os.Chtimes(path, lastActivity, lastActivity))
+	return path
+}
+
+func historyOffersByAgent(t *testing.T, srv *Server) map[string]historyOffer {
+	t.Helper()
+	var got struct {
+		Offers []historyOffer `json:"offers"`
+	}
+	require.Equal(t, http.StatusOK, getJSON(t, srv, "/api/v1/history/offer", &got))
+	out := make(map[string]historyOffer, len(got.Offers))
+	for _, o := range got.Offers {
+		out[o.Agent] = o
+	}
+	return out
+}
+
+func TestHistoryPlanWithoutAnAgentCoversEveryAgent(t *testing.T) {
+	isolateHistoryState(t)
+	srv, _ := newTestServer(t)
+	writeHistoryTranscript(t, "sess-claude", 2, time.Now().Add(-3*time.Hour))
+	writeHistoryCodexRollout(t, "sess-codex", time.Now().Add(-2*time.Hour))
+
+	var got struct {
+		Agent  string             `json:"agent"`
+		Agents []historyPlanAgent `json:"agents"`
+		Since  string             `json:"since"`
+		Items  []struct {
+			Agent     string `json:"agent"`
+			SessionID string `json:"session_id"`
+		} `json:"sessions"`
+	}
+	require.Equal(t, http.StatusOK, getJSON(t, srv, "/api/v1/history/plan", &got))
+	assert.Empty(t, got.Agent, "a plan over every agent names none")
+	assert.NotEmpty(t, got.Since)
+
+	require.Len(t, got.Agents, len(history.Specs()), "every registered agent gets an entry, even one with nothing found")
+	byAgent := map[string]historyPlanAgent{}
+	for _, a := range got.Agents {
+		byAgent[a.Agent] = a
+	}
+	assert.Equal(t, 1, byAgent["claude-code"].Sessions)
+	assert.Equal(t, 2, byAgent["claude-code"].Turns)
+	assert.Equal(t, "Claude Code", byAgent["claude-code"].DisplayName)
+	assert.Equal(t, 1, byAgent["codex"].Sessions)
+	assert.NotNil(t, byAgent["codex"].Warnings, "warnings must encode as a list, not null")
+	assert.Empty(t, byAgent["codex"].Warnings)
+
+	require.Len(t, got.Items, 2)
+	assert.Equal(t, "codex", got.Items[0].Agent, "sessions are most recent first across agents")
+	assert.Equal(t, "sess-codex", got.Items[0].SessionID)
+	assert.Equal(t, "claude-code", got.Items[1].Agent)
+}
+
+func TestHistoryImportWithoutAnAgentImportsEveryAgent(t *testing.T) {
+	isolateHistoryState(t)
+	srv, _ := newHistoryServer(t)
+	writeHistoryTranscript(t, "sess-claude", 2, time.Now().Add(-3*time.Hour))
+	writeHistoryCodexRollout(t, "sess-codex", time.Now().Add(-2*time.Hour))
+
+	run := waitForTerminalRun(t, srv, startImport(t, srv, `{}`))
+	require.Equal(t, importStatusCompleted, run.Status, "error: %s, warnings: %v", run.Error, run.Warnings)
+	assert.Empty(t, run.Agent)
+	assert.Empty(t, run.CurrentAgent, "a finished run is importing no agent")
+	assert.Equal(t, 2, run.Selected)
+	assert.Equal(t, 2, run.Sessions)
+	assert.Equal(t, 3, run.Imported)
+	assert.Zero(t, run.Failed)
+
+	require.Len(t, run.Agents, len(history.Specs()))
+	byAgent := map[string]ImportAgentRun{}
+	for _, a := range run.Agents {
+		byAgent[a.Agent] = a
+	}
+	assert.Equal(t, ImportAgentRun{Agent: "claude-code", DisplayName: "Claude Code", Selected: 1, Sessions: 1, Imported: 2}, byAgent["claude-code"])
+	assert.Equal(t, 1, byAgent["codex"].Imported)
+	assert.Equal(t, 1, byAgent["codex"].Sessions)
+
+	detail, err := srv.storage.ConversationDetail("sess-claude")
+	require.NoError(t, err)
+	require.NotNil(t, detail)
+	assert.Len(t, detail.Generations, 2)
+
+	offers := historyOffersByAgent(t, srv)
+	assert.False(t, offers["claude-code"].Show, "the import answered the Claude Code offer")
+	assert.False(t, offers["codex"].Show, "the import answered the Codex offer")
+
+	rerun := waitForTerminalRun(t, srv, startImport(t, srv, `{}`))
+	require.Equal(t, importStatusCompleted, rerun.Status)
+	assert.Zero(t, rerun.Imported)
+	assert.Equal(t, 3, rerun.Skipped, "each agent's ledger skips what it already imported")
+}
+
+func TestHistoryImportOfNamedAgentsLeavesTheOthers(t *testing.T) {
+	isolateHistoryState(t)
+	srv, _ := newHistoryServer(t)
+	writeHistoryTranscript(t, "sess-claude", 2, time.Now().Add(-3*time.Hour))
+	writeHistoryCodexRollout(t, "sess-codex", time.Now().Add(-2*time.Hour))
+
+	run := waitForTerminalRun(t, srv, startImport(t, srv, `{"agents":["codex","codex"]}`))
+	require.Equal(t, importStatusCompleted, run.Status, "error: %s, warnings: %v", run.Error, run.Warnings)
+	require.Len(t, run.Agents, 1, "an agent named twice is imported once")
+	assert.Equal(t, "codex", run.Agents[0].Agent)
+	assert.Equal(t, "codex", run.Agent, "a run over one agent names it")
+	assert.Equal(t, 1, run.Imported)
+
+	detail, err := srv.storage.ConversationDetail("sess-claude")
+	require.NoError(t, err)
+	assert.Nil(t, detail, "an agent the request did not name must not be imported")
+
+	offers := historyOffersByAgent(t, srv)
+	assert.True(t, offers["claude-code"].Show, "the Claude Code offer must survive an import of Codex")
+	assert.False(t, offers["codex"].Show)
+}
+
+func TestHistoryImportRejectsAnUnknownAgentInTheList(t *testing.T) {
+	isolateHistoryState(t)
+	srv, _ := newHistoryServer(t)
+	resp := post(t, srv, "/api/v1/history:import", "application/json", `{"agents":["codex","aider"]}`)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	resp.Body.Close()
+
+	srv.importMu.Lock()
+	runs := len(srv.importRuns)
+	srv.importMu.Unlock()
+	assert.Zero(t, runs, "a rejected import must not register a run")
 }
 
 func TestHistoryImportRunsAsynchronously(t *testing.T) {

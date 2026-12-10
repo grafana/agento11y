@@ -302,7 +302,7 @@ Errors take precedence over allow or deny. When some rules compile, their partia
 
 ### History import
 
-The local Agent Observability app starts empty: it only has sessions captured after you installed agento11y. To backfill earlier sessions, prefer the app — a banner on the Sessions page, or Settings → History. Imports run in the background with live progress; you can cancel them, and a cancelled run keeps what it already imported.
+The local Agent Observability app starts empty: it only has sessions captured after you installed agento11y. To backfill earlier sessions, prefer the app — a banner on the Sessions page, or Settings → History. The banner offers every agent whose history you have not imported or dismissed yet, in one import. Settings → History starts on all agents and can also pick one. Imports run in the background with live progress; you can cancel them, and a cancelled run keeps what it already imported.
 
 You can also use the CLI. Supported agents are `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, and `pi`. Use `auto` to discover and select sessions across all of them in one import:
 

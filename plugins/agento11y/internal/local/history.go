@@ -33,26 +33,56 @@ const (
 
 // ImportRun is one import run as the viewer sees it. Warnings contain source
 // identities and failure reasons, never session content.
+//
+// A run covers one agent or several. Agent names the agent of a single-agent
+// run and is empty for a run over several. The counters are totals across the
+// run, Agents breaks them down per agent, and CurrentAgent names the agent
+// being imported while the run is running.
 type ImportRun struct {
-	RunID      string   `json:"run_id"`
-	Agent      string   `json:"agent"`
-	Status     string   `json:"status"`
-	Discovered int      `json:"discovered"`
-	Selected   int      `json:"selected"`
-	Sessions   int      `json:"sessions"`
-	Imported   int      `json:"imported"`
-	Skipped    int      `json:"skipped"`
-	Failed     int      `json:"failed"`
-	Missing    int      `json:"missing"`
-	StartedAt  string   `json:"started_at"`
-	FinishedAt string   `json:"finished_at,omitempty"`
-	Error      string   `json:"error,omitempty"`
-	Warnings   []string `json:"warnings,omitempty"`
+	RunID        string           `json:"run_id"`
+	Agent        string           `json:"agent"`
+	Agents       []ImportAgentRun `json:"agents,omitempty"`
+	CurrentAgent string           `json:"current_agent,omitempty"`
+	Status       string           `json:"status"`
+	Discovered   int              `json:"discovered"`
+	Selected     int              `json:"selected"`
+	Sessions     int              `json:"sessions"`
+	Imported     int              `json:"imported"`
+	Skipped      int              `json:"skipped"`
+	Failed       int              `json:"failed"`
+	Missing      int              `json:"missing"`
+	StartedAt    string           `json:"started_at"`
+	FinishedAt   string           `json:"finished_at,omitempty"`
+	Error        string           `json:"error,omitempty"`
+	Warnings     []string         `json:"warnings,omitempty"`
+}
+
+// ImportAgentRun is one agent's share of an import run.
+type ImportAgentRun struct {
+	Agent       string `json:"agent"`
+	DisplayName string `json:"display_name"`
+	Selected    int    `json:"selected"`
+	Sessions    int    `json:"sessions"`
+	Imported    int    `json:"imported"`
+	Skipped     int    `json:"skipped"`
+	Failed      int    `json:"failed"`
 }
 
 func (r ImportRun) snapshot() ImportRun {
+	r.Agents = slices.Clone(r.Agents)
 	r.Warnings = slices.Clone(r.Warnings)
 	return r
+}
+
+// agentRun returns the run's entry for agent, or nil when the run does not
+// cover it.
+func (r *ImportRun) agentRun(agent history.AgentID) *ImportAgentRun {
+	for i := range r.Agents {
+		if r.Agents[i].Agent == string(agent) {
+			return &r.Agents[i]
+		}
+	}
+	return nil
 }
 
 func (r ImportRun) terminal() bool {
@@ -181,6 +211,7 @@ func (s *Server) handleHistoryDismiss(w http.ResponseWriter, r *http.Request) {
 // historySessionJSON is one discovered session in an API response. It mirrors
 // history.SessionPreview and, like it, carries no prompt or response text.
 type historySessionJSON struct {
+	Agent          string `json:"agent"`
 	SessionID      string `json:"session_id"`
 	Title          string `json:"title"`
 	Workspace      string `json:"workspace"`
@@ -197,6 +228,7 @@ func historySessionsJSON(sessions []history.SessionPreview) []historySessionJSON
 	out := make([]historySessionJSON, 0, len(sessions))
 	for _, s := range sessions {
 		out = append(out, historySessionJSON{
+			Agent:          string(s.Agent),
 			SessionID:      s.SessionID,
 			Title:          s.Title,
 			Workspace:      s.Workspace,
@@ -219,10 +251,26 @@ func formatHistoryTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// historyPlanAgent is one agent's share of a plan. Warnings are that agent's
+// discovery warnings, so an agent whose sources could not be read is told
+// apart from one that has no history.
+type historyPlanAgent struct {
+	Agent       string   `json:"agent"`
+	DisplayName string   `json:"display_name"`
+	Sessions    int      `json:"sessions"`
+	Turns       int      `json:"turns"`
+	ApproxTurns bool     `json:"approx_turns"`
+	Warnings    []string `json:"warnings"`
+}
+
 // handleHistoryPlan runs metadata-only discovery and returns what an import
 // would cover. It reads no prompt, response, thinking, or tool text.
+//
+// Without an agent it plans every registered agent. Sessions then lists them
+// all, most recent first, and Agents breaks the counts down per agent, with an
+// entry for each agent even when it found nothing.
 func (s *Server) handleHistoryPlan(w http.ResponseWriter, r *http.Request) {
-	agent, ok := s.historyAgentParam(w, r.URL.Query().Get("agent"))
+	agents, ok := s.historyAgentsParam(w, r.URL.Query().Get("agent"), nil)
 	if !ok {
 		return
 	}
@@ -230,31 +278,71 @@ func (s *Server) handleHistoryPlan(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	plan, err := history.BuildPlan(r.Context(), history.PlanOptions{Agent: agent, Filter: filter})
+	plans, err := s.buildHistoryPlans(r.Context(), agents, filter)
 	if err != nil {
-		s.logger.Printf("local: history plan %s: %v", agent, err)
+		s.logger.Printf("local: history plan %v: %v", agents, err)
 		http.Error(w, "history plan: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	skipped := make([]map[string]any, 0, len(plan.Skipped))
-	for _, sk := range plan.Skipped {
-		skipped = append(skipped, map[string]any{
-			"session_id": sk.Session.SessionID,
-			"reason":     string(sk.Reason),
-		})
+	sessions := make([]history.SessionPreview, 0)
+	skipped := make([]map[string]any, 0)
+	warnings := make([]string, 0)
+	summaries := make([]historyPlanAgent, 0, len(plans))
+	for _, plan := range plans {
+		spec, _ := history.Spec(plan.Agent)
+		summary := historyPlanAgent{
+			Agent:       string(plan.Agent),
+			DisplayName: spec.DisplayName,
+			Sessions:    len(plan.Sessions),
+			Warnings:    append([]string{}, plan.Warnings...),
+		}
+		for _, sess := range plan.Sessions {
+			summary.Turns += sess.TurnCount
+			summary.ApproxTurns = summary.ApproxTurns || sess.ApproxTurns
+		}
+		summaries = append(summaries, summary)
+		sessions = append(sessions, plan.Sessions...)
+		for _, sk := range plan.Skipped {
+			skipped = append(skipped, map[string]any{
+				"agent":      string(plan.Agent),
+				"session_id": sk.Session.SessionID,
+				"reason":     string(sk.Reason),
+			})
+		}
+		warnings = append(warnings, plan.Warnings...)
 	}
-	warnings := plan.Warnings
-	if warnings == nil {
-		warnings = []string{}
+	// Each plan is already most recent first; keep that order across agents.
+	slices.SortStableFunc(sessions, func(a, b history.SessionPreview) int {
+		return b.LastActivityAt.Compare(a.LastActivityAt)
+	})
+	agent := ""
+	if len(agents) == 1 {
+		agent = string(agents[0])
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"agent":    string(agent),
+		"agent":    agent,
+		"agents":   summaries,
 		"since":    formatHistoryTime(filter.Since),
 		"until":    formatHistoryTime(filter.Until),
-		"sessions": historySessionsJSON(plan.Sessions),
+		"sessions": historySessionsJSON(sessions),
 		"skipped":  skipped,
 		"warnings": warnings,
 	})
+}
+
+// buildHistoryPlans plans the given agents. A single agent keeps its discovery
+// error, which the caller reports as such. Over several agents, one agent's
+// failure is a warning on its plan, so a broken source does not hide the
+// others.
+func (s *Server) buildHistoryPlans(ctx context.Context, agents []history.AgentID, filter history.Filter) ([]history.ImportPlan, error) {
+	if len(agents) == 1 {
+		plan, err := history.BuildPlan(ctx, history.PlanOptions{Agent: agents[0], Filter: filter})
+		if err != nil {
+			return nil, err
+		}
+		return []history.ImportPlan{plan}, nil
+	}
+	return history.BuildPlans(ctx, agents, filter)
 }
 
 // historyImportRequest is the body of POST /api/v1/history:import.
@@ -262,8 +350,12 @@ func (s *Server) handleHistoryPlan(w http.ResponseWriter, r *http.Request) {
 // SourcePaths names the sources the user picked. They are matched against a
 // fresh discovery result rather than read directly: a plan can be minutes old,
 // and a path from it must not become a file the daemon reads on request.
+//
+// Agent names one agent and Agents several. With neither, the run covers every
+// registered agent.
 type historyImportRequest struct {
 	Agent       string   `json:"agent"`
+	Agents      []string `json:"agents"`
 	SourcePaths []string `json:"source_paths"`
 	Since       string   `json:"since"`
 	Until       string   `json:"until"`
@@ -279,7 +371,7 @@ func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	agent, ok := s.historyAgentParam(w, body.Agent)
+	agents, ok := s.historyAgentsParam(w, body.Agent, body.Agents)
 	if !ok {
 		return
 	}
@@ -305,9 +397,15 @@ func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
 
 	run := ImportRun{
 		RunID:     uuid.NewString(),
-		Agent:     string(agent),
 		Status:    importStatusPending,
 		StartedAt: s.now().Format(time.RFC3339Nano),
+	}
+	if len(agents) == 1 {
+		run.Agent = string(agents[0])
+	}
+	for _, agent := range agents {
+		spec, _ := history.Spec(agent)
+		run.Agents = append(run.Agents, ImportAgentRun{Agent: string(agent), DisplayName: spec.DisplayName})
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 
@@ -323,7 +421,7 @@ func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
 		Getenv:       s.getenv,
 	}
 	if err := s.startImportRun(run, cancel, func() {
-		s.runImportFn(ctx, cancel, run.RunID, agent, filter, body.SourcePaths, body.Force, target)
+		s.runImportFn(ctx, cancel, run.RunID, agents, filter, body.SourcePaths, body.Force, target)
 	}); err != nil {
 		cancel()
 		code := http.StatusConflict
@@ -409,16 +507,20 @@ func (s *Server) importRunState(runID string) (ImportRun, bool) {
 	return ImportRun{}, false
 }
 
-type importRunner func(ctx context.Context, cancel context.CancelFunc, runID string, agent history.AgentID, filter history.Filter, sourcePaths []string, force bool, target history.Target)
+type importRunner func(ctx context.Context, cancel context.CancelFunc, runID string, agents []history.AgentID, filter history.Filter, sourcePaths []string, force bool, target history.Target)
 
 // runImport executes one import off the request goroutine. The handler has
 // already returned a run ID, so every outcome is reported through run state and
 // SSE rather than through an HTTP status.
+//
+// The agents are imported one after another through one exporter, each into
+// its own ledger. A failed export stops the whole run, as it would stop the
+// next agent's export too.
 func (s *Server) runImport(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	runID string,
-	agent history.AgentID,
+	agents []history.AgentID,
 	filter history.Filter,
 	sourcePaths []string,
 	force bool,
@@ -430,6 +532,7 @@ func (s *Server) runImport(
 		s.updateImportRun(runID, func(run *ImportRun) {
 			run.Status = status
 			run.Error = message
+			run.CurrentAgent = ""
 			run.FinishedAt = s.now().Format(time.RFC3339Nano)
 		})
 	}
@@ -439,21 +542,33 @@ func (s *Server) runImport(
 	// Discovery runs again here rather than trusting the request. The plan the
 	// user acted on can be minutes old, and a source path from it must be
 	// something discovery still finds, not a path the daemon opens on request.
-	plan, err := history.BuildPlan(ctx, history.PlanOptions{Agent: agent, Filter: filter})
+	plans, err := s.buildHistoryPlans(ctx, agents, filter)
 	if err != nil {
 		s.terminateImport(ctx, runID, finish, err)
 		return
 	}
-	selected, missing := selectHistorySessions(plan.Sessions, sourcePaths)
-	warnings := slices.Clone(plan.Warnings)
+	var discovered []history.SessionPreview
+	var warnings []string
+	for _, plan := range plans {
+		discovered = append(discovered, plan.Sessions...)
+		warnings = append(warnings, plan.Warnings...)
+	}
+	selected, missing := selectHistorySessions(discovered, sourcePaths)
 	if missing > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d selected sources are no longer available or eligible for import", missing))
 	}
+	byAgent := make(map[history.AgentID][]history.SessionPreview, len(plans))
+	for _, sess := range selected {
+		byAgent[sess.Agent] = append(byAgent[sess.Agent], sess)
+	}
 	s.updateImportRun(runID, func(run *ImportRun) {
-		run.Discovered = len(plan.Sessions)
+		run.Discovered = len(discovered)
 		run.Selected = len(selected)
 		run.Missing = missing
 		run.Warnings = slices.Clone(warnings)
+		for i := range run.Agents {
+			run.Agents[i].Selected = len(byAgent[history.AgentID(run.Agents[i].Agent)])
+		}
 	})
 	for _, warning := range warnings {
 		s.logger.Printf("local: history import %s: %s", runID, warning)
@@ -484,56 +599,86 @@ func (s *Server) runImport(
 		}
 	}()
 
+	// done holds the totals of the agents already imported. Each agent's
+	// progress is reported on top of it, so the run's counters keep rising
+	// across agents rather than restarting at each one.
+	var done history.Progress
 	lastPublished := time.Time{}
-	result, err := history.RunImport(ctx, history.ImportOptions{
-		Agent:      agent,
-		Filter:     filter,
-		Sessions:   selected,
-		Collisions: plan.Collisions,
-		Force:      force,
-		Target:     exporter.Target,
-		Exporter:   exporter,
-		OnProgress: func(p history.Progress) {
-			updated, ok := s.applyImportRun(runID, func(run *ImportRun) {
-				run.Sessions = p.Sessions
-				run.Imported = p.Imported
-				run.Skipped = p.Skipped
-				run.Failed = p.Failed
-			})
-			now := s.now()
-			if !ok || now.Sub(lastPublished) < importProgressInterval {
-				return
+	for _, plan := range plans {
+		sessions := byAgent[plan.Agent]
+		if len(sessions) == 0 {
+			continue
+		}
+		agent := plan.Agent
+		s.updateImportRun(runID, func(run *ImportRun) { run.CurrentAgent = string(agent) })
+		base := done
+		finished := 0
+		result, err := history.RunImport(ctx, history.ImportOptions{
+			Agent:      agent,
+			Filter:     filter,
+			Sessions:   sessions,
+			Collisions: plan.Collisions,
+			Force:      force,
+			Target:     exporter.Target,
+			Exporter:   exporter,
+			OnProgress: func(p history.Progress) {
+				finished = p.Sessions
+				updated, ok := s.applyImportRun(runID, func(run *ImportRun) {
+					run.Sessions = base.Sessions + p.Sessions
+					run.Imported = base.Imported + p.Imported
+					run.Skipped = base.Skipped + p.Skipped
+					run.Failed = base.Failed + p.Failed
+					if a := run.agentRun(agent); a != nil {
+						a.Sessions, a.Imported, a.Skipped, a.Failed = p.Sessions, p.Imported, p.Skipped, p.Failed
+					}
+				})
+				now := s.now()
+				if !ok || now.Sub(lastPublished) < importProgressInterval {
+					return
+				}
+				lastPublished = now
+				s.hub.broadcast(changeEvent{Import: &updated})
+			},
+		})
+		// Sessions stays at the count the progress callback reported, which is
+		// the number of sessions the run finished. result.Sessions is the
+		// number it selected, and a cancelled run must keep its partial
+		// counters.
+		done.Sessions += finished
+		done.Imported += result.Imported
+		done.Skipped += result.Skipped
+		done.Failed += result.Failed
+		s.updateImportRun(runID, func(run *ImportRun) {
+			run.Imported = done.Imported
+			run.Skipped = done.Skipped
+			run.Failed = done.Failed
+			if a := run.agentRun(agent); a != nil {
+				a.Imported, a.Skipped, a.Failed = result.Imported, result.Skipped, result.Failed
 			}
-			lastPublished = now
-			s.hub.broadcast(changeEvent{Import: &updated})
-		},
-	})
-	// Sessions stays at the count the progress callback reported, which is the
-	// number of sessions the run finished. result.Sessions is the number it
-	// selected, and a cancelled run must keep its partial counters.
-	s.updateImportRun(runID, func(run *ImportRun) {
-		run.Imported = result.Imported
-		run.Skipped = result.Skipped
-		run.Failed = result.Failed
-		run.Warnings = append(run.Warnings, result.Warnings...)
-	})
-	for _, warning := range result.Warnings {
-		s.logger.Printf("local: history import %s: %s", runID, warning)
+			run.Warnings = append(run.Warnings, result.Warnings...)
+		})
+		for _, warning := range result.Warnings {
+			s.logger.Printf("local: history import %s: %s", runID, warning)
+		}
+		if err != nil {
+			s.terminateImport(ctx, runID, finish, err)
+			return
+		}
+		// An import answers an agent's offer, whether it exported turns or
+		// found them all already imported. One whose every turn failed does
+		// not, so the banner comes back for a retry.
+		if result.Failed > 0 && result.Imported == 0 {
+			continue
+		}
+		if err := history.MarkPrompt(agent, history.PromptImported); err != nil {
+			s.logger.Printf("local: record import prompt state %s: %v", agent, err)
+		}
 	}
-	if err != nil {
-		s.terminateImport(ctx, runID, finish, err)
-		return
-	}
-	if result.Failed > 0 && result.Imported == 0 {
+	if done.Failed > 0 && done.Imported == 0 {
 		// Nothing was imported. Reporting that as completed would hide the
-		// failure and answer the offer, so the banner would never come back.
-		finish(importStatusFailed, fmt.Sprintf("every turn failed to export (%d)", result.Failed))
+		// failure.
+		finish(importStatusFailed, fmt.Sprintf("every turn failed to export (%d)", done.Failed))
 		return
-	}
-	// A completed import answers the offer, whether it exported turns or found
-	// them all already imported.
-	if err := history.MarkPrompt(agent, history.PromptImported); err != nil {
-		s.logger.Printf("local: record import prompt state %s: %v", agent, err)
 	}
 	finish(importStatusCompleted, "")
 }
@@ -627,17 +772,29 @@ func defaultHistoryFilter(now time.Time) history.Filter {
 	return f
 }
 
-func (s *Server) historyAgentParam(w http.ResponseWriter, raw string) (history.AgentID, bool) {
-	if strings.TrimSpace(raw) == "" {
-		http.Error(w, "missing agent", http.StatusBadRequest)
-		return "", false
+// historyAgentsParam resolves the agents a request names: one, several, or,
+// with neither, every registered agent. Duplicates collapse, so an agent
+// named twice is imported once.
+func (s *Server) historyAgentsParam(w http.ResponseWriter, one string, several []string) ([]history.AgentID, bool) {
+	raw := several
+	if strings.TrimSpace(one) != "" {
+		raw = []string{one}
 	}
-	agent, ok := history.Resolve(raw)
-	if !ok {
-		http.Error(w, "unknown agent "+strconv.Quote(raw), http.StatusBadRequest)
-		return "", false
+	if len(raw) == 0 {
+		return history.AgentIDs(), true
 	}
-	return agent, true
+	agents := make([]history.AgentID, 0, len(raw))
+	for _, name := range raw {
+		agent, ok := history.Resolve(name)
+		if !ok {
+			http.Error(w, "unknown agent "+strconv.Quote(name), http.StatusBadRequest)
+			return nil, false
+		}
+		if !slices.Contains(agents, agent) {
+			agents = append(agents, agent)
+		}
+	}
+	return agents, true
 }
 
 func (s *Server) historyFilterFromQuery(w http.ResponseWriter, r *http.Request) (history.Filter, bool) {
