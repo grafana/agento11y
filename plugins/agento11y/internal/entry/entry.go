@@ -38,6 +38,7 @@
 package entry
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -79,6 +80,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/localhealth"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/login"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/skills"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/usagestats"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/usagestats/capture"
@@ -531,11 +533,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		}
 		if needsLauncherLogin(localEnv, protocol, hasCredentials) {
 			result, err := loginRun(context.Background(), login.RunOpts{
-				Stderr:           stderr,
-				Logger:           logger,
-				OfferLocal:       !destinationSet,
-				OfferLocalDaemon: true,
-				KeepLocalSetting: keepLocalSetting,
+				Stderr:             stderr,
+				Logger:             logger,
+				OfferLocal:         !destinationSet,
+				OfferLocalDaemon:   true,
+				KeepLocalSetting:   keepLocalSetting,
+				GenerationProtocol: protocol,
 			})
 			switch {
 			case err == nil, errors.Is(err, login.ErrNotInteractive):
@@ -550,7 +553,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 				_, _ = fmt.Fprintf(stderr, "agento11y: setup failed (%v); continuing without capture\n", err)
 			}
 			if err == nil && result.UsesLocalDaemon {
-				endpoint, otlp, localErr := setupLocalLaunch(stderr, "")
+				endpoint, otlp, localErr := setupLocalLaunch(stderr, "", protocol)
 				if localErr == nil {
 					localEnv = &local.LaunchEnv{Endpoint: endpoint, OTLPEndpoint: otlp}
 				} else {
@@ -834,7 +837,7 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		exit(1)
 		return
 	case errors.Is(err, login.ErrNotInteractive):
-		_, _ = fmt.Fprintln(stderr, "agento11y login: cannot prompt because stdin is not a terminal. Run from an interactive shell, pass --endpoint, --tenant and --token (or --token-stdin), pass the environment block with --env-file (for example op document get <name> | agento11y login --env-file -), or set AGENTO11Y_ENDPOINT, AGENTO11Y_AUTH_TENANT_ID and AGENTO11Y_AUTH_TOKEN in your environment (the legacy SIGIL_* names still work).")
+		_, _ = fmt.Fprintln(stderr, "agento11y login: cannot prompt because stdin is not a terminal. Run from an interactive shell, pass --endpoint, --tenant, --token (or --token-stdin) and --otlp-endpoint, pass the environment block with --env-file (for example op document get <name> | agento11y login --env-file -), or set AGENTO11Y_ENDPOINT, AGENTO11Y_AUTH_TENANT_ID and AGENTO11Y_AUTH_TOKEN in your environment (the legacy SIGIL_* names still work).")
 		exit(1)
 		return
 	default:
@@ -945,8 +948,8 @@ func readTokenStdin(fs *flag.FlagSet, endpoint, tenant string, hasBlock bool, st
 
 // runCursorInstall handles `agento11y cursor install` and `sigil cursor
 // uninstall`. install wires agento11y's hook into ~/.cursor/hooks.json and, when
-// neither Cloud credentials nor a local answer are configured yet, chains the
-// interactive login prompt the same way the launchers do; uninstall removes the
+// the selected transport's connection is missing, chains the interactive login
+// prompt the same way the launchers do; uninstall removes the
 // hook entries.
 func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	// dotenv must run before InitLogger so SIGIL_DEBUG=true set only in
@@ -965,6 +968,22 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 		return
 	}
 
+	protocol, err := selectLaunchTransport("cursor")
+	localValue, _, _ := envconfig.LookupEnv("LOCAL")
+	localMode := envconfig.ParseBool(localValue)
+	localOTLP := ""
+	if localMode {
+		localOTLP = fmt.Sprintf("http://127.0.0.1:%d/otlp", local.DefaultPort)
+	}
+	if err == nil {
+		err = validateSuppliedLaunchTransport(protocol, localOTLP)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
+		exit(1)
+		return
+	}
+
 	if err := cursorInstall(stdout, stderr, logger); err != nil {
 		logger.Printf("cursor install: %v", err)
 		_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
@@ -972,17 +991,17 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 		return
 	}
 
-	// A wired hook needs Cloud credentials or local mode. If it has neither, chain
-	// the login prompt on first install. login.Run returns ErrNotInteractive when
+	// A wired hook needs the selected transport's connection or local mode.
+	// Chain setup when it is missing. login.Run returns ErrNotInteractive when
 	// stdin is not a TTY (CI, piped input); in that case we leave setup for later.
 	// A failed or aborted login never fails the install: the hook is already wired.
-	localValue, _, _ := envconfig.LookupEnv("LOCAL")
-	if !dotenv.HasCredentials() && !envconfig.ParseBool(localValue) {
+	if !localMode && needsLauncherLogin(nil, protocol, dotenv.HasCredentials()) {
 		result, err := loginRun(context.Background(), login.RunOpts{
-			Stderr:           stderr,
-			Logger:           logger,
-			OfferLocal:       !localDestinationSet(),
-			OfferLocalDaemon: true,
+			Stderr:             stderr,
+			Logger:             logger,
+			OfferLocal:         !localDestinationSet(),
+			OfferLocalDaemon:   true,
+			GenerationProtocol: protocol,
 		})
 		switch {
 		case err == nil && result.LocalMode:
@@ -1380,17 +1399,15 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 	}
 	forwarded, localFlag, noLocalFlag, flagTags := opts.forwarded, opts.local, opts.noLocal, opts.tags
 	localMode := !noLocalFlag && (localFlag || envLocal.on)
-	if (name == "pi" || name == "opencode") && strings.EqualFold(envconfig.Getenv("PROTOCOL"), "otel") {
-		_, _ = fmt.Fprintf(stderr, "agento11y: %s live capture does not support OTel generation export. Set AGENTO11Y_PROTOCOL=http for this launch; Go history imports support OTel.\n", name)
-		exit(1)
-		return nil, nil, false, "", false
-	}
 	localOTLP := ""
 	if localMode {
 		// Managed local launches replace the collector before capture starts.
 		localOTLP = fmt.Sprintf("http://127.0.0.1:%d/otlp", local.DefaultPort)
 	}
-	protocol, err := resolveLaunchTransport(localOTLP)
+	protocol, err := selectLaunchTransport(name)
+	if err == nil {
+		err = validateSuppliedLaunchTransport(protocol, localOTLP)
+	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
 		exit(1)
@@ -1419,7 +1436,7 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 		if localFlag {
 			sourceKey = ""
 		}
-		endpoint, otlp, err := setupLocalLaunch(stderr, sourceKey)
+		endpoint, otlp, err := setupLocalLaunch(stderr, sourceKey, protocol)
 		if err != nil {
 			exit(1)
 			return nil, nil, false, "", false
@@ -1430,17 +1447,48 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 }
 
 func needsLauncherLogin(localEnv *local.LaunchEnv, protocol agento11y.GenerationExportProtocol, hasCredentials bool) bool {
-	return localEnv == nil && protocol == agento11y.GenerationExportProtocolHTTP && !hasCredentials
+	if localEnv != nil {
+		return false
+	}
+	if protocol == agento11y.GenerationExportProtocolOTel {
+		return otel.EndpointFromEnv() == ""
+	}
+	return !hasCredentials
 }
 
-func resolveLaunchTransport(localOTLP string) (agento11y.GenerationExportProtocol, error) {
-	look := func(suffix string) (string, string, bool) {
-		if suffix == "OTEL_EXPORTER_OTLP_ENDPOINT" && localOTLP != "" {
-			return localOTLP, "local receiver", true
-		}
-		return envconfig.LookupEnv(suffix)
+// Pi and OpenCode live capture supports only HTTP, so an unset protocol
+// selects HTTP for those launches. Go hooks and imports default to OTel.
+func selectLaunchTransport(name string) (agento11y.GenerationExportProtocol, error) {
+	protocol, err := envconfig.SelectGenerationTransportWith(envconfig.LookupEnv)
+	if err != nil {
+		return "", err
 	}
-	return envconfig.ResolveGenerationTransportWith(look, os.Getenv)
+	if name == "pi" || name == "opencode" {
+		if strings.TrimSpace(envconfig.Getenv("PROTOCOL")) == "" {
+			return agento11y.GenerationExportProtocolHTTP, nil
+		}
+		if protocol == agento11y.GenerationExportProtocolOTel {
+			return "", fmt.Errorf("%s live capture does not support OTel generation export. Set AGENTO11Y_PROTOCOL=http for this launch; Go history imports support OTel.", name)
+		}
+	}
+	return protocol, nil
+}
+
+// Missing settings are repairable by setup; malformed supplied settings are not.
+func validateSuppliedLaunchTransport(protocol agento11y.GenerationExportProtocol, localOTLP string) error {
+	if localOTLP == "" && otel.EndpointFromEnv() == "" {
+		return nil
+	}
+	return validateLaunchTransport(protocol, localOTLP)
+}
+
+// validateLaunchTransport checks the endpoint OTel generation export will use:
+// localOTLP when the launch uses the local receiver, else the configured one.
+func validateLaunchTransport(protocol agento11y.GenerationExportProtocol, localOTLP string) error {
+	if protocol != agento11y.GenerationExportProtocolOTel {
+		return nil
+	}
+	return envconfig.ValidateGenerationOTLPEndpoint(cmp.Or(localOTLP, otel.EndpointFromEnv()))
 }
 
 // normalizeTag validates a `--tag` value and returns it as a trimmed
@@ -1503,7 +1551,7 @@ func mergeTags(existing string, flagTags []string) string {
 // setupLocalLaunch starts the local receiver if needed and returns the
 // endpoint URLs the launcher should pass to the agent. envKey names the
 // variable that turned local mode on, or is empty when a flag did.
-func setupLocalLaunch(stderr io.Writer, envKey string) (endpoint, otlp string, err error) {
+func setupLocalLaunch(stderr io.Writer, envKey string, protocol agento11y.GenerationExportProtocol) (endpoint, otlp string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1522,7 +1570,7 @@ func setupLocalLaunch(stderr io.Writer, envKey string) (endpoint, otlp string, e
 
 	endpoint = status.Endpoint
 	otlp = status.Endpoint + "/otlp"
-	protocol, err := resolveLaunchTransport(otlp)
+	err = validateLaunchTransport(protocol, otlp)
 	if err == nil && protocol == agento11y.GenerationExportProtocolOTel {
 		err = localhealth.RequireGenerationIngest(ctx, otlp)
 	}

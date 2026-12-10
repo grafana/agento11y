@@ -2,7 +2,9 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -21,11 +23,14 @@ type HTTPAPISection struct {
 }
 
 func requestedProtocol(osEnv, fileEnv map[string]string) string {
-	raw := resolveFamily("PROTOCOL", osEnv, fileEnv).value
-	if raw == "" {
-		return "http"
+	protocol, err := envconfig.SelectGenerationTransportWith(func(suffix string) (string, string, bool) {
+		r := resolveFamily(suffix, osEnv, fileEnv)
+		return r.value, r.key, r.set
+	})
+	if err != nil {
+		return strings.ToLower(resolveFamily("PROTOCOL", osEnv, fileEnv).value)
 	}
-	return strings.ToLower(raw)
+	return string(protocol)
 }
 
 func resolveGenerationTransport(osEnv, fileEnv map[string]string) (agento11y.GenerationExportProtocol, error) {
@@ -49,18 +54,28 @@ func otlpEndpoint(osEnv, fileEnv map[string]string) resolved {
 	return r
 }
 
+// localHooksUseDaemon reports whether local-mode hooks send to the daemon.
+// They do with LOCAL_FORWARD on too; the daemon then relays to Cloud.
+func localHooksUseDaemon(osEnv, fileEnv map[string]string) bool {
+	return receiverSupported() && envconfig.ParseBool(resolveFamily("LOCAL", osEnv, fileEnv).value)
+}
+
 func managedLocalOnly(osEnv, fileEnv map[string]string) bool {
-	return receiverSupported() && envconfig.ParseBool(resolveFamily("LOCAL", osEnv, fileEnv).value) &&
+	return localHooksUseDaemon(osEnv, fileEnv) &&
 		!envconfig.ParseBool(daemonFamily("LOCAL_FORWARD", osEnv, fileEnv).value)
+}
+
+func daemonOTLPEndpoint() string {
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d", local.DefaultPort)
+	if status, err := local.LoadStatus(local.StateDir()); err == nil && status != nil && envconfig.IsLocalEndpoint(status.Endpoint) {
+		endpoint = strings.TrimRight(status.Endpoint, "/")
+	}
+	return endpoint + "/otlp"
 }
 
 func generationEndpoint(osEnv, fileEnv map[string]string) resolved {
 	if managedLocalOnly(osEnv, fileEnv) {
-		endpoint := fmt.Sprintf("http://127.0.0.1:%d", local.DefaultPort)
-		if status, err := local.LoadStatus(local.StateDir()); err == nil && status != nil && envconfig.IsLocalEndpoint(status.Endpoint) {
-			endpoint = strings.TrimRight(status.Endpoint, "/")
-		}
-		return resolved{set: true, value: endpoint + "/otlp", source: "local daemon"}
+		return resolved{set: true, value: daemonOTLPEndpoint(), source: "local daemon"}
 	}
 	r := otlpEndpoint(osEnv, fileEnv)
 	insecure := resolveFamily("OTEL_EXPORTER_OTLP_INSECURE", osEnv, fileEnv)
@@ -82,7 +97,7 @@ func collectOTelConversations(osEnv, fileEnv map[string]string) ConversationsSec
 		TenantID: resolveFamily("AUTH_TENANT_ID", osEnv, fileEnv).envValue(),
 		Token:    token.tokenValue(),
 		Health:   HealthOK,
-		Messages: []string{"experimental OTel generation export; no HTTP fallback"},
+		Messages: []string{"OTel generation export; no HTTP fallback"},
 	}
 	if headersHaveAuthorization(resolveEnv("OTEL_EXPORTER_OTLP_HEADERS", osEnv, fileEnv).value) {
 		sec.Messages = append(sec.Messages, "OTLP authentication uses OTEL_EXPORTER_OTLP_HEADERS")
@@ -150,15 +165,29 @@ func runGenerationOTelProbe(ctx context.Context, r *Report, osEnv, fileEnv map[s
 		return
 	}
 	target := generationProbeTarget(osEnv, fileEnv)
-	if localhealth.IsDaemonEndpoint(target.URL) {
+	daemon, managed := target.URL, localHooksUseDaemon(osEnv, fileEnv)
+	if managed && !localhealth.IsDaemonEndpoint(daemon) {
+		// With LOCAL_FORWARD, hooks send to the daemon and it relays to target.
+		daemon = daemonOTLPEndpoint()
+	}
+	if localhealth.IsDaemonEndpoint(daemon) {
 		// The capability check must not inherit exporter authorization headers.
-		err := localhealth.RequireGenerationIngest(ctx, target.URL)
-		sec.LocalCapability = &ProbeResult{OK: err == nil, Message: localhealth.OTelGenerationCapability}
-		if err != nil {
+		err := localhealth.RequireGenerationIngest(ctx, daemon)
+		var unreachable *url.Error
+		switch {
+		case managed && errors.As(err, &unreachable):
+			// Launchers and local-mode hooks start the daemon on demand.
+			sec.Messages = append(sec.Messages, "local daemon is not running; the next launch or hook starts it")
+			if daemon == target.URL {
+				return
+			}
+		case err != nil:
+			sec.LocalCapability = &ProbeResult{Message: err.Error()}
 			sec.Health = HealthError
-			sec.LocalCapability.Message = err.Error()
 			sec.Messages = append(sec.Messages, err.Error())
 			return
+		default:
+			sec.LocalCapability = &ProbeResult{OK: true, Message: localhealth.OTelGenerationCapability}
 		}
 	}
 	sec.Probe = probeGenerationOTLP(ctx, target, otlpProbeTenant(sec.TenantID, osEnv, fileEnv))

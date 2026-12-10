@@ -43,6 +43,7 @@ func (s *exportServer) generations() []map[string]any {
 func captureEnv(t *testing.T, reject map[string]int) *exportServer {
 	t.Helper()
 	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
