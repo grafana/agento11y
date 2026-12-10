@@ -58,6 +58,7 @@ summary = messages.stream(
 ## Mapper Mode
 
 ```python
+seed = messages.start_payload(request)
 generation = messages.from_request_response(request, response)
 stream_generation = messages.from_stream(request, summary)
 ```
