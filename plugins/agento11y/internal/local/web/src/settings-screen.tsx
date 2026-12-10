@@ -2871,7 +2871,9 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
         <b style={{ fontWeight: 500, color: 'var(--fg2)' }}>Cloud forwarding</b> on the Cloud tab is set to. To send
         past sessions to Grafana Cloud, run{' '}
         <code style={{ fontFamily: 'var(--fontFamilyMonospace)', color: 'var(--fg2)' }}>
-          agento11y history import {allAgents ? 'auto' : selected || '<agent>'} --no-local
+          {allAgents
+            ? 'agento11y history import --no-local'
+            : `agento11y history import ${selected || '<agent>'} --no-local`}
         </code>{' '}
         in a terminal.
       </div>

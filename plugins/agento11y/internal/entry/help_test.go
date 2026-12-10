@@ -148,7 +148,6 @@ func TestUsageAndEmptyGroups(t *testing.T) {
 		{[]string{"skills", "show"}, "skills show"},
 		{[]string{"skills", "list", "extra"}, "skills list"},
 		{[]string{"skills", "list", "--bogus"}, "skills list"},
-		{[]string{"history", "import"}, "history import"},
 		{[]string{"claude", "eval", "import"}, "claude eval import"},
 		{[]string{"agents", "reconcile"}, "agents reconcile"},
 		{[]string{"local", "start", "extra"}, "local start"},

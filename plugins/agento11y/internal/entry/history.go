@@ -162,7 +162,8 @@ func runHistoryImport(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	fs, f := newHistoryImportFlags()
 	// The agent comes first, before the flags: Go's flag package stops parsing
 	// at the first non-flag argument, so `import --dry-run claude-code` would
-	// otherwise leave the flags unparsed.
+	// otherwise leave the flags unparsed. Without an agent, the import covers
+	// every supported agent, as `auto` does.
 	agentArg := ""
 	flagArgs := args
 	if len(flagArgs) > 0 && !strings.HasPrefix(flagArgs[0], "-") {
@@ -182,12 +183,7 @@ func runHistoryImport(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 		exit(2)
 		return
 	}
-	if agentArg == "" {
-		usageError(stderr, "history import", "an agent is required")
-		exit(2)
-		return
-	}
-	auto := strings.EqualFold(agentArg, "auto")
+	auto := agentArg == "" || strings.EqualFold(agentArg, "auto")
 	agent, ok := history.Resolve(agentArg)
 	if !auto && !ok {
 		usageError(stderr, "history import", fmt.Sprintf("unknown history agent %q (known agents: %s)", agentArg, historyAgentNames()))
@@ -487,7 +483,7 @@ func historyImport(opts historyImportOptions, interactive bool, stdout, stderr i
 }
 
 // historyImportAuto is the interactive, multi-agent counterpart to a named
-// history import. It deliberately reuses the registered importers and the
+// history import, and what an import with no agent runs. It deliberately reuses the registered importers and the
 // normal per-agent import path: discovery stays metadata-only until the user
 // selects and confirms sessions, and each source keeps its own ledger.
 func historyImportAuto(opts historyImportOptions, interactive bool, stdout, stderr io.Writer) error {
@@ -509,16 +505,26 @@ func historyImportAuto(opts historyImportOptions, interactive bool, stdout, stde
 	filter.MaxSessions = opts.MaxSessions
 	filter.MaxTurns = opts.MaxTurns
 
-	plans := make([]history.ImportPlan, 0, len(history.Specs()))
+	// One agent's discovery failure is a warning in its plan, so a broken
+	// source does not hide every other agent's history.
+	plans, err := history.BuildPlans(ctx, nil, filter)
+	if err != nil {
+		return err
+	}
 	sessions := make([]history.SessionPreview, 0)
-	for _, spec := range history.Specs() {
-		plan, err := history.BuildPlan(ctx, history.PlanOptions{Agent: spec.ID, Filter: filter})
-		if err != nil {
-			return err
-		}
-		plans = append(plans, plan)
-		printHistoryPlan(stdout, opts, plan)
+	var empty []string
+	for _, plan := range plans {
 		sessions = append(sessions, plan.Sessions...)
+		// An agent with nothing to show gets one name in a shared line rather
+		// than a heading of its own.
+		if len(plan.Sessions) == 0 && len(plan.Skipped) == 0 && len(plan.Warnings) == 0 {
+			empty = append(empty, historyAgentDisplayName(plan.Agent))
+			continue
+		}
+		printHistoryPlan(stdout, opts, plan)
+	}
+	if len(empty) > 0 {
+		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Detail("No history found: "+strings.Join(empty, ", ")))
 	}
 	if len(opts.SourcePaths) > 0 && len(sessions) == 0 {
 		_, _ = fmt.Fprintln(stderr, "agento11y: no discovered session matched --source. The flag filters the paths under supported agents' roots; it cannot add a new root.")
@@ -573,6 +579,7 @@ func historyImportAuto(opts historyImportOptions, interactive bool, stdout, stde
 
 	total := history.ImportResult{}
 	failed := 0
+	var perAgent []history.ImportResult
 	for _, plan := range plans {
 		selected := historySessionsForAgent(sessions, plan.Agent)
 		if len(selected) == 0 {
@@ -588,6 +595,7 @@ func historyImportAuto(opts historyImportOptions, interactive bool, stdout, stde
 		if err != nil {
 			return err
 		}
+		perAgent = append(perAgent, result)
 		total.Sessions += result.Sessions
 		total.Imported += result.Imported
 		total.Skipped += result.Skipped
@@ -606,6 +614,12 @@ func historyImportAuto(opts historyImportOptions, interactive bool, stdout, stde
 		}
 	}
 	renderer := clihelp.New(stdout)
+	if len(perAgent) > 1 {
+		for _, result := range perAgent {
+			_, _ = fmt.Fprintf(stdout, "  %s: %d turns from %d sessions (%d already imported, %d failed)\n",
+				historyAgentDisplayName(result.Agent), result.Imported, result.Sessions, result.Skipped, result.Failed)
+		}
+	}
 	summary := fmt.Sprintf("Imported %d turns from %d sessions (%d already imported, %d failed).", total.Imported, total.Sessions, total.Skipped, total.Failed)
 	if failed > 0 {
 		_, _ = fmt.Fprintln(stdout, renderer.Warning(summary))
@@ -682,12 +696,16 @@ func historyTarget(ctx context.Context, opts historyImportOptions) (history.Targ
 	return target, nil
 }
 
-func printHistoryPlan(stdout io.Writer, opts historyImportOptions, plan history.ImportPlan) {
-	spec, _ := history.Spec(plan.Agent)
-	name := spec.DisplayName
-	if name == "" {
-		name = string(plan.Agent)
+// historyAgentDisplayName is the agent's label, or its ID when it has none.
+func historyAgentDisplayName(agent history.AgentID) string {
+	if spec, ok := history.Spec(agent); ok && spec.DisplayName != "" {
+		return spec.DisplayName
 	}
+	return string(agent)
+}
+
+func printHistoryPlan(stdout io.Writer, opts historyImportOptions, plan history.ImportPlan) {
+	name := historyAgentDisplayName(plan.Agent)
 	renderer := clihelp.New(stdout)
 	heading := fmt.Sprintf("%s history since %s", name, opts.Since.Format(time.RFC3339))
 	if !opts.Until.IsZero() {
