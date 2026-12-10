@@ -972,3 +972,44 @@ func TestBuildPlanIsMetadataOnly(t *testing.T) {
 		t.Fatalf("skipped = %+v", plan.Skipped)
 	}
 }
+
+func TestBuildPlansCoversEveryAgentAndKeepsGoingPastAFailure(t *testing.T) {
+	isolateRegistry(t)
+	root := t.TempDir()
+	// An hour old, so discovery does not take it for a session still being written.
+	setModTime(t, writeFile(t, filepath.Join(root, "one.jsonl"), "x"), time.Now().Add(-time.Hour))
+	Register(AgentSpec{ID: AgentCodex, DisplayName: "Codex"}, func() Importer {
+		return &stubImporter{roots: []string{root}}
+	})
+	Register(AgentSpec{ID: AgentClaudeCode, DisplayName: "Claude Code"}, func() Importer {
+		return &stubImporter{roots: []string{t.TempDir()}}
+	})
+
+	plans, err := BuildPlans(context.Background(), nil, NewFilter())
+	if err != nil {
+		t.Fatalf("BuildPlans: %v", err)
+	}
+	if len(plans) != 2 || plans[0].Agent != AgentClaudeCode || plans[1].Agent != AgentCodex {
+		t.Fatalf("an empty agent list must plan every registered agent in registry order, got %+v", plans)
+	}
+	if len(plans[0].Sessions) != 0 || len(plans[1].Sessions) != 1 {
+		t.Fatalf("sessions = %d, %d; want 0, 1", len(plans[0].Sessions), len(plans[1].Sessions))
+	}
+
+	plans, err = BuildPlans(context.Background(), []AgentID{"aider", AgentCodex}, NewFilter())
+	if err != nil {
+		t.Fatalf("one agent's failure must not fail the others: %v", err)
+	}
+	if len(plans) != 2 || len(plans[0].Warnings) != 1 || len(plans[0].Sessions) != 0 {
+		t.Fatalf("the failed agent must carry its failure as a warning, got %+v", plans[0])
+	}
+	if len(plans[1].Sessions) != 1 {
+		t.Fatalf("the agent after the failure was not planned: %+v", plans[1])
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := BuildPlans(ctx, nil, NewFilter()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled context must stop planning, got %v", err)
+	}
+}

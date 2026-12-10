@@ -571,7 +571,7 @@ func TestRunningServer_TeardownJoinsBackgroundWork(t *testing.T) {
 
 	importStarted := make(chan struct{})
 	var importReturned, importReached atomic.Bool
-	rs.srv.runImportFn = func(ctx context.Context, cancel context.CancelFunc, _ string, _ history.AgentID, _ history.Filter, _ []string, _ bool, target history.Target) {
+	rs.srv.runImportFn = func(ctx context.Context, cancel context.CancelFunc, _ string, _ []history.AgentID, _ history.Filter, _ []string, _ bool, target history.Target) {
 		defer cancel()
 		close(importStarted)
 		<-ctx.Done()

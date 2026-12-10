@@ -73,6 +73,32 @@ func BuildPlan(ctx context.Context, opts PlanOptions) (ImportPlan, error) {
 	}, nil
 }
 
+// BuildPlans runs [BuildPlan] for each agent, in order. An empty agents list
+// means every registered agent. An agent whose discovery fails gets a plan
+// with no sessions and the failure as its warning, so one broken source does
+// not hide every other agent's history. Only cancellation is returned as an
+// error.
+func BuildPlans(ctx context.Context, agents []AgentID, filter Filter) ([]ImportPlan, error) {
+	if len(agents) == 0 {
+		agents = AgentIDs()
+	}
+	plans := make([]ImportPlan, 0, len(agents))
+	for _, agent := range agents {
+		if err := ctx.Err(); err != nil {
+			return plans, err
+		}
+		plan, err := BuildPlan(ctx, PlanOptions{Agent: agent, Filter: filter})
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return plans, ctxErr
+			}
+			plan = ImportPlan{Agent: agent, Warnings: []string{fmt.Sprintf("%s: discovery failed: %v", agent, err)}}
+		}
+		plans = append(plans, plan)
+	}
+	return plans, nil
+}
+
 func resolveImporter(agent AgentID, imp Importer) (Importer, error) {
 	if imp != nil {
 		return imp, nil
