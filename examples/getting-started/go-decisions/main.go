@@ -37,8 +37,11 @@ const (
 
 func main() {
 	ctx := context.Background()
-	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" {
-		log.Fatal("set OTEL_EXPORTER_OTLP_ENDPOINT, for example http://localhost:4318")
+	// Console mode prints spans and metrics, so it needs no endpoint.
+	console := os.Getenv("OTEL_TRACES_EXPORTER") == "console" && os.Getenv("OTEL_METRICS_EXPORTER") == "console"
+	if !console && os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") == "" {
+		log.Fatal("set OTEL_EXPORTER_OTLP_ENDPOINT, for example http://localhost:4318, " +
+			"or set OTEL_TRACES_EXPORTER=console and OTEL_METRICS_EXPORTER=console")
 	}
 
 	// The application owns the OpenTelemetry providers. autoexport reads the
@@ -201,8 +204,9 @@ func followupRun(ctx context.Context, client *agento11y.Client, gate decisionRef
 		trace.WithNewRoot(),
 		trace.WithLinks(agento11y.DecisionLink(gate.id, gate.span)),
 	)
+	// End the run after the outcome, so the outcome span lies inside its parent.
+	defer span.End()
 	time.Sleep(20 * time.Millisecond)
-	span.End()
 
 	if err := client.RecordDecisionOutcome(runCtx, agento11y.DecisionOutcome{
 		DecisionID:    gate.id,

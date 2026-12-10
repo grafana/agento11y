@@ -24,6 +24,10 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 go run .
 ```
 
 Add `OTEL_EXPORTER_OTLP_HEADERS` when the endpoint needs authentication, or set `OTEL_EXPORTER_OTLP_PROTOCOL=grpc` for an OTLP gRPC endpoint.
-To print the spans instead of exporting them, set `OTEL_TRACES_EXPORTER=console`.
+To print the spans and metrics instead of exporting them, set both console exporters. This mode needs no endpoint:
+
+```bash
+OTEL_TRACES_EXPORTER=console OTEL_METRICS_EXPORTER=console go run .
+```
 
 The program prints `Done.` after it flushes the tracer and meter providers.
