@@ -55,6 +55,8 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		hook.PostCompact(payload, cfg, logger)
 	case "Stop":
 		hook.Stop(payload, cfg, logger)
+	case "SessionEnd":
+		hook.SessionEnd(payload, cfg, logger)
 	default:
 		logger.Printf("dispatch: unknown event %q", payload.HookEventName)
 	}

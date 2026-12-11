@@ -70,6 +70,17 @@
           }
         ]
       }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agento11y codex hook || sigil codex hook",
+            "timeout": 3
+          }
+        ]
+      }
     ]
   }
 }
