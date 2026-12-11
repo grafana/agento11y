@@ -11,6 +11,8 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
@@ -2277,5 +2279,154 @@ func TestProcessBoundsToolResultContent(t *testing.T) {
 	}
 	if len(content) > mapperutil.MaxToolResultBytes+len(" [truncated]") {
 		t.Fatalf("tool result content is %d bytes, want at most %d plus the marker", len(content), mapperutil.MaxToolResultBytes)
+	}
+}
+
+func TestProcess_PushedRefs(t *testing.T) {
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "push_1", Name: "Bash", Input: json.RawMessage(`{"command":"git push -q"}`)},
+		{Type: "tool_use", ID: "push_2", Name: "Bash", Input: json.RawMessage(`{"command":"git -C /b push"}`)},
+		{Type: "tool_use", ID: "ls", Name: "Bash", Input: json.RawMessage(`{"command":"ls"}`)},
+		{Type: "tool_use", ID: "read", Name: "Read", Input: json.RawMessage(`{"file_path":"push.go"}`)},
+	}, "tool_use")
+	// One block per result, in call order: makeMultiToolResultLine ranges over
+	// a map, and the packed value keeps the order results arrive in.
+	var blocks []transcript.UserContentBlock
+	for _, r := range [][2]string{{"push_1", ""}, {"push_2", "To https://github.com/o/b.git"}, {"ls", "push.go"}, {"read", "package push"}} {
+		content, _ := json.Marshal(r[1])
+		blocks = append(blocks, transcript.UserContentBlock{Type: "tool_result", ToolUseID: r[0], RawContent: content})
+	}
+	blocksJSON, _ := json.Marshal(blocks)
+	msgJSON, _ := json.Marshal(transcript.UserMessage{Role: "user", Content: blocksJSON})
+	results := transcript.Line{Type: "user", SessionID: "sess-1", EndOffset: 100, Message: msgJSON}
+
+	type call struct{ cwd, command, output string }
+	var calls []call
+	opts := Options{SessionID: "sess-1", ContentCapture: agento11y.ContentCaptureModeFull}
+	opts.PushedRefs = func(cwd, command, output string) []gitbranch.Ref {
+		calls = append(calls, call{cwd, command, output})
+		if command == "git push -q" {
+			return []gitbranch.Ref{{Repo: "o/a", Branch: "main", SHA: "abc"}}
+		}
+		return []gitbranch.Ref{{Repo: "o/b", Branch: "feat"}}
+	}
+	gens, _ := Process([]transcript.Line{assistant, results}, &state.Session{}, opts, nil)
+	if got, want := gens[0].Tags[autotag.KeyPushes], "o/a:main@abc o/b:feat"; got != want {
+		t.Fatalf("%s = %q, want %q", autotag.KeyPushes, got, want)
+	}
+	want := []call{
+		{"/projects/test", "git push -q", ""},
+		{"/projects/test", "git -C /b push", "To https://github.com/o/b.git"},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("PushedRefs calls = %+v, want %+v", calls, want)
+	}
+
+	opts.PushedRefs = nil
+	gens, _ = Process([]transcript.Line{assistant, results}, &state.Session{}, opts, nil)
+	if _, ok := gens[0].Tags[autotag.KeyPushes]; ok {
+		t.Fatalf("tag set without PushedRefs: %v", gens[0].Tags)
+	}
+
+	opts.PushedRefs = func(string, string, string) []gitbranch.Ref { return nil }
+	gens, _ = Process([]transcript.Line{assistant, results}, &state.Session{}, opts, nil)
+	if _, ok := gens[0].Tags[autotag.KeyPushes]; ok {
+		t.Fatalf("tag set when nothing was pushed: %v", gens[0].Tags)
+	}
+}
+
+// TestProcess_PushedRefsResultInLaterBatch covers a Stop that reads the
+// transcript before the call's result lands: the generation is exported in
+// this batch, so the call is resolved without output instead of never.
+func TestProcess_PushedRefsResultInLaterBatch(t *testing.T) {
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "push", Name: "Bash", Input: json.RawMessage(`{"command":"git push -q"}`)},
+	}, "tool_use")
+	var outputs []string
+	opts := Options{SessionID: "sess-1", PushedRefs: func(_, _, output string) []gitbranch.Ref {
+		outputs = append(outputs, output)
+		return []gitbranch.Ref{{Repo: "o/n", Branch: "main", SHA: "abc"}}
+	}}
+	gens, _ := Process([]transcript.Line{assistant}, &state.Session{}, opts, nil)
+	if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:main@abc" {
+		t.Fatalf("%s = %q, want o/n:main@abc", autotag.KeyPushes, got)
+	}
+	if !reflect.DeepEqual(outputs, []string{""}) {
+		t.Fatalf("PushedRefs outputs = %q, want one call without output", outputs)
+	}
+
+	// The next batch starts with the held-back result and no call to match.
+	gens, _ = Process([]transcript.Line{makeToolResultLine("push", "")}, &state.Session{}, opts, nil)
+	if len(gens) != 0 || len(outputs) != 1 {
+		t.Fatalf("later batch: %d generations, %d calls; want none and no second call", len(gens), len(outputs))
+	}
+}
+
+func TestProcess_PushedRefsUnansweredInCallOrder(t *testing.T) {
+	var content []transcript.ContentBlock
+	for _, id := range []string{"c", "a", "d", "b"} {
+		content = append(content, transcript.ContentBlock{Type: "tool_use", ID: id, Name: "Bash", Input: json.RawMessage(`{"command":"git push ` + id + `"}`)})
+	}
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, content, "tool_use")
+	opts := Options{SessionID: "sess-1", PushedRefs: func(_, command, _ string) []gitbranch.Ref {
+		return []gitbranch.Ref{{Repo: "o/n", Branch: strings.TrimPrefix(command, "git push ")}}
+	}}
+	for range 20 {
+		gens, _ := Process([]transcript.Line{assistant}, &state.Session{}, opts, nil)
+		if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:c o/n:a o/n:d o/n:b" {
+			t.Fatalf("%s = %q, want the calls in order", autotag.KeyPushes, got)
+		}
+	}
+}
+
+// TestProcess_PushedRefsResolvesUnsettledCalls covers calls that may still
+// be running when the batch is mapped: a background call, answered before its
+// command ends, and an unanswered call in a subagent transcript, which can be
+// finished with its result held back for the next batch. Both are read, so a
+// finished push is not lost, but the commit is dropped because the read can
+// come before the command's own commit. A settled call keeps its commit.
+func TestProcess_PushedRefsResolvesUnsettledCalls(t *testing.T) {
+	background := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "bg", Name: "Bash", Input: json.RawMessage(`{"command":"git push bg","run_in_background":true}`)},
+	}, "tool_use")
+	subagent := onSidechain(makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "sub", Name: "Bash", Input: json.RawMessage(`{"command":"git push sub"}`)},
+	}, "tool_use"))
+	foreground := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "fg", Name: "Bash", Input: json.RawMessage(`{"command":"git push fg"}`)},
+	}, "tool_use")
+	type call struct{ command, output string }
+	var calls []call
+	opts := Options{SessionID: "sess-1", PushedRefs: func(_, command, output string) []gitbranch.Ref {
+		calls = append(calls, call{command, output})
+		return []gitbranch.Ref{{Repo: "o/n", Branch: strings.TrimPrefix(command, "git push "), SHA: "abc"}}
+	}}
+	lines := []transcript.Line{background, makeToolResultLine("bg", "Command running in background"), subagent, foreground}
+	gens, _ := Process(lines, &state.Session{}, opts, nil)
+	want := []call{{"git push bg", "Command running in background"}, {"git push sub", ""}, {"git push fg", ""}}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("PushedRefs calls = %+v, want %+v", calls, want)
+	}
+	got := []string{gens[0].Tags[autotag.KeyPushes], gens[1].Tags[autotag.KeyPushes], gens[2].Tags[autotag.KeyPushes]}
+	if !slices.Equal(got, []string{"o/n:bg", "o/n:sub", "o/n:fg@abc"}) {
+		t.Fatalf("%s values = %q", autotag.KeyPushes, got)
+	}
+}
+
+// TestProcess_PushedRefsMovedToBackground covers a call that did not ask to
+// run in the background but was moved there once it ran long: its result
+// line carries a background task ID, so the commit is dropped.
+func TestProcess_PushedRefsMovedToBackground(t *testing.T) {
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "slow", Name: "Bash", Input: json.RawMessage(`{"command":"git push"}`)},
+	}, "tool_use")
+	result := makeToolResultLine("slow", "")
+	result.ToolUseResult.BackgroundTaskID = "b1"
+	opts := Options{SessionID: "sess-1", PushedRefs: func(string, string, string) []gitbranch.Ref {
+		return []gitbranch.Ref{{Repo: "o/n", Branch: "main", SHA: "abc"}}
+	}}
+	gens, _ := Process([]transcript.Line{assistant, result}, &state.Session{}, opts, nil)
+	if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:main" {
+		t.Fatalf("%s = %q, want the branch without its commit", autotag.KeyPushes, got)
 	}
 }

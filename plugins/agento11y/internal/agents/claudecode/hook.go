@@ -26,6 +26,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/useragent"
@@ -249,6 +250,11 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		TitleDropped:        contentMode == agento11y.ContentCaptureModeMetadataOnly,
 		ContentCapture:      contentMode,
 		GenerationSources:   map[int]transcript.Line{},
+	}
+	if autotag.PushesEnabled(nil, logger) {
+		// The Stop hook runs at the end of the turn, right after the turn's
+		// pushes, so the checkouts still show them.
+		opts.PushedRefs = gitbranch.PushedRefsOrOutput
 	}
 
 	var parentGens []agento11y.Generation

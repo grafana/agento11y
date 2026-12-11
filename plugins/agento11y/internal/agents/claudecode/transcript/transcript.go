@@ -47,6 +47,9 @@ type Line struct {
 	// as lines.
 	AITitle     string `json:"aiTitle"`
 	CustomTitle string `json:"customTitle"`
+	// ToolUseResult is the part of a tool result line's toolUseResult that
+	// the mapper reads.
+	ToolUseResult ToolUseResult `json:"toolUseResult,omitzero"`
 
 	// StartOffset and EndOffset bound this record in the transcript file,
 	// including its line ending. Readers set them; JSON does not carry them.
@@ -60,6 +63,32 @@ type Line struct {
 	// AssistantSources preserves raw scope and source ranges through coalescing.
 	// It is transient; persisted tool state never includes these messages.
 	AssistantSources []Line `json:"-"`
+}
+
+// ToolUseResult holds what the mapper reads from a tool result line's
+// toolUseResult. Claude Code writes an object there for most tools and a
+// plain string for some errors, so anything but an object decodes to the zero
+// value instead of failing the line.
+type ToolUseResult struct {
+	// BackgroundTaskID is set when a Bash call ran in the background, whether
+	// it asked to or Claude Code moved it there once it ran long. The result
+	// then arrives before the command has finished.
+	BackgroundTaskID string `json:"backgroundTaskId,omitempty"`
+}
+
+// UnmarshalJSON decodes an object and ignores any other JSON value.
+func (r *ToolUseResult) UnmarshalJSON(raw []byte) error {
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	var v struct {
+		BackgroundTaskID string `json:"backgroundTaskId"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil
+	}
+	r.BackgroundTaskID = v.BackgroundTaskID
+	return nil
 }
 
 // AssistantMessage is the decoded message for type="assistant" lines.

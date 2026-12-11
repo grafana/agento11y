@@ -13,7 +13,9 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
@@ -68,6 +70,23 @@ type Options struct {
 	// output position. Synthetic generations have no entry. Positions, unlike
 	// generation IDs, distinguish separate turns that reuse a request ID.
 	GenerationSources map[int]transcript.Line
+	// PushedRefs, when set, reports the branches a Bash call pushed, from
+	// the directory the call ran in, its command and its output. The output
+	// is empty when the call's result is not in this batch. Process adds the
+	// branches to the generation that made the call, under
+	// autotag.KeyPushes. Live capture reads the checkouts; an import can only
+	// parse the output, because the checkouts have moved on. nil adds no tag,
+	// which is what a session without the repo and branch opt-in gets.
+	PushedRefs func(cwd, command, output string) []gitbranch.Ref
+}
+
+// bashCall is a Bash tool call whose result Process has not seen yet.
+type bashCall struct {
+	gen          int // index of the generation that made the call
+	block        int // position of the call in that generation's message
+	cwd, command string
+	background   bool // run_in_background: answered before the command ends
+	sidechain    bool // in a subagent transcript, which may still be running
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -481,6 +500,9 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		// writes sidechain lines to separate subagent transcripts, so on the
 		// current format only the main-chain key is ever set.
 		prevAt = map[bool]time.Time{}
+		// bashCalls indexes Bash calls that may push, so their results can tag
+		// the generation that made them.
+		bashCalls = map[string]bashCall{}
 	)
 	noteTitles(st, opts.Titles)
 
@@ -488,6 +510,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		switch line.Type {
 		case "user":
 			results := processUserLine(line, &uctx, st, r, opts, toolResultAt)
+			tagPushes(gens, line, results, bashCalls, opts)
 			// Synthesise subagent generations from Agent tool results.
 			gens = append(gens, synthesiseSubagentGens(line, results, agentCalls, opts)...)
 
@@ -516,6 +539,9 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 				if opts.GenerationSources != nil {
 					opts.GenerationSources[len(gens)] = line
 				}
+				if opts.PushedRefs != nil {
+					noteBashCalls(line, len(gens), bashCalls)
+				}
 				gens = append(gens, gen)
 			}
 		}
@@ -534,8 +560,115 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 	for i := range gens {
 		gens[i].ConversationTitle = title
 	}
+	tagUnansweredPushes(gens, bashCalls, opts)
 
 	return gens, toolResultAt
+}
+
+// noteBashCalls records the Bash calls in an assistant line whose command
+// mentions a push. line.CWD is the shell's directory when the call was made:
+// Claude Code updates it as the shell changes directory.
+func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
+	var msg transcript.AssistantMessage
+	if err := json.Unmarshal(line.Message, &msg); err != nil {
+		return
+	}
+	for i, block := range msg.Content {
+		if block.Type != "tool_use" || block.Name != "Bash" || block.ID == "" {
+			continue
+		}
+		var input struct {
+			Command         string `json:"command"`
+			RunInBackground bool   `json:"run_in_background"`
+		}
+		if json.Unmarshal(block.Input, &input) != nil || !strings.Contains(input.Command, "push") {
+			continue
+		}
+		calls[block.ID] = bashCall{
+			gen: gen, block: i, cwd: line.CWD, command: input.Command,
+			background: input.RunInBackground, sidechain: line.IsSidechain,
+		}
+	}
+}
+
+// tagPushes adds the branches each answered Bash call pushed to the
+// generation that made it.
+func tagPushes(gens []agento11y.Generation, line transcript.Line, results []agento11y.Message, calls map[string]bashCall, opts Options) {
+	if opts.PushedRefs == nil || len(calls) == 0 {
+		return
+	}
+	for _, msg := range results {
+		for _, part := range msg.Parts {
+			if part.ToolResult == nil {
+				continue
+			}
+			call, ok := calls[part.ToolResult.ToolCallID]
+			if !ok {
+				continue
+			}
+			delete(calls, part.ToolResult.ToolCallID)
+			refs := opts.PushedRefs(call.cwd, call.command, part.ToolResult.Content)
+			// A call answered from the background, whether it asked to run
+			// there or Claude Code moved it there, can still be pushing.
+			if call.background || line.ToolUseResult.BackgroundTaskID != "" {
+				refs = withoutSHA(refs)
+			}
+			addPushes(&gens[call.gen], refs)
+		}
+	}
+}
+
+// tagUnansweredPushes resolves the calls whose result is not in this batch.
+// Claude Code can fire Stop before the turn's last lines reach the
+// transcript, and the coalescer then holds the trailing tool result back for
+// the next batch, after this batch has exported the call's generation, so
+// waiting for the result would drop the push.
+//
+// A call in a subagent transcript may still be running, because a background
+// subagent can outlive the turn; so can a background call, which is answered
+// before its command ends. The checkout is still read, so a finished push is
+// not lost, but such a read can come before the command's own commit, when
+// the branch may already equal its remote-tracking ref at an older commit.
+// Those refs keep the repository and branch and drop the commit. A branch only
+// counts once its remote-tracking ref matches, so an unfinished push is missed
+// rather than reported wrong. An importer's callback reads only the output, so
+// it finds nothing here.
+func tagUnansweredPushes(gens []agento11y.Generation, calls map[string]bashCall, opts Options) {
+	if opts.PushedRefs == nil {
+		return
+	}
+	pending := slices.SortedFunc(maps.Values(calls), func(a, b bashCall) int {
+		return cmp.Or(cmp.Compare(a.gen, b.gen), cmp.Compare(a.block, b.block))
+	})
+	clear(calls)
+	for _, call := range pending {
+		refs := opts.PushedRefs(call.cwd, call.command, "")
+		if call.background || call.sidechain {
+			refs = withoutSHA(refs)
+		}
+		addPushes(&gens[call.gen], refs)
+	}
+}
+
+// withoutSHA drops the commits from refs read while their push may still have
+// been running.
+func withoutSHA(refs []gitbranch.Ref) []gitbranch.Ref {
+	out := make([]gitbranch.Ref, len(refs))
+	for i, ref := range refs {
+		ref.SHA = ""
+		out[i] = ref
+	}
+	return out
+}
+
+func addPushes(gen *agento11y.Generation, refs []gitbranch.Ref) {
+	if len(refs) == 0 {
+		return
+	}
+	if gen.Tags == nil {
+		gen.Tags = map[string]string{}
+	}
+	gen.Tags[autotag.KeyPushes] = autotag.AppendPushes(gen.Tags[autotag.KeyPushes], refs)
 }
 
 // clampSpanStart returns the start of a generation window whose end is fixed at
