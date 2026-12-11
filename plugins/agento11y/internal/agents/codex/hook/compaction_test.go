@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -898,4 +899,43 @@ func TestSessionEndCompactionLinksTheSessionAfterResume(t *testing.T) {
 			assert.Empty(t, turns[0].Parents, "only the first turn after it links back")
 		})
 	}
+}
+
+// Codex kills a SessionEnd hook after 3 seconds. One deadline covers the whole
+// hook, the OTel flush included, and the compaction is marked exported as soon
+// as its own export is flushed, so a stalled OTLP endpoint can neither run the
+// hook past the cap nor cost the mark.
+func TestSessionEndStaysInsideItsDeadline(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, turnLines("turn-1")...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	require.Len(t, sink.take(), 1)
+
+	release := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(stalled.Close)
+	t.Cleanup(func() { close(release) })
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", stalled.URL)
+	saved := sessionEndTimeout
+	sessionEndTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { sessionEndTimeout = saved })
+
+	appendLines(t, transcript, manualCompactionLines("turn-2", "resp_exit", "2026-11-02T10:00:00Z")...)
+	start := time.Now()
+	SessionEnd(Payload{HookEventName: "SessionEnd", SessionID: "acme", TranscriptPath: transcript}, cfg, logger)
+	elapsed := time.Since(start)
+
+	assert.Less(t, elapsed, 1500*time.Millisecond, "the stalled OTel flush is cut off at the hook's deadline")
+	assert.Len(t, compactionIDs(t, sink.take()), 1)
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	assert.Equal(t, []string{"compaction:resp_exit"}, sess.ExportedCompactions)
 }

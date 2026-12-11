@@ -550,9 +550,11 @@ func scanSessionCompactions(sessionID, path string, cfg config.Config, maxBytes 
 	return ready
 }
 
-// sessionEndTimeout bounds SessionEnd's export. Codex caps a SessionEnd hook
-// at 3 seconds during shutdown (codex-rs/hooks/src/events/session_end.rs).
-const sessionEndTimeout = 2 * time.Second
+// sessionEndTimeout bounds the whole SessionEnd hook: the rollout read, the
+// export, the flushes and the shutdowns. Codex kills a SessionEnd hook after
+// 3 seconds (codex-rs/hooks/src/events/session_end.rs). A variable so tests
+// can shorten it.
+var sessionEndTimeout = 2 * time.Second
 
 // SessionEnd exports the compactions no later turn will settle, such as a
 // /compact right before exit. Codex runs it when a root thread shuts down,
@@ -564,6 +566,8 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	if p.SessionID == "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), sessionEndTimeout)
+	defer cancel()
 	sess := fragment.LoadSessionTolerant(p.SessionID, logger)
 	if sess == nil {
 		return
@@ -585,8 +589,6 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 			return
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sessionEndTimeout)
-	defer cancel()
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
 	if providers != nil {
 		defer func() {
@@ -608,12 +610,12 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Printf("sessionEnd: agento11y flush: %v", err)
 		return
 	}
-	if providers != nil {
-		if err := providers.ForceFlush(); err != nil {
-			logger.Printf("sessionEnd: otel flush: %v", err)
-		}
-	}
+	// Marked before the OTel flush, which carries only spans and metrics, so
+	// a slow collector cannot cost the mark.
 	markCompactionsExported(p.SessionID, handled, logger)
+	if err := providers.ForceFlushContext(ctx); err != nil {
+		logger.Printf("sessionEnd: otel flush: %v", err)
+	}
 }
 
 // handledCompaction is a ready compaction this Stop dealt with: enqueued on the
