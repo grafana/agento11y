@@ -329,14 +329,7 @@ func TestStopExportsCompactionPastTheLiveScanBudget(t *testing.T) {
 	sink := newGenerationSink(t)
 	logger := log.New(io.Discard, "", 0)
 	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
-	filler := `{"type":"response_item","payload":{"type":"message","role":"user","content":"` + strings.Repeat("x", 512*1024) + `"}}`
-	fill := func(n int) []string {
-		lines := make([]string, n)
-		for i := range lines {
-			lines[i] = filler
-		}
-		return lines
-	}
+	fill := fillerLines
 	transcript := writeHookTranscript(t, append([]string{`{"type":"session_meta","payload":{"id":"acme"}}`}, append(turnLines("turn-1"), fill(40)...)...)...)
 	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
 	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
@@ -351,6 +344,58 @@ func TestStopExportsCompactionPastTheLiveScanBudget(t *testing.T) {
 	require.Len(t, turns, 1)
 	require.Len(t, compactions, 1)
 	assert.Equal(t, []string{mapper.GenerationID("acme", "turn-2")}, compactions[0].Parents)
+	assert.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
+}
+
+// fillerLines returns n rollout lines of 512 KiB each, under the live line cap
+// but quick to pass the live byte budget.
+func fillerLines(n int) []string {
+	filler := `{"type":"response_item","payload":{"type":"message","role":"user","content":"` + strings.Repeat("x", 512*1024) + `"}}`
+	lines := make([]string, n)
+	for i := range lines {
+		lines[i] = filler
+	}
+	return lines
+}
+
+// A resumed session whose state is gone rescans its rollout from the start,
+// and a long one is past the live byte budget. A /compact right after the
+// resume sits at the end of it. The next turn's Stop must still find it: that
+// turn is the compaction's next turn, and a later Stop cannot give an already
+// exported turn its parent edge.
+func TestStopLinksTurnToCompactionPastTheBudgetOnAFreshScan(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	lines := append([]string{`{"type":"session_meta","payload":{"id":"acme"}}`}, turnLines("turn-1")...)
+	transcript := writeHookTranscript(t, append(lines, fillerLines(70)...)...)
+	require.Greater(t, fileSize(t, transcript), int64(32*1024*1024), "the rollout must pass the live budget")
+
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "resume", TranscriptPath: transcript, Timestamp: "2026-11-04T08:00:00Z"}, cfg, logger)
+	appendLines(t, transcript,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
+		`{"type":"token_usage_record","payload":{"response_id":"resp_resume","turn_id":"turn-2","usage":{"input_tokens":90000,"output_tokens":900,"total_tokens":90900}}}`,
+		`{"timestamp":"2026-11-04T08:05:00Z","type":"compacted","payload":{"message":"","compaction_response_id":"resp_resume","latest_token_usage_record":{"response_id":"resp_resume","turn_id":"turn-2","usage":{"input_tokens":90000,"output_tokens":900,"total_tokens":90900}}}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-5.5"}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2"}}`,
+	)
+	appendLines(t, transcript, turnLines("turn-3")...)
+	runTurn(t, "acme", "turn-3", transcript, cfg, logger)
+	turns3, compactions3 := byKind(t, sink.take())
+
+	appendLines(t, transcript, turnLines("turn-4")...)
+	runTurn(t, "acme", "turn-4", transcript, cfg, logger)
+	turns4, compactions4 := byKind(t, sink.take())
+
+	require.Len(t, turns3, 1)
+	require.Len(t, turns4, 1)
+	compactions := append(compactions3, compactions4...)
+	require.Len(t, compactions, 1, "the compaction is exported once")
+	c := compactions[0]
+	assert.Equal(t, []string{mapper.GenerationID("acme", "turn-1")}, c.Parents)
+	assert.Equal(t, []string{c.ID}, turns3[0].Parents, "the first turn after the compaction continues from it")
+	assert.Len(t, compactions3, 1, "the Stop of the compaction's next turn exports it")
+	assert.Empty(t, turns4[0].Parents)
 	assert.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
 }
 
