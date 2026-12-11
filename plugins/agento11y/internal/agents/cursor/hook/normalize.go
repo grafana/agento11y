@@ -18,6 +18,9 @@ const headlessPlaceholder = "headless"
 // beforeSubmitPrompt opened, so its tool record lands on that turn rather than
 // on a fragment no stop ever emits. A tool hook with no open turn keeps the ID
 // it was sent with. Payloads from Cursor pass through unchanged.
+//
+// A conversation has one open turn at a time, so a tool hook that runs after
+// the next prompt was submitted is filed under that newer turn.
 func Normalize(p Payload, logger *log.Logger) Payload {
 	p.Model = dropPlaceholder(p.Model)
 	p.ModelID = dropPlaceholder(p.ModelID)
@@ -49,20 +52,6 @@ func isToolHook(event string) bool {
 	return false
 }
 
-// openTurn records generationID as the conversation's open turn.
-func openTurn(conversationID, generationID string, logger *log.Logger) {
-	err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
-		if s.OpenGenerationID == generationID {
-			return false
-		}
-		s.OpenGenerationID = generationID
-		return true
-	})
-	if err != nil {
-		logger.Printf("open turn gen=%s: %v", generationID, err)
-	}
-}
-
 // closeTurn clears the conversation's open turn when it is generationID. A
 // stop for any other turn leaves it, so a late stop cannot close a newer turn.
 func closeTurn(conversationID, generationID string, logger *log.Logger) {
@@ -75,5 +64,21 @@ func closeTurn(conversationID, generationID string, logger *log.Logger) {
 	})
 	if err != nil {
 		logger.Printf("close turn gen=%s: %v", generationID, err)
+	}
+}
+
+// clearOpenTurn clears the conversation's open turn. sessionEnd has exported or
+// dropped every fragment, so a tool hook that arrives later must not recreate
+// a fragment for a turn that is already gone.
+func clearOpenTurn(conversationID string, logger *log.Logger) {
+	err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
+		if s.OpenGenerationID == "" {
+			return false
+		}
+		s.OpenGenerationID = ""
+		return true
+	})
+	if err != nil {
+		logger.Printf("clear open turn conv=%s: %v", conversationID, err)
 	}
 }

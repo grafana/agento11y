@@ -249,9 +249,10 @@ func isThoughtOnlyFragment(frag *fragment.Fragment) bool {
 }
 
 // finishConversation removes the conversation's fragments, keeping its session
-// for a reopened chat, and prunes the conversations nobody has used for
+// for a reopened chat without its open turn, and prunes the conversations nobody has used for
 // fragment.IdleConversationAge.
 func finishConversation(conversationID string, logger *log.Logger) {
+	clearOpenTurn(conversationID, logger)
 	if err := fragment.RemoveFragments(conversationID); err != nil {
 		logger.Printf("sessionEnd: cleanup conv=%s: %v", conversationID, err)
 	} else {

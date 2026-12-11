@@ -108,7 +108,7 @@ Cursor is now Grok Build, and its new agent runtime sends less in its hooks than
 
 - No token counts, so its turns show no token usage or cost.
 - No app version: it sends `headless` instead, which agento11y leaves out.
-- Tool hooks carry the conversation ID instead of the turn's, and `headless` as their model. agento11y files each tool call under the turn its prompt opened, and takes the turn's model from the prompt and reply hooks.
+- Tool hooks carry the conversation ID instead of the turn's, and `headless` as their model. agento11y files each tool call under the turn its prompt opened, and takes the turn's model from `afterAgentThought` and `stop`.
 
 ## Guards
 

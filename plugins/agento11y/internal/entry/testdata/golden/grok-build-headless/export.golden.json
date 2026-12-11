@@ -3,7 +3,7 @@
     "path": "/api/v1/generations:export",
     "generations": [
       {
-        "agent_name": "cursor",
+        "agent_name": "grok-build",
         "completed_at": "\u003cNORMALIZED\u003e",
         "conversation_id": "f649b48d-0000-4000-8000-000000000001",
         "id": "55551a17-0000-4000-8000-000000000001",
@@ -127,7 +127,7 @@
         "stop_reason": "completed",
         "tags": {
           "cwd": "/repo/app",
-          "entrypoint": "cursor"
+          "entrypoint": "grok-build"
         },
         "thinking_enabled": true,
         "tools": [
@@ -152,7 +152,7 @@
     "path": "/api/v1/generations:export",
     "generations": [
       {
-        "agent_name": "cursor",
+        "agent_name": "grok-build",
         "completed_at": "\u003cNORMALIZED\u003e",
         "conversation_id": "f649b48d-0000-4000-8000-000000000001",
         "id": "8bf66c61-0000-4000-8000-000000000002",
@@ -225,7 +225,7 @@
         "stop_reason": "completed",
         "tags": {
           "cwd": "/repo/app",
-          "entrypoint": "cursor"
+          "entrypoint": "grok-build"
         },
         "thinking_enabled": true,
         "tools": [

@@ -76,7 +76,7 @@ func TestStopClosesOnlyItsOwnTurn(t *testing.T) {
 	// HTTP without credentials makes stop drop the turn instead of exporting it.
 	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	logger := log.New(io.Discard, "", 0)
-	openTurn(normalizeConv, normalizeTurn, logger)
+	recordSession(Payload{ConversationID: normalizeConv, GenerationID: normalizeTurn}, logger)
 
 	// A late stop for an earlier turn must not close the open one.
 	closeTurn(normalizeConv, "earlier-turn", logger)
@@ -94,9 +94,33 @@ func TestStopClosesOnlyItsOwnTurn(t *testing.T) {
 func TestSessionStartKeepsTheOpenTurn(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	logger := log.New(io.Discard, "", 0)
-	openTurn(normalizeConv, normalizeTurn, logger)
+	recordSession(Payload{ConversationID: normalizeConv, GenerationID: normalizeTurn}, logger)
 	SessionStart(Payload{HookEventName: "sessionStart", ConversationID: normalizeConv, WorkspaceRoots: []string{"/repo"}}, logger)
 	if s := fragment.LoadSession(normalizeConv, logger); s == nil || s.OpenGenerationID != normalizeTurn {
 		t.Fatalf("session = %+v, want the open turn kept", s)
+	}
+}
+
+// sessionEnd sweeps every fragment, so a tool hook that lands after it must not
+// reopen the swept turn.
+func TestSessionEndClearsTheOpenTurn(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	// HTTP without credentials makes sessionEnd drop the fragments.
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
+	logger := log.New(io.Discard, "", 0)
+	capturePrompt(Payload{
+		HookEventName:  "beforeSubmitPrompt",
+		ConversationID: normalizeConv,
+		GenerationID:   normalizeTurn,
+		Prompt:         "read README.md",
+	}, config.Config{}, logger)
+
+	SessionEnd(Payload{HookEventName: "sessionEnd", ConversationID: normalizeConv}, config.Config{}, logger)
+	if s := fragment.LoadSession(normalizeConv, logger); s == nil || s.OpenGenerationID != "" {
+		t.Fatalf("session = %+v, want it kept without an open turn", s)
+	}
+	got := Normalize(Payload{HookEventName: "postToolUse", ConversationID: normalizeConv, GenerationID: normalizeConv}, logger)
+	if got.GenerationID != normalizeConv {
+		t.Fatalf("generation_id = %q, want it unchanged after sessionEnd", got.GenerationID)
 	}
 }
