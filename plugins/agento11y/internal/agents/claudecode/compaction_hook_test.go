@@ -583,4 +583,8 @@ func TestFirstHeldTurnToolResultsAndInterrupts(t *testing.T) {
 	if got := firstHeldTurn([]transcript.Line{toolUse, result("[Request interrupted by user for tool use]")}, 0); got != math.MaxInt64 {
 		t.Errorf("interrupted tool call: firstHeldTurn = %d, want no held turn", got)
 	}
+	quoted := `const interruptMarker = "[Request interrupted by user"`
+	if got := firstHeldTurn([]transcript.Line{toolUse, result(quoted)}, 0); got != 10 {
+		t.Errorf("tool result quoting the marker: firstHeldTurn = %d, want it still held at 10", got)
+	}
 }
