@@ -604,6 +604,9 @@ func markCompactionsExported(sessionID string, handled []handledCompaction, logg
 			}
 		}
 		s.ReadyCompactions = ready
+		if n := len(s.ExportedCompactions) - fragment.MaxExportedCompactions; n > 0 {
+			s.ExportedCompactions = append([]string(nil), s.ExportedCompactions[n:]...)
+		}
 		return true
 	}); err != nil {
 		logger.Printf("stop: mark compactions exported: %v", err)

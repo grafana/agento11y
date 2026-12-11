@@ -46,7 +46,9 @@ type Session struct {
 	// Stop that exports a turn's compactions drops its entry.
 	Compactions map[string]CompactionHook `json:"compactions,omitempty"`
 	// ExportedCompactions are the keys of the compactions already exported,
-	// so a later Stop does not send them again.
+	// so a later Stop does not send them again, newest last and at most
+	// MaxExportedCompactions. The scan offset already keeps a Stop from
+	// rereading old compactions; the keys only guard a rescan from the start.
 	ExportedCompactions []string `json:"exportedCompactions,omitempty"`
 	// CompactionScan is how far Stop has read the rollout for compactions,
 	// so the next Stop reads only what was written since.
@@ -54,6 +56,9 @@ type Session struct {
 	// ReadyCompactions were found by a Stop and wait for a flushed export.
 	ReadyCompactions []codexlog.Compaction `json:"readyCompactions,omitempty"`
 }
+
+// MaxExportedCompactions caps Session.ExportedCompactions, as Copilot does.
+const MaxExportedCompactions = 256
 
 // CompactionHook is what one PostCompact hook reported for a turn.
 type CompactionHook struct {
