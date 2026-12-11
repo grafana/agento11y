@@ -422,3 +422,28 @@ func TestFailedSessionEndCompactionIsSentAfterResume(t *testing.T) {
 	gens, _ = rec.take()
 	assert.Empty(t, gens, "it is not sent twice")
 }
+
+// A compaction can finish after the session started but before its first
+// exported turn, for example a /compact typed right after a resume whose
+// state the stale cleanup removed. No turn precedes it, but the first turn
+// runs on the compacted context and follows it.
+func TestFirstTurnFollowsCompactionBeforeIt(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeFull)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "resume", "2026-05-18T12:00:00Z")
+	appendTranscript(t, transcriptPath, []string{
+		`{"type":"session.compaction_start","id":"ev-50","timestamp":"2026-05-18T12:00:05Z","data":{"trigger":"manual"}}`,
+		`{"type":"session.compaction_complete","id":"ev-51","timestamp":"2026-05-18T12:00:20Z","data":{"success":true,"trigger":"manual","requestId":"cmp-req-first"}}`,
+		`{"type":"user.message","id":"ev-52","timestamp":"2026-05-18T12:00:30Z","data":{"content":"check the Nordwind invoices","interactionId":"int-6"}}`,
+		`{"type":"assistant.message","id":"ev-53","timestamp":"2026-05-18T12:00:35Z","data":{"messageId":"msg-6","model":"claude-sonnet-4.6","content":"checked","interactionId":"int-6","turnId":"0","outputTokens":10,"requestId":"req-6"}}`,
+	})
+	runTurn(cfg, logger, transcriptPath, "check the Nordwind invoices", "2026-05-18T12:00:30Z", "2026-05-18T12:00:40Z")
+	gens, _ := rec.take()
+	turns, compactions := splitByKind(gens)
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1)
+	firstID := mapper.CompactionGenerationID("sess", transcript.Compaction{RequestID: "cmp-req-first"})
+	assert.Equal(t, firstID, compactions[0].ID)
+	assert.Empty(t, compactions[0].ParentGenerationIDs, "no turn ran before it")
+	assert.Equal(t, []string{firstID}, turns[0].ParentGenerationIDs)
+}

@@ -105,10 +105,12 @@ func planCompactions(path, sessionID string, session *fragment.Session, current 
 		}
 		parent := parentTurnAt(marks, mapper.CompactionStartedAt(c, completed))
 		plan.items = append(plan.items, plannedCompaction{compaction: c, parentID: parent})
-		// A compaction with no known parent predates this session's state
-		// (for example one exported before a resume). Linking a new turn to it
-		// would claim an order nobody saw, so it gets no child.
-		if parent == "" || completed.IsZero() || turnStart.IsZero() {
+		// A compaction with no parent turn still completed in this session
+		// (older ones were skipped above), for example a /compact before the
+		// first turn, so the next turn follows it. Only without a session
+		// start to compare with could it predate the state; linking a turn
+		// to it would then claim an order nobody saw.
+		if (parent == "" && since.IsZero()) || completed.IsZero() || turnStart.IsZero() {
 			continue
 		}
 		id := mapper.CompactionGenerationID(sessionID, c)
