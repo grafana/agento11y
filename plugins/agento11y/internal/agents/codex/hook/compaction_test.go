@@ -784,3 +784,64 @@ func TestStopDropsHookEntryOfASkippedCompaction(t *testing.T) {
 	require.NotNil(t, sess)
 	assert.Empty(t, sess.Compactions)
 }
+
+// A /compact right before exit has no later turn to settle it and no Stop to
+// send it. Codex runs SessionEnd when the thread shuts down, with the rollout
+// flushed, and that sends it. A resumed session does not send it again.
+func TestSessionEndExportsTheLastCompaction(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, turnLines("turn-1")...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	all := sink.take()
+
+	appendLines(t, transcript, manualCompactionLines("turn-2", "resp_exit", "2026-11-02T10:00:00Z")...)
+	PostCompact(Payload{HookEventName: "PostCompact", SessionID: "acme", TurnID: "turn-2", TranscriptPath: transcript, Model: "gpt-5.5", Trigger: "manual"}, cfg, logger)
+	SessionEnd(Payload{HookEventName: "SessionEnd", SessionID: "acme", TranscriptPath: transcript}, cfg, logger)
+	gens := sink.take()
+	all = append(all, gens...)
+	turns, compactions := byKind(t, gens)
+	assert.Empty(t, turns)
+	require.Len(t, compactions, 1)
+	c := compactions[0]
+	assert.Equal(t, []string{mapper.GenerationID("acme", "turn-1")}, c.Parents)
+	assert.Equal(t, "manual", c.Metadata["codex.compaction.reason"])
+	assert.Equal(t, "hook", c.Metadata["codex.compaction.reason_source"])
+	assert.EqualValues(t, 50800, jsonInt64(t, c.Usage["total_tokens"]))
+
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	assert.Equal(t, []string{"compaction:resp_exit"}, sess.ExportedCompactions)
+	assert.Empty(t, sess.ReadyCompactions)
+	require.NotNil(t, sess.CompactionScan)
+	assert.Empty(t, sess.CompactionScan.Pending)
+	assert.Empty(t, sess.Compactions)
+
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "resume", TranscriptPath: transcript, Timestamp: "2026-11-03T09:00:00Z"}, cfg, logger)
+	appendLines(t, transcript, turnLines("turn-3")...)
+	runTurn(t, "acme", "turn-3", transcript, cfg, logger)
+	gens = sink.take()
+	all = append(all, gens...)
+	turns, compactions = byKind(t, gens)
+	require.Len(t, turns, 1)
+	assert.Empty(t, compactions, "a compaction sent at session end is not sent again")
+	assertLinkGraph(t, all)
+}
+
+// A session that ends with nothing waiting sends nothing.
+func TestSessionEndWithoutPendingCompactionSendsNothing(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, append(turnLines("turn-1"), compactionLines("resp_a", "turn-1", "2026-11-02T09:10:00Z")...)...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	require.Len(t, compactionIDs(t, sink.take()), 1)
+
+	SessionEnd(Payload{HookEventName: "SessionEnd", SessionID: "acme", TranscriptPath: transcript}, cfg, logger)
+	assert.Empty(t, sink.take())
+	SessionEnd(Payload{HookEventName: "SessionEnd", SessionID: "lumen"}, cfg, logger)
+	assert.Empty(t, sink.take())
+}

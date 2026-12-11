@@ -125,11 +125,22 @@ func ReadCompactions(path string, opts ScanOptions) ([]Compaction, error) {
 		return nil, err
 	}
 	// The rollout ends here, so nothing will settle the pending ones.
-	for _, c := range r.state.Pending {
+	settled, _ := SettleCompactions(r.state)
+	return append(r.ready, settled...), nil
+}
+
+// SettleCompactions returns the compactions still pending in scan as settled
+// at the end of the rollout, with no next turn, and the state without them.
+// The live hook calls it when the session ends: no later model activity will
+// settle them.
+func SettleCompactions(scan CompactionScan) ([]Compaction, CompactionScan) {
+	settled := make([]Compaction, 0, len(scan.Pending))
+	for _, c := range scan.Pending {
 		c.Standalone = c.TurnID != "" && c.PreviousTurnID != c.TurnID
-		r.ready = append(r.ready, c)
+		settled = append(settled, c)
 	}
-	return r.ready, nil
+	scan.Pending = nil
+	return settled, scan
 }
 
 // ScanCompactions reads the rollout from where scan stopped and returns the
