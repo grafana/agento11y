@@ -68,11 +68,7 @@ type Inputs struct {
 	// so AGENTO11Y_AGENT_VERSION applies to Cursor as it does to the other
 	// plugins. The history importer leaves it blank, as it does AgentName.
 	AgentVersion string
-	// ParentGenerationIDs links the turn to the generation before it. Stop
-	// sets it to the compaction that preceded the turn; everything else
-	// leaves it empty.
-	ParentGenerationIDs []string
-	Now                 time.Time
+	Now          time.Time
 }
 
 // agent is the agent name for this generation: the caller's override, or the
@@ -170,8 +166,10 @@ func MapFragment(in Inputs) Mapped {
 		StartedAt:         startedAt,
 		ContentCapture:    in.ContentCapture,
 	}
-	if len(in.ParentGenerationIDs) > 0 {
-		start.ParentGenerationIDs = slices.Clone(in.ParentGenerationIDs)
+	// Stop stores the compaction the turn follows on the fragment, so stop
+	// and the sessionEnd sweep export the same edge.
+	if len(frag.ParentGenerationIDs) > 0 {
+		start.ParentGenerationIDs = slices.Clone(frag.ParentGenerationIDs)
 	}
 
 	input, output := buildMessages(frag, in.ContentCapture, red, in.SkipPromptRedaction)
@@ -198,8 +196,8 @@ func MapFragment(in Inputs) Mapped {
 		CompletedAt:       completedAt,
 		Tags:              tagMap,
 	}
-	if len(in.ParentGenerationIDs) > 0 {
-		gen.ParentGenerationIDs = slices.Clone(in.ParentGenerationIDs)
+	if len(frag.ParentGenerationIDs) > 0 {
+		gen.ParentGenerationIDs = slices.Clone(frag.ParentGenerationIDs)
 	}
 
 	mapped := Mapped{

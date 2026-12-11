@@ -182,13 +182,15 @@ func TestMapCompaction_SkipsCountsCursorDidNotSendAsWholeNumbers(t *testing.T) {
 }
 
 func TestMapFragment_ParentGenerationIDs(t *testing.T) {
-	in := Inputs{Fragment: basicFragment(t), Now: fixedTime, ParentGenerationIDs: []string{"compaction-1"}}
+	frag := basicFragment(t)
+	frag.ParentGenerationIDs = []string{"compaction-1"}
+	in := Inputs{Fragment: frag, Now: fixedTime}
 	m := MapFragment(in)
 	if !reflect.DeepEqual(m.Generation.ParentGenerationIDs, []string{"compaction-1"}) ||
 		!reflect.DeepEqual(m.Start.ParentGenerationIDs, []string{"compaction-1"}) {
 		t.Fatalf("parents = %v / %v", m.Generation.ParentGenerationIDs, m.Start.ParentGenerationIDs)
 	}
-	in.ParentGenerationIDs = nil
+	frag.ParentGenerationIDs = nil
 	if m := MapFragment(in); m.Generation.ParentGenerationIDs != nil {
 		t.Errorf("parents = %v, want none", m.Generation.ParentGenerationIDs)
 	}
