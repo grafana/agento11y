@@ -3109,7 +3109,7 @@ func TestHook_GitPushesTag(t *testing.T) {
 				buildHookUserJSONL(sessionID, "ship it"),
 				buildHookAssistantLineAt(sessionID, "req-1", "tool_use", hookFixtureTimestamp, []any{map[string]any{
 					"type": "tool_use", "id": "push_1", "name": "Bash",
-					"input": map[string]any{"command": "cd " + checkout + " && git push -q"},
+					"input": map[string]any{"command": "cd " + filepath.ToSlash(checkout) + " && git push -q"},
 				}}, 7),
 				buildHookToolResultJSONL(sessionID, "push_1", ""),
 				buildHookAssistantJSONL(sessionID, "req-2", "end_turn", "pushed", 5),

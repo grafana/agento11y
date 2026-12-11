@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -38,7 +40,7 @@ func TestPushedRefs(t *testing.T) {
 
 	t.Run("cd into another checkout", func(t *testing.T) {
 		other := pushCheckout(t, "main", "https://github.com/grafana/deployment_tools.git", "")
-		cmd := "cd " + other + " && git add -A && git commit -qm x && git push -q"
+		cmd := "cd " + sh(other) + " && git add -A && git commit -qm x && git push -q"
 		want := []Ref{{Repo: "grafana/deployment_tools", Branch: "main", SHA: headSHA}}
 		assertRefs(t, PushedRefs(t.TempDir(), cmd), want)
 	})
@@ -94,8 +96,8 @@ func TestPushedRefs(t *testing.T) {
 		// command pushed nothing.
 		parent := pushCheckout(t, "main", "git@github.com:grafana/parent.git", "")
 		missing := filepath.Join(parent, "no", "such", "dir")
-		assertRefs(t, PushedRefs(parent, "git -C "+missing+" push -q"), nil)
-		assertRefs(t, PushedRefs(parent, "cd "+missing+" && git push -q"), nil)
+		assertRefs(t, PushedRefs(parent, "git -C "+sh(missing)+" push -q"), nil)
+		assertRefs(t, PushedRefs(parent, "cd "+sh(missing)+" && git push -q"), nil)
 	})
 
 	t.Run("existing subdirectory resolves to its checkout", func(t *testing.T) {
@@ -123,13 +125,13 @@ func TestPushedRefs(t *testing.T) {
 		writeFile(t, filepath.Join(gitDir, "commondir"), "../..\n")
 		writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+gitDir+"\n")
 		want := []Ref{{Repo: "grafana/sigil", Branch: "feat", SHA: headSHA}}
-		assertRefs(t, PushedRefs("/", "git -C "+wt+" push -q"), want)
+		assertRefs(t, PushedRefs("/", "git -C "+sh(wt)+" push -q"), want)
 	})
 
 	t.Run("two checkouts in one command", func(t *testing.T) {
 		a := pushCheckout(t, "a", "git@github.com:grafana/one.git", "")
 		b := pushCheckout(t, "b", "git@github.com:grafana/two.git", "")
-		cmd := "for r in x; do :; done; git -C " + a + " push -q; (cd " + b + " && git push -q)"
+		cmd := "for r in x; do :; done; git -C " + sh(a) + " push -q; (cd " + sh(b) + " && git push -q)"
 		want := []Ref{
 			{Repo: "grafana/one", Branch: "a", SHA: headSHA},
 			{Repo: "grafana/two", Branch: "b", SHA: headSHA},
@@ -167,7 +169,7 @@ func TestPushedRefsAfterRealPush(t *testing.T) {
 	gitRun(t, wt, "commit", "-q", "--allow-empty", "-m", "feat")
 	gitRun(t, wt, "push", "-q", "origin", "HEAD")
 	want = []Ref{{Repo: "fixture/repo", Branch: "feat", SHA: gitOut(t, wt, "rev-parse", "HEAD")}}
-	assertRefs(t, PushedRefs(t.TempDir(), "cd "+wt+" && git push -q origin HEAD"), want)
+	assertRefs(t, PushedRefs(t.TempDir(), "cd "+sh(wt)+" && git push -q origin HEAD"), want)
 }
 
 func TestPushedRefsOrOutput(t *testing.T) {
@@ -176,7 +178,7 @@ func TestPushedRefsOrOutput(t *testing.T) {
 	b := pushCheckout(t, "feat", "git@github.com:grafana/two.git", "")
 	// b moved on after its push, so only the output names it.
 	writeFile(t, filepath.Join(b, ".git/refs/heads/feat"), staleSHA+"\n")
-	cmd := "git -C " + a + " push && git -C " + b + " push"
+	cmd := "git -C " + sh(a) + " push && git -C " + sh(b) + " push"
 	output := "To https://github.com/grafana/one.git\n   aaaa111..8f0063b  main -> main\n" +
 		"To https://github.com/grafana/two.git\n   aaaa111..bbbb222  feat -> feat\n"
 	want := []Ref{
@@ -188,7 +190,7 @@ func TestPushedRefsOrOutput(t *testing.T) {
 }
 
 func TestPushDirs(t *testing.T) {
-	setHome(t, "/home/agent")
+	setHome(t, osPath("/home/agent"))
 	cases := []struct {
 		name, cwd, command string
 		want               []string
@@ -252,9 +254,14 @@ func TestPushDirs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := pushDirs(tc.cwd, tc.command)
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("pushDirs(%q, %q) = %q, want %q", tc.cwd, tc.command, got, tc.want)
+			cwd, command := osPath(tc.cwd), osPath(tc.command)
+			var want []string
+			for _, w := range tc.want {
+				want = append(want, filepath.FromSlash(osPath(w)))
+			}
+			got := pushDirs(cwd, command)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("pushDirs(%q, %q) = %q, want %q", cwd, command, got, want)
 			}
 		})
 	}
@@ -352,6 +359,25 @@ func TestRefString(t *testing.T) {
 	if got := (Ref{Repo: "o/n", Branch: "b"}).String(); got != "o/n:b" {
 		t.Fatalf("String without SHA = %q", got)
 	}
+}
+
+// sh renders a filesystem path for a shell command. Windows agents run Git
+// Bash, where an unquoted backslash is an escape, so paths use forward
+// slashes there; filepath still reads `C:/...` as absolute.
+func sh(path string) string {
+	return filepath.ToSlash(path)
+}
+
+// posixAbsRe matches a POSIX absolute path at the start of a word.
+var posixAbsRe = regexp.MustCompile(`(^|[\s'"=(])/`)
+
+// osPath gives the POSIX absolute paths in a TestPushDirs case a drive on
+// Windows, where `/repo` is not absolute, so the same cases run everywhere.
+func osPath(s string) string {
+	if runtime.GOOS != "windows" {
+		return s
+	}
+	return posixAbsRe.ReplaceAllString(s, "${1}C:/")
 }
 
 func assertRefs(t *testing.T, got, want []Ref) {
