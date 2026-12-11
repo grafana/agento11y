@@ -42,7 +42,9 @@ func setupOTelIfConfigured(ctx context.Context, instanceID string, logger *log.L
 // Cursor sends workspace roots and email on sessionStart, and the stop and sessionEnd payloads
 // that emit telemetry carry neither, so the session
 // sessionStart saved is the primary source and the live payload is the
-// fallback for a conversation whose session file was never written.
+// fallback for a conversation whose session file was never written. A payload
+// with no email, as headless sessions send, falls back to the app's signed-in
+// account.
 func buildClient(p Payload, session *fragment.Session, cfg config.Config, providers *otel.Providers, logger *log.Logger) (*agento11y.Client, error) {
 	return emit.NewClient(clientOptions(p, session, cfg, providers, logger))
 }
@@ -118,7 +120,7 @@ func autoTagUserEmail(p Payload, session *fragment.Session) string {
 			return email
 		}
 	}
-	return strings.TrimSpace(p.UserEmail)
+	return payloadUserEmail(p)
 }
 
 func firstWorkspaceRoot(roots []string) string {

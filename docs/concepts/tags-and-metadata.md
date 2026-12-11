@@ -206,7 +206,7 @@ Disabling automatic tags does not disable account identity.
 | --- | --- | --- |
 | Claude Code | Account file selected for its config directory | Uses the selected file only; see selection rules below |
 | Codex | Existing `auth.json` email fields | No keyring or ephemeral-auth lookup |
-| Grok Build (formerly Cursor) | Saved session email, then current hook email | Uses the first nonblank email |
+| Grok Build (formerly Cursor) | Saved session email, then current hook email, then the app's signed-in account | Uses the first nonblank email. Headless sessions send no hook email, so they use the account the app caches in `Cursor/User/globalStorage/state.vscdb` under the OS config directory |
 | OpenCode | No account lookup | Credential resolution can refresh tokens; private database access is deferred |
 | Pi | No account lookup | Supported extension APIs do not expose passive effective-account email |
 | Copilot | No account lookup | Inspected account/status fields expose login, not email |
