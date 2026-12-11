@@ -14,6 +14,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
 )
 
 // PreCompact exports one generation for a Cursor context compaction, manual
@@ -40,7 +41,7 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 	in := compactionInputs(p, fragment.LoadSession(p.ConversationID, logger), cfg)
 	id := mapper.CompactionID(in)
 	path := fragment.CompactionFilePath(p.ConversationID, id)
-	if err := fragmentstore.WriteJSON(path, in); err != nil {
+	if err := fragmentstore.WriteJSON(path, compactionRecord{CompactionInputs: in}); err != nil {
 		// Without the saved copy a failed export is lost, but the export
 		// itself can still work, so go on.
 		logger.Printf("preCompact: save compaction gen=%s: %v", id, err)
@@ -77,12 +78,19 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 	}()
 
 	mapped := mapper.MapCompaction(in)
-	if err := emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, nil); err != nil {
-		logger.Printf("preCompact: emit gen=%s (preserving compaction for sessionEnd retry): %v", id, err)
+	// The recorder records the compaction's metrics when it ends, even when
+	// the export then fails, so the saved record notes whether they arrived
+	// and the sweep does not count them again.
+	emitErr := emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, nil)
+	recorded := []recordedCompaction{{c: pendingCompaction{path: path, rec: compactionRecord{CompactionInputs: in}}, at: time.Now()}}
+	if emitErr != nil {
+		logger.Printf("preCompact: emit gen=%s (preserving compaction for sessionEnd retry): %v", id, emitErr)
+		rememberDeliveredCompactionMetrics(providers, recorded, logger)
 		return
 	}
 	if err := client.Flush(ctx); err != nil {
 		logger.Printf("preCompact: flush gen=%s (preserving compaction for sessionEnd retry): %v", id, err)
+		rememberDeliveredCompactionMetrics(providers, recorded, logger)
 		return
 	}
 	if err := providers.ForceFlush(); err != nil {
@@ -104,11 +112,48 @@ func markPendingCompaction(conversationID, id string, logger *log.Logger) {
 	}
 }
 
+// compactionRecord is what compaction-<id>.json holds: the inputs preCompact
+// mapped, and whether an export that later failed already delivered the
+// compaction's metrics, as Fragment.MetricsRecorded does for a turn.
+type compactionRecord struct {
+	mapper.CompactionInputs
+	MetricsRecorded bool `json:"metricsRecorded,omitempty"`
+}
+
 // pendingCompaction is a compaction whose export was not confirmed, and the
 // file it waits in.
 type pendingCompaction struct {
 	path string
-	in   mapper.CompactionInputs
+	rec  compactionRecord
+}
+
+// recordedCompaction is a compaction a hook recorded, and when its recorder
+// ended, which is when its metrics were recorded.
+type recordedCompaction struct {
+	c  pendingCompaction
+	at time.Time
+}
+
+// rememberDeliveredCompactionMetrics notes on compactions kept for a retry
+// that their metrics were delivered, by the rule rememberDeliveredMetrics
+// applies to turns.
+func rememberDeliveredCompactionMetrics(providers *otel.Providers, recorded []recordedCompaction, logger *log.Logger) {
+	// Without OTel providers no metrics were recorded.
+	if len(recorded) == 0 || providers == nil {
+		return
+	}
+	_ = providers.FlushMetrics()
+	deliveredAt := providers.MetricsDeliveredAt()
+	for _, r := range recorded {
+		if r.c.rec.MetricsRecorded || r.at.After(deliveredAt) {
+			continue
+		}
+		rec := r.c.rec
+		rec.MetricsRecorded = true
+		if err := fragmentstore.WriteJSON(r.c.path, rec); err != nil {
+			logger.Printf("save recorded compaction metrics gen=%s: %v", mapper.CompactionID(rec.CompactionInputs), err)
+		}
+	}
 }
 
 // loadPendingCompactions reads the compactions in a conversation whose export
@@ -117,15 +162,15 @@ type pendingCompaction struct {
 func loadPendingCompactions(conversationID string, logger *log.Logger) []pendingCompaction {
 	var out []pendingCompaction
 	for _, path := range fragment.CompactionFilePaths(conversationID) {
-		in, corrupt, err := fragmentstore.ReadJSON[mapper.CompactionInputs](path)
-		if err != nil || in == nil || in.ConversationID == "" {
+		rec, corrupt, err := fragmentstore.ReadJSON[compactionRecord](path)
+		if err != nil || rec == nil || rec.ConversationID == "" {
 			fragmentstore.LogLoadErr(logger, "compaction ", path, corrupt, err)
 			if err := removeCompaction(path); err != nil {
 				logger.Printf("sessionEnd: delete unreadable compaction: %v", err)
 			}
 			continue
 		}
-		out = append(out, pendingCompaction{path: path, in: *in})
+		out = append(out, pendingCompaction{path: path, rec: *rec})
 	}
 	return out
 }

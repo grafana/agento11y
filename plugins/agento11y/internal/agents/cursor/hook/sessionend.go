@@ -91,27 +91,50 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		defer cleanupCancel()
 		_ = quiet.Shutdown(cleanupCtx)
 	}()
+	quietClient := func() (*agento11y.Client, error) {
+		if quiet == nil {
+			var err error
+			if quiet, err = buildClientWithoutMetrics(p, session, cfg, providers, logger); err != nil {
+				return nil, err
+			}
+		}
+		return quiet, nil
+	}
 	recorded := map[string]recordedFragment{}
 	clientFor := func(generationID string, frag *fragment.Fragment) (*agento11y.Client, func(), error) {
 		if !frag.MetricsRecorded {
 			return client, func() { recorded[generationID] = recordedFragment{frag: frag, at: time.Now()} }, nil
 		}
-		if quiet == nil {
-			var err error
-			if quiet, err = buildClientWithoutMetrics(p, session, cfg, providers, logger); err != nil {
-				return nil, nil, err
-			}
+		q, err := quietClient()
+		if err != nil {
+			return nil, nil, err
 		}
-		return quiet, func() {}, nil
+		return q, func() {}, nil
 	}
 
 	allEmitted := true
 	// Compactions whose preCompact export failed go out with the inputs
-	// preCompact saved, so they keep their id and parent.
+	// preCompact saved, so they keep their id and parent, and through the
+	// client without metrics when preCompact's metrics already arrived.
 	var emittedCompactions []pendingCompaction
+	recordedCompactions := map[string]recordedCompaction{}
 	for _, c := range compactions {
-		mapped := mapper.MapCompaction(c.in)
-		if err := emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, nil); err != nil {
+		mapped := mapper.MapCompaction(c.rec.CompactionInputs)
+		target := client
+		if c.rec.MetricsRecorded {
+			q, err := quietClient()
+			if err != nil {
+				logger.Printf("sessionEnd: build client gen=%s: %v", mapped.Generation.ID, err)
+				allEmitted = false
+				continue
+			}
+			target = q
+		}
+		err := emit.Record(ctx, target, mapped.Start, mapped.Generation, nil, nil)
+		if !c.rec.MetricsRecorded {
+			recordedCompactions[c.path] = recordedCompaction{c: c, at: time.Now()}
+		}
+		if err != nil {
 			logger.Printf("sessionEnd: emit compaction gen=%s: %v", mapped.Generation.ID, err)
 			allEmitted = false
 			continue
@@ -145,7 +168,9 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 			if err := removeCompaction(c.path); err != nil {
 				logger.Printf("sessionEnd: delete compaction: %v", err)
 				allEmitted = false
+				continue
 			}
+			delete(recordedCompactions, c.path)
 		}
 		for _, gid := range emittedIDs {
 			// The sweep exports turns whose stop export failed, so they
@@ -163,6 +188,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	// What is left was recorded but stays on disk for the next sessionEnd.
 	rememberDeliveredMetrics(providers, slices.Collect(maps.Values(recorded)), logger)
+	rememberDeliveredCompactionMetrics(providers, slices.Collect(maps.Values(recordedCompactions)), logger)
 
 	if err := providers.ForceFlush(); err != nil {
 		logger.Printf("sessionEnd: otel flush: %v", err)
