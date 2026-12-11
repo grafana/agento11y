@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log"
 	"os"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -41,6 +43,27 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 	in := compactionInputs(p, fragment.LoadSession(p.ConversationID, logger), cfg)
 	id := mapper.CompactionID(in)
 	path := fragment.CompactionFilePath(p.ConversationID, id)
+	// The record's lock is held from the save to the delete or the metrics
+	// mark. A sweep in another hook takes the same lock, so it never exports
+	// a compaction this hook is still exporting, and this hook never writes
+	// back a record the sweep already exported and removed.
+	locked := false
+	err := fragmentstore.WithFileLock(path, func() error {
+		locked = true
+		exportCompaction(p, cfg, in, path, transportErr, logger)
+		return nil
+	})
+	if !locked {
+		// Only a hook handling the same payload holds this lock, and it
+		// exports the compaction.
+		logger.Printf("preCompact: compaction gen=%s is held by another hook, leaving it: %v", id, err)
+	}
+}
+
+// exportCompaction saves, exports and settles one compaction. The caller
+// holds the record's lock.
+func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, path string, transportErr error, logger *log.Logger) {
+	id := mapper.CompactionID(in)
 	if err := fragmentstore.WriteJSON(path, compactionRecord{CompactionInputs: in}); err != nil {
 		// Without the saved copy a failed export is lost, but the export
 		// itself can still work, so go on.
@@ -136,7 +159,7 @@ type recordedCompaction struct {
 
 // rememberDeliveredCompactionMetrics notes on compactions kept for a retry
 // that their metrics were delivered, by the rule rememberDeliveredMetrics
-// applies to turns.
+// applies to turns. The caller holds each record's lock.
 func rememberDeliveredCompactionMetrics(providers *otel.Providers, recorded []recordedCompaction, logger *log.Logger) {
 	// Without OTel providers no metrics were recorded.
 	if len(recorded) == 0 || providers == nil {
@@ -148,22 +171,64 @@ func rememberDeliveredCompactionMetrics(providers *otel.Providers, recorded []re
 		if r.c.rec.MetricsRecorded || r.at.After(deliveredAt) {
 			continue
 		}
-		rec := r.c.rec
-		rec.MetricsRecorded = true
-		if err := fragmentstore.WriteJSON(r.c.path, rec); err != nil {
-			logger.Printf("save recorded compaction metrics gen=%s: %v", mapper.CompactionID(rec.CompactionInputs), err)
+		if err := markCompactionMetricsRecorded(r.c); err != nil {
+			logger.Printf("save recorded compaction metrics gen=%s: %v", mapper.CompactionID(r.c.rec.CompactionInputs), err)
 		}
 	}
+}
+
+// markCompactionMetricsRecorded sets the metrics mark on a saved compaction.
+// A record that is gone was exported and removed, and writing it back would
+// export the compaction again, so it is left gone. The caller holds the
+// record's lock, which keeps the check and the write together.
+func markCompactionMetricsRecorded(c pendingCompaction) error {
+	if _, err := os.Stat(c.path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	rec := c.rec
+	rec.MetricsRecorded = true
+	return fragmentstore.WriteJSON(c.path, rec)
+}
+
+// withCompactionLocks runs fn holding the lock of every compaction record in
+// paths it can take. held lists those; a record another hook holds past the
+// lock timeout is left out and stays for a later sweep.
+func withCompactionLocks(paths []string, logger *log.Logger, fn func(held []string)) {
+	var step func(i int, held []string)
+	step = func(i int, held []string) {
+		if i == len(paths) {
+			fn(held)
+			return
+		}
+		locked := false
+		err := fragmentstore.WithFileLock(paths[i], func() error {
+			locked = true
+			step(i+1, append(slices.Clip(held), paths[i]))
+			return nil
+		})
+		if !locked {
+			logger.Printf("sessionEnd: compaction %s is held by another hook, leaving it: %v", filepath.Base(paths[i]), err)
+			step(i+1, held)
+		}
+	}
+	step(0, nil)
 }
 
 // loadPendingCompactions reads the compactions in a conversation whose export
 // was not confirmed. An unreadable record is logged and removed: it holds only
 // counts, and keeping it would make every later sweep fail on it again.
-func loadPendingCompactions(conversationID string, logger *log.Logger) []pendingCompaction {
+func loadPendingCompactions(paths []string, logger *log.Logger) []pendingCompaction {
 	var out []pendingCompaction
-	for _, path := range fragment.CompactionFilePaths(conversationID) {
+	for _, path := range paths {
 		rec, corrupt, err := fragmentstore.ReadJSON[compactionRecord](path)
-		if err != nil || rec == nil || rec.ConversationID == "" {
+		if err == nil && rec == nil {
+			// preCompact exported and removed it before the sweep got the lock.
+			continue
+		}
+		if err != nil || rec.ConversationID == "" {
 			fragmentstore.LogLoadErr(logger, "compaction ", path, corrupt, err)
 			if err := removeCompaction(path); err != nil {
 				logger.Printf("sessionEnd: delete unreadable compaction: %v", err)

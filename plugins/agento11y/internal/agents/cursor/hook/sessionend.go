@@ -38,11 +38,26 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 
+	// Every saved compaction stays locked until the sweep has exported and
+	// removed it or marked its metrics, so it cannot race a preCompact that is
+	// still exporting the same compaction.
+	paths := fragment.CompactionFilePaths(p.ConversationID)
+	withCompactionLocks(paths, logger, func(held []string) {
+		sweepConversation(p, cfg, protocol, held, len(held) == len(paths), logger)
+	})
+}
+
+// sweepConversation is SessionEnd's sweep. held lists the saved compactions
+// whose locks it holds; allLocked is false when another hook held one, which
+// stays for a later sweep.
+func sweepConversation(p Payload, cfg config.Config, protocol agento11y.GenerationExportProtocol, held []string, allLocked bool, logger *log.Logger) {
 	ids := fragment.ListFragmentIDs(p.ConversationID, logger)
-	compactions := loadPendingCompactions(p.ConversationID, logger)
+	compactions := loadPendingCompactions(held, logger)
 
 	if len(ids) == 0 && len(compactions) == 0 {
-		finishConversation(p.ConversationID, logger)
+		if allLocked {
+			finishConversation(p.ConversationID, logger)
+		}
 		return
 	}
 
@@ -112,7 +127,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		return q, func() {}, nil
 	}
 
-	allEmitted := true
+	allEmitted := allLocked
 	// Compactions whose preCompact export failed go out with the inputs
 	// preCompact saved, so they keep their id and parent, and through the
 	// client without metrics when preCompact's metrics already arrived.
