@@ -206,9 +206,13 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 // (copilot --resume) writes to the same events.jsonl under the same session
 // id; without the cursor its first Stops would spend their budget rereading
 // the earlier life and miss the new compactions. StartedAt stays the first
-// life's, so the resumed life still skips only what predates the plugin. The
-// rest of the state belongs to one life and is dropped, as before. Nil when
-// nothing was scanned: the session state is then deleted.
+// life's, so the resumed life still skips only what predates the plugin.
+// NextTurnIndex stays too, so the resumed turns go on numbering instead of
+// reusing the ids of the turns in TurnMarks: a compaction from the earlier
+// life can have such a turn as its parent and the next turn as its child,
+// and a reused id would make that turn its own ancestor. The rest of the
+// state belongs to one life and is dropped, as before. Nil when nothing was
+// scanned: the session state is then deleted.
 func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, keys []string) *fragment.Session {
 	if scan == nil {
 		scan = s.CompactionScan
@@ -219,6 +223,7 @@ func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, keys [
 	return &fragment.Session{
 		SessionID:           s.SessionID,
 		StartedAt:           s.StartedAt,
+		NextTurnIndex:       s.NextTurnIndex,
 		ExportedCompactions: appendCapped(append([]string(nil), s.ExportedCompactions...), keys, fragment.MaxExportedCompactions),
 		TurnMarks:           s.TurnMarks,
 		CompactionScan:      scan,

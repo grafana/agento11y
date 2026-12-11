@@ -212,7 +212,7 @@ func TestStopDoesNotResendCompactionsAfterResume(t *testing.T) {
 	carried := fragment.LoadSessionTolerant("sess", logger)
 	require.NotNil(t, carried)
 	assert.Empty(t, carried.ActiveTurnID)
-	assert.Zero(t, carried.NextTurnIndex)
+	assert.Equal(t, 1, carried.NextTurnIndex, "a resumed turn does not reuse a turn id")
 	require.NotNil(t, carried.CompactionScan)
 	assert.Len(t, carried.ExportedCompactions, 3)
 	atEnd, endBody := rec.take()
@@ -446,4 +446,75 @@ func TestFirstTurnFollowsCompactionBeforeIt(t *testing.T) {
 	assert.Equal(t, firstID, compactions[0].ID)
 	assert.Empty(t, compactions[0].ParentGenerationIDs, "no turn ran before it")
 	assert.Equal(t, []string{firstID}, turns[0].ParentGenerationIDs)
+}
+
+// assertNoParentCycle walks the parent edges from every exported generation
+// and fails if one reaches itself. A later export of the same id replaces
+// the earlier one, as it does on the server.
+func assertNoParentCycle(t *testing.T, gens []exportedGeneration) {
+	t.Helper()
+	parents := make(map[string][]string, len(gens))
+	for _, g := range gens {
+		parents[g.ID] = g.ParentGenerationIDs
+	}
+	for start := range parents {
+		seen := map[string]bool{}
+		stack := append([]string(nil), parents[start]...)
+		for len(stack) > 0 {
+			id := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			require.NotEqual(t, start, id, "generation %s is its own ancestor", start)
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			stack = append(stack, parents[id]...)
+		}
+	}
+}
+
+// A compaction from the previous life reaches the resumed session (its
+// sessionEnd export failed, or the scan budget ran out). Its parent is a
+// turn of that life; the resumed turn follows it. The resumed turn must not
+// reuse the old turn's id, or it becomes its own ancestor.
+func TestResumeWithEarlierCompactionHasNoParentCycle(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	endpoint := os.Getenv("SIGIL_ENDPOINT")
+	logger := log.New(io.Discard, "", 0)
+	var all []exportedGeneration
+	collect := func() {
+		gens, _ := rec.take()
+		all = append(all, gens...)
+	}
+
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	// Turn 1 starts a compaction that completes only after its Stop.
+	appendTranscript(t, transcriptPath, compactionTurn1)
+	runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	collect()
+	appendTranscript(t, transcriptPath, []string{
+		`{"type":"session.compaction_complete","id":"ev-61","timestamp":"2026-05-18T12:01:10Z","data":{"success":true,"trigger":"threshold","requestId":"cmp-req-carried"}}`,
+	})
+	t.Setenv("SIGIL_ENDPOINT", "://bad-endpoint")
+	endSession(cfg, logger, "2026-05-18T12:03:00Z")
+	t.Setenv("SIGIL_ENDPOINT", endpoint)
+	collect()
+
+	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
+	appendTranscript(t, transcriptPath, compactionTurn3)
+	runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:10:01Z", "2026-05-18T12:10:10Z")
+	runTurn(cfg, logger, transcriptPath, "and again", "2026-05-18T12:11:00Z", "2026-05-18T12:11:10Z")
+	endSession(cfg, logger, "2026-05-18T12:12:00Z")
+	collect()
+
+	turns, compactions := splitByKind(all)
+	require.Len(t, compactions, 1, "the compaction goes out once")
+	assert.Equal(t, []string{mapper.GenerationID("sess", "turn-000001")}, compactions[0].ParentGenerationIDs)
+	turnIDs := map[string]bool{}
+	for _, g := range turns {
+		assert.False(t, turnIDs[g.ID], "turn id %s exported twice", g.ID)
+		turnIDs[g.ID] = true
+	}
+	assert.Len(t, turnIDs, 3)
+	assertNoParentCycle(t, all)
 }
