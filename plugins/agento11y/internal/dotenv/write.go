@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
 )
 
 // WriteDotenv writes updates to the dotenv at path, preserving any existing
@@ -23,18 +25,47 @@ import (
 // Only keys accepted by AllowedDotenvKey may be written; passing a disallowed
 // key returns an error so a typo or unexpected caller cannot inject unrelated
 // process state on next load.
+func lockDotenv(path string) (*filelock.Lock, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("dotenv: mkdir %s: %w", dir, err)
+	}
+	lock, err := filelock.Acquire(path+".lock", true)
+	if err != nil {
+		return nil, fmt.Errorf("dotenv: lock %s: %w", path, err)
+	}
+	return lock, nil
+}
+
 func WriteDotenv(path string, updates map[string]string, logger *log.Logger) error {
 	if err := validateUpdates(updates); err != nil {
 		return err
 	}
-	return writeDotenv(path, LoadDotenv(path, logger), updates)
+	lock, err := lockDotenv(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	merged, err := ReadDotenv(path, logger)
+	if err != nil {
+		return fmt.Errorf("dotenv: read %s: %w", path, err)
+	}
+	return writeDotenv(path, merged, updates)
 }
 
 // UpdateDotenv derives updates from the same file snapshot they are merged
 // into. The callback receives a copy so it cannot bypass update validation or
 // empty-value deletion semantics by modifying the stored map directly.
 func UpdateDotenv(path string, derive func(current map[string]string) map[string]string, logger *log.Logger) error {
-	merged := LoadDotenv(path, logger)
+	lock, err := lockDotenv(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	merged, err := ReadDotenv(path, logger)
+	if err != nil {
+		return fmt.Errorf("dotenv: read %s: %w", path, err)
+	}
 	updates := derive(maps.Clone(merged))
 	if err := validateUpdates(updates); err != nil {
 		return err
@@ -66,10 +97,6 @@ func writeDotenv(path string, merged, updates map[string]string) error {
 	}
 
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("dotenv: mkdir %s: %w", dir, err)
-	}
-
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("dotenv: temp file in %s: %w", dir, err)

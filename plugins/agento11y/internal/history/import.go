@@ -226,7 +226,7 @@ func RunImport(ctx context.Context, opts ImportOptions) (ImportResult, error) {
 
 	ledger := opts.Ledger
 	if ledger == nil {
-		opened, err := OpenLedger(opts.Agent, target.destination())
+		opened, err := OpenLedgerContext(ctx, opts.Agent, target.destination())
 		if err != nil {
 			return result, err
 		}

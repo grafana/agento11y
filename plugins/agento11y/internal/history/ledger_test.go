@@ -1,6 +1,7 @@
 package history
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
@@ -687,6 +689,44 @@ func TestLedgerPathUsesApplicationStateRoot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(state, "agento11y")); !os.IsNotExist(err) {
 		t.Fatalf("opening the ledger created the preferred state root (stat err %v)", err)
 	}
+}
+
+func TestOpenLedgerContextCancelsWhileLocked(t *testing.T) {
+	pinStateHome(t)
+	first, err := OpenLedger(AgentClaudeCode, localDestination)
+	if err != nil {
+		t.Fatalf("first OpenLedger: %v", err)
+	}
+	defer func() { _ = first.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	second, err := OpenLedgerContext(ctx, AgentClaudeCode, localDestination)
+	elapsed := time.Since(start)
+	if second != nil {
+		_ = second.Close()
+		t.Fatal("OpenLedgerContext returned a ledger while lock was held")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("OpenLedgerContext error = %v, want context.Canceled", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("OpenLedgerContext took %s to observe cancellation", elapsed)
+	}
+
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first ledger: %v", err)
+	}
+	reopened, err := OpenLedgerContext(context.Background(), AgentClaudeCode, localDestination)
+	if err != nil {
+		t.Fatalf("OpenLedgerContext after release: %v", err)
+	}
+	_ = reopened.Close()
 }
 
 func countLines(t *testing.T, path string) int {

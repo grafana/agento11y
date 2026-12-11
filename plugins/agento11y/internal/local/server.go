@@ -105,12 +105,16 @@ type Server struct {
 	importRuns []*importRun
 	// runImportFn runs one import. Tests replace it to hold a run open.
 	runImportFn importRunner
+	// runPlannedImportFn runs a pre-discovered import plan (used by scheduled
+	// history sync). Tests may replace it to inspect dispatched plans.
+	runPlannedImportFn plannedImportRunner
 	// imports tracks running imports. An import exports into this server, so
 	// teardown waits for it before the HTTP server stops. Once importsClosed
 	// is set, a new import is refused rather than added to a WaitGroup that
 	// teardown already waits on.
 	imports       sync.WaitGroup
 	importsClosed bool
+	historySync   *historySyncState
 }
 
 // NewServer builds a Server backed by the given storage. logger may be
@@ -137,20 +141,22 @@ func newServer(storage *Storage, logger *log.Logger, configPath, guardsPath stri
 	}
 	guardConfig := guardeval.Config{RulesPath: guardsPath, Logger: logger}
 	s := &Server{
-		storage:    storage,
-		logger:     logger,
-		configPath: configPath,
-		guards:     guardConfig,
-		lookupEnv:  envconfig.LookupEnv,
-		getenv:     os.Getenv,
-		now:        func() time.Time { return time.Now().UTC() },
-		forward:    newForwardLoader(configPath, logger),
-		hub:        newEventHub(),
+		storage:     storage,
+		logger:      logger,
+		configPath:  configPath,
+		guards:      guardConfig,
+		lookupEnv:   envconfig.LookupEnv,
+		getenv:      os.Getenv,
+		now:         func() time.Time { return time.Now().UTC() },
+		forward:     newForwardLoader(configPath, logger),
+		hub:         newEventHub(),
+		historySync: newHistorySyncState(historySyncStatePath(storage), logger),
 	}
 	s.allowedHosts = allowedHostsFromEnv(s.lookupEnv)
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.forward.ctx = s.ctx
 	s.runImportFn = s.runImport
+	s.runPlannedImportFn = s.runPlannedImport
 	s.mux = s.routes()
 	return s
 }
@@ -252,6 +258,8 @@ func (s *Server) routes() *http.ServeMux {
 		s.handleConversationDetail(w, r, r.PathValue("id"))
 	})
 	mux.HandleFunc("GET /api/v1/history/agents", s.handleHistoryAgents)
+	mux.HandleFunc("GET /api/v1/history/sync", s.handleGetHistorySync)
+	mux.HandleFunc("PUT /api/v1/history/sync", s.handlePutHistorySync)
 	mux.HandleFunc("GET /api/v1/history/offer", s.handleHistoryOffer)
 	mux.HandleFunc("POST /api/v1/history/offer:dismiss", s.handleHistoryDismiss)
 	mux.HandleFunc("GET /api/v1/history/plan", s.handleHistoryPlan)

@@ -523,6 +523,9 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 	// A history import exports through this same address, so the server has to
 	// know it. The port is only settled once the listener exists.
 	srv.SetLocalEndpoint(rs.status.Endpoint)
+	// Start the opt-in scheduled history auto-collect loop once the local
+	// endpoint is known.
+	srv.StartHistorySync()
 	// The summary cache starts empty, so without this the viewer decodes the
 	// whole store one request at a time after a restart.
 	srv.WarmSummariesOnFirstRead()

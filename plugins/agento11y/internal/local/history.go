@@ -509,6 +509,19 @@ func (s *Server) importRunState(runID string) (ImportRun, bool) {
 
 type importRunner func(ctx context.Context, cancel context.CancelFunc, runID string, agents []history.AgentID, filter history.Filter, sourcePaths []string, force bool, target history.Target)
 
+type plannedImportRunner func(ctx context.Context, cancel context.CancelFunc, runID string, plans []history.ImportPlan, discoveredCount int, filter history.Filter, force bool, target history.Target)
+
+func (s *Server) importFinisher(runID string) func(status, message string) {
+	return func(status, message string) {
+		s.updateImportRun(runID, func(run *ImportRun) {
+			run.Status = status
+			run.Error = message
+			run.CurrentAgent = ""
+			run.FinishedAt = s.now().Format(time.RFC3339Nano)
+		})
+	}
+}
+
 // runImport executes one import off the request goroutine. The handler has
 // already returned a run ID, so every outcome is reported through run state and
 // SSE rather than through an HTTP status.
@@ -528,15 +541,7 @@ func (s *Server) runImport(
 ) {
 	defer cancel()
 
-	finish := func(status, message string) {
-		s.updateImportRun(runID, func(run *ImportRun) {
-			run.Status = status
-			run.Error = message
-			run.CurrentAgent = ""
-			run.FinishedAt = s.now().Format(time.RFC3339Nano)
-		})
-	}
-
+	finish := s.importFinisher(runID)
 	s.updateImportRun(runID, func(run *ImportRun) { run.Status = importStatusRunning })
 
 	// Discovery runs again here rather than trusting the request. The plan the
@@ -561,13 +566,65 @@ func (s *Server) runImport(
 	for _, sess := range selected {
 		byAgent[sess.Agent] = append(byAgent[sess.Agent], sess)
 	}
+	selectedPlans := make([]history.ImportPlan, len(plans))
+	for i, plan := range plans {
+		plan.Sessions = byAgent[plan.Agent]
+		selectedPlans[i] = plan
+	}
+	s.executeImportPlans(ctx, runID, finish, selectedPlans, len(discovered), missing, warnings, filter, force, target)
+}
+
+// runPlannedImport exports pre-discovered per-agent plans directly without
+// running a second full-history discovery scan. Scheduled auto-collect uses
+// this so multi-session sources (such as OpenCode's shared SQLite database)
+// only import the exact non-live SessionPreviews chosen by the tick.
+func (s *Server) runPlannedImport(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	runID string,
+	plans []history.ImportPlan,
+	discoveredCount int,
+	filter history.Filter,
+	force bool,
+	target history.Target,
+) {
+	defer cancel()
+
+	finish := s.importFinisher(runID)
+	s.updateImportRun(runID, func(run *ImportRun) { run.Status = importStatusRunning })
+
+	var warnings []string
+	for _, plan := range plans {
+		warnings = append(warnings, plan.Warnings...)
+	}
+	s.executeImportPlans(ctx, runID, finish, plans, discoveredCount, 0, warnings, filter, force, target)
+}
+
+func (s *Server) executeImportPlans(
+	ctx context.Context,
+	runID string,
+	finish func(status, message string),
+	plans []history.ImportPlan,
+	discoveredCount int,
+	missing int,
+	warnings []string,
+	filter history.Filter,
+	force bool,
+	target history.Target,
+) {
+	selectedCount := 0
+	selectedByAgent := make(map[history.AgentID]int, len(plans))
+	for _, plan := range plans {
+		selectedCount += len(plan.Sessions)
+		selectedByAgent[plan.Agent] += len(plan.Sessions)
+	}
 	s.updateImportRun(runID, func(run *ImportRun) {
-		run.Discovered = len(discovered)
-		run.Selected = len(selected)
+		run.Discovered = discoveredCount
+		run.Selected = selectedCount
 		run.Missing = missing
 		run.Warnings = slices.Clone(warnings)
 		for i := range run.Agents {
-			run.Agents[i].Selected = len(byAgent[history.AgentID(run.Agents[i].Agent)])
+			run.Agents[i].Selected = selectedByAgent[history.AgentID(run.Agents[i].Agent)]
 		}
 	})
 	for _, warning := range warnings {
@@ -577,7 +634,7 @@ func (s *Server) runImport(
 		s.terminateImport(ctx, runID, finish, err)
 		return
 	}
-	if len(selected) == 0 {
+	if selectedCount == 0 {
 		if len(warnings) > 0 {
 			finish(importStatusFailed, "no sessions selected; sources are unavailable or ineligible (see warnings)")
 		} else {
@@ -605,7 +662,7 @@ func (s *Server) runImport(
 	var done history.Progress
 	lastPublished := time.Time{}
 	for _, plan := range plans {
-		sessions := byAgent[plan.Agent]
+		sessions := plan.Sessions
 		if len(sessions) == 0 {
 			continue
 		}

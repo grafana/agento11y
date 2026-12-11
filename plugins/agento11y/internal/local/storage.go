@@ -6,6 +6,8 @@
 package local
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/xdg"
 )
 
@@ -129,6 +132,85 @@ func (s *Storage) logf(format string, args ...any) {
 // Path returns the absolute path for the named JSONL file in this Storage.
 func (s *Storage) Path(name string) string {
 	return filepath.Join(s.dir, name)
+}
+
+// HasLiveConversation reports whether the local store already holds at least
+// one live-captured (non-histgen) generation for conversation id. Scheduled
+// history sync uses this to avoid duplicating live-captured conversations for
+// providers that do not yet share generation IDs between live hooks and
+// history imports.
+//
+// It returns (false, nil) only when id has no conversation file yet or scans
+// cleanly with no live record. It stops as soon as it sees a live record or
+// ctx is cancelled, and returns an error on open or scan failures so callers
+// can defer the candidate instead of treating an unreadable file as non-live.
+func (s *Storage) HasLiveConversation(ctx context.Context, id string) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !validConversationID(id) {
+		return false, nil
+	}
+	return hasLiveConversationFile(ctx, filepath.Join(s.dir, ConversationsDir, id+".jsonl"), id)
+}
+
+func hasLiveConversationFile(ctx context.Context, path, id string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open conversation %s: %w", id, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	type genIDLine struct {
+		GenerationID string `json:"generation_id"`
+		Generation   struct {
+			ID string `json:"id"`
+		} `json:"generation"`
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), maxJSONLRecordBytes)
+	hadUnclassified := false
+	for sc.Scan() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var rec genIDLine
+		if err := json.Unmarshal(line, &rec); err != nil {
+			hadUnclassified = true
+			continue
+		}
+		gid := rec.GenerationID
+		if gid == "" {
+			gid = rec.Generation.ID
+		}
+		if gid == "" {
+			hadUnclassified = true
+			continue
+		}
+		if !history.IsHistoricalGenerationID(gid) {
+			return true, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return false, fmt.Errorf("scan conversation %s: %w", id, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if hadUnclassified {
+		return false, fmt.Errorf("conversation %s contains unreadable or unclassified record(s)", id)
+	}
+	return false, nil
 }
 
 // Append writes one JSON-encoded record followed by a newline to the named

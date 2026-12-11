@@ -2,6 +2,7 @@ package history
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"sync"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/xdg"
 )
 
@@ -70,6 +72,7 @@ type Entry struct {
 type Ledger struct {
 	path    string
 	mu      sync.Mutex
+	lock    *filelock.Lock
 	file    *os.File
 	entries map[SourceIdentity]Entry
 }
@@ -159,6 +162,16 @@ func normalizedEndpoint(endpoint string) string {
 // because degrading to an empty ledger would silently re-export the whole
 // history.
 func OpenLedger(agent AgentID, destination string) (*Ledger, error) {
+	return OpenLedgerContext(context.Background(), agent, destination)
+}
+
+// OpenLedgerContext loads (or creates) the ledger for an agent's imports into
+// one destination, honouring ctx while waiting for the cross-process lock.
+// The caller must call [Ledger.Close].
+func OpenLedgerContext(ctx context.Context, agent AgentID, destination string) (*Ledger, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(string(agent)) == "" {
 		return nil, errors.New("history: open ledger for empty agent")
 	}
@@ -166,10 +179,7 @@ func OpenLedger(agent AgentID, destination string) (*Ledger, error) {
 		return nil, errors.New("history: open ledger for empty destination")
 	}
 	path := ledgerPath(agent, destination)
-	if err := seedLedger(path, legacyLedgerPath(agent)); err != nil {
-		return nil, err
-	}
-	return openLedgerAt(path)
+	return openLedgerAtContext(ctx, path, legacyLedgerPath(agent))
 }
 
 // seedLedger starts a destination's ledger from the agent's ledger from before
@@ -240,14 +250,38 @@ func publishSeed(tmp, path string) error {
 }
 
 func openLedgerAt(path string) (*Ledger, error) {
+	return openLedgerAtContext(context.Background(), path, "")
+}
+
+func openLedgerAtContext(ctx context.Context, path, legacy string) (*Ledger, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("lock import ledger: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create ledger dir: %w", err)
+	}
+	// Hold an OS-level lock per (agent, destination) ledger before seeding,
+	// compacting, or appending so concurrent CLI and daemon imports never race.
+	lock, err := filelock.AcquireContext(ctx, path+".lock")
+	if err != nil {
+		return nil, fmt.Errorf("lock import ledger: %w", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			lock.Release()
+		}
+	}()
+	if legacy != "" {
+		if err := seedLedger(path, legacy); err != nil {
+			return nil, err
+		}
 	}
 	entries, records, err := readLedger(path)
 	if err != nil {
 		return nil, err
 	}
-	l := &Ledger{path: path, entries: entries}
+	l := &Ledger{path: path, lock: lock, entries: entries}
 	// More records than keys means earlier runs re-marked the same turns.
 	// Compacting on open keeps the file proportional to the turns imported
 	// rather than to the number of import attempts.
@@ -261,6 +295,7 @@ func openLedgerAt(path string) (*Ledger, error) {
 		return nil, fmt.Errorf("open import ledger: %w", err)
 	}
 	l.file = f
+	released = true
 	return l, nil
 }
 
@@ -357,15 +392,20 @@ func writeLedgerTemp(path string, entries map[SourceIdentity]Entry) (string, err
 	return tmp, nil
 }
 
-// Close releases the append handle. It is safe to call more than once.
+// Close releases the append handle and cross-process ledger lock.
+// It is safe to call more than once.
 func (l *Ledger) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.file == nil {
-		return nil
+	var err error
+	if l.file != nil {
+		err = l.file.Close()
+		l.file = nil
 	}
-	err := l.file.Close()
-	l.file = nil
+	if l.lock != nil {
+		l.lock.Release()
+		l.lock = nil
+	}
 	return err
 }
 
