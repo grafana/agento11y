@@ -15,6 +15,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
 )
 
 // SessionEnd sweeps any stranded fragments left by crashed or aborted turns,
@@ -127,6 +128,8 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 		return q, func() {}, nil
 	}
 
+	claimCompactionForStrandedTurn(p.ConversationID, ids, logger)
+
 	allEmitted := allLocked
 	// Compactions whose preCompact export failed go out with the inputs
 	// preCompact saved, so they keep their id and parent, and through the
@@ -210,6 +213,38 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 		logger.Printf("sessionEnd: preserving conv=%s for retry (emitted=%v flushed=%v)",
 			p.ConversationID, allEmitted, flushOK)
 	}
+}
+
+// claimCompactionForStrandedTurn gives the compaction no turn has claimed yet
+// to the newest stranded turn that never reached stop, as stop would have.
+// The parent is saved on the fragment before the sweep exports it, so a
+// retried sweep carries the same edge. A turn stop saw already had its parent
+// decided there.
+func claimCompactionForStrandedTurn(conversationID string, ids []string, logger *log.Logger) {
+	var newest *fragment.Fragment
+	var newestAt time.Time
+	for _, gid := range ids {
+		frag := fragment.LoadTolerant(conversationID, gid, logger)
+		if frag == nil || frag.PendingStop != nil || isThoughtOnlyFragment(frag) {
+			continue
+		}
+		at := timeutil.ParseTimestamp(frag.LastEventAt, time.Time{})
+		if newest == nil || at.After(newestAt) {
+			newest, newestAt = frag, at
+		}
+	}
+	if newest == nil {
+		return
+	}
+	claimed := claimCompactionParent(newest, logger)
+	if claimed == "" {
+		return
+	}
+	if err := fragment.Save(newest); err != nil {
+		logger.Printf("sessionEnd: save compaction parent gen=%s: %v", newest.GenerationID, err)
+		return
+	}
+	releasePendingCompaction(conversationID, claimed, logger)
 }
 
 // Emitted fragments must remain on disk until the caller confirms the batch.

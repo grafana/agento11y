@@ -187,7 +187,7 @@ func releasePendingCompaction(conversationID, claimed string, logger *log.Logger
 		return true
 	})
 	if err != nil {
-		logger.Printf("stop: save session: %v", err)
+		logger.Printf("save session: %v", err)
 	}
 }
 

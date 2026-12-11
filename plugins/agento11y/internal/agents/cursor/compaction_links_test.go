@@ -210,3 +210,28 @@ func TestHookSecondCompactionBeforeStopChainsToTheFirst(t *testing.T) {
 		t.Errorf("turn after the compactions parents = %v, want %s", got, second)
 	}
 }
+
+// A turn that never reaches stop, because the window closed mid-turn, is
+// exported by the sessionEnd sweep. When it follows a compaction it claims
+// it, so the turn after the reopened chat does not.
+func TestHookSweptTurnClaimsThePendingCompaction(t *testing.T) {
+	h := newLinkHarness(t, "conv-lumen")
+
+	h.turn("gen-1", "2026-11-08T11:00")
+	h.submit("gen-2", "2026-11-08T11:10")
+	h.compact("gen-2", "2026-11-08T11:10:30Z", 160000)
+	h.sessionEnd("2026-11-08T11:15:00Z")
+	h.turn("gen-3", "2026-11-08T12:00")
+
+	order, byID, _ := h.exported()
+	if len(order) != 4 || order[2] != "gen-2" {
+		t.Fatalf("exported %v, want gen-1, compaction, gen-2 from the sweep, gen-3\nhook log:\n%s", order, h.logs.String())
+	}
+	compaction := order[1]
+	if got := parentIDs(byID["gen-2"]); !reflect.DeepEqual(got, []string{compaction}) {
+		t.Errorf("swept turn parents = %v, want the compaction %s", got, compaction)
+	}
+	if got := parentIDs(byID["gen-3"]); len(got) != 0 {
+		t.Errorf("turn after the swept one parents = %v, want none", got)
+	}
+}
