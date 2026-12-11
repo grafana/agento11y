@@ -36,6 +36,13 @@ const (
 	stopExportTimeout       = 20 * time.Second
 )
 
+// compactionScanMaxBytes bounds the rollout bytes one Stop reads for
+// compactions. It is far above the 32 MiB live budget, so a Stop nearly always
+// reads the unread part to its end, and far below Codex's 30 second Stop
+// timeout: 512 MiB parse in about a second on a laptop. A variable so tests
+// can lower it.
+var compactionScanMaxBytes int64 = 512 * 1024 * 1024
+
 func SessionStart(p Payload, _ config.Config, logger *log.Logger) {
 	if p.SessionID == "" {
 		return
@@ -474,11 +481,13 @@ func tokenSnapshotForStop(p Payload, frag *fragment.Fragment, logger *log.Logger
 // it found in ReadyCompactions for the next one. Stop exports them and links
 // the turn to the compaction it follows.
 //
-// The unread part is read to the end in this Stop, past the live byte budget.
-// The turn being stopped can only get its parent edge now: a compaction left
-// for a later Stop would be exported there without its next turn ever linking
-// to it. Only a scan that starts over, after the session state was lost or on
-// the first Stop of a plugin upgrade, has much to read, and only once.
+// The scan reads up to compactionScanMaxBytes, past the live byte budget,
+// because the turn being stopped can only get its parent edge now: a
+// compaction left for a later Stop is exported there without its next turn
+// linking to it. Only a scan that starts over, after the session state was
+// lost or on the first Stop of a plugin upgrade, has much to read. Past the
+// cap the scan stops, the turn is exported without that edge, and the saved
+// position lets the next Stop carry on from there.
 func compactionsForStop(p Payload, frag *fragment.Fragment, cfg config.Config, logger *log.Logger) []codexlog.Compaction {
 	path := firstNonEmpty(frag.TranscriptPath, p.TranscriptPath)
 	if path == "" {
@@ -493,7 +502,7 @@ func compactionsForStop(p Payload, frag *fragment.Fragment, cfg config.Config, l
 		ready = sess.ReadyCompactions
 	}
 	opts := codexlog.LiveScanOptions()
-	opts.MaxBytes = 0
+	opts.MaxBytes = compactionScanMaxBytes
 	found, next, err := codexlog.ScanCompactions(path, scan, opts)
 	if err != nil {
 		logger.Printf("compaction: read %s: %v", path, err)
