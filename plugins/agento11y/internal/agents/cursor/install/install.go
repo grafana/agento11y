@@ -37,7 +37,7 @@ import (
 // cursorEvents are the hook events agento11y wires, matching the set shipped in
 // plugins/cursor/hooks/hooks.json. The Cursor dispatcher infers the event
 // from hook_event_name in the payload, so the same `agento11y cursor hook`
-// command serves all nine.
+// command serves all ten.
 var cursorEvents = []string{
 	"sessionStart",
 	"beforeSubmitPrompt",
@@ -48,6 +48,7 @@ var cursorEvents = []string{
 	"postToolUseFailure",
 	"stop",
 	"sessionEnd",
+	"preCompact",
 }
 
 // Test seam.
@@ -73,9 +74,9 @@ type hookEntry struct {
 	Command string `json:"command"`
 }
 
-// Run wires `agento11y cursor hook` into ~/.cursor/hooks.json for all eight
-// Cursor hook events, creating the file and parent directory when absent. It
-// merges into an existing file: unknown top-level keys and other tools'
+// Run wires `agento11y cursor hook` into ~/.cursor/hooks.json for every
+// event in cursorEvents, creating the file and parent directory when
+// absent. It merges into an existing file: unknown top-level keys and other tools'
 // entries are preserved, and a recognised pre-existing agento11y entry (a previous
 // install, or a legacy run.sh entry when detectable) is replaced in place to
 // avoid double-firing capture. The write is atomic and idempotent — when the

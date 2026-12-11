@@ -10,6 +10,7 @@ package mapper
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -165,6 +166,11 @@ func MapFragment(in Inputs) Mapped {
 		StartedAt:         startedAt,
 		ContentCapture:    in.ContentCapture,
 	}
+	// Stop stores the compaction the turn follows on the fragment, so stop
+	// and the sessionEnd sweep export the same edge.
+	if len(frag.ParentGenerationIDs) > 0 {
+		start.ParentGenerationIDs = slices.Clone(frag.ParentGenerationIDs)
+	}
 
 	input, output := buildMessages(frag, in.ContentCapture, red, in.SkipPromptRedaction)
 
@@ -189,6 +195,9 @@ func MapFragment(in Inputs) Mapped {
 		StartedAt:         startedAt,
 		CompletedAt:       completedAt,
 		Tags:              tagMap,
+	}
+	if len(frag.ParentGenerationIDs) > 0 {
+		gen.ParentGenerationIDs = slices.Clone(frag.ParentGenerationIDs)
 	}
 
 	mapped := Mapped{

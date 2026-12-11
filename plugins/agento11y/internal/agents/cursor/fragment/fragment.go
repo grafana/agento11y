@@ -17,6 +17,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -84,6 +85,10 @@ type Fragment struct {
 	// fails the fragment stays on disk with this set so sessionEnd can replay
 	// with the original status instead of "aborted". Absent → stop never ran.
 	PendingStop *PendingStop `json:"pendingStop,omitempty"`
+	// ParentGenerationIDs is the compaction this turn follows. Stop decides
+	// it and stores it here before it exports, so a turn the sessionEnd sweep
+	// exports after a failed stop keeps the same edge.
+	ParentGenerationIDs []string `json:"parentGenerationIds,omitempty"`
 	// MetricsRecorded is set when a hook delivered this generation's metrics
 	// but failed to export the generation. The sessionEnd retry then sends it
 	// without metrics, so the turn is counted once.
@@ -107,10 +112,87 @@ type Session struct {
 	IsBackgroundAgent bool     `json:"isBackgroundAgent,omitempty"`
 	ConversationTitle string   `json:"conversationTitle,omitempty"`
 	StartedAt         string   `json:"startedAt,omitempty"`
+
+	// LastGenerationID, LastModel and LastProvider describe the last finished
+	// turn: one stop exported or saved for the sessionEnd retry, or one the
+	// sweep exports. preCompact cannot tell whether its own generation_id has
+	// finished yet, so the compaction takes its parent from here, and its
+	// model too when the payload names none.
+	LastGenerationID string `json:"lastGenerationId,omitempty"`
+	LastModel        string `json:"lastModel,omitempty"`
+	LastProvider     string `json:"lastProvider,omitempty"`
+	// LastTurnAt is that turn's last event time. A turn the sessionEnd sweep
+	// exports late must not replace a newer turn stop already finished.
+	LastTurnAt string `json:"lastTurnAt,omitempty"`
+	// PendingCompaction is the compaction preCompact exported that no turn
+	// has claimed yet. The next turn to reach stop claims it as its parent,
+	// so the graph reads turn, compaction, turn. A second compaction before
+	// that takes the first as its parent and replaces it here, so the chain
+	// reads turn, compaction, compaction, turn.
+	PendingCompaction *PendingCompaction `json:"pendingCompaction,omitempty"`
+	// HandledCompactions are the latest compactions preCompact saved, oldest
+	// first. A preCompact Cursor delivers again for one of them is already
+	// exported or waits for the sweep, so it is skipped: exporting it again
+	// would count it twice, and a parent worked out from the session as it is
+	// now could change its edge or let a turn claim it a second time.
+	HandledCompactions []string `json:"handledCompactions,omitempty"`
+	// CompactionClaims are the latest compactions turns claimed, oldest
+	// first. A claim moves the compaction here from PendingCompaction in one
+	// session write, so no second turn can claim it, and a turn whose
+	// fragment save failed finds its parent here when it is retried.
+	CompactionClaims []CompactionClaim `json:"compactionClaims,omitempty"`
 	// OpenGenerationID is the turn beforeSubmitPrompt opened and stop has not
 	// closed yet. Grok Build sends tool hooks with the conversation ID as their
 	// generation_id; see hook.Normalize.
 	OpenGenerationID string `json:"openGenerationId,omitempty"`
+}
+
+// PendingCompaction is a compaction no turn has claimed yet, and what decides
+// which turn may claim it.
+type PendingCompaction struct {
+	ID string `json:"id"`
+	// RootTurnID is the turn the chain of unclaimed compactions follows. That
+	// turn never claims it, which would close a cycle.
+	RootTurnID string `json:"rootTurnId,omitempty"`
+	// OpenTurnID is the turn in progress when it happened, if any. Only that
+	// turn or one that did not start before At may claim it.
+	OpenTurnID string `json:"openTurnId,omitempty"`
+	// At is the preCompact event time.
+	At string `json:"at,omitempty"`
+}
+
+// CompactionClaim is one turn's claim on the compaction it follows.
+type CompactionClaim struct {
+	TurnID       string `json:"turnId"`
+	CompactionID string `json:"compactionId"`
+}
+
+// MaxCompactionClaims caps Session.CompactionClaims. A claim matters only
+// until its turn is exported, by stop or by the next sessionEnd.
+const MaxCompactionClaims = 64
+
+// ClaimedCompaction returns the compaction turnID claimed, or "".
+func (s *Session) ClaimedCompaction(turnID string) string {
+	if s == nil {
+		return ""
+	}
+	for _, c := range s.CompactionClaims {
+		if c.TurnID == turnID {
+			return c.CompactionID
+		}
+	}
+	return ""
+}
+
+// MaxHandledCompactions caps Session.HandledCompactions. Cursor delivers a
+// preCompact again soon, if at all, and an id is about 32 bytes, so the cap
+// covers far more compactions than a conversation has in practice for under
+// 10 KB of session.
+const MaxHandledCompactions = 256
+
+// HandledCompaction reports whether preCompact already saved compaction id.
+func (s *Session) HandledCompaction(id string) bool {
+	return s != nil && slices.Contains(s.HandledCompactions, id)
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.
@@ -331,8 +413,8 @@ const IdleConversationAge = 30 * 24 * time.Hour
 // keepID that hold no fragment and were last used before cutoff. Every turn
 // writes and deletes its fragment in the conversation directory, and so does
 // sessionEnd, so the directory's modification time is when the conversation
-// was last used. A directory that still holds a fragment is left for its own
-// sessionEnd to retry. Errors are logged and never stop the sweep.
+// was last used. A directory that still holds a fragment or a compaction
+// waiting for its export is left for its own sessionEnd to retry. Errors are logged and never stop the sweep.
 func PruneIdleConversations(cutoff time.Time, keepID string, logger *log.Logger) {
 	root := StateRoot()
 	entries, err := os.ReadDir(root)
@@ -361,15 +443,16 @@ func PruneIdleConversations(cutoff time.Time, keepID string, logger *log.Logger)
 	}
 }
 
-// holdsFragment reports whether dir holds a fragment file. An unreadable
-// directory counts as holding one, so the prune leaves it alone.
+// holdsFragment reports whether dir holds a fragment file or a compaction
+// whose export is not confirmed, both of which its sessionEnd retries. An
+// unreadable directory counts as holding one, so the prune leaves it alone.
 func holdsFragment(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return true
 	}
 	for _, e := range entries {
-		if ParseFragmentFilename(e.Name()) != "" {
+		if ParseFragmentFilename(e.Name()) != "" || isCompactionFilename(e.Name()) {
 			return true
 		}
 	}

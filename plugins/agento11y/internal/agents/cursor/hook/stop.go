@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -11,6 +12,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
 )
 
 // Stop maps the accumulated fragment to an agento11y Generation and emits it.
@@ -74,8 +76,16 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		Status: p.Status,
 		Error:  stripJSONNull(p.Error),
 	}
-	if err := fragment.Save(frag); err != nil {
+	claimCompactionParent(frag, true, logger)
+	saved := true
+	if err := saveFragment(frag); err != nil {
+		saved = false
 		logger.Printf("stop: save pending status: %v", err)
+	} else {
+		// The turn is finished and reaches the backend under this id now or
+		// at the sessionEnd retry, so a compaction after it follows it either
+		// way.
+		rememberFinishedTurn(frag, logger)
 	}
 
 	if transportErr != nil {
@@ -141,7 +151,96 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if err := fragment.Delete(p.ConversationID, p.GenerationID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 	}
+	if !saved {
+		rememberFinishedTurn(frag, logger)
+	}
 	logger.Printf("stop: emitted gen=%s stopReason=%s", p.GenerationID, mapped.StopStatus)
+}
+
+// saveFragment is fragment.Save; tests replace it to make a save fail.
+var saveFragment = fragment.Save
+
+// claimCompactionParent sets the compaction this turn follows as its parent
+// and returns its id, or "" when there is none. A compaction the turn claimed
+// before, in a stop whose fragment save failed, is found again. Otherwise,
+// when takePending is set, the turn claims the compaction no turn has
+// claimed yet, if it belongs to it (see mayClaimCompaction): the claim moves
+// it out of the session's pending slot in the same write, so no other turn
+// can claim it whether or not the fragment is saved. The parent is kept on
+// the fragment, so the export stop makes and a later sessionEnd retry carry
+// the same edge.
+func claimCompactionParent(frag *fragment.Fragment, takePending bool, logger *log.Logger) string {
+	if len(frag.ParentGenerationIDs) > 0 {
+		return ""
+	}
+	claimed := ""
+	err := fragment.UpdateSession(frag.ConversationID, logger, func(s *fragment.Session) bool {
+		if claimed = s.ClaimedCompaction(frag.GenerationID); claimed != "" {
+			return false
+		}
+		pc := s.PendingCompaction
+		if !takePending || pc == nil || !mayClaimCompaction(frag, pc) {
+			return false
+		}
+		claimed = pc.ID
+		s.PendingCompaction = nil
+		s.CompactionClaims = append(s.CompactionClaims, fragment.CompactionClaim{TurnID: frag.GenerationID, CompactionID: pc.ID})
+		if over := len(s.CompactionClaims) - fragment.MaxCompactionClaims; over > 0 {
+			s.CompactionClaims = slices.Delete(s.CompactionClaims, 0, over)
+		}
+		return true
+	})
+	if err != nil {
+		logger.Printf("claim compaction gen=%s: %v", frag.GenerationID, err)
+		return ""
+	}
+	if claimed != "" {
+		frag.ParentGenerationIDs = []string{claimed}
+	}
+	return claimed
+}
+
+// mayClaimCompaction reports whether a turn may take a pending compaction as
+// its parent. The turn the compaction's chain follows never may, as that
+// would close a cycle. Otherwise the turn in progress when it happened may,
+// and so may one that did not start before it. A turn that started earlier,
+// such as a stop that arrives after the next turn was submitted, may not.
+// When either time is unknown the turn may, as it always could before.
+func mayClaimCompaction(frag *fragment.Fragment, pc *fragment.PendingCompaction) bool {
+	if frag.GenerationID == pc.RootTurnID {
+		return false
+	}
+	if frag.GenerationID == pc.OpenTurnID {
+		return true
+	}
+	startedAt := timeutil.ParseTimestamp(frag.StartedAt, time.Time{})
+	compactedAt := timeutil.ParseTimestamp(pc.At, time.Time{})
+	return startedAt.IsZero() || compactedAt.IsZero() || !startedAt.Before(compactedAt)
+}
+
+// rememberFinishedTurn saves a finished turn as the conversation's latest,
+// which the next compaction takes as its parent and, when its payload names no
+// model, as its model. Stop calls it once the turn is saved for a retry or
+// exported, and the sessionEnd sweep before it exports a stranded turn, so a
+// turn waiting for a retry still counts. A turn the sweep exports late is
+// older than one stop already finished and is skipped.
+func rememberFinishedTurn(frag *fragment.Fragment, logger *log.Logger) {
+	at := timeutil.ParseTimestamp(frag.LastEventAt, time.Time{})
+	err := fragment.UpdateSession(frag.ConversationID, logger, func(s *fragment.Session) bool {
+		if last := timeutil.ParseTimestamp(s.LastTurnAt, time.Time{}); !last.IsZero() && at.Before(last) {
+			return false
+		}
+		s.LastGenerationID = frag.GenerationID
+		s.LastTurnAt = frag.LastEventAt
+		if frag.Model != "" {
+			s.LastModel = frag.Model
+			s.LastProvider = frag.Provider
+		}
+		return true
+	})
+	if err != nil {
+		logger.Printf("save session: %v", err)
+	}
 }
 
 // stripJSONNull turns a literal JSON `null` into nil bytes so the mapper

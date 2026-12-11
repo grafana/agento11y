@@ -13,12 +13,15 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/mapper"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
 )
 
 // SessionEnd sweeps any stranded fragments left by crashed or aborted turns,
 // emits each with `stopReason="aborted"` (or the pendingStop status saved by
-// handleStop on flush failure), then removes the conversation's fragments.
+// handleStop on flush failure), and any compaction whose preCompact export
+// failed, then removes the conversation's fragments.
 // The session file stays, because Cursor ends the session when the window or
 // the chat closes and can reopen that chat later without another sessionStart.
 //
@@ -36,15 +39,42 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 
-	ids := fragment.ListFragmentIDs(p.ConversationID, logger)
+	// Every saved compaction stays locked until the sweep has exported and
+	// removed it or marked its metrics, so it cannot race a preCompact that is
+	// still exporting the same compaction.
+	paths := fragment.CompactionFilePaths(p.ConversationID)
+	withCompactionLocks(paths, logger, func(held []string) {
+		sweepConversation(p, cfg, protocol, held, len(held) == len(paths), logger)
+	})
+}
 
-	if len(ids) == 0 {
-		finishConversation(p.ConversationID, logger)
+// sweepConversation is SessionEnd's sweep. held lists the saved compactions
+// whose locks it holds; allLocked is false when another hook held one, which
+// stays for a later sweep.
+func sweepConversation(p Payload, cfg config.Config, protocol agento11y.GenerationExportProtocol, held []string, allLocked bool, logger *log.Logger) {
+	ids := fragment.ListFragmentIDs(p.ConversationID, logger)
+	compactions := loadPendingCompactions(held, logger)
+
+	if len(ids) == 0 && len(compactions) == 0 {
+		if allLocked {
+			finishConversation(p.ConversationID, logger)
+		} else {
+			// No turn is left, whatever the locked compactions do.
+			clearOpenTurn(p.ConversationID, logger)
+		}
 		return
 	}
 
 	if protocol == agento11y.GenerationExportProtocolHTTP && !config.HasCredentials() {
 		logger.Print("sessionEnd: missing credentials — dropping fragments without emission")
+		dropped := make([]string, 0, len(compactions))
+		for _, c := range compactions {
+			if err := removeCompaction(c.path); err != nil {
+				logger.Printf("sessionEnd: delete compaction: %v", err)
+			}
+			dropped = append(dropped, mapper.CompactionID(c.rec.CompactionInputs))
+		}
+		forgetPendingCompaction(p.ConversationID, dropped, logger)
 		finishConversation(p.ConversationID, logger)
 		return
 	}
@@ -83,26 +113,68 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		defer cleanupCancel()
 		_ = quiet.Shutdown(cleanupCtx)
 	}()
+	quietClient := func() (*agento11y.Client, error) {
+		if quiet == nil {
+			var err error
+			if quiet, err = buildClientWithoutMetrics(p, session, cfg, providers, logger); err != nil {
+				return nil, err
+			}
+		}
+		return quiet, nil
+	}
 	recorded := map[string]recordedFragment{}
 	clientFor := func(generationID string, frag *fragment.Fragment) (*agento11y.Client, func(), error) {
 		if !frag.MetricsRecorded {
 			return client, func() { recorded[generationID] = recordedFragment{frag: frag, at: time.Now()} }, nil
 		}
-		if quiet == nil {
-			var err error
-			if quiet, err = buildClientWithoutMetrics(p, session, cfg, providers, logger); err != nil {
-				return nil, nil, err
-			}
+		q, err := quietClient()
+		if err != nil {
+			return nil, nil, err
 		}
-		return quiet, func() {}, nil
+		return q, func() {}, nil
 	}
 
-	allEmitted := true
+	claimCompactionForStrandedTurn(p.ConversationID, ids, logger)
+
+	allEmitted := allLocked
+	// Compactions whose preCompact export failed go out with the inputs
+	// preCompact saved, so they keep their id and parent, and through the
+	// client without metrics when preCompact's metrics already arrived.
+	var emittedCompactions []pendingCompaction
+	recordedCompactions := map[string]recordedCompaction{}
+	for _, c := range compactions {
+		mapped := mapper.MapCompaction(c.rec.CompactionInputs)
+		target := client
+		if c.rec.MetricsRecorded {
+			q, err := quietClient()
+			if err != nil {
+				logger.Printf("sessionEnd: build client gen=%s: %v", mapped.Generation.ID, err)
+				allEmitted = false
+				continue
+			}
+			target = q
+		}
+		err := emit.Record(ctx, target, mapped.Start, mapped.Generation, nil, nil)
+		if !c.rec.MetricsRecorded {
+			recordedCompactions[c.path] = recordedCompaction{c: c, at: time.Now()}
+		}
+		if err != nil {
+			logger.Printf("sessionEnd: emit compaction gen=%s: %v", mapped.Generation.ID, err)
+			allEmitted = false
+			continue
+		}
+		emittedCompactions = append(emittedCompactions, c)
+	}
+	// turnsDone tracks the turns alone. Once every one is exported and
+	// removed, the open turn is closed even when a compaction stays for a
+	// later sweep, so a late tool hook cannot bring an exported turn back.
+	turnsDone := true
 	var emittedIDs []string
 	for _, gid := range ids {
 		emitted, ok := emitOneStranded(ctx, clientFor, session, p.ConversationID, gid, cfg, logger)
 		if !ok {
 			allEmitted = false
+			turnsDone = false
 		}
 		if emitted {
 			emittedIDs = append(emittedIDs, gid)
@@ -121,10 +193,21 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		}
 	}
 	if flushOK {
+		for _, c := range emittedCompactions {
+			confirmed, err := settleCompaction(c)
+			if err != nil {
+				logger.Printf("sessionEnd: delete compaction: %v", err)
+				allEmitted = false
+			}
+			if confirmed {
+				delete(recordedCompactions, c.path)
+			}
+		}
 		for _, gid := range emittedIDs {
 			if err := fragment.Delete(p.ConversationID, gid); err != nil {
 				logger.Printf("sessionEnd: delete gen=%s: %v", gid, err)
 				allEmitted = false
+				turnsDone = false
 				continue
 			}
 			delete(recorded, gid)
@@ -132,6 +215,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	// What is left was recorded but stays on disk for the next sessionEnd.
 	rememberDeliveredMetrics(providers, slices.Collect(maps.Values(recorded)), logger)
+	rememberDeliveredCompactionMetrics(providers, slices.Collect(maps.Values(recordedCompactions)), logger)
 
 	if err := providers.ForceFlush(); err != nil {
 		logger.Printf("sessionEnd: otel flush: %v", err)
@@ -140,9 +224,94 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	if allEmitted && flushOK {
 		finishConversation(p.ConversationID, logger)
 	} else {
+		if turnsDone && flushOK {
+			clearOpenTurn(p.ConversationID, logger)
+		}
 		logger.Printf("sessionEnd: preserving conv=%s for retry (emitted=%v flushed=%v)",
 			p.ConversationID, allEmitted, flushOK)
 	}
+}
+
+// forgetPendingCompaction clears the pending compaction when it is one of
+// dropped, compactions removed without an export, so no later turn points at
+// a generation the backend never got.
+func forgetPendingCompaction(conversationID string, dropped []string, logger *log.Logger) {
+	if len(dropped) == 0 {
+		return
+	}
+	err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
+		if s.PendingCompaction == nil || !slices.Contains(dropped, s.PendingCompaction.ID) {
+			return false
+		}
+		s.PendingCompaction = nil
+		return true
+	})
+	if err != nil {
+		logger.Printf("sessionEnd: save session: %v", err)
+	}
+}
+
+// claimCompactionForStrandedTurn gives the compaction no turn has claimed yet
+// to a stranded turn that never reached stop, as stop would have: the turn in
+// progress when it happened, else the earliest one started after it. A turn
+// that may not take it, such as one an earlier failed sweep left behind, is
+// passed over for the next. A turn whose stop claimed a compaction but could
+// not save it gets that parent back. Parents are saved on the fragments
+// before the sweep exports them, so a retried sweep carries the same edges.
+func claimCompactionForStrandedTurn(conversationID string, ids []string, logger *log.Logger) {
+	session := fragment.LoadSession(conversationID, logger)
+	if session == nil || (session.PendingCompaction == nil && len(session.CompactionClaims) == 0) {
+		return
+	}
+	openTurn := ""
+	if session.PendingCompaction != nil {
+		openTurn = session.PendingCompaction.OpenTurnID
+	}
+	var stranded []*fragment.Fragment
+	for _, gid := range ids {
+		frag := fragment.LoadTolerant(conversationID, gid, logger)
+		if frag == nil || len(frag.ParentGenerationIDs) > 0 || isThoughtOnlyFragment(frag) {
+			continue
+		}
+		stranded = append(stranded, frag)
+	}
+	slices.SortStableFunc(stranded, func(a, b *fragment.Fragment) int {
+		if c := boolOrder(a.GenerationID == openTurn, b.GenerationID == openTurn); c != 0 {
+			return c
+		}
+		return compareStart(a, b)
+	})
+	for _, frag := range stranded {
+		// A turn stop saw decided its parent there and claims nothing new.
+		if claimCompactionParent(frag, frag.PendingStop == nil, logger) == "" {
+			continue
+		}
+		if err := fragment.Save(frag); err != nil {
+			logger.Printf("sessionEnd: save compaction parent gen=%s: %v", frag.GenerationID, err)
+		}
+	}
+}
+
+// boolOrder sorts true before false.
+func boolOrder(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	default:
+		return 1
+	}
+}
+
+// compareStart orders turns by start, those with no known start last.
+func compareStart(a, b *fragment.Fragment) int {
+	at := timeutil.ParseTimestamp(a.StartedAt, time.Time{})
+	bt := timeutil.ParseTimestamp(b.StartedAt, time.Time{})
+	if at.IsZero() || bt.IsZero() {
+		return boolOrder(!at.IsZero(), !bt.IsZero())
+	}
+	return at.Compare(bt)
 }
 
 // Emitted fragments must remain on disk until the caller confirms the batch.
@@ -202,6 +371,10 @@ func emitOneStranded(
 		AgentVersion:        cfg.AgentVersion,
 		Now:                 time.Now(),
 	})
+
+	// A stranded turn is finished and keeps its id through every retry, so it
+	// counts as the conversation's latest turn just as one stop saw does.
+	rememberFinishedTurn(frag, logger)
 
 	client, recorded, err := clientFor(generationID, frag)
 	if err != nil {
