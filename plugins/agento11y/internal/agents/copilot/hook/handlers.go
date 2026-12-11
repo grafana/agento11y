@@ -532,13 +532,21 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		defer cleanupCancel()
 		_ = client.Shutdown(cleanupCtx)
 	}()
+	turnGenerationID := mapper.GenerationID(sessionID, turnID)
+	compactions := planCompactions(frag, session, turnGenerationID, cfg.ContentCapture, logger)
+	var turnParents []string
+	if compactions.turnParentID != "" {
+		turnParents = []string{compactions.turnParentID}
+	}
+	userID := envconfig.Getenv("USER_ID")
 	mapped := mapper.Map(mapper.Inputs{
 		Fragment:            frag,
 		Session:             session,
 		ContentCapture:      cfg.ContentCapture,
 		SkipPromptRedaction: cfg.SkipPromptRedaction,
-		UserIDOverride:      envconfig.Getenv("USER_ID"),
+		UserIDOverride:      userID,
 		AgentName:           cfg.Agent(),
+		ParentGenerationIDs: turnParents,
 	})
 	logger.Printf(
 		"stop: mapped model=%s provider=%s response_id=%s output_tokens=%d assistant_text=%t tool_count=%d",
@@ -554,6 +562,24 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Printf("stop: emit: %v", err)
 		return
 	}
+	var exportedKeys []string
+	for _, item := range compactions.items {
+		cm := mapper.MapCompaction(mapper.CompactionInputs{
+			Compaction:         item.compaction,
+			Fragment:           frag,
+			Session:            session,
+			ContentCapture:     cfg.ContentCapture,
+			UserIDOverride:     userID,
+			AgentName:          cfg.Agent(),
+			ParentGenerationID: item.parentID,
+		})
+		if err := emit.Record(ctx, client, cm.Start, cm.Generation, cm.CallError, nil); err != nil {
+			logger.Printf("stop: emit compaction %s: %v", cm.Generation.ID, err)
+			continue
+		}
+		logger.Printf("stop: export compaction id=%s conversation=%s", cm.Generation.ID, cm.Generation.ConversationID)
+		exportedKeys = append(exportedKeys, item.compaction.Key())
+	}
 	if err := client.Flush(ctx); err != nil {
 		logger.Printf("stop: agento11y flush: %v", err)
 		return
@@ -562,6 +588,12 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		if err := providers.ForceFlush(); err != nil {
 			logger.Printf("stop: otel flush: %v", err)
 		}
+	}
+	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		recordExport(s, fragment.TurnMark{GenerationID: turnGenerationID, StartedAt: frag.StartedAt}, exportedKeys, compactions.nextPendingID)
+		return true
+	}); err != nil {
+		logger.Printf("stop: save session export state: %v", err)
 	}
 	clearActiveTurn = true
 	if err := deleteFragment(sessionID, turnID); err != nil {

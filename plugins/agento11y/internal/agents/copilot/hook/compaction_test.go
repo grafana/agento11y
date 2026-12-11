@@ -1,0 +1,231 @@
+package hook
+
+import (
+	"encoding/json"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/agento11y/go/agento11y"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/config"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/mapper"
+)
+
+// Invented transcript pieces. Turn 1 starts an automatic compaction that only
+// completes after turn 1 stopped; turn 2 runs a manual one that completes
+// while turn 2 is still running.
+var (
+	compactionTurn1 = []string{
+		`{"type":"session.start","id":"ev-1","timestamp":"2026-05-18T12:00:00Z","data":{"sessionId":"sess","copilotVersion":"1.0.60"}}`,
+		`{"type":"user.message","id":"ev-2","timestamp":"2026-05-18T12:00:01Z","data":{"content":"refactor the Acme billing module","interactionId":"int-1"}}`,
+		`{"type":"assistant.message","id":"ev-3","timestamp":"2026-05-18T12:00:08Z","data":{"messageId":"msg-1","model":"claude-sonnet-4.6","content":"refactored","interactionId":"int-1","turnId":"0","outputTokens":40,"requestId":"req-1"}}`,
+		`{"type":"session.compaction_start","id":"ev-4","timestamp":"2026-05-18T12:00:10Z","data":{"trigger":"threshold"}}`,
+	}
+	compactionTurn2 = []string{
+		`{"type":"session.compaction_complete","id":"ev-5","timestamp":"2026-05-18T12:01:10Z","data":{"success":true,"trigger":"threshold","requestId":"cmp-req-1","checkpointNumber":1,"preCompactionTokens":150000,"postCompactionTokens":40000,"messagesRemoved":90,"summaryContent":"Nordwind summary one","compactionTokensUsed":{"model":"claude-sonnet-4.6","inputTokens":151000,"outputTokens":3000,"cacheReadTokens":20000,"duration":45000,"provider":{"id":"copilot"}}}}`,
+		`{"type":"user.message","id":"ev-6","timestamp":"2026-05-18T12:02:00Z","data":{"content":"now add tests","interactionId":"int-2"}}`,
+		`{"type":"session.compaction_start","id":"ev-7","timestamp":"2026-05-18T12:02:05Z","data":{"trigger":"manual"}}`,
+		`{"type":"session.compaction_complete","id":"ev-8","timestamp":"2026-05-18T12:02:30Z","data":{"success":true,"trigger":"manual","requestId":"cmp-req-2","checkpointNumber":2,"preCompactionTokens":60000,"postCompactionTokens":20000,"summaryContent":"Nordwind summary two","compactionTokensUsed":{"model":"claude-sonnet-4.6","inputTokens":61000,"outputTokens":1200}}}`,
+		`{"type":"assistant.message","id":"ev-9","timestamp":"2026-05-18T12:02:40Z","data":{"messageId":"msg-2","model":"claude-sonnet-4.6","content":"tests added","interactionId":"int-2","turnId":"1","outputTokens":30,"requestId":"req-2"}}`,
+	}
+	compactionTurn3 = []string{
+		`{"type":"user.message","id":"ev-10","timestamp":"2026-05-18T12:03:00Z","data":{"content":"ship it","interactionId":"int-3"}}`,
+		`{"type":"assistant.message","id":"ev-11","timestamp":"2026-05-18T12:03:05Z","data":{"messageId":"msg-3","model":"claude-sonnet-4.6","content":"shipped","interactionId":"int-3","turnId":"2","outputTokens":10,"requestId":"req-3"}}`,
+	}
+)
+
+type exportedGeneration struct {
+	ID                  string            `json:"id"`
+	ParentGenerationIDs []string          `json:"parent_generation_ids"`
+	Tags                map[string]string `json:"tags"`
+	Metadata            map[string]any    `json:"metadata"`
+	Input               []json.RawMessage `json:"input"`
+	Output              []json.RawMessage `json:"output"`
+	StopReason          string            `json:"stop_reason"`
+}
+
+type generationRecorder struct {
+	mu     sync.Mutex
+	bodies []string
+	gens   []exportedGeneration
+}
+
+func (r *generationRecorder) capture(t *testing.T) func(string) {
+	return func(body string) {
+		var req struct {
+			Generations []exportedGeneration `json:"generations"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.bodies = append(r.bodies, body)
+		r.gens = append(r.gens, req.Generations...)
+	}
+}
+
+// take returns what was exported since the last call.
+func (r *generationRecorder) take() ([]exportedGeneration, string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	gens, body := r.gens, strings.Join(r.bodies, "\n")
+	r.gens, r.bodies = nil, nil
+	return gens, body
+}
+
+func appendTranscript(t *testing.T, path string, lines []string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.WriteString(strings.Join(lines, "\n") + "\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
+func setupCompactionExport(t *testing.T, mode agento11y.ContentCaptureMode) (*generationRecorder, string, config.Config) {
+	t.Helper()
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", mode.String())
+	rec := &generationRecorder{}
+	server := newAcceptedGenerationServer(t, rec.capture(t))
+	t.Cleanup(server.Close)
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	return rec, filepath.Join(t.TempDir(), "events.jsonl"), config.Config{ContentCapture: mode}
+}
+
+func runTurn(cfg config.Config, logger *log.Logger, transcriptPath, prompt, promptAt, stopAt string) {
+	UserPromptSubmit(Payload{HookEventNameJSON: "UserPromptSubmit", SessionIDJSON: "sess", Timestamp: []byte(`"` + promptAt + `"`), Prompt: prompt}, cfg, logger)
+	Stop(Payload{HookEventNameJSON: "Stop", SessionIDJSON: "sess", Timestamp: []byte(`"` + stopAt + `"`), StopReasonJSON: "end_turn", TranscriptPathJSON: transcriptPath}, cfg, logger)
+}
+
+func splitByKind(gens []exportedGeneration) (turns, compactions []exportedGeneration) {
+	for _, g := range gens {
+		if g.Tags["copilot.call_kind"] == "compaction" {
+			compactions = append(compactions, g)
+		} else {
+			turns = append(turns, g)
+		}
+	}
+	return turns, compactions
+}
+
+func TestStopExportsCompactionsWithParentEdges(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeFull)
+	logger := log.New(io.Discard, "", 0)
+	turn1ID := mapper.GenerationID("sess", "turn-000001")
+	turn2ID := mapper.GenerationID("sess", "turn-000002")
+	turn3ID := mapper.GenerationID("sess", "turn-000003")
+
+	SessionStart(Payload{HookEventNameJSON: "SessionStart", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:00Z"`), SourceValue: "new"}, cfg, logger)
+
+	// Turn 1: the compaction has started but not completed.
+	appendTranscript(t, transcriptPath, compactionTurn1)
+	runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	gens, _ := rec.take()
+	turns, compactions := splitByKind(gens)
+	require.Len(t, turns, 1)
+	require.Empty(t, compactions)
+	assert.Equal(t, turn1ID, turns[0].ID)
+	assert.Empty(t, turns[0].ParentGenerationIDs)
+	// Copilot sends source=new for a plain launch too, so no /clear marker.
+	assert.NotContains(t, turns[0].Metadata, "copilot.session_start_source")
+	assert.NotContains(t, turns[0].Metadata, "copilot.previous_session_id")
+
+	// Turn 2: both compactions complete in the transcript now.
+	appendTranscript(t, transcriptPath, compactionTurn2)
+	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:02:00Z", "2026-05-18T12:02:45Z")
+	gens, body := rec.take()
+	turns, compactions = splitByKind(gens)
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 2)
+	autoGen, manualGen := compactions[0], compactions[1]
+	if autoGen.Metadata["copilot.compaction.reason"] != "auto" {
+		autoGen, manualGen = manualGen, autoGen
+	}
+	assert.Equal(t, "auto", autoGen.Metadata["copilot.compaction.reason"])
+	assert.Equal(t, "manual", manualGen.Metadata["copilot.compaction.reason"])
+	// The auto compaction started during turn 1 and finished before turn 2.
+	assert.Equal(t, []string{turn1ID}, autoGen.ParentGenerationIDs)
+	assert.Equal(t, []string{autoGen.ID}, turns[0].ParentGenerationIDs)
+	// The manual one started and finished during turn 2.
+	assert.Equal(t, []string{turn2ID}, manualGen.ParentGenerationIDs)
+	assert.Contains(t, body, "Nordwind summary one")
+	assert.Contains(t, body, "Nordwind summary two")
+	for _, raw := range turns[0].Input {
+		assert.NotContains(t, string(raw), "Nordwind summary", "the summary is not the next turn's prompt")
+	}
+
+	// Turn 3: no compaction is sent again, and turn 3 follows the manual one.
+	appendTranscript(t, transcriptPath, compactionTurn3)
+	runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:03:00Z", "2026-05-18T12:03:10Z")
+	gens, _ = rec.take()
+	turns, compactions = splitByKind(gens)
+	require.Len(t, turns, 1)
+	assert.Empty(t, compactions, "compactions exported by an earlier Stop are not sent again")
+	assert.Equal(t, turn3ID, turns[0].ID)
+	assert.Equal(t, []string{manualGen.ID}, turns[0].ParentGenerationIDs)
+
+	session := fragment.LoadSessionTolerant("sess", logger)
+	require.NotNil(t, session)
+	assert.Len(t, session.ExportedCompactions, 2)
+	assert.Empty(t, session.PendingTurnParentID)
+}
+
+func TestStopCompactionIDStableAcrossSessionState(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeFull)
+	logger := log.New(io.Discard, "", 0)
+	appendTranscript(t, transcriptPath, compactionTurn1)
+	appendTranscript(t, transcriptPath, compactionTurn2)
+
+	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:02:00Z", "2026-05-18T12:02:45Z")
+	first, _ := rec.take()
+	_, firstCompactions := splitByKind(first)
+	require.Len(t, firstCompactions, 2)
+
+	// Losing the session state (sessionEnd, then resume) re-reads the same
+	// transcript; the ids must not change so the server keeps one copy.
+	require.NoError(t, fragment.DeleteSession("sess"))
+	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:02:00Z", "2026-05-18T12:02:45Z")
+	second, _ := rec.take()
+	_, secondCompactions := splitByKind(second)
+	require.Len(t, secondCompactions, 2)
+	ids := func(gens []exportedGeneration) []string {
+		out := []string{gens[0].ID, gens[1].ID}
+		if out[0] > out[1] {
+			out[0], out[1] = out[1], out[0]
+		}
+		return out
+	}
+	assert.Equal(t, ids(firstCompactions), ids(secondCompactions))
+}
+
+func TestStopCompactionMetadataOnlyLeavesOutSummary(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	appendTranscript(t, transcriptPath, compactionTurn1)
+	appendTranscript(t, transcriptPath, compactionTurn2)
+
+	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:02:00Z", "2026-05-18T12:02:45Z")
+	gens, body := rec.take()
+	_, compactions := splitByKind(gens)
+	require.Len(t, compactions, 2)
+	for _, g := range compactions {
+		assert.Empty(t, g.Output)
+		assert.Empty(t, g.Input)
+		assert.NotNil(t, g.Metadata["copilot.compaction.tokens_before"])
+	}
+	assert.NotContains(t, body, "Nordwind summary")
+	assert.NotContains(t, body, "now add tests")
+}
