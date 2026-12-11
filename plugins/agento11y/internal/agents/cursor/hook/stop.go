@@ -11,6 +11,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
 )
 
 // Stop maps the accumulated fragment to an agento11y Generation and emits it.
@@ -73,8 +74,11 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		Status: p.Status,
 		Error:  stripJSONNull(p.Error),
 	}
+	claimed := claimCompactionParent(frag, logger)
 	if err := fragment.Save(frag); err != nil {
 		logger.Printf("stop: save pending status: %v", err)
+	} else if claimed != "" {
+		releasePendingCompaction(p.ConversationID, claimed, logger)
 	}
 
 	if transportErr != nil {
@@ -140,7 +144,63 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if err := fragment.Delete(p.ConversationID, p.GenerationID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 	}
+	rememberExportedTurn(frag, logger)
 	logger.Printf("stop: emitted gen=%s stopReason=%s", p.GenerationID, mapped.StopStatus)
+}
+
+// claimCompactionParent makes the compaction no turn has claimed yet this
+// turn's parent and returns its id, or "" when there is none. The parent is
+// decided here, once, and kept on the fragment, so the export stop makes and
+// a later sessionEnd retry carry the same edge.
+func claimCompactionParent(frag *fragment.Fragment, logger *log.Logger) string {
+	if len(frag.ParentGenerationIDs) > 0 {
+		return ""
+	}
+	session := fragment.LoadSession(frag.ConversationID, logger)
+	if session == nil || session.PendingCompactionID == "" {
+		return ""
+	}
+	frag.ParentGenerationIDs = []string{session.PendingCompactionID}
+	return session.PendingCompactionID
+}
+
+// releasePendingCompaction clears the compaction a turn just claimed, so the
+// turns after it do not link to it too. A newer compaction that arrived in
+// between stays for the next turn.
+func releasePendingCompaction(conversationID, claimed string, logger *log.Logger) {
+	err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
+		if s.PendingCompactionID != claimed {
+			return false
+		}
+		s.PendingCompactionID = ""
+		return true
+	})
+	if err != nil {
+		logger.Printf("stop: save session: %v", err)
+	}
+}
+
+// rememberExportedTurn saves an exported turn as the conversation's latest,
+// which the next compaction takes as its parent and, when its payload names no
+// model, as its model. Stop and the sessionEnd sweep both call it. A turn the
+// sweep exports late is older than one stop already exported and is skipped.
+func rememberExportedTurn(frag *fragment.Fragment, logger *log.Logger) {
+	at := timeutil.ParseTimestamp(frag.LastEventAt, time.Time{})
+	err := fragment.UpdateSession(frag.ConversationID, logger, func(s *fragment.Session) bool {
+		if last := timeutil.ParseTimestamp(s.LastTurnAt, time.Time{}); !last.IsZero() && at.Before(last) {
+			return false
+		}
+		s.LastGenerationID = frag.GenerationID
+		s.LastTurnAt = frag.LastEventAt
+		if frag.Model != "" {
+			s.LastModel = frag.Model
+			s.LastProvider = frag.Provider
+		}
+		return true
+	})
+	if err != nil {
+		logger.Printf("save session: %v", err)
+	}
 }
 
 // stripJSONNull turns a literal JSON `null` into nil bytes so the mapper

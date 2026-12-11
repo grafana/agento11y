@@ -138,6 +138,7 @@ The coding-agent plugins (claude-code, codex, copilot, grok-build, opencode, pi,
 | --- | --- | --- |
 | `cwd` | Working directory of the session. For pi, the directory pi was launched from, which can be a subdirectory of the repo. Left out under `metadata_only`, because the absolute path usually contains the OS account name. In local mode the viewer keeps it, and the daemon drops it from the reduced copy it forwards in every mode but `full`. | all launchers |
 | `git.branch` | Branch checked out in that directory, or a short commit SHA when HEAD is detached. Omitted outside a git checkout. | all launchers |
+| `cursor.call_kind` | `compaction` for a compaction reported by the `preCompact` hook. Absent on ordinary turns. | grok-build |
 | `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, grok-build, opencode |
 | `pi.call_kind` | The host made this model call outside a user turn: `compaction` for context compaction, `branch_summary` for a tree-navigation summary. Absent on ordinary turns. | pi |
 | `opencode.call_kind` | `compaction` for a separate OpenCode 2 compaction generation. Absent on ordinary turns. | opencode v2 |
@@ -261,6 +262,10 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | `opencode.completion_time_approximate` | `true` on compactions, which use terminal-event time. For turns, `false` when stream-completion time was observed, otherwise `true`. | opencode v2 |
 | `opencode.parent_session_id` | Session id of the run that spawned this subagent session. On every subagent generation, including one whose parent turn could not be named. | opencode |
 | `opencode.child_session_id` | Subagent's own session id. Present when its turns were reparented onto the spawning conversation, where `conversation_id` names the root session of the subagent chain instead. | opencode |
+| `cursor.compaction.reason` | `manual` or `auto`, from the `preCompact` hook's `trigger`. | grok-build |
+| `cursor.compaction.tokens_before` | Tokens in the context when the compaction started. Grok Build has no hook after a compaction, so there is no `tokens_after`. | grok-build |
+| `cursor.compaction.context_usage_percent`, `cursor.compaction.context_window_size`, `cursor.compaction.message_count`, `cursor.compaction.messages_to_compact` | How full the context was, as the `preCompact` hook reports it. | grok-build |
+| `cursor.compaction.model_source` | `session` when the hook named no model and the last turn's model was used, `unavailable` when neither was known. Absent when the hook named the model. | grok-build |
 
 Hermes exports host facts under `hermes.*` metadata, including `hermes.request_facts_reused` when it reuses cached request fields. These facts are generation metadata, not client tags or metric labels. Tool names and sampling parameters may remain visible in metadata-only mode; request text and tool schemas do not. See the [Hermes README](../../plugins/hermes/README.md) for clipping and cache limitations.
 
