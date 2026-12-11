@@ -17,7 +17,7 @@
 //	agento11y harbor   export <job-directory> [flags]                 — publish a completed Harbor job
 //	agento11y agents   reconcile --agents all|name[,name...] --json   — reconcile registered noninteractive installers
 //	agento11y local start|open|status [--json]|stop|restart           — manage the local capture daemon
-//	agento11y history import <agent> [flags]                          — backfill an agent's existing local sessions
+//	agento11y history import [agent] [flags]                          — backfill existing local sessions, every agent's by default
 //	agento11y skills list|show <name>                                 — print an agent skill bundled into this binary
 //	agento11y help                                                    — print the expanded command list
 //	agento11y --version                                               — print the build version

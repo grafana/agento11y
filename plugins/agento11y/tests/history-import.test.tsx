@@ -494,7 +494,7 @@ describe('importing every agent at once', () => {
     const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'http://localhost');
     expect(url.searchParams.has('agent')).toBe(false);
     expect(screen.getByRole('button', { name: 'All agents' })).toBeTruthy();
-    expect(screen.getByText('agento11y history import auto --no-local')).toBeTruthy();
+    expect(screen.getByText('agento11y history import --no-local')).toBeTruthy();
 
     const byAgent = screen.getByRole('list', { name: 'Sessions by agent' });
     const rows = within(byAgent)

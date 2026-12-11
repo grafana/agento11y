@@ -225,7 +225,7 @@ Exits: `0` for completed allow, including warnings or transforms; `1` for comple
 
 ## History import
 
-Use `agento11y history import agy` for Google Antigravity CLI transcripts. `agento11y history import opencode` supports v1 and released v2 databases. Use `--dry-run` to preview without exporting. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations before importing into local storage or Cloud.
+`agento11y history import` imports history from every supported agent at once; name an agent, such as `agento11y history import agy` for Google Antigravity CLI transcripts, to import only its history. `agento11y history import opencode` supports v1 and released v2 databases. Use `--dry-run` to preview without exporting. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations before importing into local storage or Cloud.
 
 ## Content capture
 
