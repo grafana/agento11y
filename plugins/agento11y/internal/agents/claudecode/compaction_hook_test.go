@@ -287,3 +287,56 @@ func TestHookExportsGrowingSubagentCompaction(t *testing.T) {
 		t.Errorf("compaction agent = %v", compactions[0]["agent_name"])
 	}
 }
+
+// A background subagent can still be writing when the session ends, so its
+// file ends in a half-written line. SessionEnd has no later read, so a
+// compaction after the subagent's last complete turn goes out now.
+func TestHookSessionEndExportsSubagentCompactionBeforeHalfWrittenLine(t *testing.T) {
+	path, _ := liveReviewEnv(t)
+	var (
+		mu   sync.Mutex
+		gens []map[string]any
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/generations:export" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Generations []map[string]any `json:"generations"`
+		}
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		gens = append(gens, req.Generations...)
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		acceptGenerationExport(w, r)
+	}))
+	defer server.Close()
+	setHookExportEnv(t, server.URL)
+
+	child := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "agent-child.jsonl")
+	liveReviewPut(t, child, strings.Join([]string{
+		buildHookSidechainAssistantLineID(liveReviewSession, "child-1", "child", "general-purpose", "m-1", "end_turn", []any{map[string]any{"type": "text", "text": "read the Acme files"}}, 9),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-tail","sessionId":"` + liveReviewSession + `","isSidechain":true,"agentId":"child","timestamp":"2025-06-01T12:00:20Z","version":"2.1.0","compactMetadata":{"trigger":"auto","preTokens":150000,"postTokens":20000}}`,
+		`{"type":"user","uuid":"s-tail","parentUuid":"cb-tail","sessionId":"` + liveReviewSession + `","isSidechain":true,"agentId":"child","timestamp":"2025-06-01T12:00:20Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Nordwind search."}}`,
+	}, "\n")+"\n"+`{"type":"assistant","uuid":"child-half","sessionId":"`+liveReviewSession+`"`)
+	liveReviewPut(t, path, liveReviewSpawn("spawn", "spawn-call", true)+buildHookToolResultJSONL(liveReviewSession, "spawn-call", "Async agent launched. agentId: child")+"\n"+buildHookAssistantJSONL(liveReviewSession, "parent-close", "end_turn", "started it", 5)+"\n")
+
+	liveReviewHook(t, path, "Stop")
+	liveReviewHook(t, path, "SessionEnd")
+
+	mu.Lock()
+	defer mu.Unlock()
+	var compactions int
+	for _, g := range gens {
+		if tags, _ := g["tags"].(map[string]any); tags["claude_code.call_kind"] == "compaction" {
+			compactions++
+		}
+	}
+	if compactions != 1 {
+		t.Fatalf("exported %d compactions, want the subagent's compaction once", compactions)
+	}
+}
