@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/stretchr/testify/assert"
@@ -528,4 +529,74 @@ func TestStopCapsExportedCompactionKeys(t *testing.T) {
 	require.Len(t, sess.ExportedCompactions, fragment.MaxExportedCompactions)
 	assert.Equal(t, "compaction:resp_new", sess.ExportedCompactions[len(sess.ExportedCompactions)-1])
 	assert.Equal(t, "compaction:resp_old_1", sess.ExportedCompactions[0], "the oldest key is dropped")
+}
+
+// A session state removed by the stale cleanup, or unreadable, is recreated by
+// the next hook, which need not be a SessionStart: an idle thread's next
+// prompt fires none. The Stop that follows rescans the rollout from the start
+// and must not send the compactions of the state's first life again. Ones
+// written after the new state are still sent.
+func TestStopAfterStateLostWithoutSessionStartDoesNotResendCompactions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lose func(t *testing.T)
+	}{
+		{"removed", func(t *testing.T) { require.NoError(t, os.Remove(fragment.SessionFilePath("acme"))) }},
+		{"corrupt", func(t *testing.T) {
+			require.NoError(t, os.WriteFile(fragment.SessionFilePath("acme"), []byte("{not json"), 0o600))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := newGenerationSink(t)
+			logger := log.New(io.Discard, "", 0)
+			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+			transcript := writeHookTranscript(t, append(turnLines("turn-1"), compactionLines("resp_a", "turn-1", "2026-11-02T09:10:00Z")...)...)
+			SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+			runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+			require.Len(t, compactionIDs(t, sink.take()), 1)
+
+			tc.lose(t)
+			appendLines(t, transcript, turnLines("turn-2")...)
+			UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "acme", TurnID: "turn-2", TranscriptPath: transcript, Model: "gpt-5.5", Prompt: "Check the Nordwind build"}, cfg, logger)
+			Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: "turn-2", TranscriptPath: transcript}, cfg, logger)
+			turns, compactions := byKind(t, sink.take())
+			require.Len(t, turns, 1)
+			assert.Empty(t, compactions, "a compaction from before the lost state is not sent again")
+
+			later := time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano)
+			appendLines(t, transcript, append(turnLines("turn-3"), compactionLines("resp_c", "turn-3", later)...)...)
+			runTurn(t, "acme", "turn-3", transcript, cfg, logger)
+			assert.Len(t, compactionIDs(t, sink.take()), 1, "a compaction after the new state is sent")
+		})
+	}
+}
+
+// When the lost state is recreated by the PostCompact hook of a /compact, the
+// compaction's record is a moment older than the new state. The hook saw it
+// live, so it is still sent.
+func TestStopSendsCompactionWhosePostCompactRecreatedTheState(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, turnLines("turn-1")...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	require.Len(t, sink.take(), 1)
+
+	require.NoError(t, os.Remove(fragment.SessionFilePath("acme")))
+	just := time.Now().UTC().Add(-time.Second).Format(time.RFC3339Nano)
+	appendLines(t, transcript,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
+		`{"type":"token_usage_record","payload":{"response_id":"resp_manual","turn_id":"turn-2","usage":{"input_tokens":50000,"output_tokens":800,"total_tokens":50800}}}`,
+		`{"timestamp":"`+just+`","type":"compacted","payload":{"message":"","compaction_response_id":"resp_manual","latest_token_usage_record":{"response_id":"resp_manual","turn_id":"turn-2","usage":{"input_tokens":50000,"output_tokens":800,"total_tokens":50800}}}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-5.5"}}`,
+	)
+	PostCompact(Payload{HookEventName: "PostCompact", SessionID: "acme", TurnID: "turn-2", TranscriptPath: transcript, Model: "gpt-5.5", Trigger: "manual"}, cfg, logger)
+	appendLines(t, transcript, turnLines("turn-3")...)
+	runTurn(t, "acme", "turn-3", transcript, cfg, logger)
+	turns, compactions := byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1)
+	assert.Equal(t, "hook", compactions[0].Metadata["codex.compaction.reason_source"])
+	assert.Equal(t, []string{compactions[0].ID}, turns[0].Parents)
 }
