@@ -2,6 +2,7 @@ package hook
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 	"time"
@@ -25,6 +26,9 @@ type plannedCompaction struct {
 	// between, else the turn that was running when it started; blank when
 	// neither is known.
 	parentID string
+	// rejected is set when the SDK refused the generation as invalid. It is
+	// done, so it is not read again, but it never reached the backend.
+	rejected bool
 }
 
 type compactionPlan struct {
@@ -201,6 +205,9 @@ func markOf(m *fragment.CompactionMark) compactionMark {
 func laterCompaction(saved *fragment.CompactionMark, sent []plannedCompaction) *fragment.CompactionMark {
 	best, out := markOf(saved), saved
 	for _, item := range sent {
+		if item.rejected {
+			continue
+		}
 		at := timeutil.ParseTimestamp(item.compaction.CompletedAt, time.Time{})
 		if !at.IsZero() && at.After(best.at) {
 			best = compactionMark{id: item.id, at: at}
@@ -278,8 +285,11 @@ func appendCapped[T any](list, add []T, limit int) []T {
 }
 
 // emitCompactions records one generation per planned compaction and returns
-// the ones that went out. allSent is false when any of them failed to enqueue.
-func emitCompactions(ctx context.Context, client *agento11y.Client, items []plannedCompaction, frag *fragment.Fragment, session *fragment.Session, cfg config.Config, userID string, logger *log.Logger) (sent []plannedCompaction, allSent bool) {
+// the ones that are done: sent, or rejected by the SDK's validation, which
+// fails the same way on every retry and would otherwise hold the scan cursor
+// on it for good. allSent is false when any of them failed to enqueue for
+// another reason, so a later Stop reads it again.
+func emitCompactions(ctx context.Context, client *agento11y.Client, items []plannedCompaction, frag *fragment.Fragment, session *fragment.Session, cfg config.Config, userID string, logger *log.Logger) (done []plannedCompaction, allSent bool) {
 	allSent = true
 	for _, item := range items {
 		cm := mapper.MapCompaction(mapper.CompactionInputs{
@@ -293,13 +303,18 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 		})
 		if err := recordCompaction(ctx, client, cm.Start, cm.Generation, cm.CallError, nil); err != nil {
 			logger.Printf("emit compaction %s: %v", cm.Generation.ID, err)
+			if errors.Is(err, agento11y.ErrValidationFailed) {
+				item.rejected = true
+				done = append(done, item)
+				continue
+			}
 			allSent = false
 			continue
 		}
 		logger.Printf("export compaction id=%s conversation=%s", cm.Generation.ID, cm.Generation.ConversationID)
-		sent = append(sent, item)
+		done = append(done, item)
 	}
-	return sent, allSent
+	return done, allSent
 }
 
 // carriedSession is what sessionEnd keeps of a session that has read its

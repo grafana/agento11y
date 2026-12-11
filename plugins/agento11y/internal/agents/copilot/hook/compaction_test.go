@@ -703,3 +703,24 @@ func TestRetriedCompactionParentsOnlyOneTurn(t *testing.T) {
 	assert.Equal(t, []string{compactionID("cmp-retried")}, parents[turnGenID(2)])
 	assert.Empty(t, parents[turnGenID(3)])
 }
+
+// A compaction the SDK rejects as invalid can never be sent. It must not
+// hold the scan back, or every later Stop rereads the same piece and never
+// reaches the compactions after it.
+func TestRejectedCompactionDoesNotStallTheScan(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	failCompactionEnqueue(t, "cmp-rejected", fmt.Errorf("%w: model is required", agento11y.ErrValidationFailed), -1)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, transcriptPath, compactionLines("ev-a", "2026-05-18T12:00:02Z", "2026-05-18T12:00:03Z", "cmp-rejected"))
+	appendFiller(t, transcriptPath)
+	appendTranscript(t, transcriptPath, compactionLines("ev-b", "2026-05-18T12:00:04Z", "2026-05-18T12:00:05Z", "cmp-behind"))
+	for i := range 3 {
+		runTurn(cfg, logger, transcriptPath, "keep going", fmt.Sprintf("2026-05-18T12:0%d:01Z", i+1), fmt.Sprintf("2026-05-18T12:0%d:30Z", i+1))
+	}
+	gens, _ := rec.take()
+	assertNoParentCycle(t, gens)
+	_, compactions := splitByKind(gens)
+	require.Len(t, compactions, 1, "the compaction behind the rejected one is reached")
+	assert.Equal(t, compactionID("cmp-behind"), compactions[0].ID)
+}
