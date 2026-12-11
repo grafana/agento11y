@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -143,10 +144,8 @@ func (h *claimHarness) assertNoCycles() {
 		}
 		state[id] = 1
 		for _, copies := range parents[id] {
-			for _, p := range copies {
-				if walk(p) {
-					return true
-				}
+			if slices.ContainsFunc(copies, walk) {
+				return true
 			}
 		}
 		state[id] = 2
