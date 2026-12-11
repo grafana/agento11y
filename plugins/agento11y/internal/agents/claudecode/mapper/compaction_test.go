@@ -20,7 +20,7 @@ const (
 	compactAssistant1 = `{"type":"assistant","uuid":"a1","sessionId":"sess-c","timestamp":"2026-06-01T10:00:05Z","version":"2.1.0","gitBranch":"main","requestId":"req-1","message":{"model":"claude-sonnet-5-5","id":"msg-1","content":[{"type":"text","text":"Done with the Acme report."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}}`
 	compactPrompt2    = `{"type":"user","uuid":"u2","sessionId":"sess-c","timestamp":"2026-06-01T10:01:00Z","message":{"role":"user","content":"Now add the Nordwind numbers"}}`
 	compactBoundary   = `{"type":"system","subtype":"compact_boundary","uuid":"cb-1","sessionId":"sess-c","timestamp":"2026-06-01T10:01:02Z","version":"2.1.0","gitBranch":"main","content":"Conversation compacted","compactMetadata":{"trigger":"auto","preTokens":180000,"postTokens":21000,"durationMs":1500,"precomputed":true}}`
-	compactSummary    = `{"type":"user","uuid":"s1","parentUuid":"cb-1","sessionId":"sess-c","timestamp":"2026-06-01T10:01:02Z","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued from a previous conversation. Summary: report for Acme, token AKIAIOSFODNN7EXAMPLE"}}`
+	compactSummary    = `{"type":"user","uuid":"s1","parentUuid":"cb-1","sessionId":"sess-c","timestamp":"2026-06-01T10:01:02Z","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued from a previous conversation. Summary: report for Acme, token AKIAIOSFODNN7EXAMPLE, config DB_PASSWORD=hunter2"}}`
 	compactAssistant2 = `{"type":"assistant","uuid":"a2","sessionId":"sess-c","timestamp":"2026-06-01T10:01:30Z","version":"2.1.0","gitBranch":"main","requestId":"req-2","message":{"model":"claude-sonnet-5-5","id":"msg-2","content":[{"type":"text","text":"Added."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}}`
 	manualBoundary    = `{"type":"system","subtype":"compact_boundary","uuid":"cb-2","sessionId":"sess-c","timestamp":"2026-06-01T10:02:00Z","version":"2.1.0","content":"Conversation compacted","compactMetadata":{"trigger":"manual","preTokens":30000,"postTokens":9000,"durationMs":4000}}`
 	manualSummary     = `{"type":"user","uuid":"s2","parentUuid":"cb-2","sessionId":"sess-c","timestamp":"2026-06-01T10:02:00Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Nordwind work."}}`
@@ -85,7 +85,7 @@ func TestProcess_AutoCompactionBetweenPromptAndAnswer(t *testing.T) {
 	if len(compaction.Input) != 0 || len(compaction.Output) != 1 {
 		t.Fatalf("input/output = %v / %v", compaction.Input, compaction.Output)
 	}
-	if out := compaction.Output[0].Parts[0].Text; strings.Contains(out, "AKIAIOSFODNN7EXAMPLE") || !strings.Contains(out, "Acme") {
+	if out := compaction.Output[0].Parts[0].Text; strings.Contains(out, "AKIAIOSFODNN7EXAMPLE") || strings.Contains(out, "hunter2") || !strings.Contains(out, "Acme") {
 		t.Errorf("summary must be redacted but kept, got %q", out)
 	}
 
@@ -190,5 +190,12 @@ func TestProcess_ClearedSessionMarksFirstGeneration(t *testing.T) {
 	gens, _ = Process(lines, st, Options{SessionID: "sess-c", Titles: titles}, nil)
 	if gens[0].Metadata != nil {
 		t.Errorf("a later read must not mark it again, got %v", gens[0].Metadata)
+	}
+
+	// A subagent run leaves the mark for the session's own first turn.
+	sub := &state.Session{StartSource: "clear"}
+	gens, _ = Process(lines, sub, Options{SessionID: "sess-c", SkipSessionStartMark: true}, nil)
+	if gens[0].Metadata != nil || sub.StartSourceExported {
+		t.Errorf("subagent run took the mark: %v", gens[0].Metadata)
 	}
 }

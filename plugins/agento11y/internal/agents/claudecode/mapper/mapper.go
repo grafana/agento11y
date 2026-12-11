@@ -73,6 +73,9 @@ type Options struct {
 	// the offset only moves past complete turns; SessionEnd and the history
 	// importer have no later read and set it.
 	TrailingCompactions bool
+	// SkipSessionStartMark keeps the /clear mark off this run's generations.
+	// Subagent runs set it: the mark belongs on the session's own first turn.
+	SkipSessionStartMark bool
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -572,7 +575,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 	}
 	st.LastGenerationID = lastMain
 	st.LastModel = lastModel
-	if len(gens) > 0 {
+	if len(gens) > 0 && !opts.SkipSessionStartMark {
 		noteStartSource(&gens[0], st)
 	}
 

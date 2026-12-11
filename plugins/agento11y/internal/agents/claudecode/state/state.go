@@ -152,12 +152,18 @@ func TakeCleared(projectDir, sessionID string, now time.Time) string {
 	if projectDir == "" {
 		return ""
 	}
+	// Claim the marker by renaming it before reading, so two sessions
+	// starting at once cannot both take the same clear.
 	p := clearMarkerPath(projectDir)
-	data, err := os.ReadFile(p)
+	claimed := fmt.Sprintf("%s.%d.%d.claimed", p, os.Getpid(), now.UnixNano())
+	if err := os.Rename(p, claimed); err != nil {
+		return ""
+	}
+	data, err := os.ReadFile(claimed)
+	_ = os.Remove(claimed)
 	if err != nil {
 		return ""
 	}
-	_ = os.Remove(p)
 	var m clearMarker
 	if json.Unmarshal(data, &m) != nil || m.SessionID == "" || m.SessionID == sessionID {
 		return ""

@@ -140,12 +140,13 @@ func compactionGeneration(c transcript.Compaction, opts Options, r *redact.Redac
 	if parentID != "" {
 		gen.ParentGenerationIDs = []string{parentID}
 	}
-	// The summary is model output and can quote secrets from earlier tool
-	// results, so it goes through the same redaction as assistant text, and
-	// only where content is exported at all.
+	// The summary is model output that restates the whole session, tool
+	// results and config included, so it gets the full redaction a prompt
+	// gets, not the lighter pass for assistant text, and only where content
+	// is exported at all.
 	if summary := strings.TrimSpace(c.Summary); summary != "" && opts.ContentCapture != agento11y.ContentCaptureModeMetadataOnly {
 		if r != nil {
-			summary = r.AssistantText(summary)
+			summary = r.Redact(summary)
 		}
 		gen.Output = []agento11y.Message{{
 			Role:  agento11y.RoleAssistant,

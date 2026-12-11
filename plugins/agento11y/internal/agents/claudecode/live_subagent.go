@@ -137,6 +137,7 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		subSt := *st
 		subOpts := opts
 		subOpts.Titles = transcript.Titles{}
+		subOpts.SkipSessionStartMark = true
 		subOpts.GenerationSources = map[int]transcript.Line{}
 		subOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(files))
 		gens, _ := mapper.Process(lines, &subSt, subOpts, r)
