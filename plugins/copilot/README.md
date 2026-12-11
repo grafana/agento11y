@@ -204,12 +204,12 @@ When the documented Copilot hook payloads provide it, the plugin exports:
 Copilot CLI compacts the conversation in the background and no hook fires for it, so the plugin finds compactions in the local transcript at the next `agentStop`. Each one becomes a generation tagged `copilot.call_kind=compaction`:
 
 - usage, model and duration come from the event's `compactionTokensUsed`, the only place Copilot reports the compaction call's tokens; when the event has no model, the session's model is used and `copilot.compaction.model_source=session` says so
-- metadata `copilot.compaction.reason` (`auto` for the `threshold` trigger, `manual` for `manual`; the raw value stays in `copilot.compaction.trigger`), `tokens_before`, `tokens_after`, `messages_removed`, `tokens_removed`, `token_limit` and `checkpoint_number`, all under `copilot.compaction.`
+- metadata `copilot.compaction.reason` (`manual` for the `manual` trigger, `auto` for `threshold` and any other trigger; the raw value stays in `copilot.compaction.trigger`), `tokens_before`, `tokens_after`, `messages_removed`, `tokens_removed`, `token_limit` and `checkpoint_number`, all under `copilot.compaction.`
 - the summary as the assistant output, through the full secret redactor, unless the capture mode is `metadata_only`
 - a failed compaction is exported with stop reason `error`
 - the parent is the turn that was running when the compaction started, and the first turn that starts after the compaction completes gets the compaction as its parent
 
-A compaction that completes after the last turn of a run is exported at the next `agentStop` in that session. Exported compactions are remembered per session, and the generation id is derived from the compaction's request id, so reading the transcript again does not create duplicates.
+Exported compactions are remembered per session, and the generation id is derived from the compaction's request id, so a later `agentStop` that reads the transcript again does not send them twice. Only compactions that completed after the plugin started tracking the session are exported: a resumed session or a first install finds older compactions in `events.jsonl`, and those are skipped. A compaction that completes after the last turn before `sessionEnd` is therefore not exported.
 
 Exported generations are tagged with:
 

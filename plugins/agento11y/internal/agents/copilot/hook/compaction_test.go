@@ -183,9 +183,14 @@ func TestStopExportsCompactionsWithParentEdges(t *testing.T) {
 	assert.Empty(t, session.PendingTurnParentID)
 }
 
-func TestStopCompactionIDStableAcrossSessionState(t *testing.T) {
+func startSession(cfg config.Config, logger *log.Logger, source, at string) {
+	SessionStart(Payload{HookEventNameJSON: "SessionStart", SessionIDJSON: "sess", Timestamp: []byte(`"` + at + `"`), SourceValue: source}, cfg, logger)
+}
+
+func TestStopDoesNotResendCompactionsAfterResume(t *testing.T) {
 	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeFull)
 	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
 	appendTranscript(t, transcriptPath, compactionTurn1)
 	appendTranscript(t, transcriptPath, compactionTurn2)
 
@@ -194,26 +199,53 @@ func TestStopCompactionIDStableAcrossSessionState(t *testing.T) {
 	_, firstCompactions := splitByKind(first)
 	require.Len(t, firstCompactions, 2)
 
-	// Losing the session state (sessionEnd, then resume) re-reads the same
-	// transcript; the ids must not change so the server keeps one copy.
-	require.NoError(t, fragment.DeleteSession("sess"))
-	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:02:00Z", "2026-05-18T12:02:45Z")
-	second, _ := rec.take()
-	_, secondCompactions := splitByKind(second)
-	require.Len(t, secondCompactions, 2)
-	ids := func(gens []exportedGeneration) []string {
-		out := []string{gens[0].ID, gens[1].ID}
-		if out[0] > out[1] {
-			out[0], out[1] = out[1], out[0]
-		}
-		return out
+	// sessionEnd drops the plugin's session state; a resume then writes to the
+	// same events.jsonl. The compactions of the first life must not be sent
+	// again, but one that completes after the resume is.
+	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:03:00Z"`)}, logger)
+	require.Nil(t, fragment.LoadSessionTolerant("sess", logger))
+	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
+	appendTranscript(t, transcriptPath, []string{
+		`{"type":"user.message","id":"ev-20","timestamp":"2026-05-18T12:10:01Z","data":{"content":"keep going","interactionId":"int-4"}}`,
+		`{"type":"session.compaction_start","id":"ev-21","timestamp":"2026-05-18T12:10:02Z","data":{"trigger":"manual"}}`,
+		`{"type":"session.compaction_complete","id":"ev-22","timestamp":"2026-05-18T12:10:20Z","data":{"success":true,"trigger":"manual","requestId":"cmp-req-3","summaryContent":"Nordwind summary three"}}`,
+		`{"type":"assistant.message","id":"ev-23","timestamp":"2026-05-18T12:10:30Z","data":{"messageId":"msg-4","model":"claude-sonnet-4.6","content":"kept going","interactionId":"int-4","turnId":"3","outputTokens":10,"requestId":"req-4"}}`,
+	})
+	runTurn(cfg, logger, transcriptPath, "keep going", "2026-05-18T12:10:01Z", "2026-05-18T12:10:40Z")
+	second, body := rec.take()
+	turns, secondCompactions := splitByKind(second)
+	require.Len(t, turns, 1)
+	require.Len(t, secondCompactions, 1, "only the compaction after the resume is new")
+	assert.Equal(t, "manual", secondCompactions[0].Metadata["copilot.compaction.reason"])
+	assert.Equal(t, []string{turns[0].ID}, secondCompactions[0].ParentGenerationIDs)
+	assert.NotContains(t, body, "Nordwind summary one")
+	assert.NotContains(t, body, "Nordwind summary two")
+	for _, g := range firstCompactions {
+		assert.NotEqual(t, g.ID, secondCompactions[0].ID)
 	}
-	assert.Equal(t, ids(firstCompactions), ids(secondCompactions))
+}
+
+// A first install finds a transcript that already holds compactions; they
+// predate the plugin and are not exported.
+func TestStopSkipsCompactionsFromBeforeTheSessionState(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeFull)
+	logger := log.New(io.Discard, "", 0)
+	appendTranscript(t, transcriptPath, compactionTurn1)
+	appendTranscript(t, transcriptPath, compactionTurn2)
+	appendTranscript(t, transcriptPath, compactionTurn3)
+
+	runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:03:00Z", "2026-05-18T12:03:10Z")
+	gens, _ := rec.take()
+	turns, compactions := splitByKind(gens)
+	require.Len(t, turns, 1)
+	assert.Empty(t, compactions)
+	assert.Empty(t, turns[0].ParentGenerationIDs)
 }
 
 func TestStopCompactionMetadataOnlyLeavesOutSummary(t *testing.T) {
 	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
 	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
 	appendTranscript(t, transcriptPath, compactionTurn1)
 	appendTranscript(t, transcriptPath, compactionTurn2)
 

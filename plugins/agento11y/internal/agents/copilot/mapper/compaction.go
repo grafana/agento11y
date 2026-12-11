@@ -95,9 +95,7 @@ func MapCompaction(in CompactionInputs) Mapped {
 		metadata["copilot.compaction.provider_id"] = c.ProviderID
 	}
 
-	if reason := compactionReason(c.Trigger); reason != "" {
-		metadata["copilot.compaction.reason"] = reason
-	}
+	metadata["copilot.compaction.reason"] = compactionReason(c.Trigger)
 	if c.Trigger != "" {
 		metadata["copilot.compaction.trigger"] = c.Trigger
 	}
@@ -230,16 +228,13 @@ func CompactionStartedAt(c transcript.Compaction, completedAt time.Time) time.Ti
 }
 
 // compactionReason maps the CLI's trigger to the shared manual/auto value.
-// "threshold" is what the CLI writes when the context fills up; "manual" is
-// assumed for /compact. Any other trigger gets no reason rather than a guess,
-// and the raw value stays in copilot.compaction.trigger.
+// "manual" is assumed for /compact. Everything else counts as automatic:
+// "threshold" is what the CLI writes when the context fills up, and a trigger
+// the user did not ask for is the CLI's own decision. The raw value stays in
+// copilot.compaction.trigger.
 func compactionReason(trigger string) string {
-	switch strings.ToLower(strings.TrimSpace(trigger)) {
-	case "manual":
+	if strings.EqualFold(strings.TrimSpace(trigger), "manual") {
 		return "manual"
-	case "threshold", "auto":
-		return "auto"
-	default:
-		return ""
 	}
+	return "auto"
 }
