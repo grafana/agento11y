@@ -119,7 +119,7 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 	if err := providers.ForceFlush(); err != nil {
 		logger.Printf("preCompact: otel flush: %v", err)
 	}
-	if err := removeCompaction(path); err != nil {
+	if _, err := settleCompaction(recorded[0].c); err != nil {
 		logger.Printf("preCompact: delete compaction gen=%s: %v", id, err)
 	}
 	logger.Printf("preCompact: emitted compaction gen=%s reason=%v", id, mapped.Generation.Metadata[mapper.MetaCompactionReason])
@@ -138,11 +138,13 @@ func markPendingCompaction(conversationID, id, parent string, logger *log.Logger
 }
 
 // compactionRecord is what compaction-<id>.json holds: the inputs preCompact
-// mapped, and whether an export that later failed already delivered the
-// compaction's metrics, as Fragment.MetricsRecorded does for a turn.
+// mapped, whether an export that later failed already delivered the
+// compaction's metrics, as Fragment.MetricsRecorded does for a turn, and
+// whether the export was confirmed but the record could not be deleted.
 type compactionRecord struct {
 	mapper.CompactionInputs
 	MetricsRecorded bool `json:"metricsRecorded,omitempty"`
+	Exported        bool `json:"exported,omitempty"`
 }
 
 // pendingCompaction is a compaction whose export was not confirmed, and the
@@ -180,10 +182,30 @@ func rememberDeliveredCompactionMetrics(providers *otel.Providers, recorded []re
 }
 
 // markCompactionMetricsRecorded sets the metrics mark on a saved compaction.
-// A record that is gone was exported and removed, and writing it back would
-// export the compaction again, so it is left gone. The caller holds the
-// record's lock, which keeps the check and the write together.
+// The caller holds the record's lock.
 func markCompactionMetricsRecorded(c pendingCompaction) error {
+	return rewriteCompaction(c, func(rec *compactionRecord) { rec.MetricsRecorded = true })
+}
+
+// settleCompaction ends the record of a compaction whose export was
+// confirmed. It marks the record exported before it deletes it, so a record
+// the delete leaves behind is dropped by the next sweep instead of exported
+// and counted again. confirmed reports that the record is gone or marked; err
+// is what went wrong on the way. The caller holds the record's lock.
+func settleCompaction(c pendingCompaction) (confirmed bool, err error) {
+	markErr := rewriteCompaction(c, func(rec *compactionRecord) { rec.Exported = true })
+	removeErr := removeCompaction(c.path)
+	if removeErr == nil {
+		return true, nil
+	}
+	return markErr == nil, errors.Join(markErr, removeErr)
+}
+
+// rewriteCompaction saves a saved compaction with set applied. A record that
+// is gone was exported and removed, and writing it back would export the
+// compaction again, so it is left gone. The caller holds the record's lock,
+// which keeps the check and the write together.
+func rewriteCompaction(c pendingCompaction, set func(rec *compactionRecord)) error {
 	if _, err := os.Stat(c.path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -191,7 +213,7 @@ func markCompactionMetricsRecorded(c pendingCompaction) error {
 		return err
 	}
 	rec := c.rec
-	rec.MetricsRecorded = true
+	set(&rec)
 	return fragmentstore.WriteJSON(c.path, rec)
 }
 
@@ -221,7 +243,9 @@ func withCompactionLocks(paths []string, logger *log.Logger, fn func(held []stri
 
 // loadPendingCompactions reads the compactions in a conversation whose export
 // was not confirmed. An unreadable record is logged and removed: it holds only
-// counts, and keeping it would make every later sweep fail on it again.
+// counts, and keeping it would make every later sweep fail on it again. A
+// record marked exported is removed too: its export was confirmed and only
+// the delete failed.
 func loadPendingCompactions(paths []string, logger *log.Logger) []pendingCompaction {
 	var out []pendingCompaction
 	for _, path := range paths {
@@ -237,13 +261,22 @@ func loadPendingCompactions(paths []string, logger *log.Logger) []pendingCompact
 			}
 			continue
 		}
+		if rec.Exported {
+			if err := removeCompaction(path); err != nil {
+				logger.Printf("sessionEnd: delete exported compaction: %v", err)
+			}
+			continue
+		}
 		out = append(out, pendingCompaction{path: path, rec: *rec})
 	}
 	return out
 }
 
+// removeFile is os.Remove; tests replace it to make a delete fail.
+var removeFile = os.Remove
+
 func removeCompaction(path string) error {
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

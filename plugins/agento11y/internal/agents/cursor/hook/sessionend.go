@@ -183,12 +183,14 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 	}
 	if flushOK {
 		for _, c := range emittedCompactions {
-			if err := removeCompaction(c.path); err != nil {
+			confirmed, err := settleCompaction(c)
+			if err != nil {
 				logger.Printf("sessionEnd: delete compaction: %v", err)
 				allEmitted = false
-				continue
 			}
-			delete(recordedCompactions, c.path)
+			if confirmed {
+				delete(recordedCompactions, c.path)
+			}
 		}
 		for _, gid := range emittedIDs {
 			if err := fragment.Delete(p.ConversationID, gid); err != nil {
