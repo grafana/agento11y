@@ -540,9 +540,9 @@ type handledCompaction struct {
 
 // emitCompactions records one generation per compaction this session has not
 // exported yet. A compaction older than the session state is skipped: the
-// state is dropped after a day idle, and a resumed rollout still holds the
-// compactions of its first life, which were exported then or predate this
-// plugin. A failed compaction is logged and retried on the next Stop; it
+// state is dropped after a day idle or lost when unreadable, and the rollout
+// still holds the compactions of its first life, which were exported then or
+// predate this plugin. A failed compaction is logged and retried on the next Stop; it
 // never costs the turn its export.
 func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) []handledCompaction {
 	if len(compactions) == 0 {
@@ -557,12 +557,15 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 			exported[key] = true
 		}
 		hooks = sess.Compactions
-		since = timeutil.ParseTimestamp(sess.StartedAt, time.Time{})
+		since = stateSince(sess)
 	}
 	var handled []handledCompaction
 	for _, c := range compactions {
 		key := c.Key()
-		if exported[key] || olderThan(c, since) {
+		// A PostCompact entry means the hook saw the compaction live, even
+		// when it recreated a lost state a moment after the record.
+		_, hooked := hooks[c.TurnID]
+		if exported[key] || (olderThan(c, since) && !hooked) {
 			handled = append(handled, handledCompaction{key: key, turnID: c.TurnID})
 			continue
 		}
@@ -588,6 +591,19 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		handled = append(handled, handledCompaction{key: key, turnID: c.TurnID, sent: true})
 	}
 	return handled
+}
+
+// stateSince is when the session state began: the earlier of SessionStart's
+// time and the state's creation. A compaction older than that belongs to a
+// life of the session whose state is gone, and was exported then or predates
+// the plugin.
+func stateSince(sess *fragment.Session) time.Time {
+	started := timeutil.ParseTimestamp(sess.StartedAt, time.Time{})
+	created := timeutil.ParseTimestamp(sess.CreatedAt, time.Time{})
+	if started.IsZero() || (!created.IsZero() && created.Before(started)) {
+		return created
+	}
+	return started
 }
 
 func olderThan(c codexlog.Compaction, since time.Time) bool {

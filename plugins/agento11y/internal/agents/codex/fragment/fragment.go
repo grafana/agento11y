@@ -38,6 +38,10 @@ type Session struct {
 	ConversationTitle string `json:"conversationTitle,omitempty"`
 	StartedAt         string `json:"startedAt,omitempty"`
 	LastEventAt       string `json:"lastEventAt,omitempty"`
+	// CreatedAt is when this state was created, by whichever hook came first.
+	// StartedAt is only set by SessionStart, which a thread whose state was
+	// cleaned up or unreadable does not get again before its next turn.
+	CreatedAt string `json:"createdAt,omitempty"`
 	// PendingStartSource is the SessionStart source still to be stamped on
 	// the session's first turn. Only "clear" is kept: Codex starts a new
 	// session for /clear, and nothing else in the new session says so.
@@ -167,7 +171,7 @@ func UpdateSession(sessionID string, logger *log.Logger, mutate func(s *Session)
 	return fragmentstore.WithFileLock(SessionFilePath(sessionID), func() error {
 		s := LoadSessionTolerant(sessionID, logger)
 		if s == nil {
-			s = &Session{SessionID: sessionID}
+			s = &Session{SessionID: sessionID, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 		}
 		if !mutate(s) {
 			return nil
