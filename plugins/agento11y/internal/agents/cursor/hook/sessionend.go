@@ -188,11 +188,6 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 			delete(recordedCompactions, c.path)
 		}
 		for _, gid := range emittedIDs {
-			// The sweep exports turns whose stop export failed, so they
-			// count as the conversation's latest turn just as stop's do.
-			if frag := fragment.LoadTolerant(p.ConversationID, gid, logger); frag != nil {
-				rememberExportedTurn(frag, logger)
-			}
 			if err := fragment.Delete(p.ConversationID, gid); err != nil {
 				logger.Printf("sessionEnd: delete gen=%s: %v", gid, err)
 				allEmitted = false
@@ -274,6 +269,10 @@ func emitOneStranded(
 		AgentVersion:        cfg.AgentVersion,
 		Now:                 time.Now(),
 	})
+
+	// A stranded turn is finished and keeps its id through every retry, so it
+	// counts as the conversation's latest turn just as one stop saw does.
+	rememberFinishedTurn(frag, logger)
 
 	client, recorded, err := clientFor(generationID, frag)
 	if err != nil {

@@ -75,10 +75,18 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		Error:  stripJSONNull(p.Error),
 	}
 	claimed := claimCompactionParent(frag, logger)
+	saved := true
 	if err := fragment.Save(frag); err != nil {
+		saved = false
 		logger.Printf("stop: save pending status: %v", err)
-	} else if claimed != "" {
-		releasePendingCompaction(p.ConversationID, claimed, logger)
+	} else {
+		if claimed != "" {
+			releasePendingCompaction(p.ConversationID, claimed, logger)
+		}
+		// The turn is finished and reaches the backend under this id now or
+		// at the sessionEnd retry, so a compaction after it follows it either
+		// way.
+		rememberFinishedTurn(frag, logger)
 	}
 
 	if transportErr != nil {
@@ -144,7 +152,9 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if err := fragment.Delete(p.ConversationID, p.GenerationID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 	}
-	rememberExportedTurn(frag, logger)
+	if !saved {
+		rememberFinishedTurn(frag, logger)
+	}
 	logger.Printf("stop: emitted gen=%s stopReason=%s", p.GenerationID, mapped.StopStatus)
 }
 
@@ -180,11 +190,13 @@ func releasePendingCompaction(conversationID, claimed string, logger *log.Logger
 	}
 }
 
-// rememberExportedTurn saves an exported turn as the conversation's latest,
+// rememberFinishedTurn saves a finished turn as the conversation's latest,
 // which the next compaction takes as its parent and, when its payload names no
-// model, as its model. Stop and the sessionEnd sweep both call it. A turn the
-// sweep exports late is older than one stop already exported and is skipped.
-func rememberExportedTurn(frag *fragment.Fragment, logger *log.Logger) {
+// model, as its model. Stop calls it once the turn is saved for a retry or
+// exported, and the sessionEnd sweep before it exports a stranded turn, so a
+// turn waiting for a retry still counts. A turn the sweep exports late is
+// older than one stop already finished and is skipped.
+func rememberFinishedTurn(frag *fragment.Fragment, logger *log.Logger) {
 	at := timeutil.ParseTimestamp(frag.LastEventAt, time.Time{})
 	err := fragment.UpdateSession(frag.ConversationID, logger, func(s *fragment.Session) bool {
 		if last := timeutil.ParseTimestamp(s.LastTurnAt, time.Time{}); !last.IsZero() && at.Before(last) {

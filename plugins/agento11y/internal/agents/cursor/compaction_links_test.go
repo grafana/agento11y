@@ -1,0 +1,174 @@
+package cursor
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+)
+
+// linkHarness runs hook payloads for one conversation against a backend that
+// stores every generation it accepts. reject makes it refuse a batch.
+type linkHarness struct {
+	t    *testing.T
+	conv string
+	logs bytes.Buffer
+
+	mu          sync.Mutex
+	reject      func(g map[string]any) bool
+	generations []map[string]any
+}
+
+func newLinkHarness(t *testing.T, conv string) *linkHarness {
+	t.Helper()
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
+	t.Setenv("HOME", state)
+
+	h := &linkHarness{t: t, conv: conv}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Generations []map[string]any `json:"generations"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		for _, g := range request.Generations {
+			if h.reject != nil && h.reject(g) {
+				http.Error(w, "rejected", http.StatusBadRequest)
+				return
+			}
+		}
+		results := make([]map[string]any, 0, len(request.Generations))
+		for _, g := range request.Generations {
+			h.generations = append(h.generations, g)
+			results = append(results, map[string]any{"generation_id": g["id"], "accepted": true})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	t.Cleanup(server.Close)
+
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	t.Setenv("SIGIL_PROTOCOL", "http")
+	t.Setenv("SIGIL_USER_ID", "")
+	t.Setenv("SIGIL_TAGS", "")
+	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("AGENTO11Y_AUTO_CODING_AGENT_TAGS", "false")
+	return h
+}
+
+func (h *linkHarness) setReject(fn func(g map[string]any) bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.reject = fn
+}
+
+func (h *linkHarness) send(event map[string]any) {
+	h.t.Helper()
+	event["conversation_id"] = h.conv
+	raw, err := json.Marshal(event)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if err := Hook(context.Background(), bytes.NewReader(raw), &bytes.Buffer{}, log.New(&h.logs, "", 0)); err != nil {
+		h.t.Fatalf("Hook(%s): %v", event["hook_event_name"], err)
+	}
+}
+
+func (h *linkHarness) submit(generationID, at string) {
+	h.t.Helper()
+	h.send(map[string]any{"hook_event_name": "beforeSubmitPrompt", "generation_id": generationID, "prompt": "next step for Acme", "timestamp": at + ":01Z"})
+	h.send(map[string]any{"hook_event_name": "afterAgentResponse", "generation_id": generationID, "text": "done", "model": "gpt-5", "timestamp": at + ":02Z"})
+}
+
+func (h *linkHarness) stop(generationID, at string) {
+	h.t.Helper()
+	h.send(map[string]any{"hook_event_name": "stop", "generation_id": generationID, "model": "gpt-5", "status": "completed", "timestamp": at + ":03Z"})
+}
+
+func (h *linkHarness) turn(generationID, at string) {
+	h.t.Helper()
+	h.submit(generationID, at)
+	h.stop(generationID, at)
+}
+
+func (h *linkHarness) compact(generationID, at string, tokens int) {
+	h.t.Helper()
+	h.send(map[string]any{"hook_event_name": "preCompact", "generation_id": generationID, "model": "gpt-5", "trigger": "auto", "context_tokens": tokens, "timestamp": at})
+}
+
+func (h *linkHarness) sessionEnd(at string) {
+	h.t.Helper()
+	h.send(map[string]any{"hook_event_name": "sessionEnd", "reason": "window_close", "timestamp": at})
+}
+
+// exported lists the stored generations in order, and how often each id was
+// stored.
+func (h *linkHarness) exported() (order []string, byID map[string]map[string]any, count map[string]int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	byID = map[string]map[string]any{}
+	count = map[string]int{}
+	for _, g := range h.generations {
+		id := g["id"].(string)
+		if count[id] == 0 {
+			order = append(order, id)
+		}
+		byID[id] = g
+		count[id]++
+	}
+	return order, byID, count
+}
+
+func isCompactionGeneration(g map[string]any) bool {
+	tags, _ := g["tags"].(map[string]any)
+	return tags["cursor.call_kind"] == "compaction"
+}
+
+// A turn whose stop export fails is finished, and the sessionEnd sweep
+// exports it later under the same id. A compaction between that turn and the
+// next one follows it, not the turn before it.
+func TestHookCompactionAfterFailedStopLinksTheFinishedTurn(t *testing.T) {
+	h := newLinkHarness(t, "conv-acme")
+
+	h.turn("gen-1", "2026-11-06T10:00")
+	h.setReject(func(g map[string]any) bool { return g["id"] == "gen-2" })
+	h.turn("gen-2", "2026-11-06T10:10")
+	h.setReject(nil)
+	h.compact("gen-2", "2026-11-06T10:15:00Z", 150000)
+	h.turn("gen-3", "2026-11-06T10:20")
+	h.sessionEnd("2026-11-06T10:30:00Z")
+
+	order, byID, count := h.exported()
+	if len(order) != 4 || count["gen-2"] != 1 {
+		t.Fatalf("exported %v (%v), want gen-1, compaction, gen-3 and gen-2 from the sweep, each once\nhook log:\n%s", order, count, h.logs.String())
+	}
+	compaction := order[1]
+	if !isCompactionGeneration(byID[compaction]) {
+		t.Fatalf("second export %s is not the compaction: %v", compaction, order)
+	}
+	if got := parentIDs(byID[compaction]); !reflect.DeepEqual(got, []string{"gen-2"}) {
+		t.Errorf("compaction parents = %v, want the finished turn gen-2", got)
+	}
+	if got := parentIDs(byID["gen-3"]); !reflect.DeepEqual(got, []string{compaction}) {
+		t.Errorf("turn after the compaction parents = %v, want %s", got, compaction)
+	}
+}

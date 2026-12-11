@@ -158,9 +158,10 @@ func MapCompaction(in CompactionInputs) Mapped {
 	}
 	tagMap[CallKindTag] = CallKindCompaction
 
-	// The edge points at the last turn stop exported. preCompact's own
-	// generation_id can name a turn still in progress, which is not exported
-	// yet and may never be if the window closes first.
+	// The edge points at the last finished turn, which is exported or waits
+	// for the sessionEnd retry under its id. preCompact's own generation_id
+	// can name a turn still in progress, which may never finish if the window
+	// closes first.
 	var parents []string
 	if in.Session != nil && in.Session.LastGenerationID != "" {
 		parents = []string{in.Session.LastGenerationID}
