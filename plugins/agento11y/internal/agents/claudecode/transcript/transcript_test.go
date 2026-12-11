@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -385,7 +386,7 @@ func TestReadWithTitles(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := Titles{AI: "Flaky login test", Custom: "login flake"}
-	if titles != want {
+	if !reflect.DeepEqual(titles, want) {
 		t.Errorf("titles = %+v, want %+v", titles, want)
 	}
 	// Title lines stay out of the lines, so one never sits at the tail of a
@@ -480,7 +481,7 @@ func TestReadCompleteRecords(t *testing.T) {
 					if !reader.titles {
 						wantTitles = Titles{}
 					}
-					if pos != wantPos || titles != wantTitles {
+					if pos != wantPos || !reflect.DeepEqual(titles, wantTitles) {
 						t.Errorf("cursor/titles = %d/%+v, want %d/%+v", pos, titles, wantPos, wantTitles)
 					}
 					var uuids string
@@ -535,12 +536,12 @@ func TestReadCompleteResumesTail(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			path := writeTempFile(t, prefix+tt.tail)
 			lines, pos, titles, err := ReadCompleteWithTitles(path, 0)
-			if err != nil || pos != int64(len(prefix)) || len(lines) != 1 || titles != (Titles{}) {
+			if err != nil || pos != int64(len(prefix)) || len(lines) != 1 || !reflect.DeepEqual(titles, Titles{}) {
 				t.Fatalf("initial read = %d lines, cursor %d, titles %+v, error %v", len(lines), pos, titles, err)
 			}
 			for range 2 {
 				lines, again, titles, err := ReadCompleteWithTitles(path, pos)
-				if err != nil || again != pos || len(lines) != 0 || titles != (Titles{}) {
+				if err != nil || again != pos || len(lines) != 0 || !reflect.DeepEqual(titles, Titles{}) {
 					t.Fatalf("repeated read = %d lines, cursor %d, titles %+v, error %v", len(lines), again, titles, err)
 				}
 			}
@@ -549,7 +550,7 @@ func TestReadCompleteResumesTail(t *testing.T) {
 				t.Fatal(err)
 			}
 			lines, end, titles, err := ReadCompleteWithTitles(path, pos)
-			if err != nil || end != int64(len(content)) || titles != tt.titles {
+			if err != nil || end != int64(len(content)) || !reflect.DeepEqual(titles, tt.titles) {
 				t.Fatalf("resumed read cursor/titles/error = %d/%+v/%v", end, titles, err)
 			}
 			var uuids string
@@ -583,7 +584,7 @@ func TestLineOffsetsNotSerialized(t *testing.T) {
 func TestReadCompleteMissingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.jsonl")
 	lines, pos, titles, err := ReadCompleteWithTitles(path, 42)
-	if err == nil || len(lines) != 0 || pos != 42 || titles != (Titles{}) {
+	if err == nil || len(lines) != 0 || pos != 42 || !reflect.DeepEqual(titles, Titles{}) {
 		t.Fatalf("missing file = %v, %d, %+v, %v", lines, pos, titles, err)
 	}
 	_, pos, err = ReadComplete(path, 42)

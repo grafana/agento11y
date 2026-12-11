@@ -276,7 +276,7 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 				yield(HistoricalGeneration{}, err)
 				return
 			}
-			subLines, _, err := transcript.Read(subPath, 0)
+			subLines, _, subTitles, err := transcript.ReadWithTitles(subPath, 0)
 			if err != nil {
 				yield(HistoricalGeneration{}, fmt.Errorf("read claude subagent transcript %s: %w", subPath, err))
 				return
@@ -285,7 +285,11 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 			// they carry its title. The mapper never takes one from a subagent's
 			// own (sidechain) prompts.
 			sub := *st
-			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{}))
+			// A subagent's compactions link to its own turns, never the parent's.
+			sub.LastGenerationID, sub.LastModel = "", ""
+			// Only the subagent's compactions: its title lines are not the
+			// session's title.
+			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{Compactions: subTitles.Compactions}))
 		}
 
 		parents := subagent.ParentMap(claudeTranscripts(processed), refs)
@@ -401,6 +405,10 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 	gens, _ := mapper.Process(coalesced, st, mapper.Options{
 		SessionID: sess.SessionID,
 		Titles:    titles,
+		// The transcript is complete, so a compaction after the last turn
+		// belongs in the import too.
+		TrailingCompactions: true,
+		Subagent:            sourcePath != sess.SourcePath,
 		// Full capture, as the codex and cursor imports map: the exporter drops
 		// what the target's mode may not carry.
 		ContentCapture: agento11y.ContentCaptureModeFull,
@@ -446,6 +454,12 @@ func claudeTurnIndexes(coalesced []transcript.Line, gens []agento11y.Generation)
 	si := 0
 	for i, gen := range gens {
 		indexes[i] = next
+		// A compaction takes no turn number: counting it would renumber every
+		// later turn and give turns imported before this change new IDs. Its
+		// own ID differs from the next turn's through its turn ID.
+		if mapper.IsCompaction(gen) {
+			continue
+		}
 		inc := 1
 		if si < len(slots) && gen.ResponseID != "" && gen.ResponseID == slots[si].requestID {
 			inc = slots[si].groups

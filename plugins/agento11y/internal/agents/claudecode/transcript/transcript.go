@@ -47,6 +47,15 @@ type Line struct {
 	// as lines.
 	AITitle     string `json:"aiTitle"`
 	CustomTitle string `json:"customTitle"`
+	// Subtype names the kind of a "system" line. The reader keeps only
+	// "compact_boundary", and only as a Titles side record.
+	Subtype string `json:"subtype"`
+	// CompactMetadata is set on a compact_boundary line.
+	CompactMetadata *CompactMetadata `json:"compactMetadata,omitempty"`
+	// IsCompactSummary marks the user line Claude Code writes after a
+	// compaction: the summary the model continues from. The user did not type
+	// it, so the mapper must not export it as a prompt.
+	IsCompactSummary bool `json:"isCompactSummary"`
 
 	// StartOffset and EndOffset bound this record in the transcript file,
 	// including its line ending. Readers set them; JSON does not carry them.
@@ -60,6 +69,29 @@ type Line struct {
 	// AssistantSources preserves raw scope and source ranges through coalescing.
 	// It is transient; persisted tool state never includes these messages.
 	AssistantSources []Line `json:"-"`
+}
+
+// CompactMetadata is what Claude Code records about one context compaction.
+type CompactMetadata struct {
+	// Trigger is "manual" for /compact and "auto" when Claude Code compacted
+	// because the context was nearly full.
+	Trigger string `json:"trigger"`
+	// PreTokens and PostTokens are Claude Code's own count of the context
+	// before and after the compaction, not the compaction call's usage.
+	PreTokens  int64 `json:"preTokens"`
+	PostTokens int64 `json:"postTokens"`
+	DurationMs int64 `json:"durationMs"`
+	// Precomputed is true when Claude Code prepared the summary in the
+	// background before the context filled up.
+	Precomputed *bool `json:"precomputed,omitempty"`
+}
+
+// Compaction is one compact_boundary line and the summary that follows it.
+type Compaction struct {
+	Boundary Line
+	// Summary is the text of the isCompactSummary user line written right
+	// after the boundary, empty when that line was not in the read range.
+	Summary string
 }
 
 // AssistantMessage is the decoded message for type="assistant" lines.
@@ -162,12 +194,29 @@ type Titles struct {
 	// Custom is the name the user gave the session, with /rename or in the
 	// IDE (a "custom-title" line).
 	Custom string
+	// Compactions are the context compactions in the read range, in file
+	// order. They travel here rather than as lines because a boundary is not a
+	// turn: as a line it could sit at the tail of a read, where the Stop
+	// settle logic would wait on it, and every coalescing rule would have to
+	// learn to step over it. The mapper places each one between the turns by
+	// its file offset.
+	Compactions []Compaction
 }
 
-// note records the title an "ai-title" or "custom-title" line carries, and
-// ignores every other kind. An empty title changes nothing.
+// note records the title an "ai-title" or "custom-title" line carries and
+// the compact_boundary system lines, and ignores every other kind. An empty
+// title changes nothing.
 func (t *Titles) note(line Line) {
 	switch line.Type {
+	case "system":
+		if line.Subtype == "compact_boundary" {
+			// A boundary without metadata is still a compaction; it just
+			// carries no trigger or sizes.
+			if line.CompactMetadata == nil {
+				line.CompactMetadata = &CompactMetadata{}
+			}
+			t.Compactions = append(t.Compactions, Compaction{Boundary: line})
+		}
 	case "ai-title":
 		if v := strings.TrimSpace(line.AITitle); v != "" {
 			t.AI = v
@@ -177,6 +226,36 @@ func (t *Titles) note(line Line) {
 			t.Custom = v
 		}
 	}
+}
+
+// noteSummary attaches a compact summary line's text to the newest
+// compaction that has none yet. Claude Code writes the summary as the line
+// right after its boundary, so both always land in the same read.
+func (t *Titles) noteSummary(line Line) {
+	if len(t.Compactions) == 0 {
+		return
+	}
+	last := &t.Compactions[len(t.Compactions)-1]
+	if last.Summary != "" || line.StartOffset < last.Boundary.EndOffset {
+		return
+	}
+	var msg UserMessage
+	if json.Unmarshal(line.Message, &msg) != nil {
+		return
+	}
+	text, blocks, err := ParseUserContent(msg.Content)
+	if err != nil {
+		return
+	}
+	if text == "" {
+		for _, b := range blocks {
+			if b.Type == "text" && b.Text != "" {
+				text = b.Text
+				break
+			}
+		}
+	}
+	last.Summary = text
 }
 
 // Read reads JSONL lines from path starting at the given byte offset.
@@ -251,13 +330,16 @@ func readWithTitles(path string, offset int64, completeOnly bool) ([]Line, int64
 		// other kinds (ai-title, system, atis-latch, mode, ...); keeping any of
 		// them would let one sit at the tail of a read, where the Stop settle
 		// read mistakes it for a turn still landing.
+		line.StartOffset = start
+		line.EndOffset = pos
 		if line.Type != "user" && line.Type != "assistant" {
 			titles.note(line)
 			continue
 		}
 
-		line.StartOffset = start
-		line.EndOffset = pos
+		if line.IsCompactSummary {
+			titles.noteSummary(line)
+		}
 		lines = append(lines, line)
 	}
 
