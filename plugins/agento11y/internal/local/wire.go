@@ -200,13 +200,6 @@ type summaryRecord struct {
 	Generation     summaryGeneration `json:"generation"`
 }
 
-type summaryRecordWithoutTools struct {
-	ReceivedAt     string                `json:"received_at"`
-	GenerationID   string                `json:"generation_id"`
-	ConversationID string                `json:"conversation_id"`
-	Generation     summaryGenerationCore `json:"generation"`
-}
-
 func (r summaryRecord) generationID() string {
 	if strings.TrimSpace(r.GenerationID) != "" {
 		return r.GenerationID

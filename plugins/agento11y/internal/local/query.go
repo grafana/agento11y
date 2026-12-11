@@ -1537,19 +1537,37 @@ func scanLatestSummaryRecords(path string, visit func(summaryRecord)) (int, erro
 }
 
 func decodeSummaryRecord(line []byte) (summaryRecord, bool) {
-	var rec summaryRecord
-	if err := json.Unmarshal(line, &rec); err == nil {
-		return rec, true
+	var rec struct {
+		ReceivedAt     string             `json:"received_at"`
+		GenerationID   string             `json:"generation_id"`
+		ConversationID string             `json:"conversation_id"`
+		Generation     *summaryGeneration `json:"generation"`
 	}
-	var fallback summaryRecordWithoutTools
-	if err := json.Unmarshal(line, &fallback); err != nil {
+	if err := json.Unmarshal(line, &rec); err == nil {
+		if rec.Generation == nil {
+			return summaryRecord{}, false
+		}
+		return summaryRecord{
+			ReceivedAt:     rec.ReceivedAt,
+			GenerationID:   rec.GenerationID,
+			ConversationID: rec.ConversationID,
+			Generation:     *rec.Generation,
+		}, true
+	}
+	var fallback struct {
+		ReceivedAt     string                 `json:"received_at"`
+		GenerationID   string                 `json:"generation_id"`
+		ConversationID string                 `json:"conversation_id"`
+		Generation     *summaryGenerationCore `json:"generation"`
+	}
+	if err := json.Unmarshal(line, &fallback); err != nil || fallback.Generation == nil {
 		return summaryRecord{}, false
 	}
 	return summaryRecord{
 		ReceivedAt:     fallback.ReceivedAt,
 		GenerationID:   fallback.GenerationID,
 		ConversationID: fallback.ConversationID,
-		Generation:     summaryGeneration{summaryGenerationCore: fallback.Generation},
+		Generation:     summaryGeneration{summaryGenerationCore: *fallback.Generation},
 	}, true
 }
 
