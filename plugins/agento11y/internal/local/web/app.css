@@ -835,6 +835,28 @@
     .tools-chart-stack a { display: block; min-height: 2px; }
     .tools-chart-stack a:hover { filter: brightness(1.18); }
 
+    .viewer-github-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 30px;
+      padding: 0 10px;
+      border: 1px solid var(--border-medium);
+      border-radius: 2px;
+      background: var(--control-bg);
+      color: var(--fg2);
+      font-size: 12.5px;
+      font-weight: 500;
+      text-decoration: none;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .viewer-github-link:hover,
+    .viewer-github-link:focus-visible {
+      background: var(--action-hover);
+      color: var(--fg1);
+    }
+
     @media (max-width: 760px) {
       .viewer-header {
         --viewer-header-padding: 8px;
@@ -842,7 +864,7 @@
         --viewer-nav-gap: 8px;
         --viewer-nav-font-size: 12px;
       }
-      .viewer-wordmark-text, .viewer-header-divider { display: none; }
+      .viewer-wordmark-text, .viewer-header-divider, .viewer-github-label { display: none; }
       .tools-search { min-width: min(260px, calc(100vw - 80px)); flex: 1; }
       .tools-filter-spacer { display: none; }
       .tools-panel-caption { width: 100%; }
