@@ -53,7 +53,7 @@ func newCompactionQueue(all []transcript.Compaction, st *state.Session) compacti
 		if c.Boundary.StartOffset < st.Offset {
 			continue
 		}
-		if key := compactionKey(c.Boundary); key != "" && slices.Contains(st.ExportedCompactions, key) {
+		if slices.Contains(st.ExportedCompactions, compactionGenerationID(c.Boundary)) {
 			continue
 		}
 		q.items = append(q.items, c)
@@ -176,8 +176,7 @@ func compactionGenerationID(line transcript.Line) string {
 }
 
 // compactionKey is what identifies a compaction: its boundary line's UUID,
-// or its timestamp for a boundary without one. ExportedCompactions keeps the
-// same key, so both kinds are exported once.
+// or its timestamp for a boundary without one.
 func compactionKey(line transcript.Line) string {
 	if line.UUID != "" {
 		return line.UUID
@@ -193,15 +192,12 @@ func compactionIDFor(sessionID, key string) string {
 // when the last generation an earlier run exported was a compaction: /compact
 // right before quitting goes out at SessionEnd, and the turn after it only in
 // the run after a resume. The state keeps no flag for it; LastGenerationID
-// names a compaction exactly when it is the id of one of ExportedCompactions.
-func pendingCompactionParent(st *state.Session, sessionID string) string {
-	if st.LastGenerationID == "" {
-		return ""
-	}
-	for _, key := range st.ExportedCompactions {
-		if compactionIDFor(sessionID, key) == st.LastGenerationID {
-			return st.LastGenerationID
-		}
+// names a compaction exactly when it is one of ExportedCompactions, which
+// holds generation ids so the check does not depend on which session id the
+// hook or the transcript lines carry.
+func pendingCompactionParent(st *state.Session) string {
+	if st.LastGenerationID != "" && slices.Contains(st.ExportedCompactions, st.LastGenerationID) {
+		return st.LastGenerationID
 	}
 	return ""
 }
@@ -222,7 +218,7 @@ func noteStartSource(gen *agento11y.Generation, st *state.Session) {
 	st.StartSourceExported = true
 }
 
-// maxExportedCompactions bounds the remembered compaction keys. Only a
+// maxExportedCompactions bounds the remembered compaction ids. Only a
 // compaction after the last turn of a transcript is ever read twice, so the
 // newest ones suffice; the list is shared by the session transcript and its
 // subagents, and the cap keeps a very long session's state small.
