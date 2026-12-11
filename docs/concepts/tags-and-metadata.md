@@ -280,7 +280,7 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | `codex.compaction.window_number` | Codex's context window counter for the thread, when the rollout records it. | codex |
 | `codex.compaction.tokens_before`, `codex.compaction.tokens_after` | Context size the model last saw before the compaction, and Codex's own estimate of the compacted context after it. Not the compaction call's usage, which comes from the rollout's `token_usage_record` (`codex.token_usage.source=token_usage_record`). | codex |
 | `codex.session_start_source` | `clear` on the first generation of a session Codex started for `/clear`. Codex names no previous session, so there is no previous id. `/new` starts as `startup` and is not marked. | codex |
-| `copilot.compaction.reason` | `auto` (trigger `threshold`) or `manual`. Absent for any other trigger; `copilot.compaction.trigger` keeps the raw value. | copilot |
+| `copilot.compaction.reason` | `manual` for the `manual` trigger, `auto` for every other (`threshold` included); `copilot.compaction.trigger` keeps the raw value. | copilot |
 | `copilot.compaction.tokens_before`, `copilot.compaction.tokens_after`, `copilot.compaction.tokens_removed`, `copilot.compaction.messages_removed`, `copilot.compaction.token_limit` | Context size and what the compaction removed, as Copilot CLI reports it. | copilot |
 | `copilot.compaction.checkpoint_number`, `copilot.compaction.request_count` | Copilot's checkpoint number for the compaction, and how many model requests it took. | copilot |
 | `copilot.compaction.model_source` | `event` when Copilot named the compaction model, `session` when the turn's model was used, `unavailable` otherwise. | copilot |
