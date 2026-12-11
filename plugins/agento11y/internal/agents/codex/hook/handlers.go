@@ -539,6 +539,11 @@ func scanSessionCompactions(sessionID, path string, cfg config.Config, maxBytes 
 		for i := range next.Pending {
 			next.Pending[i].Summary = ""
 		}
+		if next.Trailing != nil {
+			trailing := *next.Trailing
+			trailing.Summary = ""
+			next.Trailing = &trailing
+		}
 	}
 	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
 		s.CompactionScan = &next
