@@ -58,6 +58,9 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 	if len(ids) == 0 && len(compactions) == 0 {
 		if allLocked {
 			finishConversation(p.ConversationID, logger)
+		} else {
+			// No turn is left, whatever the locked compactions do.
+			clearOpenTurn(p.ConversationID, logger)
 		}
 		return
 	}
@@ -159,11 +162,16 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 		}
 		emittedCompactions = append(emittedCompactions, c)
 	}
+	// turnsDone tracks the turns alone. Once every one is exported and
+	// removed, the open turn is closed even when a compaction stays for a
+	// later sweep, so a late tool hook cannot bring an exported turn back.
+	turnsDone := true
 	var emittedIDs []string
 	for _, gid := range ids {
 		emitted, ok := emitOneStranded(ctx, clientFor, session, p.ConversationID, gid, cfg, logger)
 		if !ok {
 			allEmitted = false
+			turnsDone = false
 		}
 		if emitted {
 			emittedIDs = append(emittedIDs, gid)
@@ -196,6 +204,7 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 			if err := fragment.Delete(p.ConversationID, gid); err != nil {
 				logger.Printf("sessionEnd: delete gen=%s: %v", gid, err)
 				allEmitted = false
+				turnsDone = false
 				continue
 			}
 			delete(recorded, gid)
@@ -212,6 +221,9 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 	if allEmitted && flushOK {
 		finishConversation(p.ConversationID, logger)
 	} else {
+		if turnsDone && flushOK {
+			clearOpenTurn(p.ConversationID, logger)
+		}
 		logger.Printf("sessionEnd: preserving conv=%s for retry (emitted=%v flushed=%v)",
 			p.ConversationID, allEmitted, flushOK)
 	}

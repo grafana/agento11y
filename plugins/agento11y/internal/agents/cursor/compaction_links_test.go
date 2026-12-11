@@ -7,11 +7,13 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
@@ -347,5 +349,39 @@ func TestHookRedeliveredCompactionKeepsItsEdge(t *testing.T) {
 		}
 	}
 	h.mu.Unlock()
+	h.assertNoCycles()
+}
+
+// A sweep that cannot lock a compaction record, because a preCompact still
+// holds it, still exports the stranded turn. It must also close that turn, so
+// a late Grok Build tool hook, which names the conversation instead of the
+// turn, does not bring the turn back and make the next sweep export it again.
+func TestHookSweepClosesTheOpenTurnWhenACompactionIsLocked(t *testing.T) {
+	h := newLinkHarness(t, "conv-lumen")
+
+	h.turn("gen-1", "2026-11-12T07:00")
+	h.submit("gen-2", "2026-11-12T07:10")
+	h.setReject(isCompactionGeneration)
+	h.compact("gen-2", "2026-11-12T07:10:30Z", 130000)
+	h.setReject(nil)
+	paths := fragment.CompactionFilePaths("conv-lumen")
+	if len(paths) != 1 {
+		t.Fatalf("saved compactions = %v, want one\nhook log:\n%s", paths, h.logs.String())
+	}
+	// Another hook holds the record.
+	if err := os.WriteFile(paths[0]+".lock", []byte("pid=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.sessionEnd("2026-11-12T07:15:00Z")
+	h.send(map[string]any{"hook_event_name": "postToolUse", "generation_id": "conv-lumen", "tool_name": "Shell", "tool_use_id": "call-1", "timestamp": "2026-11-12T07:15:05Z"})
+	if err := os.Remove(paths[0] + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	h.sessionEnd("2026-11-12T07:20:00Z")
+
+	order, _, count := h.exported()
+	if count["gen-2"] != 1 {
+		t.Fatalf("gen-2 stored %d times, want once (exported %v)\nhook log:\n%s", count["gen-2"], order, h.logs.String())
+	}
 	h.assertNoCycles()
 }
