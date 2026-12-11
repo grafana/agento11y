@@ -446,6 +446,7 @@ export interface HistoryOffer {
 
 /** historySessionJSON in history.go: one discovered session, with no text. */
 interface HistorySession {
+  agent?: string;
   session_id: string;
   title: string;
   workspace: string;
@@ -459,13 +460,30 @@ interface HistorySession {
 }
 
 interface HistorySkipped {
+  agent?: string;
   session_id: string;
   reason: string;
 }
 
-/** GET /api/v1/history/plan. */
+/** historyPlanAgent in history.go: one agent's share of a plan. */
+export interface HistoryPlanAgent {
+  agent: string;
+  display_name: string;
+  sessions: number;
+  turns: number;
+  approx_turns: boolean;
+  /** Discovery warnings for this agent's sources. */
+  warnings?: string[];
+}
+
+/**
+ * GET /api/v1/history/plan. Without an agent the plan covers every agent:
+ * `agent` is empty, `sessions` lists them all and `agents` breaks the counts
+ * down per agent.
+ */
 export interface HistoryPlan {
   agent: string;
+  agents?: HistoryPlanAgent[];
   since: string;
   until: string;
   sessions: HistorySession[];
@@ -473,10 +491,27 @@ export interface HistoryPlan {
   warnings: string[];
 }
 
-/** ImportRun in history.go: the state of one backfill. */
+/** ImportAgentRun in history.go: one agent's share of a run. */
+export interface ImportAgentRun {
+  agent: string;
+  display_name: string;
+  selected: number;
+  sessions: number;
+  imported: number;
+  skipped: number;
+  failed: number;
+}
+
+/**
+ * ImportRun in history.go: the state of one backfill. `agent` is empty for a
+ * run over several agents; `agents` breaks its counters down per agent.
+ */
 export interface ImportRun {
   run_id: string;
   agent: string;
+  agents?: ImportAgentRun[];
+  /** The agent being imported while the run is running. */
+  current_agent?: string;
   /** "pending", "running", "completed", "failed" or "cancelled". */
   status: string;
   discovered: number;

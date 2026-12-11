@@ -1,7 +1,7 @@
 // Package entry implements the shared CLI entrypoint behind the
 // cmd/agento11y and cmd/agento11y binaries. Both commands are the same single
-// binary used by the Claude Code, Codex, Copilot, Cursor, OpenCode, pi, and
-// Vibe agent plugins. It accepts:
+// binary used by the Claude Code, Codex, Copilot, Grok Build (formerly
+// Cursor), OpenCode, pi, and Vibe agent plugins. It accepts:
 //
 //	agento11y <agent> hook                                            — dispatch a JSON hook payload on stdin to <agent>
 //	agento11y claude   [--local|--no-local] [--tag k=v] [-- args...]  — exec claude after bootstrapping the agento11y-claude-code plugin
@@ -10,14 +10,14 @@
 //	agento11y opencode [--local|--no-local] [--tag k=v] [-- args...]  — exec opencode after bootstrapping the @grafana/agento11y-opencode plugin
 //	agento11y pi       [--local|--no-local] [--tag k=v] [-- args...]  — exec pi after bootstrapping the @grafana/agento11y-pi extension
 //	agento11y vibe     [--local|--no-local] [--tag k=v] [-- args...]  — exec vibe after installing the sigil hook in vibe's hooks.toml
-//	agento11y cursor   install|uninstall                              — wire (or remove) the Cursor hook in ~/.cursor/hooks.json
+//	agento11y grok-build install|uninstall                            — wire (or remove) the Grok Build hook in ~/.cursor/hooks.json (`cursor` is an alias)
 //	agento11y chatgpt  install [--json]|uninstall                     — register (or remove) the agento11y-codex plugin for the ChatGPT desktop app
 //	agento11y claude   install [--json]                               — register the Claude Code plugin without launching or prompting
 //	agento11y harbor   [run] -- <harbor run arguments>                — run Harbor with live experiment publishing
 //	agento11y harbor   export <job-directory> [flags]                 — publish a completed Harbor job
 //	agento11y agents   reconcile --agents all|name[,name...] --json   — reconcile registered noninteractive installers
 //	agento11y local start|open|status [--json]|stop|restart           — manage the local capture daemon
-//	agento11y history import <agent> [flags]                          — backfill an agent's existing local sessions
+//	agento11y history import [agent] [flags]                          — backfill existing local sessions, every agent's by default
 //	agento11y skills list|show <name>                                 — print an agent skill bundled into this binary
 //	agento11y help                                                    — print the expanded command list
 //	agento11y --version                                               — print the build version
@@ -194,10 +194,25 @@ var agents = map[string]agentHook{
 	"claude-code": claudecode.Hook,
 	"codex":       codex.Hook,
 	"copilot":     copilot.Hook,
-	"cursor":      cursor.Hook,
+	"grok-build":  cursor.Hook,
 	"vibe":        vibe.Hook,
 	agy.HookAgent: agy.Hook,
 	"kiro":        kiro.Hook,
+}
+
+// agentAliases maps an older argv agent name to its canonical one. Cursor was
+// renamed Grok Build, and every hooks.json entry agento11y has written calls
+// `<bin> cursor hook`, so that name keeps working for good.
+var agentAliases = map[string]string{
+	"cursor": "grok-build",
+}
+
+// canonicalAgent resolves an argv agent name through agentAliases.
+func canonicalAgent(name string) string {
+	if canonical, ok := agentAliases[name]; ok {
+		return canonical
+	}
+	return name
 }
 
 // launchers maps the argv name to its launcher adapter. Launchers are
@@ -576,7 +591,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		return
 	}
 
-	agent, verb := args[0], args[1]
+	agent, verb := canonicalAgent(args[0]), args[1]
 	hook, ok := agents[agent]
 	if !ok {
 		_, _ = fmt.Fprintf(stderr, "agento11y: unknown agent %q\n", agent)
@@ -584,11 +599,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		return
 	}
 
-	// Cursor has no launcher (it is a GUI app), so `agento11y cursor install`
-	// wires its hooks directly. This branch sits before the generic
-	// non-`hook` verb rejection below so `install`/`uninstall` reach the
-	// installer while `agento11y cursor hook` still falls through to dispatch.
-	if agent == "cursor" && (verb == "install" || verb == "uninstall") {
+	// Grok Build has no launcher (it is a GUI app), so `agento11y grok-build
+	// install` (or the `cursor` alias) wires its hooks directly. This branch
+	// sits before the generic non-`hook` verb rejection below so
+	// `install`/`uninstall` reach the installer while `agento11y grok-build
+	// hook` still falls through to dispatch.
+	if agent == "grok-build" && (verb == "install" || verb == "uninstall") {
 		runCursorInstall(verb, stdout, stderr)
 		return
 	}
@@ -961,8 +977,8 @@ func readTokenStdin(fs *flag.FlagSet, endpoint, tenant string, hasBlock bool, st
 	return token, true
 }
 
-// runCursorInstall handles `agento11y cursor install` and `sigil cursor
-// uninstall`. install wires agento11y's hook into ~/.cursor/hooks.json and, when
+// runCursorInstall handles `agento11y grok-build install` and `agento11y
+// grok-build uninstall`, and the same verbs under the `cursor` alias. install wires agento11y's hook into ~/.cursor/hooks.json and, when
 // the selected transport's connection is missing, chains the interactive login
 // prompt the same way the launchers do; uninstall removes the
 // hook entries.
@@ -971,19 +987,19 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	// $XDG_CONFIG_HOME/agento11y/config.env still enables file logging, and
 	// before HasCredentials so dotenv-supplied credentials are visible.
 	fileEnv := dotenv.ApplyEnv(nil)
-	logger, closeLog := cli.InitLogger("cursor")
+	logger, closeLog := cli.InitLogger("grok-build")
 	defer closeLog()
 
 	if verb == "uninstall" {
 		if err := cursorUninstall(stdout, stderr, logger); err != nil {
-			logger.Printf("cursor uninstall: %v", err)
+			logger.Printf("grok-build uninstall: %v", err)
 			_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
 			exit(1)
 		}
 		return
 	}
 
-	protocol, err := selectLaunchTransport("cursor")
+	protocol, err := selectLaunchTransport("grok-build")
 	localValue, _, _ := envconfig.LookupEnv("LOCAL")
 	localMode := envconfig.ParseBool(localValue)
 	localOTLP := ""
@@ -1000,7 +1016,7 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	}
 
 	if err := cursorInstall(stdout, stderr, logger); err != nil {
-		logger.Printf("cursor install: %v", err)
+		logger.Printf("grok-build install: %v", err)
 		_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
 		exit(1)
 		return
@@ -1020,9 +1036,9 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 		})
 		switch {
 		case err == nil && result.LocalMode:
-			_, _ = fmt.Fprintln(stderr, "agento11y: Cursor hook now captures sessions locally")
+			_, _ = fmt.Fprintln(stderr, "agento11y: Grok Build hook now captures sessions locally")
 		case err == nil && result.UsesLocalDaemon:
-			_, _ = fmt.Fprintln(stderr, "agento11y: Cursor hook now captures sessions locally and forwards them to Grafana Cloud")
+			_, _ = fmt.Fprintln(stderr, "agento11y: Grok Build hook now captures sessions locally and forwards them to Grafana Cloud")
 		case err == nil, errors.Is(err, login.ErrNotInteractive):
 			// either succeeded or no TTY; nothing to report.
 		case errors.Is(err, login.ErrAborted):
@@ -1264,7 +1280,7 @@ func parseReconcileAgents(raw string, available map[string]agentinstall.Spec, av
 	for name := range strings.SplitSeq(raw, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
-			usageError(stderr, "agents reconcile", "--agents contains an empty name; use a comma-separated list such as claude,cursor")
+			usageError(stderr, "agents reconcile", "--agents contains an empty name; use a comma-separated list such as claude,grok-build")
 			exit(2)
 			return nil, false
 		}
@@ -1273,6 +1289,7 @@ func parseReconcileAgents(raw string, available map[string]agentinstall.Spec, av
 			exit(2)
 			return nil, false
 		}
+		name = canonicalAgent(name)
 		if seen[name] {
 			usageError(stderr, "agents reconcile", fmt.Sprintf("--agents repeats %q; name each agent once", name))
 			exit(2)

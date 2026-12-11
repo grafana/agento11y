@@ -27,7 +27,7 @@ import (
 
 // buildClient passes the cursor User-Agent token to the emit package; this guards the
 // wiring end to end through a real export request.
-func TestEmitGenerationSendsCursorUserAgent(t *testing.T) {
+func TestEmitGenerationSendsGrokBuildUserAgent(t *testing.T) {
 	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	var gotUA string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,8 +79,8 @@ func TestEmitGenerationSendsCursorUserAgent(t *testing.T) {
 	}
 	_ = client.Shutdown(ctx)
 
-	if !strings.HasPrefix(gotUA, "agento11y-plugin-cursor/") {
-		t.Fatalf("User-Agent = %q, want agento11y-plugin-cursor/ prefix", gotUA)
+	if !strings.HasPrefix(gotUA, "agento11y-plugin-grok-build/") {
+		t.Fatalf("User-Agent = %q, want agento11y-plugin-grok-build/ prefix", gotUA)
 	}
 }
 
@@ -139,6 +139,7 @@ func TestBuildClientAttachesAutoTags(t *testing.T) {
 		envID       string
 		explicitTag string
 		disableAuto bool
+		account     string
 		wantID      string
 		wantUser    string
 	}{
@@ -198,6 +199,16 @@ func TestBuildClientAttachesAutoTags(t *testing.T) {
 			disableAuto: true, wantID: "alice@example.com",
 		},
 		{
+			name:    "headless payload falls back to the signed-in account",
+			payload: Payload{WorkspaceRoots: []string{workspace}},
+			account: "seat@example.com", wantID: "seat@example.com", wantUser: "seat@example.com",
+		},
+		{
+			name:    "payload email wins over the signed-in account",
+			payload: Payload{WorkspaceRoots: []string{workspace}, UserEmail: "alice@example.com"},
+			account: "seat@example.com", wantID: "alice@example.com", wantUser: "alice@example.com",
+		},
+		{
 			name:    "no identity leaves the user tag off",
 			payload: Payload{WorkspaceRoots: []string{workspace}},
 		},
@@ -212,6 +223,7 @@ func TestBuildClientAttachesAutoTags(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			gotTags = nil
 			gotMetadata = nil
+			stubAccountEmail(t, tc.account)
 			t.Setenv("AGENTO11Y_USER_ID", tc.envID)
 			t.Setenv("AGENTO11Y_TAGS", "")
 			if tc.explicitTag != "" {

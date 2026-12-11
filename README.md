@@ -8,7 +8,7 @@
 
 ## Coding agent observability
 
-Capture sessions from the coding agents you already use — Cursor, Claude Code, Codex, Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity, experimental Kiro CLI, and others — so you can observe usage, cost, tokens, and tools across all of them in one place.
+Capture sessions from the coding agents you already use — Claude Code, Codex, Grok Build (formerly Cursor), Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity, experimental Kiro CLI, and others — so you can observe usage, cost, tokens, and tools across all of them in one place.
 
 For Hermes, use its separate [Python plugin guide](plugins/hermes/README.md). The shared launcher does not support Hermes.
 
@@ -168,6 +168,7 @@ The getting-started quickstarts each make a real LLM call and record the generat
 |-------|---------|
 | Go | [`examples/getting-started/go/`](examples/getting-started/go/) |
 | Go hooks and guards | [`examples/getting-started/go-hooks/`](examples/getting-started/go-hooks/) |
+| Go decision spans (experimental, no LLM call) | [`examples/getting-started/go-decisions/`](examples/getting-started/go-decisions/) |
 | Python | [`examples/getting-started/python/`](examples/getting-started/python/) |
 | Python hooks and guards | [`examples/getting-started/python-hooks/`](examples/getting-started/python-hooks/) |
 | Python (multi-agent) | [`examples/getting-started/python-multi-agent/`](examples/getting-started/python-multi-agent/) |

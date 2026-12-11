@@ -132,13 +132,13 @@ await agento11y.startGeneration(
 
 ## Built-in tags from the agent launchers
 
-The coding-agent plugins (claude-code, codex, copilot, cursor, opencode, pi, vibe) add tags of their own to every generation, on top of whatever you set in `AGENTO11Y_TAGS`. A built-in key wins if you set the same key yourself. A tag is left off when the launcher has no value for it, so a missing key means "unknown" rather than "false".
+The coding-agent plugins (claude-code, codex, copilot, grok-build, opencode, pi, vibe) add tags of their own to every generation, on top of whatever you set in `AGENTO11Y_TAGS`. A built-in key wins if you set the same key yourself. A tag is left off when the launcher has no value for it, so a missing key means "unknown" rather than "false".
 
 | Tag | Value | Emitted by |
 | --- | --- | --- |
 | `cwd` | Working directory of the session. For pi, the directory pi was launched from, which can be a subdirectory of the repo. Left out under `metadata_only`, because the absolute path usually contains the OS account name. In local mode the viewer keeps it, and the daemon drops it from the reduced copy it forwards in every mode but `full`. | all launchers |
 | `git.branch` | Branch checked out in that directory, or a short commit SHA when HEAD is detached. Omitted outside a git checkout. | all launchers |
-| `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, cursor, opencode |
+| `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, grok-build, opencode |
 | `pi.call_kind` | The host made this model call outside a user turn: `compaction` for context compaction, `branch_summary` for a tree-navigation summary. Absent on ordinary turns. | pi |
 | `opencode.call_kind` | `compaction` for a separate OpenCode 2 compaction generation. Absent on ordinary turns. | opencode v2 |
 
@@ -169,7 +169,7 @@ AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo   # `all` is also accepted
 
 | Name | Tag key | Value |
 | --- | --- | --- |
-| `user` | `user` | `AGENTO11Y_USER_ID` if set, then the identity the host agent knows (the signed-in Claude Code, Codex, or Cursor account). Without either, no `user` tag is attached, so an automatic `user` tag is the session's user ID cut to its first 128 characters. |
+| `user` | `user` | `AGENTO11Y_USER_ID` if set, then the identity the host agent knows (the signed-in Claude Code, Codex, or Grok Build account). Without either, no `user` tag is attached, so an automatic `user` tag is the session's user ID cut to its first 128 characters. |
 | `repo` | `repo` | `owner/name` from the `origin` remote of the checkout. A nested namespace stays whole (`group/subgroup/name`). Without an origin remote, the name of the checkout directory. |
 | `branch` | `git.branch` | Branch checked out in the session's directory, or a short commit SHA on detached HEAD. |
 
@@ -206,7 +206,7 @@ Disabling automatic tags does not disable account identity.
 | --- | --- | --- |
 | Claude Code | Account file selected for its config directory | Uses the selected file only; see selection rules below |
 | Codex | Existing `auth.json` email fields | No keyring or ephemeral-auth lookup |
-| Cursor | Saved session email, then current hook email | Uses the first nonblank email |
+| Grok Build (formerly Cursor) | Saved session email, then current hook email, then the app's signed-in account | Uses the first nonblank email. Headless sessions send no hook email, so they use the account the app caches in `Cursor/User/globalStorage/state.vscdb` under the OS config directory |
 | OpenCode | No account lookup | Credential resolution can refresh tokens; private database access is deferred |
 | Pi | No account lookup | Supported extension APIs do not expose passive effective-account email |
 | Copilot | No account lookup | Inspected account/status fields expose login, not email |
@@ -234,7 +234,7 @@ Enabling these names is a deliberate trade. Read this first:
 - The `user` value is commonly a work email address. It becomes a Prometheus label and is kept for the metric retention period, which is longer than most log retention. Enable it only where storing that address in metrics is acceptable.
 - Every distinct combination of values is one more time series. Users multiply by repositories multiply by branches, and branch names are the fastest-growing of the three: a team that creates a branch per ticket adds a series per ticket, forever.
 - `repo` and `user` are usually bounded per organization. `branch` is not. Set `AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo` first and add `branch` only if you need per-branch cost.
-- In the pi and opencode plugins the client is built once per session, so their metric labels freeze at session start. A checkout that changes mid-session keeps the label it started with. The hook-based agents (claude-code, codex, copilot, cursor, vibe) build a client per invocation and follow the checkout.
+- In the pi and opencode plugins the client is built once per session, so their metric labels freeze at session start. A checkout that changes mid-session keeps the label it started with. The hook-based agents (claude-code, codex, copilot, grok-build, vibe) build a client per invocation and follow the checkout.
 
 For Hermes, automatic tags use the same opt-in and allowlist contract, but unsupported names and an inactive allowlist are currently ignored without logging. No per-generation branch override is added. Removing content with `metadata_only` does not remove tags; enabling user or repository labels still exposes those values.
 

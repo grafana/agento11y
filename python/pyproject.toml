@@ -20,6 +20,7 @@ dependencies = [
 otel = ["opentelemetry-util-genai>=1.2b0,<1.3b0"]
 dev = [
   "grpcio-tools>=1.80.0",
+  "jsonschema>=4.23.0",
   "pytest>=8.2.0",
 ]
 

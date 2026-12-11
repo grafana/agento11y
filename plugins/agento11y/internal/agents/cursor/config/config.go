@@ -31,7 +31,7 @@ type Config struct {
 	Debug               bool
 	// AgentName is the identity every generation and guard request reports.
 	// Load resolves it from AGENTO11Y_AGENT_NAME, then SIGIL_AGENT_NAME, and
-	// falls back to "cursor". Read it through Agent.
+	// falls back to "grok-build". Read it through Agent.
 	AgentName string
 	// AgentVersion overrides the version the session reports when non-empty.
 	// Load resolves it from AGENTO11Y_AGENT_VERSION, then SIGIL_AGENT_VERSION;
@@ -39,7 +39,7 @@ type Config struct {
 	AgentVersion string
 }
 
-// Agent returns the resolved agent identity, or "cursor" when AgentName is
+// Agent returns the resolved agent identity, or "grok-build" when AgentName is
 // blank because the Config was built without Load. The mapper applies the same
 // fallback, so a guard request and the generation it guards cannot disagree.
 func (c Config) Agent() string {

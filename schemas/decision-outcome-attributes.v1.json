@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/grafana/agento11y/main/schemas/decision-outcome-attributes.v1.json",
+  "title": "Decision outcome span attributes (experimental, version 1)",
+  "description": "Span attributes of one decision outcome span, as an object of attribute key to value. agento11y.decision.outcome_of selects the outcome path. Other attributes, such as SDK identity, may also be present.",
+  "type": "object",
+  "required": [
+    "agento11y.record",
+    "agento11y.decision.outcome_of",
+    "agento11y.decision.name",
+    "agento11y.decision.outcome"
+  ],
+  "properties": {
+    "agento11y.record": { "const": "true" },
+    "agento11y.decision.outcome_of": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[\\x21-\\x7e]+$"
+    },
+    "agento11y.decision.name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z0-9][a-z0-9_.:-]*$"
+    },
+    "agento11y.decision.outcome": { "$ref": "#/$defs/lowName" },
+    "agento11y.decision.reason_code": { "$ref": "#/$defs/lowName" },
+    "agento11y.decision.correlation_id": { "type": "string", "minLength": 1 },
+    "agento11y.decision.outcome.value": { "type": "number" },
+    "gen_ai.operation.name": false
+  },
+  "$defs": {
+    "lowName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_.:-]*$"
+    }
+  }
+}

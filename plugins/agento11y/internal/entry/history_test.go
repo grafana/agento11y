@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -118,12 +119,6 @@ func TestHistoryArgumentValidation(t *testing.T) {
 			args:       []string{"history", "export"},
 			wantExit:   2,
 			wantStderr: `unknown history verb "export"`,
-		},
-		{
-			name:       "no agent",
-			args:       []string{"history", "import"},
-			wantExit:   2,
-			wantStderr: "usage: agento11y history import",
 		},
 		{
 			name:       "unknown agent",
@@ -624,23 +619,41 @@ func TestHistoryOpenCodeSelectedSourceChanges(t *testing.T) {
 }
 
 func TestHistoryAutoDryRunDiscoversEveryRegisteredAgent(t *testing.T) {
-	withHistoryNow(t)
-	writeClaudeHistory(t, "sess-recent", 24*time.Hour)
+	// No agent and auto are the same command.
+	for _, args := range [][]string{
+		{"history", "import", "auto", "--dry-run"},
+		{"history", "import", "--dry-run"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			withHistoryNow(t)
+			writeClaudeHistory(t, "sess-recent", 24*time.Hour)
 
-	stdout, stderr, code := runHistory(t, "history", "import", "auto", "--dry-run")
-	if code != nil {
-		t.Fatalf("exit = %d, stderr=%s", *code, stderr)
-	}
-	if !strings.Contains(stdout, "Claude Code history") || !strings.Contains(stdout, "planned: 1 sessions") {
-		t.Fatalf("auto plan did not include discovered Claude history:\n%s", stdout)
-	}
-	for _, spec := range history.Specs() {
-		if !strings.Contains(stdout, spec.DisplayName+" history") {
-			t.Errorf("auto plan did not include %s:\n%s", spec.DisplayName, stdout)
-		}
-	}
-	if !strings.Contains(stdout, "Dry run: nothing was decoded, exported, or stored.") {
-		t.Fatalf("auto dry run did not state its safety guarantee:\n%s", stdout)
+			stdout, stderr, code := runHistory(t, args...)
+			if code != nil {
+				t.Fatalf("exit = %d, stderr=%s", *code, stderr)
+			}
+			if !strings.Contains(stdout, "Claude Code history") || !strings.Contains(stdout, "planned: 1 sessions") {
+				t.Fatalf("plan did not include discovered Claude history:\n%s", stdout)
+			}
+			// An agent with nothing found is named once in a shared line
+			// rather than given a heading of its own.
+			var empty string
+			for line := range strings.SplitSeq(stdout, "\n") {
+				if _, names, ok := strings.Cut(line, "No history found: "); ok {
+					empty = names
+				}
+			}
+			for _, spec := range history.Specs() {
+				heading := strings.Contains(stdout, spec.DisplayName+" history")
+				listed := slices.Contains(strings.Split(empty, ", "), spec.DisplayName)
+				if heading == listed {
+					t.Errorf("%s: heading=%t, in the no-history line=%t; want exactly one:\n%s", spec.DisplayName, heading, listed, stdout)
+				}
+			}
+			if !strings.Contains(stdout, "Dry run: nothing was decoded, exported, or stored.") {
+				t.Fatalf("dry run did not state its safety guarantee:\n%s", stdout)
+			}
+		})
 	}
 }
 
@@ -650,7 +663,7 @@ func TestHistoryAutoImportsSelectedAgentPlans(t *testing.T) {
 	var exported int
 	withStubHistoryExporter(t, &exported)
 
-	stdout, stderr, code := runHistory(t, "history", "import", "auto", "--local", "--all", "--yes")
+	stdout, stderr, code := runHistory(t, "history", "import", "--local", "--all", "--yes")
 	if code != nil {
 		t.Fatalf("exit = %d, stderr=%s", *code, stderr)
 	}
@@ -659,6 +672,72 @@ func TestHistoryAutoImportsSelectedAgentPlans(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "Imported 1 turns from 1 sessions") {
 		t.Fatalf("auto import summary missing:\n%s", stdout)
+	}
+}
+
+// writeCodexHistory writes a one-turn Codex rollout whose last activity is age
+// before the pinned clock, under the isolated HOME.
+func writeCodexHistory(t *testing.T, sessionID string, age time.Duration) {
+	t.Helper()
+	last := historyFixedNow.Add(-age).UTC()
+	record := func(at time.Time, typ string, payload map[string]any) string {
+		data, err := json.Marshal(map[string]any{"timestamp": at.Format(time.RFC3339), "type": typ, "payload": payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data) + "\n"
+	}
+	start := last.Add(-time.Minute)
+	body := record(start, "session_meta", map[string]any{"id": sessionID, "cwd": "/work/repo"}) +
+		record(start, "turn_context", map[string]any{"turn_id": "turn-1", "cwd": "/work/repo", "model": "gpt-5.5"}) +
+		record(start.Add(time.Second), "event_msg", map[string]any{"type": "user_message", "message": "run the tests"}) +
+		record(last, "response_item", map[string]any{
+			"type": "message", "role": "assistant",
+			"content": []map[string]any{{"type": "output_text", "text": "The tests pass."}},
+		}) +
+		record(last, "event_msg", map[string]any{
+			"type": "token_count",
+			"info": map[string]any{
+				"total_token_usage": map[string]any{"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+				"last_token_usage":  map[string]any{"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+			},
+		})
+	path := filepath.Join(os.Getenv("HOME"), ".codex", "sessions", last.Format("2006"), last.Format("01"), last.Format("02"),
+		"rollout-"+last.Format("2006-01-02T15-04-05")+"-"+sessionID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, last, last); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHistoryImportWithoutAnAgentImportsEveryAgent(t *testing.T) {
+	isolateDotenvHome(t)
+	withHistoryNow(t)
+	writeClaudeHistory(t, "sess-claude", 24*time.Hour)
+	writeCodexHistory(t, "sess-codex", 48*time.Hour)
+	var exported int
+	withStubHistoryExporter(t, &exported)
+
+	stdout, stderr, code := runHistory(t, "history", "import", "--local", "--all", "--yes")
+	if code != nil {
+		t.Fatalf("exit = %d, stderr=%s", *code, stderr)
+	}
+	if exported != 2 {
+		t.Fatalf("exported = %d, want one turn from each agent", exported)
+	}
+	for _, want := range []string{
+		"  Claude Code: 1 turns from 1 sessions (0 already imported, 0 failed)",
+		"  Codex: 1 turns from 1 sessions (0 already imported, 0 failed)",
+		"Imported 2 turns from 2 sessions (0 already imported, 0 failed).",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("summary is missing %q:\n%s", want, stdout)
+		}
 	}
 }
 

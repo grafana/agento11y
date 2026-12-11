@@ -27,8 +27,9 @@ var errCursorStop = errors.New("cursor_stop_error")
 
 // AgentName is the default value reported as `agent_name` on every emitted
 // generation. AGENTO11Y_AGENT_NAME overrides it per run through
-// Inputs.AgentName.
-const AgentName = "cursor"
+// Inputs.AgentName. It was "cursor" until Cursor was renamed Grok Build;
+// setting AGENTO11Y_AGENT_NAME=cursor keeps the old name.
+const AgentName = "grok-build"
 
 // StopStatus is the normalized stop reason ("completed" / "aborted" / "error").
 type StopStatus string
@@ -60,7 +61,7 @@ type Inputs struct {
 	// SkipPromptRedaction exports the user prompt without redaction. The zero
 	// value redacts; envconfig.ResolveRedactInput owns the policy.
 	SkipPromptRedaction bool
-	// AgentName overrides the exported agent identity. Blank means "cursor".
+	// AgentName overrides the exported agent identity. Blank means "grok-build".
 	AgentName string
 	// AgentVersion overrides the version the session reports when non-empty,
 	// so AGENTO11Y_AGENT_VERSION applies to Cursor as it does to the other
@@ -129,7 +130,7 @@ func MapFragment(in Inputs) Mapped {
 		// The hook payload carries no CLI-versus-IDE marker, so the product
 		// name is the entrypoint, as Codex hardcodes "codex". Background
 		// agents are already their own tag.
-		Entrypoint:        "cursor",
+		Entrypoint:        AgentName,
 		WorkspaceRoot:     workspaceRoot,
 		Cwd:               firstToolCwd(frag.Tools),
 		GitBranch:         gitbranch.Resolve(workspaceRoot),
@@ -343,8 +344,8 @@ func extractCallError(stop *StopInput, red *redact.Redactor) error {
 
 // resolveUserID picks the user id for emitted generations: SIGIL_USER_ID
 // override wins, falling back to the payload's user_email. Whitespace-only
-// values are treated as unset. Cursor's payload carries user_email directly,
-// so unlike claude-code there's no ~/.claude.json fallback.
+// values are treated as unset. The session email is the payload's user_email,
+// or the app's signed-in account when a headless payload sends none.
 func resolveUserID(override, payloadEmail string) string {
 	if v := strings.TrimSpace(override); v != "" {
 		return v

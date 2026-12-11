@@ -1,10 +1,11 @@
-// Package install wires agento11y's Cursor hook into the user-level
-// ~/.cursor/hooks.json from the command line.
+// Package install wires agento11y's Grok Build (formerly Cursor) hook into the
+// user-level ~/.cursor/hooks.json from the command line. Grok Build kept
+// Cursor's data folder, so the path did not change with the rename.
 //
-// Cursor is a GUI app with no exec launch point, so unlike the other agents
-// there is no `agento11y cursor` launcher to bootstrap capture on first run.
-// `agento11y cursor install` writes the hook entry directly, the same way
-// `agento11y copilot` writes Copilot's hooks file.
+// Grok Build is a GUI app with no exec launch point, so unlike the other agents
+// there is no `agento11y grok-build` launcher to bootstrap capture on first
+// run. `agento11y grok-build install` (or the `cursor` alias) writes the hook
+// entry directly, the same way `agento11y copilot` writes Copilot's hooks file.
 //
 // hooks.json is shared with other tools (the live file holds superconductor
 // and superset entries alongside agento11y's), so install MERGES into it rather
@@ -54,11 +55,11 @@ var userHomeDir = os.UserHomeDir
 
 func init() {
 	agentinstall.Register(agentinstall.Spec{
-		Name: "cursor",
+		Name: "grok-build",
 		Install: func(_ context.Context, stdout io.Writer, logger *log.Logger) (bool, error) {
 			changed, err := Reconcile(stdout, io.Discard, logger)
 			if err != nil {
-				return false, fmt.Errorf("write Cursor hooks: %w", err)
+				return false, fmt.Errorf("write Grok Build hooks: %w", err)
 			}
 			return changed, nil
 		},
@@ -96,6 +97,9 @@ func Reconcile(stdout, _ io.Writer, logger *log.Logger) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// The written command keeps the older `cursor` name, which the binary
+	// still accepts as an alias: every agento11y release understands it, so a
+	// downgraded binary still answers the hooks it finds.
 	cmd, err := execpath.HookCommand("cursor hook")
 	if err != nil {
 		return false, err
@@ -120,9 +124,9 @@ func Reconcile(stdout, _ io.Writer, logger *log.Logger) (bool, error) {
 		return false, err
 	}
 	if wrote {
-		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y: wired Cursor hooks at %s", path)))
+		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y: wired Grok Build hooks at %s", path)))
 	} else {
-		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y: Cursor hooks already up to date at %s", path)))
+		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y: Grok Build hooks already up to date at %s", path)))
 	}
 	return wrote, nil
 }
@@ -139,7 +143,7 @@ func Uninstall(stdout, _ io.Writer, logger *log.Logger) error {
 	logger.Printf("cursor uninstall: hooks=%s", path)
 
 	if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
-		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Detail(fmt.Sprintf("agento11y: no Cursor hooks to remove at %s", path)))
+		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Detail(fmt.Sprintf("agento11y: no Grok Build hooks to remove at %s", path)))
 		return nil
 	}
 
@@ -161,9 +165,9 @@ func Uninstall(stdout, _ io.Writer, logger *log.Logger) error {
 		return err
 	}
 	if wrote {
-		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y: removed Cursor hooks from %s", path)))
+		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y: removed Grok Build hooks from %s", path)))
 	} else {
-		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Detail(fmt.Sprintf("agento11y: no Cursor hooks to remove at %s", path)))
+		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Detail(fmt.Sprintf("agento11y: no Grok Build hooks to remove at %s", path)))
 	}
 	return nil
 }
@@ -195,9 +199,10 @@ func Status() (bool, error) {
 	return true, nil
 }
 
-// cursorHooksPath returns the user-level Cursor hooks file path.
+// cursorHooksPath returns the user-level Grok Build hooks file path.
 //
-// Cursor reads ~/.cursor/hooks.json for user-global hooks. No config-dir
+// Grok Build reads ~/.cursor/hooks.json for user-global hooks: the app's
+// product.json still sets dataFolderName to .cursor after the rename. No config-dir
 // override env var is documented (no CURSOR_* knob exists in Cursor's hook
 // docs), so this is fixed to ~/.cursor for now.
 //
@@ -226,10 +231,11 @@ const legacyRunShSegment = "plugins/cursor/scripts/run.sh"
 
 // isOursHook reports whether an existing entry's command is one of ours, so
 // re-runs and the legacy /add-plugin run.sh wiring update in place instead of
-// double-firing. It matches any command of the form `<binary> cursor hook`
-// where the binary's basename is agento11y or sigil, plus the legacy run.sh
-// entry in both its bundled "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" form and
-// the expanded form Cursor writes once it resolves CURSOR_PLUGIN_ROOT. Legacy
+// double-firing. It matches any command of the form `<binary> cursor hook` or
+// `<binary> grok-build hook` where the binary's basename is agento11y or sigil,
+// plus the legacy run.sh entry in both its bundled
+// "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" form and the expanded form Cursor
+// writes once it resolves CURSOR_PLUGIN_ROOT. Legacy
 // detection is best-effort: an expanded path that no longer carries the
 // plugins/cursor segment is not recognised.
 func isOursHook(cmd string) bool {
@@ -239,6 +245,9 @@ func isOursHook(cmd string) bool {
 		return true
 	}
 	bin, ok := strings.CutSuffix(c, " cursor hook")
+	if !ok {
+		bin, ok = strings.CutSuffix(c, " grok-build hook")
+	}
 	if !ok {
 		return false
 	}

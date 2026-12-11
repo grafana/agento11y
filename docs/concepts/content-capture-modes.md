@@ -42,6 +42,18 @@ Go, Python, and JS export workflow steps through their own gRPC/HTTP ingest chan
 
 A framework adapter step, such as a LangGraph node captured with `capture_workflow_steps=True`, carries the graph state, which usually includes the conversation messages and tool results. `no_tool_content` does not remove tool results from that state. Use `metadata_only` to keep the state out of the ingest channel. The generation sanitizer does not run on workflow steps.
 
+### Decision spans (experimental)
+
+[Decision spans](./decisions.md) have no export other than the span.
+
+| Mode | Decision span |
+| --- | --- |
+| `full`, `no_tool_content` | `agento11y.decision.input`, question prompts, result reasoning, refusal text, and the call error event are included. |
+| `metadata_only` | Input, prompts, reasoning, refusal text, and the call error event are dropped. A refused answer keeps `"refused": true` with `"refusal": ""`. |
+| `full_with_metadata_spans` | Same as `metadata_only`. With experimental OTel generation export, the SDK resolves this mode to `full`. |
+
+Question keys, roles, subjects, option and level labels, values, probabilities, and distributions are metadata in every mode. They also become metric attributes and stored values, so keep user content out of them.
+
 ### Skill and process attribute privacy
 
 [Skill loads, resource reads, and commands](./tool-call-vs-tool-execution.md#tracing-skill-loads-resource-reads-and-commands) use these additional fields:
@@ -133,6 +145,10 @@ Tool executions:
 - Go, Python, Java, and .NET: per-tool `ContentCapture` / `content_capture` > parent generation's resolved mode (or Python's public capture-mode scope) > resolver return value > client-level setting.
 - JS/TS: per-tool `contentCapture` > resolver return value > client-level setting. The JS SDK does not propagate capture mode through async context.
 
+Decisions (experimental):
+
+- Go and Python: per-decision `ContentCapture` / `content_capture` > parent generation's resolved mode (or Python's `with_content_capture_mode(...)`) > resolver return value > client-level setting. This is the same order as tool executions.
+
 Embeddings:
 
 - All SDKs: resolver return value > client-level setting, then the embedding input-capture flag gates whether input texts can be attached to spans.
@@ -153,7 +169,7 @@ Per-language READMEs include code examples:
 - Java: [`java/README.md`](../../java/README.md)
 - .NET: [`dotnet/README.md`](../../dotnet/README.md)
 
-For coding-agent plugins, the relevant env var is `AGENTO11Y_CONTENT_CAPTURE_MODE`. All plugins (the shared `agento11y` binary used by Claude Code, Codex, Copilot, Cursor, Vibe, and Kiro; Pi via `@grafana/agento11y-pi`; OpenCode via `@grafana/agento11y-opencode`; Hermes via `agento11y-hermes`) accept `full`, `no_tool_content`, `metadata_only`, and `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only` so plugins match the Go envconfig resolver rather than the JS SDK's client-level default of `no_tool_content`.
+For coding-agent plugins, the relevant env var is `AGENTO11Y_CONTENT_CAPTURE_MODE`. All plugins (the shared `agento11y` binary used by Claude Code, Codex, Copilot, Grok Build (formerly Cursor), Vibe, and Kiro; Pi via `@grafana/agento11y-pi`; OpenCode via `@grafana/agento11y-opencode`; Hermes via `agento11y-hermes`) accept `full`, `no_tool_content`, `metadata_only`, and `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only` so plugins match the Go envconfig resolver rather than the JS SDK's client-level default of `no_tool_content`.
 
 Under `metadata_only` and `default`, the coding-agent plugins also leave out their built-in `cwd` tag, because the session's absolute working directory usually contains the OS account name. This is the plugins' rule for a tag they set themselves; the SDK still never strips user-provided tags.
 

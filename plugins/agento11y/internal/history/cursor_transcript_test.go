@@ -295,7 +295,7 @@ func TestCursorDiscoverTranscriptsWithoutChats(t *testing.T) {
 	writeCursorTranscript(t, projects, "proj", sid, "two-turn.jsonl")
 	// No chats directory at all.
 	imp := &cursorImporter{roots: []string{filepath.Join(root, "chats"), projects}}
-	d, err := Discover(context.Background(), AgentCursor, imp, DiscoverOptions{})
+	d, err := Discover(context.Background(), AgentGrokBuild, imp, DiscoverOptions{})
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -396,5 +396,81 @@ func TestCursorMatchSlugPathHyphenatedDir(t *testing.T) {
 	got := cursorMatchSlugPath(root, "foo-bar-baz")
 	if got != ws {
 		t.Fatalf("got %q, want %q", got, ws)
+	}
+}
+
+// grokBuildMoveFixture lays out one session the way Grok Build leaves it after
+// its first launch: the ~/.cursor transcript, a byte-identical copy at the same
+// relative path under ~/.grok, and a session that only exists under ~/.grok.
+func grokBuildMoveFixture(t *testing.T) (cursorProjects, grokProjects, copied, native string) {
+	t.Helper()
+	home := t.TempDir()
+	cursorProjects = filepath.Join(home, ".cursor", "projects")
+	grokProjects = filepath.Join(home, ".grok", "agent-host-daemon", "projects")
+	sid := "0f2b19b1-3d1f-4c1a-9a1e-2f7c1b9d4e55"
+	writeCursorTranscript(t, cursorProjects, "proj", sid, "two-turn.jsonl")
+	copied = writeCursorTranscript(t, grokProjects, "proj", sid, "two-turn.jsonl")
+	native = writeCursorTranscript(t, grokProjects, "proj", "1a2b3c4d-0000-4000-8000-00000000abcd", "two-turn.jsonl")
+	return cursorProjects, grokProjects, copied, native
+}
+
+func TestCursorDiscoverSkipsTranscriptsGrokBuildCopied(t *testing.T) {
+	cursorProjects, grokProjects, copied, native := grokBuildMoveFixture(t)
+	imp := &cursorImporter{roots: []string{cursorProjects, grokProjects}}
+	d, err := Discover(context.Background(), AgentGrokBuild, imp, DiscoverOptions{})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	var paths []string
+	for _, s := range d.Sessions {
+		paths = append(paths, s.SourcePath)
+	}
+	slices.Sort(paths)
+	want := []string{copied, native}
+	slices.Sort(want)
+	if !slices.Equal(paths, want) {
+		t.Fatalf("sessions = %v, want the two ~/.grok transcripts %v", paths, want)
+	}
+}
+
+// A session imported from ~/.cursor before the move must keep its IDs when it
+// is read from Grok Build's copy, or a re-import sends every turn again.
+func TestCursorTranscriptCopyKeepsGenerationIDs(t *testing.T) {
+	cursorProjects, _, copied, _ := grokBuildMoveFixture(t)
+	original := filepath.Join(cursorProjects, "proj", "agent-transcripts", filepath.Base(filepath.Dir(copied)), filepath.Base(copied))
+
+	ids := func(path string) []string {
+		t.Helper()
+		imp := &cursorImporter{}
+		preview, ok, err := imp.Preview(context.Background(), path)
+		if err != nil || !ok {
+			t.Fatalf("Preview(%s): ok=%v err=%v", path, ok, err)
+		}
+		var out []string
+		for g, err := range imp.Turns(context.Background(), preview) {
+			if err != nil {
+				t.Fatalf("Turns: %v", err)
+			}
+			out = append(out, g.Source.GenerationID(), string(g.Source.Identity()))
+		}
+		return out
+	}
+	got, want := ids(copied), ids(original)
+	if len(got) == 0 || !slices.Equal(got, want) {
+		t.Fatalf("copy IDs = %v, want the ~/.cursor IDs %v", got, want)
+	}
+}
+
+func TestCursorWorkspaceFromGrokBuildTranscriptPath(t *testing.T) {
+	home := t.TempDir()
+	setHomeDir(t, home)
+	work := filepath.Join(home, "work")
+	if err := os.MkdirAll(work, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	slug := strings.TrimPrefix(strings.ReplaceAll(filepath.ToSlash(work), "/", "-"), "-")
+	path := filepath.Join(home, ".grok", "agent-host-daemon", "projects", slug, "agent-transcripts", "s", "s.jsonl")
+	if got := cursorWorkspaceFromTranscriptPath(path); got != work {
+		t.Fatalf("workspace = %q, want %q", got, work)
 	}
 }

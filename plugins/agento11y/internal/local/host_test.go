@@ -55,10 +55,10 @@ func TestEnsureHosted_ImportReadsConfigEnv(t *testing.T) {
 	}))
 	t.Cleanup(front.Close)
 	runImport := hosted.rs.srv.runImportFn
-	hosted.rs.srv.runImportFn = func(ctx context.Context, cancel context.CancelFunc, runID string, agent history.AgentID, filter history.Filter, paths []string, force bool, target history.Target) {
+	hosted.rs.srv.runImportFn = func(ctx context.Context, cancel context.CancelFunc, runID string, agents []history.AgentID, filter history.Filter, paths []string, force bool, target history.Target) {
 		target.Endpoint = front.URL
 		target.OTLPEndpoint = front.URL + "/otlp"
-		runImport(ctx, cancel, runID, agent, filter, paths, force, target)
+		runImport(ctx, cancel, runID, agents, filter, paths, force, target)
 	}
 	writeHistoryTranscript(t, "sess-hosted", 2, time.Now().Add(-2*time.Hour))
 

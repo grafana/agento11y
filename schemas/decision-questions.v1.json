@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/grafana/agento11y/main/schemas/decision-questions.v1.json",
+  "title": "agento11y.decision.questions (experimental, version 1)",
+  "description": "Question definitions of one decision span, in declared order. The pair (key, subject) must be unique within the array; JSON Schema cannot express that rule, so consumers check it separately.",
+  "type": "array",
+  "minItems": 1,
+  "maxItems": 32,
+  "items": { "$ref": "#/$defs/question" },
+  "$defs": {
+    "lowName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_.:-]*$"
+    },
+    "labels": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 255,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+    },
+    "question": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "type"],
+      "properties": {
+        "key": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "enum": ["predicate", "choice", "score"] },
+        "role": { "enum": ["primary", "shadow", "auxiliary"] },
+        "options": { "$ref": "#/$defs/labels" },
+        "levels": { "$ref": "#/$defs/labels" },
+        "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+        "optional": { "type": "boolean" },
+        "condition": { "$ref": "#/$defs/lowName" },
+        "prompt": { "type": "string", "description": "Content. Dropped under metadata_only capture." }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "choice" } } },
+          "then": { "required": ["options"], "not": { "anyOf": [{ "required": ["levels"] }, { "required": ["threshold"] }] } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "score" } } },
+          "then": { "required": ["levels"], "not": { "anyOf": [{ "required": ["options"] }, { "required": ["threshold"] }] } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "predicate" } } },
+          "then": { "not": { "anyOf": [{ "required": ["options"] }, { "required": ["levels"] }] } }
+        }
+      ]
+    }
+  }
+}
