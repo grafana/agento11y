@@ -9,7 +9,8 @@ Guards need the proxy, because LiteLLM only runs call hooks there.
 
 ## Before you begin
 
-You need Python 3.10 or later, and an endpoint, instance ID, and token.
+You need Python 3.11 or later, and an endpoint, instance ID, and token.
+Patched filelock releases require Python 3.11; this adapter no longer supports Python 3.10.
 To enable the product and collect those three values, refer to [Set up Agent Observability](https://grafana.com/docs/grafana-cloud/observe-and-act/agent-observability/get-started/grafana-cloud/).
 
 Install the packages:
