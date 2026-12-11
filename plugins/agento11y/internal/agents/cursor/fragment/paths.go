@@ -1,6 +1,7 @@
 package fragment
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -10,7 +11,10 @@ import (
 const (
 	agentSubdir    = "cursor"
 	fragmentPrefix = "gen-"
-	fragmentSuffix = ".json"
+	// compactionPrefix marks a compaction whose export has not been
+	// confirmed. It is not a fragment, so the fragment sweep never sees it.
+	compactionPrefix = "compaction-"
+	fragmentSuffix   = ".json"
 )
 
 // StateRoot returns the root state directory for the cursor adapter.
@@ -53,4 +57,32 @@ func ParseFragmentFilename(entry string) string {
 		return ""
 	}
 	return entry[len(fragmentPrefix) : len(entry)-len(fragmentSuffix)]
+}
+
+// CompactionFilePath is where a compaction waits until its export is
+// confirmed. The id is sanitised the same way as a generation ID.
+func CompactionFilePath(conversationID, compactionID string) string {
+	return filepath.Join(
+		ConversationDir(conversationID),
+		compactionPrefix+xdg.SafeComponent(compactionID)+fragmentSuffix,
+	)
+}
+
+// CompactionFilePaths lists the compactions in a conversation whose export
+// is not confirmed yet, sorted by name. A missing or unreadable directory
+// gives none.
+func CompactionFilePaths(conversationID string) []string {
+	entries, err := os.ReadDir(ConversationDir(conversationID))
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, compactionPrefix) || !strings.HasSuffix(name, fragmentSuffix) {
+			continue
+		}
+		paths = append(paths, filepath.Join(ConversationDir(conversationID), name))
+	}
+	return paths
 }

@@ -2,7 +2,9 @@ package hook
 
 import (
 	"context"
+	"errors"
 	"log"
+	"os"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -11,30 +13,45 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 )
 
 // PreCompact exports one generation for a Cursor context compaction, manual
 // (/compact) or automatic.
 //
 // preCompact is the only signal Cursor sends: no hook follows the summary, so
-// the generation goes out right away instead of waiting in a fragment. It
-// carries no summary and no usage because Cursor reports neither. A failed
-// export is logged and dropped. Nothing of the conversation's content is
-// lost with it, and keeping it for sessionEnd would mean a second retry path
-// for a record that has only counts in it.
+// the generation goes out right away. It carries no summary and no usage
+// because Cursor reports neither. The mapped inputs are saved first and
+// removed once the export is confirmed, so a failed export is retried by the
+// sessionEnd sweep instead of being lost. The saved inputs include the session
+// as it was here, so the retry exports the same id, parent and model.
 func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 	if p.ConversationID == "" {
 		logger.Print("preCompact: missing conversation_id")
 		return
 	}
 
-	protocol, err := envconfig.ResolveGenerationTransport()
-	if err != nil {
-		logger.Printf("preCompact: generation transport conv=%s: %v", p.ConversationID, err)
+	protocol, transportErr := envconfig.ResolveGenerationTransport()
+	if transportErr == nil && protocol == agento11y.GenerationExportProtocolHTTP && !config.HasCredentials() {
+		logger.Print("preCompact: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN — skipping emission")
 		return
 	}
-	if protocol == agento11y.GenerationExportProtocolHTTP && !config.HasCredentials() {
-		logger.Print("preCompact: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN — skipping emission")
+
+	in := compactionInputs(p, fragment.LoadSession(p.ConversationID, logger), cfg)
+	id := mapper.CompactionID(in)
+	path := fragment.CompactionFilePath(p.ConversationID, id)
+	if err := fragmentstore.WriteJSON(path, in); err != nil {
+		// Without the saved copy a failed export is lost, but the export
+		// itself can still work, so go on.
+		logger.Printf("preCompact: save compaction gen=%s: %v", id, err)
+	} else {
+		// The compaction reaches the backend now or at the sweep, so the next
+		// turn can point at it either way.
+		markPendingCompaction(p.ConversationID, id, logger)
+	}
+
+	if transportErr != nil {
+		logger.Printf("preCompact: generation transport gen=%s (preserving compaction for sessionEnd retry): %v", id, transportErr)
 		return
 	}
 
@@ -48,10 +65,9 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 		_ = providers.Shutdown(cleanupCtx)
 	}()
 
-	session := fragment.LoadSession(p.ConversationID, logger)
-	client, err := buildClient(p, session, cfg, providers, logger)
+	client, err := buildClient(p, in.Session, cfg, providers, logger)
 	if err != nil {
-		logger.Printf("preCompact: build client conv=%s: %v", p.ConversationID, err)
+		logger.Printf("preCompact: build client gen=%s (preserving compaction for sessionEnd retry): %v", id, err)
 		return
 	}
 	defer func() {
@@ -60,29 +76,65 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 		_ = client.Shutdown(cleanupCtx)
 	}()
 
-	mapped := mapper.MapCompaction(compactionInputs(p, session, cfg))
+	mapped := mapper.MapCompaction(in)
 	if err := emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, nil); err != nil {
-		logger.Printf("preCompact: emit conv=%s: %v", p.ConversationID, err)
+		logger.Printf("preCompact: emit gen=%s (preserving compaction for sessionEnd retry): %v", id, err)
 		return
 	}
 	if err := client.Flush(ctx); err != nil {
-		logger.Printf("preCompact: flush conv=%s: %v", p.ConversationID, err)
+		logger.Printf("preCompact: flush gen=%s (preserving compaction for sessionEnd retry): %v", id, err)
 		return
 	}
 	if err := providers.ForceFlush(); err != nil {
 		logger.Printf("preCompact: otel flush: %v", err)
 	}
+	if err := removeCompaction(path); err != nil {
+		logger.Printf("preCompact: delete compaction gen=%s: %v", id, err)
+	}
+	logger.Printf("preCompact: emitted compaction gen=%s reason=%v", id, mapped.Generation.Metadata[mapper.MetaCompactionReason])
+}
 
-	// Only an exported compaction becomes the next turn's parent, so the
-	// graph never points at a generation the backend does not have.
-	id := mapped.Generation.ID
-	if err := fragment.UpdateSession(p.ConversationID, logger, func(s *fragment.Session) bool {
+// markPendingCompaction makes the compaction the parent the next turn claims.
+func markPendingCompaction(conversationID, id string, logger *log.Logger) {
+	if err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
 		s.PendingCompactionID = id
 		return true
 	}); err != nil {
 		logger.Printf("preCompact: save session: %v", err)
 	}
-	logger.Printf("preCompact: emitted compaction gen=%s reason=%v", id, mapped.Generation.Metadata[mapper.MetaCompactionReason])
+}
+
+// pendingCompaction is a compaction whose export was not confirmed, and the
+// file it waits in.
+type pendingCompaction struct {
+	path string
+	in   mapper.CompactionInputs
+}
+
+// loadPendingCompactions reads the compactions in a conversation whose export
+// was not confirmed. An unreadable record is logged and removed: it holds only
+// counts, and keeping it would make every later sweep fail on it again.
+func loadPendingCompactions(conversationID string, logger *log.Logger) []pendingCompaction {
+	var out []pendingCompaction
+	for _, path := range fragment.CompactionFilePaths(conversationID) {
+		in, corrupt, err := fragmentstore.ReadJSON[mapper.CompactionInputs](path)
+		if err != nil || in == nil || in.ConversationID == "" {
+			fragmentstore.LogLoadErr(logger, "compaction ", path, corrupt, err)
+			if err := removeCompaction(path); err != nil {
+				logger.Printf("sessionEnd: delete unreadable compaction: %v", err)
+			}
+			continue
+		}
+		out = append(out, pendingCompaction{path: path, in: *in})
+	}
+	return out
+}
+
+func removeCompaction(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func compactionInputs(p Payload, session *fragment.Session, cfg config.Config) mapper.CompactionInputs {
