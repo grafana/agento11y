@@ -729,3 +729,58 @@ func TestStopLinksOnlyToExportedCompactions(t *testing.T) {
 		})
 	}
 }
+
+// A turn's PostCompact entry stays while any of its compactions is still
+// waiting. Here the turn compacts twice: the first is settled and sent at the
+// turn's Stop, the second only by the next turn, and it still gets the trigger
+// the hook reported.
+func TestStopKeepsHookEntryForAPendingCompactionOfTheSameTurn(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	lines := append(turnLines("turn-1"), compactionLines("resp_one", "turn-1", "2026-11-02T09:10:00Z")...)
+	lines = append(lines, compactionLines("resp_two", "turn-1", "2026-11-02T09:20:00Z")[:2]...)
+	transcript := writeHookTranscript(t, lines...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	PostCompact(Payload{HookEventName: "PostCompact", SessionID: "acme", TurnID: "turn-1", TranscriptPath: transcript, Model: "gpt-5.5", Trigger: "auto"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	_, compactions := byKind(t, sink.take())
+	require.Len(t, compactions, 1)
+	assert.Equal(t, "hook", compactions[0].Metadata["codex.compaction.reason_source"])
+
+	appendLines(t, transcript, turnLines("turn-2")...)
+	runTurn(t, "acme", "turn-2", transcript, cfg, logger)
+	_, compactions = byKind(t, sink.take())
+	require.Len(t, compactions, 1)
+	assert.Equal(t, "hook", compactions[0].Metadata["codex.compaction.reason_source"], "the second compaction keeps the hook's trigger")
+
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	assert.Empty(t, sess.Compactions, "the entry goes once no compaction of the turn is left")
+}
+
+// A compaction skipped as already exported also takes its turn's PostCompact
+// entry with it, so the entries do not pile up in the session state.
+func TestStopDropsHookEntryOfASkippedCompaction(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, append(turnLines("turn-1"), compactionLines("resp_a", "turn-1", "2026-11-02T09:10:00Z")...)...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	require.Len(t, compactionIDs(t, sink.take()), 1)
+
+	// A rescan from the start finds the exported compaction again, and a
+	// hook entry for its turn is still there.
+	require.NoError(t, fragment.UpdateSession("acme", logger, func(s *fragment.Session) bool {
+		s.CompactionScan = nil
+		s.Compactions = map[string]fragment.CompactionHook{"turn-1": {Trigger: "auto", Model: "gpt-5.5"}}
+		return true
+	}))
+	appendLines(t, transcript, turnLines("turn-2")...)
+	runTurn(t, "acme", "turn-2", transcript, cfg, logger)
+	assert.Empty(t, compactionIDs(t, sink.take()))
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	assert.Empty(t, sess.Compactions)
+}
