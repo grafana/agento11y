@@ -283,3 +283,21 @@ func TestProcess_TurnAfterCompactionFromEarlierRun(t *testing.T) {
 		}
 	}
 }
+
+// A boundary without a UUID falls back to its timestamp for its id; the same
+// key keeps a re-read at a later SessionEnd from sending it twice.
+func TestProcess_BoundaryWithoutUUIDIsExportedOnce(t *testing.T) {
+	noUUID := `{"type":"system","subtype":"compact_boundary","sessionId":"sess-c","timestamp":"2026-06-01T10:02:00Z","version":"2.1.0","compactMetadata":{"trigger":"manual"}}`
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, noUUID)
+	st := &state.Session{}
+	first, _ := Process(lines, st, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
+	if len(first) != 2 || !IsCompaction(first[1]) {
+		t.Fatalf("first SessionEnd: got %d generations", len(first))
+	}
+	again, _ := Process(nil, st, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
+	for _, g := range again {
+		if IsCompaction(g) {
+			t.Fatal("UUID-less compaction exported twice")
+		}
+	}
+}

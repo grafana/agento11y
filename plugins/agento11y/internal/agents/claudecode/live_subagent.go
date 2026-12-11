@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"encoding/json"
 	"log"
 	"maps"
 	"math"
@@ -216,16 +217,54 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 }
 
 // firstHeldTurn returns the offset of the first assistant line at or after
-// next, which the growing read holds back, or math.MaxInt64 when there is
-// none. A held prompt does not count: an automatic compaction lands between
-// the prompt and its answer, and the answer links to the compaction anyway.
+// next that the read still holds as a turn being written, or math.MaxInt64
+// when there is none. Compactions before it may go out at SessionEnd.
+//
+// An assistant line counts only when no new exchange follows it. An answer
+// the user interrupted keeps no stop reason forever, but Claude Code writes
+// the interrupt marker after it, so a user line (a prompt, a tool result, the
+// marker) means that answer is over. The compact summary and local-command
+// records are bookkeeping around a compaction and do not count. A held
+// prompt does not count either: an automatic compaction lands between the
+// prompt and its answer, and the answer links to the compaction anyway.
+//
+// The result is never 0, which Process reads as no limit; a held line at the
+// start of the file holds every compaction after it either way.
 func firstHeldTurn(raw []transcript.Line, next int64) int64 {
+	held := int64(math.MaxInt64)
 	for _, line := range raw {
-		if line.StartOffset >= next && line.Type == "assistant" {
-			return line.StartOffset
+		if line.StartOffset < next {
+			continue
+		}
+		switch line.Type {
+		case "assistant":
+			if held == math.MaxInt64 {
+				held = max(line.StartOffset, 1)
+			}
+		case "user":
+			if !compactionBookkeeping(line) {
+				held = math.MaxInt64
+			}
 		}
 	}
-	return math.MaxInt64
+	return held
+}
+
+// compactionBookkeeping reports whether a user line is one Claude Code writes
+// around a compaction or a local command rather than a new exchange.
+func compactionBookkeeping(line transcript.Line) bool {
+	if line.IsCompactSummary || line.IsMeta {
+		return true
+	}
+	var msg transcript.UserMessage
+	if json.Unmarshal(line.Message, &msg) != nil {
+		return false
+	}
+	text, _, err := transcript.ParseUserContent(msg.Content)
+	if err != nil {
+		return false
+	}
+	return localCommandRecord(text) || strings.HasPrefix(text, "<command-name>")
 }
 
 // lastGenerationIndex returns the index of the last generation with id, or -1.
