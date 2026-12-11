@@ -78,14 +78,13 @@ func planCompactions(path, sessionID string, session *fragment.Session, current 
 	for _, key := range session.ExportedCompactions {
 		exported[key] = true
 	}
-	// The session state is deleted at sessionEnd, but a resumed session
-	// writes to the same events.jsonl, and a first install finds a transcript
-	// full of old compactions. Only compactions that completed after the
-	// plugin started tracking this session are new; the older ones were
-	// exported in an earlier life (sessionEnd exports the tail before it
-	// deletes the state) or predate the plugin. Remembering keys across
-	// sessionEnd would not be enough: the stale-state cleanup removes any
-	// session file after a day idle, and a first install has no keys.
+	// A first install finds a transcript full of old compactions, and so does
+	// a session whose state the stale-state cleanup removed after a day idle.
+	// Only compactions that completed after the plugin started tracking this
+	// session are new; the older ones were exported before the state was lost
+	// or predate the plugin. sessionEnd keeps the scan and StartedAt (see
+	// carriedSession), so a resume that follows soon goes on from the cursor
+	// and still counts from the first life's start.
 	since := timeutil.ParseTimestamp(session.StartedAt, time.Time{})
 	marks := append([]fragment.TurnMark(nil), session.TurnMarks...)
 	var turnStart time.Time
@@ -200,29 +199,55 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 	return keys, allSent
 }
 
+// carriedSession is what sessionEnd keeps of a session that has read its
+// transcript: where the scan stopped and what it exported. A resume
+// (copilot --resume) writes to the same events.jsonl under the same session
+// id; without the cursor its first Stops would spend their budget rereading
+// the earlier life and miss the new compactions. StartedAt stays the first
+// life's, so the resumed life still skips only what predates the plugin. The
+// rest of the state belongs to one life and is dropped, as before. Nil when
+// nothing was scanned: the session state is then deleted.
+func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, keys []string) *fragment.Session {
+	if scan == nil {
+		scan = s.CompactionScan
+	}
+	if scan == nil || scan.Path == "" {
+		return nil
+	}
+	return &fragment.Session{
+		SessionID:           s.SessionID,
+		StartedAt:           s.StartedAt,
+		ExportedCompactions: appendCapped(append([]string(nil), s.ExportedCompactions...), keys, fragment.MaxExportedCompactions),
+		TurnMarks:           s.TurnMarks,
+		CompactionScan:      scan,
+		LastModel:           s.LastModel,
+		AgentVersion:        s.AgentVersion,
+	}
+}
+
 // exportSessionEndCompactions exports the compactions written after the last
 // Stop. Copilot compacts in the background, so one can complete after the
-// session's last turn; sessionEnd deletes the session state right after, and
-// a resumed session skips compactions older than its new state, so this is
-// the only point where such a compaction can still go out.
-func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) {
+// session's last turn, when no Stop follows. It returns how far the
+// transcript was read and the keys of the compactions it sent, for
+// carriedSession.
+func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []string) {
 	if session.CompactionScan == nil || session.CompactionScan.Path == "" {
-		return
+		return nil, nil
 	}
 	plan := planCompactions(session.CompactionScan.Path, sessionID, session, nil, cfg.ContentCapture, sessionEndScanPieces, logger)
 	if len(plan.items) == 0 {
-		return
+		return plan.scan, nil
 	}
 	protocol, err := envconfig.ResolveGenerationTransport()
 	if err != nil {
 		logger.Printf("sessionEnd: generation transport: %v", err)
-		return
+		return plan.scan, nil
 	}
 	if protocol == agento11y.GenerationExportProtocolHTTP {
 		envconfig.ApplyLocalAuthPlaceholders()
 		if !config.HasCredentials() {
 			logger.Print("sessionEnd: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN; skipping compactions")
-			return
+			return plan.scan, nil
 		}
 	}
 	// No turn is running, so the session-level fields stand in for one.
@@ -250,21 +275,22 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 	client, err := buildClient(cfg, frag.Cwd, providers, logger)
 	if err != nil {
 		logger.Printf("sessionEnd: build client: %v", err)
-		return
+		return plan.scan, nil
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
 		_ = client.Shutdown(cleanupCtx)
 	}()
-	emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
+	keys, _ := emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
 	if err := client.Flush(ctx); err != nil {
 		logger.Printf("sessionEnd: agento11y flush: %v", err)
-		return
+		return plan.scan, keys
 	}
 	if providers != nil {
 		if err := providers.ForceFlush(); err != nil {
 			logger.Printf("sessionEnd: otel flush: %v", err)
 		}
 	}
+	return plan.scan, keys
 }

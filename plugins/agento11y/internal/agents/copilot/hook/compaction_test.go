@@ -208,7 +208,13 @@ func TestStopDoesNotResendCompactionsAfterResume(t *testing.T) {
 		`{"type":"session.compaction_complete","id":"ev-13","timestamp":"2026-05-18T12:02:55Z","data":{"success":true,"trigger":"threshold","requestId":"cmp-req-late","summaryContent":"Nordwind late summary"}}`,
 	})
 	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:03:00Z"`)}, cfg, logger)
-	require.Nil(t, fragment.LoadSessionTolerant("sess", logger))
+	// Only the scan and what it exported outlive the session.
+	carried := fragment.LoadSessionTolerant("sess", logger)
+	require.NotNil(t, carried)
+	assert.Empty(t, carried.ActiveTurnID)
+	assert.Zero(t, carried.NextTurnIndex)
+	require.NotNil(t, carried.CompactionScan)
+	assert.Len(t, carried.ExportedCompactions, 3)
 	atEnd, endBody := rec.take()
 	endTurns, endCompactions := splitByKind(atEnd)
 	assert.Empty(t, endTurns)
@@ -223,7 +229,7 @@ func TestStopDoesNotResendCompactionsAfterResume(t *testing.T) {
 	// life is sent again, but a compaction after the resume is.
 	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:03:01Z"`)}, cfg, logger)
 	again, _ := rec.take()
-	assert.Empty(t, again, "a second sessionEnd has no state and sends nothing")
+	assert.Empty(t, again, "a second sessionEnd has nothing new to send")
 	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
 	appendTranscript(t, transcriptPath, []string{
 		`{"type":"user.message","id":"ev-20","timestamp":"2026-05-18T12:10:01Z","data":{"content":"keep going","interactionId":"int-4"}}`,
@@ -322,4 +328,56 @@ func TestStopCompactionMetadataOnlyLeavesOutSummary(t *testing.T) {
 	}
 	assert.NotContains(t, body, "Nordwind summary")
 	assert.NotContains(t, body, "now add tests")
+}
+
+func endSession(cfg config.Config, logger *log.Logger, at string) {
+	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess", Timestamp: []byte(`"` + at + `"`)}, cfg, logger)
+}
+
+// appendFiller writes about 33 MiB of invented tool output, more than one
+// Stop's scan budget.
+func appendFiller(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	filler := `{"type":"tool.execution_complete","id":"ev-f","timestamp":"2026-05-18T12:00:02Z","data":{"result":"` + strings.Repeat("x", 512*1024) + `"}}` + "\n"
+	for range 66 {
+		_, err = f.WriteString(filler)
+		require.NoError(t, err)
+	}
+	require.NoError(t, f.Close())
+}
+
+// A resumed session writes to the same events.jsonl. The scan goes on from
+// where the earlier life stopped instead of rereading the file from the
+// start, so a compaction after the resume is found by the first Stop even
+// when the old part of the file is larger than one Stop's budget.
+func TestResumeGoesOnScanningWhereTheLastSessionStopped(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendFiller(t, transcriptPath)
+	runTurn(cfg, logger, transcriptPath, "summarise the Acme logs", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	endSession(cfg, logger, "2026-05-18T12:01:00Z")
+	_, _ = rec.take()
+
+	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
+	appendTranscript(t, transcriptPath, []string{
+		`{"type":"user.message","id":"ev-30","timestamp":"2026-05-18T12:10:01Z","data":{"content":"keep going","interactionId":"int-5"}}`,
+		`{"type":"session.compaction_start","id":"ev-31","timestamp":"2026-05-18T12:10:02Z","data":{"trigger":"manual"}}`,
+		`{"type":"session.compaction_complete","id":"ev-32","timestamp":"2026-05-18T12:10:20Z","data":{"success":true,"trigger":"manual","requestId":"cmp-req-resumed"}}`,
+	})
+	runTurn(cfg, logger, transcriptPath, "keep going", "2026-05-18T12:10:01Z", "2026-05-18T12:10:40Z")
+	gens, _ := rec.take()
+	turns, compactions := splitByKind(gens)
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1, "the first Stop after the resume finds the new compaction")
+	assert.Equal(t, mapper.CompactionGenerationID("sess", transcript.Compaction{RequestID: "cmp-req-resumed"}), compactions[0].ID)
+	assert.Equal(t, []string{turns[0].ID}, compactions[0].ParentGenerationIDs)
+
+	runTurn(cfg, logger, transcriptPath, "and again", "2026-05-18T12:11:00Z", "2026-05-18T12:11:10Z")
+	endSession(cfg, logger, "2026-05-18T12:12:00Z")
+	gens, _ = rec.take()
+	_, compactions = splitByKind(gens)
+	assert.Empty(t, compactions, "the compaction is not sent twice")
 }

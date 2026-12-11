@@ -83,7 +83,8 @@ type Session struct {
 	// the compacted context and gets it as its parent.
 	PendingTurnParentID string `json:"pendingTurnParentId,omitempty"`
 	// CompactionScan is how far the transcript was read for compactions, so
-	// each Stop reads only what was written since the last one.
+	// each Stop reads only what was written since the last one. sessionEnd
+	// keeps it, with the export lists and StartedAt, for a resume.
 	CompactionScan *transcript.CompactionScan `json:"compactionScan,omitempty"`
 	// LastModel and AgentVersion come from the last exported turn. sessionEnd
 	// has no turn to take them from when it exports a late compaction.

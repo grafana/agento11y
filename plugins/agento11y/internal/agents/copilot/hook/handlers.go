@@ -81,13 +81,24 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Printf("sessionEnd: active turn %s still present; deferring cleanup", session.ActiveTurnID)
 		return
 	}
+	var carry *fragment.Session
 	if session != nil {
-		exportSessionEndCompactions(sessionID, session, cfg, logger)
+		scan, keys := exportSessionEndCompactions(sessionID, session, cfg, logger)
+		carry = carriedSession(session, scan, keys)
 	}
 	for _, turnID := range fragment.ListTurnIDs(sessionID, logger) {
 		if err := fragment.Delete(sessionID, turnID); err != nil {
 			logger.Printf("sessionEnd: delete turn %s: %v", turnID, err)
 		}
+	}
+	if carry != nil {
+		if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+			*s = *carry
+			return true
+		}); err != nil {
+			logger.Printf("sessionEnd: save compaction scan: %v", err)
+		}
+		return
 	}
 	if err := fragment.DeleteSession(sessionID); err != nil {
 		logger.Printf("sessionEnd: delete session: %v", err)
