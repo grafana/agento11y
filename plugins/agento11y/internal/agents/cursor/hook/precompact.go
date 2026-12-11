@@ -71,7 +71,7 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 	} else {
 		// The compaction reaches the backend now or at the sweep, so the next
 		// turn can point at it either way.
-		markPendingCompaction(p.ConversationID, id, logger)
+		markPendingCompaction(p.ConversationID, id, mapper.CompactionParentID(in), logger)
 	}
 
 	if transportErr != nil {
@@ -125,10 +125,12 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 	logger.Printf("preCompact: emitted compaction gen=%s reason=%v", id, mapped.Generation.Metadata[mapper.MetaCompactionReason])
 }
 
-// markPendingCompaction makes the compaction the parent the next turn claims.
-func markPendingCompaction(conversationID, id string, logger *log.Logger) {
+// markPendingCompaction makes the compaction the parent the next turn, or
+// the next compaction, claims, and keeps the parent it was given.
+func markPendingCompaction(conversationID, id, parent string, logger *log.Logger) {
 	if err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
 		s.PendingCompactionID = id
+		s.PendingCompactionParentID = parent
 		return true
 	}); err != nil {
 		logger.Printf("preCompact: save session: %v", err)

@@ -172,3 +172,41 @@ func TestHookCompactionAfterFailedStopLinksTheFinishedTurn(t *testing.T) {
 		t.Errorf("turn after the compaction parents = %v, want %s", got, compaction)
 	}
 }
+
+// Two compactions before the next stop, as a long turn can fill the context
+// twice, form a chain: turn, first compaction, second compaction, the turn
+// that follows. Cursor delivering the second one again keeps its edge.
+func TestHookSecondCompactionBeforeStopChainsToTheFirst(t *testing.T) {
+	h := newLinkHarness(t, "conv-nordwind")
+
+	h.turn("gen-1", "2026-11-07T09:00")
+	h.submit("gen-2", "2026-11-07T09:10")
+	h.compact("gen-2", "2026-11-07T09:10:20Z", 150000)
+	h.compact("gen-2", "2026-11-07T09:10:40Z", 170000)
+	h.compact("gen-2", "2026-11-07T09:10:40Z", 170000)
+	h.stop("gen-2", "2026-11-07T09:10")
+
+	order, byID, count := h.exported()
+	if len(order) != 4 {
+		t.Fatalf("exported %v, want gen-1, two compactions, gen-2\nhook log:\n%s", order, h.logs.String())
+	}
+	first, second := order[1], order[2]
+	if count[second] != 2 {
+		t.Fatalf("redelivered compaction stored %d times, want 2", count[second])
+	}
+	if got := parentIDs(byID[first]); !reflect.DeepEqual(got, []string{"gen-1"}) {
+		t.Errorf("first compaction parents = %v, want gen-1", got)
+	}
+	h.mu.Lock()
+	for _, g := range h.generations {
+		if g["id"] == second {
+			if got := parentIDs(g); !reflect.DeepEqual(got, []string{first}) {
+				t.Errorf("second compaction parents = %v, want the first %s", got, first)
+			}
+		}
+	}
+	h.mu.Unlock()
+	if got := parentIDs(byID["gen-2"]); !reflect.DeepEqual(got, []string{second}) {
+		t.Errorf("turn after the compactions parents = %v, want %s", got, second)
+	}
+}

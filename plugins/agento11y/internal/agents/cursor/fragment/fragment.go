@@ -125,8 +125,13 @@ type Session struct {
 	LastTurnAt string `json:"lastTurnAt,omitempty"`
 	// PendingCompactionID is the compaction preCompact exported that no turn
 	// has claimed yet. The next turn to reach stop claims it as its parent,
-	// so the graph reads turn, compaction, turn.
+	// so the graph reads turn, compaction, turn. A second compaction before
+	// that takes the first as its parent and replaces it here, so the chain
+	// reads turn, compaction, compaction, turn.
 	PendingCompactionID string `json:"pendingCompactionId,omitempty"`
+	// PendingCompactionParentID is the parent PendingCompactionID was given,
+	// so a preCompact Cursor delivers again gets the same parent.
+	PendingCompactionParentID string `json:"pendingCompactionParentId,omitempty"`
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.

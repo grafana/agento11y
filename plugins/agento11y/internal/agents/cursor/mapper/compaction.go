@@ -80,6 +80,28 @@ func CompactionID(in CompactionInputs) string {
 	)
 }
 
+// CompactionParentID is the generation a compaction follows, or "" when
+// there is none. That is the last finished turn, which is exported or waits
+// for the sessionEnd retry under its id; preCompact's own generation_id can
+// name a turn still in progress, which may never finish if the window closes
+// first. A compaction no turn has claimed yet comes after that turn, so a
+// second compaction follows it instead, and the same compaction delivered
+// again keeps the parent it was given.
+func CompactionParentID(in CompactionInputs) string {
+	s := in.Session
+	if s == nil {
+		return ""
+	}
+	switch s.PendingCompactionID {
+	case "":
+		return s.LastGenerationID
+	case CompactionID(in):
+		return s.PendingCompactionParentID
+	default:
+		return s.PendingCompactionID
+	}
+}
+
 // MapCompaction builds the generation for one Cursor compaction.
 //
 // preCompact fires before Cursor summarizes, and Cursor never reports the
@@ -158,13 +180,9 @@ func MapCompaction(in CompactionInputs) Mapped {
 	}
 	tagMap[CallKindTag] = CallKindCompaction
 
-	// The edge points at the last finished turn, which is exported or waits
-	// for the sessionEnd retry under its id. preCompact's own generation_id
-	// can name a turn still in progress, which may never finish if the window
-	// closes first.
 	var parents []string
-	if in.Session != nil && in.Session.LastGenerationID != "" {
-		parents = []string{in.Session.LastGenerationID}
+	if parent := CompactionParentID(in); parent != "" {
+		parents = []string{parent}
 	}
 
 	inputs := Inputs{AgentName: in.AgentName}

@@ -183,6 +183,7 @@ func releasePendingCompaction(conversationID, claimed string, logger *log.Logger
 			return false
 		}
 		s.PendingCompactionID = ""
+		s.PendingCompactionParentID = ""
 		return true
 	})
 	if err != nil {
