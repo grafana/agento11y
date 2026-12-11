@@ -140,7 +140,18 @@ func NoteCleared(projectDir, sessionID string, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(clearMarkerPath(projectDir), data, 0o600)
+	// Write then rename, so a SessionStart that claims the marker mid-write
+	// never reads half of it.
+	p := clearMarkerPath(projectDir)
+	tmp := fmt.Sprintf("%s.%d.tmp", p, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // TakeCleared returns the session that a /clear in projectDir ended within

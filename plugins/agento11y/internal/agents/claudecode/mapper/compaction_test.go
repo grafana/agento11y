@@ -199,3 +199,28 @@ func TestProcess_ClearedSessionMarksFirstGeneration(t *testing.T) {
 		t.Errorf("subagent run took the mark: %v", gens[0].Metadata)
 	}
 }
+
+func TestProcess_BoundaryWithoutMetadata(t *testing.T) {
+	bare := `{"type":"system","subtype":"compact_boundary","uuid":"cb-bare","sessionId":"sess-c","timestamp":"2026-06-01T10:01:02Z","version":"2.1.0"}`
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, compactPrompt2, bare, compactAssistant2)
+	gens, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-c", Titles: titles}, nil)
+	if len(gens) != 3 || !IsCompaction(gens[1]) {
+		t.Fatalf("got %d generations", len(gens))
+	}
+	if gens[1].Metadata["claude_code.compaction.reason"] != "auto" || gens[1].Metadata["claude_code.compaction.tokens_before"] != nil {
+		t.Errorf("metadata = %v", gens[1].Metadata)
+	}
+}
+
+func TestRememberCompactionIsBounded(t *testing.T) {
+	var ids []string
+	for i := range maxExportedCompactions + 10 {
+		ids = rememberCompaction(ids, string(rune('a'+i%26))+strings.Repeat("x", i))
+	}
+	if len(ids) != maxExportedCompactions {
+		t.Fatalf("kept %d ids", len(ids))
+	}
+	if last := ids[len(ids)-1]; !strings.HasSuffix(last, strings.Repeat("x", maxExportedCompactions+9)) {
+		t.Errorf("newest id dropped")
+	}
+}

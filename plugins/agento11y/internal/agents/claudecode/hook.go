@@ -560,7 +560,7 @@ func tailNeedsSettle(last transcript.Line, safeOffset int64) bool {
 		// an assistant turn that is mid-flush behind it.
 		return true
 	}
-	_, blocks, err := transcript.ParseUserContent(msg.Content)
+	text, blocks, err := transcript.ParseUserContent(msg.Content)
 	if err == nil {
 		for _, b := range blocks {
 			if b.Type == "tool_result" {
@@ -568,7 +568,25 @@ func tailNeedsSettle(last transcript.Line, safeOffset int64) bool {
 			}
 		}
 	}
+	// A local command (/compact, /exit, /model) and the compact summary get no
+	// answer from the model, so there is nothing to wait for. Waiting here
+	// would spend SessionEnd's short hook budget after /compact then /exit,
+	// and the compaction it is about to export would be cut off.
+	if last.IsCompactSummary || localCommandRecord(text) {
+		return false
+	}
 	return safeOffset == 0
+}
+
+// localCommandRecord reports whether a user line is the output or caveat
+// Claude Code writes around a local command.
+func localCommandRecord(text string) bool {
+	for _, prefix := range []string{"<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>"} {
+		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseHookInput(r io.Reader) (*hookInput, error) {

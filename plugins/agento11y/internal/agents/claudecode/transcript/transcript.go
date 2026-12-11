@@ -209,7 +209,12 @@ type Titles struct {
 func (t *Titles) note(line Line) {
 	switch line.Type {
 	case "system":
-		if line.Subtype == "compact_boundary" && line.CompactMetadata != nil {
+		if line.Subtype == "compact_boundary" {
+			// A boundary without metadata is still a compaction; it just
+			// carries no trigger or sizes.
+			if line.CompactMetadata == nil {
+				line.CompactMetadata = &CompactMetadata{}
+			}
 			t.Compactions = append(t.Compactions, Compaction{Boundary: line})
 		}
 	case "ai-title":

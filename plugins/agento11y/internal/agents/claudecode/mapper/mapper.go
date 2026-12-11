@@ -509,7 +509,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 			gen := compactionGeneration(c, opts, r, lastMain, model)
 			gens = append(gens, gen)
 			if c.Boundary.UUID != "" {
-				st.ExportedCompactions = append(st.ExportedCompactions, c.Boundary.UUID)
+				st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, c.Boundary.UUID)
 			}
 			lastMain = gen.ID
 			pendingParent = gen.ID

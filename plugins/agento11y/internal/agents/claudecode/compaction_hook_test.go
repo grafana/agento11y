@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 )
@@ -37,6 +38,11 @@ func TestHookClearLinksTheNewSession(t *testing.T) {
 }
 
 func TestHookSessionEndExportsTrailingCompaction(t *testing.T) {
+	// The real settle window: /compact then /exit must not wait it out, or
+	// SessionEnd's short hook budget can end the hook before the export.
+	prev := transcriptSettleWindow
+	transcriptSettleWindow = 2 * time.Second
+	t.Cleanup(func() { transcriptSettleWindow = prev })
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	var (
 		mu     sync.Mutex
@@ -65,6 +71,9 @@ func TestHookSessionEndExportsTrailingCompaction(t *testing.T) {
 		buildHookAssistantJSONL(sessionID, "req-1", "end_turn", "done", 5),
 		`{"type":"system","subtype":"compact_boundary","uuid":"cb-hook","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","version":"2.1.0","compactMetadata":{"trigger":"manual","preTokens":40000,"postTokens":8000,"durationMs":3000}}`,
 		`{"type":"user","uuid":"s-hook","parentUuid":"cb-hook","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Acme work."}}`,
+		`{"type":"user","uuid":"m-hook","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>Caveat: local command.</local-command-caveat>"}}`,
+		`{"type":"user","uuid":"c-hook","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","message":{"role":"user","content":"<command-name>/compact</command-name>"}}`,
+		`{"type":"user","uuid":"o-hook","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
@@ -78,7 +87,11 @@ func TestHookSessionEndExportsTrailingCompaction(t *testing.T) {
 		t.Fatalf("Stop exported the compaction before a turn followed it")
 	}
 
+	started := time.Now()
 	logs := runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: sessionID, TranscriptPath: path, Reason: "prompt_input_exit"})
+	if took := time.Since(started); took > time.Second {
+		t.Errorf("SessionEnd waited %v on local command records", took)
+	}
 	mu.Lock()
 	all := strings.Join(bodies, "\n")
 	mu.Unlock()

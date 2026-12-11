@@ -10,6 +10,7 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
 )
@@ -148,6 +149,9 @@ func compactionGeneration(c transcript.Compaction, opts Options, r *redact.Redac
 		if r != nil {
 			summary = r.Redact(summary)
 		}
+		// Bounded like a tool result, so one runaway summary cannot push the
+		// generation past the SDK's payload limit.
+		summary = mapperutil.BoundText(summary, mapperutil.MaxToolResultBytes)
 		gen.Output = []agento11y.Message{{
 			Role:  agento11y.RoleAssistant,
 			Parts: []agento11y.Part{{Kind: agento11y.PartKindText, Text: summary}},
@@ -189,4 +193,17 @@ func noteStartSource(gen *agento11y.Generation, st *state.Session) {
 		gen.Metadata[metaPreviousSessionID] = st.PreviousSessionID
 	}
 	st.StartSourceExported = true
+}
+
+// maxExportedCompactions bounds the remembered boundary UUIDs. Only a
+// compaction after the last turn is ever read twice, so the newest few
+// suffice; the cap keeps a very long session's state small.
+const maxExportedCompactions = 64
+
+func rememberCompaction(ids []string, id string) []string {
+	ids = append(ids, id)
+	if len(ids) > maxExportedCompactions {
+		ids = slices.Clone(ids[len(ids)-maxExportedCompactions:])
+	}
+	return ids
 }
