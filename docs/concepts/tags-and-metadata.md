@@ -140,6 +140,7 @@ The coding-agent plugins (claude-code, codex, copilot, grok-build, opencode, pi,
 | `git.branch` | Branch checked out in that directory, or a short commit SHA when HEAD is detached. Omitted outside a git checkout. | all launchers |
 | `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, grok-build, opencode |
 | `pi.call_kind` | The host made this model call outside a user turn: `compaction` for context compaction, `branch_summary` for a tree-navigation summary. Absent on ordinary turns. | pi |
+| `codex.call_kind` | `compaction` for a context compaction Codex recorded in the rollout, from `/compact` or automatic. Absent on ordinary turns. | codex |
 | `opencode.call_kind` | `compaction` for a separate OpenCode 2 compaction generation. Absent on ordinary turns. | opencode v2 |
 
 Launchers also set a few keys specific to one host, so this table is not the full list of what arrives on a generation.
@@ -252,6 +253,13 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | `pi.compaction.will_retry` | `true` when pi retries the turn it aborted to run this compaction. Only overflow recovery retries. | pi |
 | `pi.fork.parent_session_id` | Conversation id of the session a fork was taken from. On the fork's first generation only. | pi |
 | `pi.fork.parent_generation_id` | Generation id of the trunk turn the fork continues from. Ships as metadata rather than a parent edge, because the trunk only holds that generation if it ran instrumented. | pi |
+| `codex.compaction.reason` | `manual` (`/compact`) or `auto`. | codex |
+| `codex.compaction.reason_source` | `hook` when the `PostCompact` hook reported the trigger, `rollout` when it was read from the rollout's shape (a turn holding only the compaction is manual). | codex |
+| `codex.compaction.model_source` | `hook`, `turn_context` or `session`: where the compaction's model came from. | codex |
+| `codex.compaction.window_number` | Codex's context window counter for the thread, when the rollout records it. | codex |
+| `codex.compaction.tokens_before`, `codex.compaction.tokens_after` | Context size the model last saw before the compaction, and Codex's own estimate of the compacted context after it. Not the compaction call's usage, which comes from the rollout's `token_usage_record` (`codex.token_usage.source=token_usage_record`). | codex |
+| `codex.compaction.summary_omitted` | `too_large` when the rollout line holding the summary was over the 1 MiB live read cap, so the compaction went out without its summary. Absent when the summary was simply empty, as with OpenAI's server-side compaction. | codex |
+| `codex.session_start_source` | `clear` on the first generation of a session Codex started for `/clear`. Codex names no previous session, so there is no previous id. `/new` starts as `startup` and is not marked. | codex |
 | `opencode.usage_scope` | `logical_compaction` on OpenCode 2 compaction generations. Usage and cost total all attempts within that compaction, not one provider call. Missing usage stays absent. | opencode v2 |
 | `opencode.compaction.reason` | `manual` or `auto`, as OpenCode reports it. Overflow recovery also reports `auto`. | opencode v2 |
 | `opencode.model_source` | `event` when the compaction terminal names a model; `unavailable` otherwise, with model and provider `unknown`. Failed events name no model. | opencode v2 |

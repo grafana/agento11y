@@ -53,7 +53,7 @@ codex_hooks = true
 
 Older Codex builds use `hooks = true` and `plugin_hooks = true` instead of `codex_hooks`. Run `codex features list` to see which flag names your build accepts.
 
-Restart Codex, open `/hooks`, and trust the five `agento11y-codex@agento11y` hooks (first-run review is expected).
+Restart Codex, open `/hooks`, and trust the six `agento11y-codex@agento11y` hooks (first-run review is expected).
 
 </details>
 
@@ -66,7 +66,7 @@ agento11y login               # once, if you have not chosen where sessions go
 agento11y chatgpt install
 ```
 
-This runs the same marketplace and plugin registration as `agento11y codex`, through the Codex CLI bundled at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`. Then, in ChatGPT, open **Settings > Hooks** (or **Review hooks** in the composer), trust the five `agento11y-codex@agento11y` hooks, and start a new Codex thread. `agento11y doctor` lists the app as `chatgpt`.
+This runs the same marketplace and plugin registration as `agento11y codex`, through the Codex CLI bundled at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`. Then, in ChatGPT, open **Settings > Hooks** (or **Review hooks** in the composer), trust the six `agento11y-codex@agento11y` hooks, and start a new Codex thread. `agento11y doctor` lists the app as `chatgpt`.
 
 What is captured:
 
@@ -125,6 +125,12 @@ If nothing shows up:
 AGENTO11Y_DEBUG=true agento11y codex  # one turn
 tail -f ~/.local/state/agento11y/logs/agento11y.log
 ```
+
+## Compactions and /clear
+
+Each context compaction is exported as its own generation, tagged `codex.call_kind=compaction`, with `codex.compaction.reason` set to `manual` (`/compact`) or `auto`. It carries the compaction call's own tokens and, outside `metadata_only`, the summary Codex wrote (redacted). Codex often compacts remotely and keeps only an encrypted summary; then the generation has no output. A manual `/compact` gets no Stop hook of its own, so it is sent with the next finished turn. A compaction that no turn follows, such as `/compact` right before you exit, is sent by the `SessionEnd` hook when Codex shuts the session down. The reason comes from the `PostCompact` hook: after updating, open `/hooks` and trust `PostCompact` and `SessionEnd`. Until then the reason is read from the shape of the session transcript, and a compaction no turn follows is sent only if the session is resumed.
+
+After `/clear`, Codex starts a new session. Its first turn carries the metadata `codex.session_start_source=clear`. Nothing in the new session names the old one, so the two are not linked.
 
 ## Guards
 
