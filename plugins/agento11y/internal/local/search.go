@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 )
 
 // DefaultSearchLimit caps the number of hits returned when a caller does not
@@ -43,18 +44,22 @@ var searchDecodeSem = make(chan struct{}, maxConcurrentSearchDecodes)
 // match count, and the first matching generation id so a future detail
 // view can deep-link into the matched turn.
 type SearchHit struct {
-	ID           string       `json:"id"`
-	Title        string       `json:"title,omitempty"`
-	Agents       []string     `json:"agents"`
-	Models       []string     `json:"models"`
-	LastActivity time.Time    `json:"last_activity"`
-	TotalTokens  int64        `json:"total_tokens"`
-	Calls        int          `json:"calls"`
-	Status       string       `json:"status"`
-	Snippet      string       `json:"snippet,omitempty"`
-	MatchCount   int          `json:"match_count"`
-	GenerationID string       `json:"generation_id,omitempty"`
-	TokenBuckets TokenBuckets `json:"token_buckets"`
+	ID                  string                  `json:"id"`
+	Title               string                  `json:"title,omitempty"`
+	Agents              []string                `json:"agents"`
+	Models              []string                `json:"models"`
+	LastActivity        time.Time               `json:"last_activity"`
+	TotalTokens         int64                   `json:"total_tokens"`
+	Calls               int                     `json:"calls"`
+	Status              string                  `json:"status"`
+	Snippet             string                  `json:"snippet,omitempty"`
+	MatchCount          int                     `json:"match_count"`
+	GenerationID        string                  `json:"generation_id,omitempty"`
+	Workspace           string                  `json:"workspace,omitempty"`
+	TokenBuckets        TokenBuckets            `json:"token_buckets"`
+	TokenBucketsByModel map[string]TokenBuckets `json:"-"`
+	TotalTokensByModel  map[string]int64        `json:"-"`
+	SkippedRecords      int                     `json:"-"`
 }
 
 // SearchConversations runs a case-insensitive full-text search across
@@ -68,17 +73,25 @@ type SearchHit struct {
 // query returns no hits without error, matching the endpoint contract.
 // limit ≤ 0 means no cap.
 func (s *Storage) SearchConversations(ctx context.Context, query string, limit int) ([]SearchHit, error) {
+	hits, _, _, err := s.SearchConversationsWithTotal(ctx, query, limit)
+	return hits, err
+}
+
+// SearchConversationsWithTotal runs SearchConversations and also returns the
+// total number of matching conversations before applying limit and the
+// scan-wide count of skipped unparseable records.
+func (s *Storage) SearchConversationsWithTotal(ctx context.Context, query string, limit int) ([]SearchHit, int, int, error) {
 	terms := searchTerms(query)
 	if len(terms) == 0 {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	dir := filepath.Join(s.dir, ConversationsDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, 0, 0, nil
 		}
-		return nil, err
+		return nil, 0, 0, err
 	}
 	paths := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -88,7 +101,7 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 		paths = append(paths, filepath.Join(dir, e.Name()))
 	}
 	if len(paths) == 0 {
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 
 	type fileResult struct {
@@ -130,13 +143,13 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 	var skipped int
 	defer func() { s.logSkipped("search", skipped) }()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	out := make([]SearchHit, 0, len(paths))
 	for _, r := range results {
 		skipped += r.skipped
 		if r.err != nil {
-			return nil, r.err
+			return nil, 0, skipped, r.err
 		}
 		if r.ok {
 			out = append(out, r.hit)
@@ -149,10 +162,11 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 		// Tiebreak by newest last_activity.
 		return out[i].LastActivity.After(out[j].LastActivity)
 	})
+	total := len(out)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out, total, skipped, nil
 }
 
 // searchTerms splits the user query into lower-cased terms. Whitespace is
@@ -183,6 +197,7 @@ type searchRecordSummary struct {
 	agentName    string
 	modelName    string
 	title        string
+	workspace    string
 	hasError     bool
 	activity     time.Time
 	totalTokens  int64
@@ -236,6 +251,7 @@ func searchConversationFile(ctx context.Context, path string, terms []string) (S
 			agentName:    gen.AgentName,
 			modelName:    gen.modelName(),
 			title:        gen.title(),
+			workspace:    gen.Tags[cwdtag.Key],
 			hasError:     gen.CallError != "",
 			activity:     when,
 			totalTokens:  totalTokensForView(usage, gen.Model.Provider),
@@ -283,6 +299,14 @@ func searchConversationFile(ctx context.Context, path string, terms []string) (S
 		hit.Calls++
 		hit.TotalTokens += s.totalTokens
 		hit.TokenBuckets = hit.TokenBuckets.plus(s.tokenBuckets)
+		if hit.TokenBucketsByModel == nil {
+			hit.TokenBucketsByModel = make(map[string]TokenBuckets, 1)
+		}
+		if hit.TotalTokensByModel == nil {
+			hit.TotalTokensByModel = make(map[string]int64, 1)
+		}
+		hit.TokenBucketsByModel[s.modelName] = hit.TokenBucketsByModel[s.modelName].plus(s.tokenBuckets)
+		hit.TotalTokensByModel[s.modelName] += s.totalTokens
 		if s.agentName != "" {
 			agents[s.agentName] = struct{}{}
 		}
@@ -291,6 +315,9 @@ func searchConversationFile(ctx context.Context, path string, terms []string) (S
 		}
 		if hit.Title == "" && s.title != "" {
 			hit.Title = s.title
+		}
+		if hit.Workspace == "" && s.workspace != "" {
+			hit.Workspace = s.workspace
 		}
 		if s.hasError {
 			hasError = true
@@ -330,6 +357,7 @@ func searchConversationFile(ctx context.Context, path string, terms []string) (S
 	}
 	hit.Snippet = snippet
 	hit.GenerationID = snippetGenID
+	hit.SkippedRecords = skipped
 	return hit, true, skipped, nil
 }
 

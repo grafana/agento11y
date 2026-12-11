@@ -1757,6 +1757,8 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 		runLocalSearch(args[1:], dir, stdout, stderr)
 	case "show":
 		runLocalShow(args[1:], dir, stdout, stderr)
+	case "cost":
+		runLocalCost(args[1:], dir, stdout, stderr)
 	case "serve":
 		// Internal: invoked by the daemon child. Blocks until SIGTERM.
 		logger, closeLog := cli.InitLogger("local")

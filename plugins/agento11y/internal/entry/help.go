@@ -46,6 +46,7 @@ func publicHelpPages() map[string]clihelp.Page {
 		{Name: "restart", Description: "Stop and start the receiver."},
 		{Name: "search", Description: "Search stored local conversations using full-text search."},
 		{Name: "show", Description: "Inspect one stored local conversation or a single generation."},
+		{Name: "cost", Description: "Report recorded token usage for a stored local conversation or search query."},
 	} {
 		usage := ""
 		switch row.Name {
@@ -55,6 +56,8 @@ func publicHelpPages() map[string]clihelp.Page {
 			usage = "[flags] <query>"
 		case "show":
 			usage = "[flags] <conversation-id>"
+		case "cost":
+			usage = "[flags] (<conversation-id> | --query <text>)"
 		}
 		add("local "+row.Name, row.Description, usage)
 	}
@@ -104,7 +107,7 @@ func publicHelpPages() map[string]clihelp.Page {
 	children("chatgpt", "Commands", "install", "uninstall")
 	children("grok-build", "Commands", "install", "uninstall")
 	children("cursor", "Commands", "install", "uninstall")
-	children("local", "Commands", "start", "open", "status", "stop", "restart", "search", "show")
+	children("local", "Commands", "start", "open", "status", "stop", "restart", "search", "show", "cost")
 	children("history", "Commands", "import")
 	children("skills", "Commands", "list", "show", "get")
 	children("claude eval", "Commands", "import")
@@ -190,6 +193,9 @@ func helpFlags(path string) *flag.FlagSet {
 		return fs
 	case path == "local show":
 		fs, _ := newLocalShowFlags()
+		return fs
+	case path == "local cost":
+		fs, _ := newLocalCostFlags()
 		return fs
 	case path == "agents reconcile":
 		fs, _, _ := newReconcileFlags()
@@ -315,7 +321,7 @@ func routeHelp(args []string, stdout, stderr io.Writer) bool {
 	if path == "history import" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		rest = rest[1:]
 	}
-	if path == "local search" || path == "local show" {
+	if path == "local search" || path == "local show" || path == "local cost" {
 		_, err := parseFlagsInterspersed(fs, rest)
 		return parsedHelp(path, err, stdout, stderr)
 	}
