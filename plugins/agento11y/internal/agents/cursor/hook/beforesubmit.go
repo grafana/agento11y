@@ -96,7 +96,8 @@ func capturePrompt(p Payload, cfg config.Config, logger *log.Logger) {
 // carries. sessionStart normally saves them first, but a reopened chat whose
 // session file is gone gets no second sessionStart. A missing session file is
 // created so a beforeSubmit that races ahead of sessionStart still leaves a
-// title for stop to load. UpdateSession holds the session lock so this write
+// title for stop to load. It records the prompt's generation_id as the
+// conversation's open turn; see Normalize. UpdateSession holds the session lock so this write
 // cannot replace a sessionStart that landed between load and save.
 func recordSession(p Payload, logger *log.Logger) {
 	err := fragment.UpdateSession(p.ConversationID, logger, func(s *fragment.Session) bool {
@@ -117,6 +118,10 @@ func recordSession(p Payload, logger *log.Logger) {
 		}
 		if s.CursorVersion == "" && p.CursorVersion != "" {
 			s.CursorVersion = p.CursorVersion
+			changed = true
+		}
+		if p.GenerationID != "" && s.OpenGenerationID != p.GenerationID {
+			s.OpenGenerationID = p.GenerationID
 			changed = true
 		}
 		return changed

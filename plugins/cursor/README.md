@@ -102,6 +102,14 @@ If nothing shows up, add `AGENTO11Y_DEBUG=true` to `~/.config/agento11y/config.e
 tail -f ~/.local/state/agento11y/logs/agento11y.log
 ```
 
+### Grok Build
+
+Cursor is now Grok Build, and its new agent runtime sends less in its hooks than Cursor did:
+
+- No token counts, so its turns show no token usage or cost.
+- No app version: it sends `headless` instead, which agento11y leaves out.
+- Tool hooks carry the conversation ID instead of the turn's, and `headless` as their model. agento11y files each tool call under the turn its prompt opened, and takes the turn's model from `afterAgentThought` and `stop`.
+
 ## Guards
 
 Guards apply [Agent Observability rules](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/guides/guards/) to submitted messages and tool calls.

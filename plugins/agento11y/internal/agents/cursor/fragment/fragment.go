@@ -107,6 +107,10 @@ type Session struct {
 	IsBackgroundAgent bool     `json:"isBackgroundAgent,omitempty"`
 	ConversationTitle string   `json:"conversationTitle,omitempty"`
 	StartedAt         string   `json:"startedAt,omitempty"`
+	// OpenGenerationID is the turn beforeSubmitPrompt opened and stop has not
+	// closed yet. Grok Build sends tool hooks with the conversation ID as their
+	// generation_id; see hook.Normalize.
+	OpenGenerationID string `json:"openGenerationId,omitempty"`
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.
