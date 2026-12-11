@@ -381,3 +381,44 @@ func TestResumeGoesOnScanningWhereTheLastSessionStopped(t *testing.T) {
 	_, compactions = splitByKind(gens)
 	assert.Empty(t, compactions, "the compaction is not sent twice")
 }
+
+// A compaction that completes after the last Stop goes out at sessionEnd.
+// When that export fails it is not counted as done: the resumed session
+// sends it, once, even though it completed before the resume.
+func TestFailedSessionEndCompactionIsSentAfterResume(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeFull)
+	endpoint := os.Getenv("SIGIL_ENDPOINT")
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, transcriptPath, compactionTurn1)
+	runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	_, _ = rec.take()
+
+	late := []string{
+		`{"type":"session.compaction_start","id":"ev-40","timestamp":"2026-05-18T12:00:40Z","data":{"trigger":"threshold"}}`,
+		`{"type":"session.compaction_complete","id":"ev-41","timestamp":"2026-05-18T12:00:50Z","data":{"success":true,"trigger":"threshold","requestId":"cmp-req-unsent","summaryContent":"Nordwind unsent summary"}}`,
+	}
+	appendTranscript(t, transcriptPath, late)
+	t.Setenv("SIGIL_ENDPOINT", "://bad-endpoint")
+	endSession(cfg, logger, "2026-05-18T12:01:00Z")
+	t.Setenv("SIGIL_ENDPOINT", endpoint)
+	gens, _ := rec.take()
+	require.Empty(t, gens)
+
+	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
+	appendTranscript(t, transcriptPath, compactionTurn3)
+	runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:10:01Z", "2026-05-18T12:10:10Z")
+	gens, body := rec.take()
+	turns, compactions := splitByKind(gens)
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1, "the compaction whose export failed is sent after the resume")
+	unsentID := mapper.CompactionGenerationID("sess", transcript.Compaction{RequestID: "cmp-req-unsent"})
+	assert.Equal(t, unsentID, compactions[0].ID)
+	assert.Equal(t, []string{mapper.GenerationID("sess", "turn-000001")}, compactions[0].ParentGenerationIDs)
+	assert.Equal(t, []string{unsentID}, turns[0].ParentGenerationIDs)
+	assert.Contains(t, body, "Nordwind unsent summary")
+
+	endSession(cfg, logger, "2026-05-18T12:11:00Z")
+	gens, _ = rec.take()
+	assert.Empty(t, gens, "it is not sent twice")
+}

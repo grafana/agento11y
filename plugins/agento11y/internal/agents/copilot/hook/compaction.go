@@ -229,7 +229,9 @@ func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, keys [
 // Stop. Copilot compacts in the background, so one can complete after the
 // session's last turn, when no Stop follows. It returns how far the
 // transcript was read and the keys of the compactions it sent, for
-// carriedSession.
+// carriedSession. The scan is nil when an export failed: the compaction is
+// not done then, and the resumed session reads it again from the old cursor.
+// It completed after the carried StartedAt, so the resume does not skip it.
 func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []string) {
 	if session.CompactionScan == nil || session.CompactionScan.Path == "" {
 		return nil, nil
@@ -241,13 +243,13 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 	protocol, err := envconfig.ResolveGenerationTransport()
 	if err != nil {
 		logger.Printf("sessionEnd: generation transport: %v", err)
-		return plan.scan, nil
+		return nil, nil
 	}
 	if protocol == agento11y.GenerationExportProtocolHTTP {
 		envconfig.ApplyLocalAuthPlaceholders()
 		if !config.HasCredentials() {
 			logger.Print("sessionEnd: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN; skipping compactions")
-			return plan.scan, nil
+			return nil, nil
 		}
 	}
 	// No turn is running, so the session-level fields stand in for one.
@@ -275,22 +277,26 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 	client, err := buildClient(cfg, frag.Cwd, providers, logger)
 	if err != nil {
 		logger.Printf("sessionEnd: build client: %v", err)
-		return plan.scan, nil
+		return nil, nil
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
 		_ = client.Shutdown(cleanupCtx)
 	}()
-	keys, _ := emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
+	keys, allSent := emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
 	if err := client.Flush(ctx); err != nil {
 		logger.Printf("sessionEnd: agento11y flush: %v", err)
-		return plan.scan, keys
+		return nil, nil
 	}
 	if providers != nil {
 		if err := providers.ForceFlush(); err != nil {
 			logger.Printf("sessionEnd: otel flush: %v", err)
 		}
+	}
+	if !allSent {
+		// As in Stop: the keys keep the ones that went out from going twice.
+		return nil, keys
 	}
 	return plan.scan, keys
 }
