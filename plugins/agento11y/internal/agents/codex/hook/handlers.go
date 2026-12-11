@@ -473,6 +473,12 @@ func tokenSnapshotForStop(p Payload, frag *fragment.Fragment, logger *log.Logger
 // before anything is exported: a Stop that fails later keeps the compactions
 // it found in ReadyCompactions for the next one. Stop exports them and links
 // the turn to the compaction it follows.
+//
+// The unread part is read to the end in this Stop, past the live byte budget.
+// The turn being stopped can only get its parent edge now: a compaction left
+// for a later Stop would be exported there without its next turn ever linking
+// to it. Only a scan that starts over, after the session state was lost or on
+// the first Stop of a plugin upgrade, has much to read, and only once.
 func compactionsForStop(p Payload, frag *fragment.Fragment, cfg config.Config, logger *log.Logger) []codexlog.Compaction {
 	path := firstNonEmpty(frag.TranscriptPath, p.TranscriptPath)
 	if path == "" {
@@ -486,7 +492,9 @@ func compactionsForStop(p Payload, frag *fragment.Fragment, cfg config.Config, l
 		}
 		ready = sess.ReadyCompactions
 	}
-	found, next, err := codexlog.ScanCompactions(path, scan, codexlog.LiveScanOptions())
+	opts := codexlog.LiveScanOptions()
+	opts.MaxBytes = 0
+	found, next, err := codexlog.ScanCompactions(path, scan, opts)
 	if err != nil {
 		logger.Printf("compaction: read %s: %v", path, err)
 		return ready
