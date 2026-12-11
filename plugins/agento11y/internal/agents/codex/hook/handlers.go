@@ -628,9 +628,11 @@ func olderThan(c codexlog.Compaction, since time.Time) bool {
 	return !at.IsZero() && at.Before(since)
 }
 
-// markCompactionsExported records the compactions a flushed Stop sent, drops
-// their hook entries, which nothing reads after the export, and takes every
-// handled compaction out of ReadyCompactions.
+// markCompactionsExported records the compactions a flushed Stop sent, takes
+// every handled compaction out of ReadyCompactions, and drops the hook entry
+// of a handled compaction's turn once no compaction of that turn is ready or
+// pending: a turn can compact more than once, and nothing else reads the
+// entry.
 func markCompactionsExported(sessionID string, handled []handledCompaction, logger *log.Logger) {
 	if len(handled) == 0 {
 		return
@@ -641,13 +643,24 @@ func markCompactionsExported(sessionID string, handled []handledCompaction, logg
 			done[c.key] = true
 			if c.sent {
 				s.ExportedCompactions = append(s.ExportedCompactions, c.key)
-				delete(s.Compactions, c.turnID)
 			}
 		}
 		ready := s.ReadyCompactions[:0]
+		waiting := map[string]bool{}
 		for _, c := range s.ReadyCompactions {
 			if !done[c.Key()] {
 				ready = append(ready, c)
+				waiting[c.TurnID] = true
+			}
+		}
+		if s.CompactionScan != nil {
+			for _, c := range s.CompactionScan.Pending {
+				waiting[c.TurnID] = true
+			}
+		}
+		for _, c := range handled {
+			if !waiting[c.turnID] {
+				delete(s.Compactions, c.turnID)
 			}
 		}
 		s.ReadyCompactions = ready

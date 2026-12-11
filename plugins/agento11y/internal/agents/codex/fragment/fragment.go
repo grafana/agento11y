@@ -46,8 +46,8 @@ type Session struct {
 	// the session's first turn. Only "clear" is kept: Codex starts a new
 	// session for /clear, and nothing else in the new session says so.
 	PendingStartSource string `json:"pendingStartSource,omitempty"`
-	// Compactions holds what the PostCompact hook reported, by turn id. The
-	// Stop that exports a turn's compactions drops its entry.
+	// Compactions holds what the PostCompact hook reported, by turn id. An
+	// entry is dropped once the turn has no compaction left to export.
 	Compactions map[string]CompactionHook `json:"compactions,omitempty"`
 	// ExportedCompactions are the keys of the compactions already exported,
 	// so a later Stop does not send them again, newest last and at most
