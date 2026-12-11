@@ -202,6 +202,9 @@ func TestHookRecordFailureTransport(t *testing.T) {
 				} else {
 					wantState.Offset = safeOffset
 					wantState.Tools = state.ToolState{Version: toolStateVersion, Offsets: map[string]int64{toolPath(path): int64(len(text))}}
+					// The saved state also remembers the newest turn, as the mapper left it.
+					wantState.LastGenerationID = mappedState.LastGenerationID
+					wantState.LastModel = mappedState.LastModel
 					wantHTTP = []string{gens[0].ID, gens[2].ID}
 				}
 				if got := withoutRecordedMetrics(state.Load(sessionID)); !reflect.DeepEqual(got, wantState) {

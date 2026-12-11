@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/xdg"
 )
@@ -38,6 +39,22 @@ type Session struct {
 	// offset, so the next one sends them again, without metrics. Cleared once
 	// an export succeeds.
 	MetricsRecorded []string `json:"metrics_recorded,omitempty"`
+	// LastGenerationID and LastModel describe the newest main-thread turn
+	// exported, so a compaction that opens the next read can name the turn it
+	// followed and the model that summarised it.
+	LastGenerationID string `json:"last_generation_id,omitempty"`
+	LastModel        string `json:"last_model,omitempty"`
+	// ExportedCompactions lists the boundary line UUIDs already exported. A
+	// compaction after the last turn is exported at SessionEnd without moving
+	// the offset past it, so a resumed session reads it again.
+	ExportedCompactions []string `json:"exported_compactions,omitempty"`
+	// StartSource is the SessionStart source when it says how the session came
+	// to be ("clear"), and PreviousSessionID the session the user cleared,
+	// when the hook could tell. StartSourceExported is set once a generation
+	// carried them, so only the session's first one does.
+	StartSource         string `json:"start_source,omitempty"`
+	PreviousSessionID   string `json:"previous_session_id,omitempty"`
+	StartSourceExported bool   `json:"start_source_exported,omitempty"`
 }
 
 func dir() string {
@@ -94,4 +111,59 @@ func Save(sessionID string, s Session) error {
 	}
 
 	return nil
+}
+
+// clearLinkWindow bounds how long a /clear marker stays valid. Claude Code
+// runs the old session's SessionEnd and the new session's SessionStart back to
+// back, so anything older belongs to another clear.
+const clearLinkWindow = 10 * time.Second
+
+type clearMarker struct {
+	SessionID string    `json:"session_id"`
+	At        time.Time `json:"at"`
+}
+
+func clearMarkerPath(projectDir string) string {
+	return filepath.Join(dir(), "clear-"+xdg.SafeComponent(projectDir)+".json")
+}
+
+// NoteCleared records that sessionID ended with /clear. projectDir is the
+// directory of its transcript, which the session that replaces it shares.
+func NoteCleared(projectDir, sessionID string, at time.Time) error {
+	if projectDir == "" || sessionID == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir(), 0o755); err != nil {
+		return fmt.Errorf("create state dir: %w", err)
+	}
+	data, err := json.Marshal(clearMarker{SessionID: sessionID, At: at})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(clearMarkerPath(projectDir), data, 0o600)
+}
+
+// TakeCleared returns the session that a /clear in projectDir ended within
+// the link window, and removes the marker so one clear links one session. It
+// returns "" when there is none, it is too old, or it names sessionID itself.
+// Two sessions clearing in the same project within the window can still
+// cross, which is why the result is metadata and never a parent edge.
+func TakeCleared(projectDir, sessionID string, now time.Time) string {
+	if projectDir == "" {
+		return ""
+	}
+	p := clearMarkerPath(projectDir)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	_ = os.Remove(p)
+	var m clearMarker
+	if json.Unmarshal(data, &m) != nil || m.SessionID == "" || m.SessionID == sessionID {
+		return ""
+	}
+	if age := now.Sub(m.At); age < 0 || age > clearLinkWindow {
+		return ""
+	}
+	return m.SessionID
 }

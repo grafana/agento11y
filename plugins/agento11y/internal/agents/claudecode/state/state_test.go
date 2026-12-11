@@ -136,3 +136,33 @@ func TestSanitizeSessionID(t *testing.T) {
 		}
 	}
 }
+
+func TestClearMarker(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	at := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	if err := NoteCleared("/projects/acme", "sess-old", at); err != nil {
+		t.Fatal(err)
+	}
+	if got := TakeCleared("/projects/nordwind", "sess-new", at); got != "" {
+		t.Fatalf("other project took the marker: %q", got)
+	}
+	if got := TakeCleared("/projects/acme", "sess-new", at.Add(2*time.Second)); got != "sess-old" {
+		t.Fatalf("TakeCleared = %q, want sess-old", got)
+	}
+	if got := TakeCleared("/projects/acme", "sess-later", at.Add(3*time.Second)); got != "" {
+		t.Fatalf("one clear linked twice: %q", got)
+	}
+
+	if err := NoteCleared("/projects/acme", "sess-old", at); err != nil {
+		t.Fatal(err)
+	}
+	if got := TakeCleared("/projects/acme", "sess-new", at.Add(time.Minute)); got != "" {
+		t.Fatalf("stale marker linked: %q", got)
+	}
+	if err := NoteCleared("/projects/acme", "sess-same", at); err != nil {
+		t.Fatal(err)
+	}
+	if got := TakeCleared("/projects/acme", "sess-same", at); got != "" {
+		t.Fatalf("session linked to itself: %q", got)
+	}
+}

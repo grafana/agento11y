@@ -68,6 +68,11 @@ type Options struct {
 	// output position. Synthetic generations have no entry. Positions, unlike
 	// generation IDs, distinguish separate turns that reuse a request ID.
 	GenerationSources map[int]transcript.Line
+	// TrailingCompactions also maps the compactions after the last line
+	// passed in. Live capture holds them back until a turn follows, because
+	// the offset only moves past complete turns; SessionEnd and the history
+	// importer have no later read and set it.
+	TrailingCompactions bool
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -481,10 +486,35 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		// writes sidechain lines to separate subagent transcripts, so on the
 		// current format only the main-chain key is ever set.
 		prevAt = map[bool]time.Time{}
+		// compactions are placed between the turns by file offset. lastMain
+		// and lastModel follow the main thread, so a compaction names the
+		// turn it summarised after and the first turn after it names the
+		// compaction.
+		compactions   = newCompactionQueue(opts.Titles.Compactions, st)
+		lastMain      = st.LastGenerationID
+		lastModel     = st.LastModel
+		pendingParent string
 	)
 	noteTitles(st, opts.Titles)
 
+	emitCompactions := func(cs []transcript.Compaction) {
+		for _, c := range cs {
+			model := lastModel
+			if model == "" {
+				model = st.Model
+			}
+			gen := compactionGeneration(c, opts, r, lastMain, model)
+			gens = append(gens, gen)
+			if c.Boundary.UUID != "" {
+				st.ExportedCompactions = append(st.ExportedCompactions, c.Boundary.UUID)
+			}
+			lastMain = gen.ID
+			pendingParent = gen.ID
+		}
+	}
+
 	for _, line := range lines {
+		emitCompactions(compactions.before(line.StartOffset))
 		switch line.Type {
 		case "user":
 			results := processUserLine(line, &uctx, st, r, opts, toolResultAt)
@@ -513,6 +543,14 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 						}
 					}
 				}
+				if !line.IsSidechain {
+					if pendingParent != "" && len(gen.ParentGenerationIDs) == 0 {
+						gen.ParentGenerationIDs = []string{pendingParent}
+					}
+					pendingParent = ""
+					lastMain = gen.ID
+					lastModel = gen.Model.Name
+				}
 				if opts.GenerationSources != nil {
 					opts.GenerationSources[len(gens)] = line
 				}
@@ -525,6 +563,17 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		if at := timeutil.ParseTimestamp(line.Timestamp, time.Time{}); !at.IsZero() {
 			prevAt[line.IsSidechain] = at
 		}
+	}
+
+	if opts.TrailingCompactions {
+		emitCompactions(compactions.rest())
+	} else if len(lines) > 0 {
+		emitCompactions(compactions.before(lines[len(lines)-1].EndOffset))
+	}
+	st.LastGenerationID = lastMain
+	st.LastModel = lastModel
+	if len(gens) > 0 {
+		noteStartSource(&gens[0], st)
 	}
 
 	title := opts.SessionID
@@ -708,6 +757,13 @@ func subagentGenID(sessionID, toolCallID string) string {
 // give the execute_tool span a real end time. It returns the line's own tool
 // results.
 func processUserLine(line transcript.Line, uctx *userContext, st *state.Session, r *redact.Redactor, opts Options, toolResultAt map[string]time.Time) []agento11y.Message {
+	// The compact summary is Claude Code's own text, exported as the
+	// compaction's output. As a prompt it would replace what the user typed
+	// just before an auto-compaction and count as a prompt they never sent.
+	if line.IsCompactSummary {
+		return nil
+	}
+
 	var msg transcript.UserMessage
 	if err := json.Unmarshal(line.Message, &msg); err != nil {
 		opts.logf("unmarshal user message: %v", err)

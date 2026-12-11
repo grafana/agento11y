@@ -1,0 +1,101 @@
+package claudecode
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
+)
+
+func TestHookClearLinksTheNewSession(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+
+	// Claude Code ends the old session with reason clear, then starts the new
+	// one with source clear, both in the same project directory.
+	runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: "sess-old", TranscriptPath: filepath.Join(dir, "sess-old.jsonl"), Reason: "clear"})
+	runHookForTest(t, hookInput{HookEventName: "SessionStart", SessionID: "sess-new", TranscriptPath: filepath.Join(dir, "sess-new.jsonl"), Source: "clear", Model: "claude-sonnet-5-5"})
+
+	st := state.Load("sess-new")
+	if st.StartSource != "clear" || st.PreviousSessionID != "sess-old" {
+		t.Fatalf("state = %q %q, want clear from sess-old", st.StartSource, st.PreviousSessionID)
+	}
+
+	// A plain startup in that project afterwards is not a clear and finds no
+	// marker left.
+	runHookForTest(t, hookInput{HookEventName: "SessionStart", SessionID: "sess-third", TranscriptPath: filepath.Join(dir, "sess-third.jsonl"), Source: "startup"})
+	if st := state.Load("sess-third"); st.StartSource != "" || st.PreviousSessionID != "" {
+		t.Fatalf("startup session got %q %q", st.StartSource, st.PreviousSessionID)
+	}
+}
+
+func TestHookSessionEndExportsTrailingCompaction(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var (
+		mu     sync.Mutex
+		bodies []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/generations:export" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		acceptGenerationExport(w, r)
+	}))
+	defer server.Close()
+	setHookExportEnv(t, server.URL)
+
+	sessionID := "sess-compact"
+	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
+	text := strings.Join([]string{
+		buildHookUserJSONL(sessionID, "write the Acme summary"),
+		buildHookAssistantJSONL(sessionID, "req-1", "end_turn", "done", 5),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-hook","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","version":"2.1.0","compactMetadata":{"trigger":"manual","preTokens":40000,"postTokens":8000,"durationMs":3000}}`,
+		`{"type":"user","uuid":"s-hook","parentUuid":"cb-hook","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Acme work."}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runHookForTest(t, hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path})
+	mu.Lock()
+	stopBodies := strings.Join(bodies, "\n")
+	mu.Unlock()
+	if strings.Contains(stopBodies, "claude_code.call_kind") {
+		t.Fatalf("Stop exported the compaction before a turn followed it")
+	}
+
+	logs := runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: sessionID, TranscriptPath: path, Reason: "prompt_input_exit"})
+	mu.Lock()
+	all := strings.Join(bodies, "\n")
+	mu.Unlock()
+	if !strings.Contains(all, "claude_code.call_kind") || !strings.Contains(all, "claude_code.compaction.tokens_before") {
+		t.Fatalf("SessionEnd did not export the compaction; logs: %s", logs)
+	}
+
+	// A second SessionEnd, as after a resume, sends nothing new.
+	mu.Lock()
+	before := len(bodies)
+	mu.Unlock()
+	runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: sessionID, TranscriptPath: path})
+	mu.Lock()
+	defer mu.Unlock()
+	for _, body := range bodies[before:] {
+		if strings.Contains(body, "claude_code.call_kind") {
+			t.Fatalf("compaction exported twice")
+		}
+	}
+}
