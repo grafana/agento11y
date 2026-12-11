@@ -197,6 +197,19 @@ When the documented Copilot hook payloads provide it, the plugin exports:
 - error metadata from `ErrorOccurred`
 - subagent lifecycle metadata from `SubagentStart` and `SubagentStop`
 - timestamps and turn duration
+- each context compaction (automatic or `/compact`) as its own generation, read from the `session.compaction_complete` events in `events.jsonl` (see below)
+
+### Compactions
+
+Copilot CLI compacts the conversation in the background and no hook fires for it, so the plugin finds compactions in the local transcript at the next `agentStop`. Each one becomes a generation tagged `copilot.call_kind=compaction`:
+
+- usage, model and duration come from the event's `compactionTokensUsed`, the only place Copilot reports the compaction call's tokens; when the event has no model, the session's model is used and `copilot.compaction.model_source=session` says so
+- metadata `copilot.compaction.reason` (`manual` for the `manual` trigger, `auto` for `threshold` and any other trigger; the raw value stays in `copilot.compaction.trigger`), `tokens_before`, `tokens_after`, `messages_removed`, `tokens_removed`, `token_limit` and `checkpoint_number`, all under `copilot.compaction.`
+- the summary as the assistant output, through the full secret redactor, unless the capture mode is `metadata_only`
+- a failed compaction is exported with stop reason `error`
+- the parent is the turn that was running when the compaction started, and the first turn that starts after the compaction completes gets the compaction as its parent
+
+Each `agentStop` reads only what was added to `events.jsonl` since the last one, up to 32 MiB at a time, so a long session keeps exporting its compactions; a line over 1 MiB is skipped. A compaction that completes after the last turn is exported at `sessionEnd`. Only compactions that completed after the plugin started tracking the session are exported: a resumed session or a first install finds older compactions in `events.jsonl`, and those are skipped. The generation id is derived from the compaction's request id, so a reread does not create duplicates.
 
 Exported generations are tagged with:
 
@@ -229,6 +242,8 @@ field and the `AGENTO11Y_DEBUG` log line (`dispatch: event=… surface=…`).
 - Current observed Copilot CLI transcripts expose assistant text, model, request ids, message ids, native turn ids, reasoning effort, and output token counts. They do not appear to expose input token counts, cache token counts, or reasoning token counts for completed turns, so usage and cost can still be partial.
 - Copilot does not document a stable native turn ID in these hook payloads. This plugin creates a local monotonic turn ID per session and hashes it into the Agent Observability generation id.
 - Subagent hooks do not currently expose enough durable identity to synthesize separate child generations safely, so subagent activity is exported as parent-turn metadata only.
+- `session.truncation` events (Copilot dropping old messages without a model call) are not exported.
+- Copilot's `sessionStart` hook reports `source=new` for a plain new launch too, so a session started by `/clear` cannot be told apart from one, and the hook carries no link to the previous session. The plugin therefore adds no /clear marker and no previous session id.
 - This package targets the local Copilot CLI and Copilot Chat in VS Code via the shared `~/.copilot/hooks/agento11y.json`. Copilot cloud agent uses repository-level `.github/hooks/*.json` instead, and GitHub documents cloud-agent outbound network access as restricted by the firewall by default.
 
 ## Troubleshooting

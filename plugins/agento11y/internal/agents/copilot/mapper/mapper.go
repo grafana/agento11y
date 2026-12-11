@@ -34,7 +34,10 @@ type Inputs struct {
 	UserIDOverride      string
 	// AgentName overrides the exported agent identity. Blank means "copilot".
 	AgentName string
-	Now       time.Time
+	// ParentGenerationIDs links the turn to the compaction it follows, when
+	// one completed before the turn started.
+	ParentGenerationIDs []string
+	Now                 time.Time
 }
 
 // agent is the agent name for this generation: the caller's override, or the
@@ -168,6 +171,8 @@ func Map(in Inputs) Mapped {
 		Metadata:       mapperutil.Clone(metadata),
 		StartedAt:      startedAt,
 		ContentCapture: startMode,
+
+		ParentGenerationIDs: slices.Clone(in.ParentGenerationIDs),
 	}
 
 	gen := agento11y.Generation{
@@ -197,6 +202,8 @@ func Map(in Inputs) Mapped {
 		CompletedAt: completedAt,
 		Tags:        mapperutil.Clone(tags),
 		Metadata:    mapperutil.Clone(metadata),
+
+		ParentGenerationIDs: slices.Clone(in.ParentGenerationIDs),
 	}
 
 	return Mapped{Start: start, Generation: gen, CallError: callErr}

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 )
 
@@ -67,7 +68,42 @@ type Session struct {
 	LastEventAt    string `json:"lastEventAt,omitempty"`
 	NextTurnIndex  int    `json:"nextTurnIndex,omitempty"`
 	ActiveTurnID   string `json:"activeTurnId,omitempty"`
+
+	// ExportedCompactions holds the keys of compactions already exported.
+	// Every Stop rereads the whole transcript, and a compaction can complete
+	// after the turn that started it, so without this each later Stop would
+	// send the same compactions again.
+	ExportedCompactions []string `json:"exportedCompactions,omitempty"`
+	// TurnMarks are the start times of recently exported turns. A compaction
+	// starts inside a turn but is often read only at a later Stop, so its
+	// parent is found by time.
+	TurnMarks []TurnMark `json:"turnMarks,omitempty"`
+	// PendingTurnParentID is a compaction that completed while the last
+	// exported turn was still running. The next turn is the first one built on
+	// the compacted context and gets it as its parent.
+	PendingTurnParentID string `json:"pendingTurnParentId,omitempty"`
+	// CompactionScan is how far the transcript was read for compactions, so
+	// each Stop reads only what was written since the last one.
+	CompactionScan *transcript.CompactionScan `json:"compactionScan,omitempty"`
+	// LastModel and AgentVersion come from the last exported turn. sessionEnd
+	// has no turn to take them from when it exports a late compaction.
+	LastModel    string `json:"lastModel,omitempty"`
+	AgentVersion string `json:"agentVersion,omitempty"`
 }
+
+// TurnMark ties an exported turn generation to the time it started.
+type TurnMark struct {
+	GenerationID string `json:"generationId"`
+	StartedAt    string `json:"startedAt"`
+}
+
+// Bounds for the per-session lists above, so a long session's state file stays
+// small. Only recent turns can be compaction parents, and a compaction key
+// older than the cap is still deduplicated by its deterministic id.
+const (
+	MaxTurnMarks           = 32
+	MaxExportedCompactions = 256
+)
 
 type Fragment struct {
 	SessionID       string           `json:"sessionId"`

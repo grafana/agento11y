@@ -1,0 +1,270 @@
+package hook
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"github.com/grafana/agento11y/go/agento11y"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/config"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/mapper"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
+)
+
+type plannedCompaction struct {
+	compaction transcript.Compaction
+	// parentID is the turn generation that was running when the compaction
+	// started; blank when no turn this plugin exported covers that time.
+	parentID string
+}
+
+type compactionPlan struct {
+	items []plannedCompaction
+	// turnParentID is the compaction the stopping turn follows.
+	turnParentID string
+	// nextPendingID is a compaction that completed during the stopping turn;
+	// the next turn is the first one that runs on the compacted context.
+	nextPendingID string
+	// scan is where the next scan starts. Nil when nothing was read.
+	scan *transcript.CompactionScan
+}
+
+// Scan budgets: a Stop reads one piece of the transcript, so a long backlog
+// (a first install in a large session) cannot stall a turn's export. The
+// sessionEnd hook is the last chance for the session's tail and reads more.
+const (
+	stopScanPieces       = 1
+	sessionEndScanPieces = 4
+)
+
+// planCompactions reads the transcript from where the last scan stopped,
+// keeps the compactions not exported yet, and works out the parent edges:
+// turn, then compaction, then the next turn. Copilot compacts in the
+// background and no hook fires for it, so the transcript is the only evidence
+// and the edges are found by time. current is the stopping turn; nil at
+// sessionEnd, where no turn is running.
+func planCompactions(path, sessionID string, session *fragment.Session, current *fragment.TurnMark, mode agento11y.ContentCaptureMode, pieces int, logger *log.Logger) compactionPlan {
+	plan := compactionPlan{turnParentID: session.PendingTurnParentID}
+	if path == "" {
+		return plan
+	}
+	var scan transcript.CompactionScan
+	if session.CompactionScan != nil {
+		scan = *session.CompactionScan
+	}
+	opts := transcript.LiveCompactionScanOptions(mode != agento11y.ContentCaptureModeMetadataOnly)
+	var found []transcript.Compaction
+	for range pieces {
+		got, next, err := transcript.ScanCompactions(path, scan, opts)
+		found = append(found, got...)
+		if err != nil {
+			logger.Printf("read compactions: %v", err)
+			break
+		}
+		progressed := next.Offset != scan.Offset || next.Path != scan.Path
+		scan = next
+		if !progressed {
+			break
+		}
+	}
+	plan.scan = &scan
+
+	exported := make(map[string]bool, len(session.ExportedCompactions))
+	for _, key := range session.ExportedCompactions {
+		exported[key] = true
+	}
+	// The session state is deleted at sessionEnd, but a resumed session
+	// writes to the same events.jsonl, and a first install finds a transcript
+	// full of old compactions. Only compactions that completed after the
+	// plugin started tracking this session are new; the older ones were
+	// exported in an earlier life (sessionEnd exports the tail before it
+	// deletes the state) or predate the plugin. Remembering keys across
+	// sessionEnd would not be enough: the stale-state cleanup removes any
+	// session file after a day idle, and a first install has no keys.
+	since := timeutil.ParseTimestamp(session.StartedAt, time.Time{})
+	marks := append([]fragment.TurnMark(nil), session.TurnMarks...)
+	var turnStart time.Time
+	if current != nil {
+		marks = append(marks, *current)
+		turnStart = timeutil.ParseTimestamp(current.StartedAt, time.Time{})
+	}
+	var latestBeforeTurn time.Time
+	for _, c := range found {
+		key := c.Key()
+		if exported[key] {
+			continue
+		}
+		exported[key] = true
+		completed := timeutil.ParseTimestamp(c.CompletedAt, time.Time{})
+		if !since.IsZero() && !completed.IsZero() && completed.Before(since) {
+			continue
+		}
+		parent := parentTurnAt(marks, mapper.CompactionStartedAt(c, completed))
+		plan.items = append(plan.items, plannedCompaction{compaction: c, parentID: parent})
+		// A compaction with no known parent predates this session's state
+		// (for example one exported before a resume). Linking a new turn to it
+		// would claim an order nobody saw, so it gets no child.
+		if parent == "" || completed.IsZero() || turnStart.IsZero() {
+			continue
+		}
+		id := mapper.CompactionGenerationID(sessionID, c)
+		if completed.Before(turnStart) {
+			if !completed.Before(latestBeforeTurn) {
+				plan.turnParentID = id
+				latestBeforeTurn = completed
+			}
+			continue
+		}
+		plan.nextPendingID = id
+	}
+	return plan
+}
+
+// parentTurnAt returns the turn that had started most recently at t.
+func parentTurnAt(marks []fragment.TurnMark, t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	var (
+		best     string
+		bestTime time.Time
+	)
+	for _, m := range marks {
+		started := timeutil.ParseTimestamp(m.StartedAt, time.Time{})
+		if started.IsZero() || started.After(t) || started.Before(bestTime) {
+			continue
+		}
+		best, bestTime = m.GenerationID, started
+	}
+	return best
+}
+
+// recordExport saves what a successful Stop exported, so the next Stop neither
+// re-sends those compactions nor loses the edge to the next turn. scan is nil
+// when a compaction failed to export: the next Stop then reads the same range
+// again, and the saved keys keep the ones that did go out from going twice.
+func recordExport(s *fragment.Session, turn fragment.TurnMark, frag *fragment.Fragment, compactionKeys []string, pendingParentID string, scan *transcript.CompactionScan) {
+	s.ExportedCompactions = appendCapped(s.ExportedCompactions, compactionKeys, fragment.MaxExportedCompactions)
+	if turn.GenerationID != "" && turn.StartedAt != "" {
+		s.TurnMarks = appendCapped(s.TurnMarks, []fragment.TurnMark{turn}, fragment.MaxTurnMarks)
+	}
+	s.PendingTurnParentID = pendingParentID
+	if scan != nil {
+		s.CompactionScan = scan
+	}
+	if frag != nil {
+		if frag.Model != "" {
+			s.LastModel = frag.Model
+		}
+		if frag.AgentVersion != "" {
+			s.AgentVersion = frag.AgentVersion
+		}
+	}
+}
+
+func appendCapped[T any](list, add []T, limit int) []T {
+	list = append(list, add...)
+	if len(list) > limit {
+		list = append([]T(nil), list[len(list)-limit:]...)
+	}
+	return list
+}
+
+// emitCompactions records one generation per planned compaction. allSent is
+// false when any of them failed to enqueue.
+func emitCompactions(ctx context.Context, client *agento11y.Client, items []plannedCompaction, frag *fragment.Fragment, session *fragment.Session, cfg config.Config, userID string, logger *log.Logger) (keys []string, allSent bool) {
+	allSent = true
+	for _, item := range items {
+		cm := mapper.MapCompaction(mapper.CompactionInputs{
+			Compaction:         item.compaction,
+			Fragment:           frag,
+			Session:            session,
+			ContentCapture:     cfg.ContentCapture,
+			UserIDOverride:     userID,
+			AgentName:          cfg.Agent(),
+			ParentGenerationID: item.parentID,
+		})
+		if err := emit.Record(ctx, client, cm.Start, cm.Generation, cm.CallError, nil); err != nil {
+			logger.Printf("emit compaction %s: %v", cm.Generation.ID, err)
+			allSent = false
+			continue
+		}
+		logger.Printf("export compaction id=%s conversation=%s", cm.Generation.ID, cm.Generation.ConversationID)
+		keys = append(keys, item.compaction.Key())
+	}
+	return keys, allSent
+}
+
+// exportSessionEndCompactions exports the compactions written after the last
+// Stop. Copilot compacts in the background, so one can complete after the
+// session's last turn; sessionEnd deletes the session state right after, and
+// a resumed session skips compactions older than its new state, so this is
+// the only point where such a compaction can still go out.
+func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) {
+	if session.CompactionScan == nil || session.CompactionScan.Path == "" {
+		return
+	}
+	plan := planCompactions(session.CompactionScan.Path, sessionID, session, nil, cfg.ContentCapture, sessionEndScanPieces, logger)
+	if len(plan.items) == 0 {
+		return
+	}
+	protocol, err := envconfig.ResolveGenerationTransport()
+	if err != nil {
+		logger.Printf("sessionEnd: generation transport: %v", err)
+		return
+	}
+	if protocol == agento11y.GenerationExportProtocolHTTP {
+		envconfig.ApplyLocalAuthPlaceholders()
+		if !config.HasCredentials() {
+			logger.Print("sessionEnd: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN; skipping compactions")
+			return
+		}
+	}
+	// No turn is running, so the session-level fields stand in for one.
+	frag := &fragment.Fragment{
+		SessionID:      sessionID,
+		Cwd:            session.Cwd,
+		Source:         session.Source,
+		Surface:        session.Surface,
+		TranscriptPath: session.CompactionScan.Path,
+		Model:          session.LastModel,
+		AgentVersion:   session.AgentVersion,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
+	defer cancel()
+	providers := emit.SetupOTel(ctx, sessionID, logger)
+	if providers != nil {
+		defer func() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cleanupCancel()
+			if err := providers.Shutdown(cleanupCtx); err != nil {
+				logger.Printf("otel: shutdown: %v", err)
+			}
+		}()
+	}
+	client, err := buildClient(cfg, frag.Cwd, providers, logger)
+	if err != nil {
+		logger.Printf("sessionEnd: build client: %v", err)
+		return
+	}
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_ = client.Shutdown(cleanupCtx)
+	}()
+	emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
+	if err := client.Flush(ctx); err != nil {
+		logger.Printf("sessionEnd: agento11y flush: %v", err)
+		return
+	}
+	if providers != nil {
+		if err := providers.ForceFlush(); err != nil {
+			logger.Printf("sessionEnd: otel flush: %v", err)
+		}
+	}
+}
