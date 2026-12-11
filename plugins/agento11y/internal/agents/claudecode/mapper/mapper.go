@@ -85,6 +85,8 @@ type bashCall struct {
 	gen          int // index of the generation that made the call
 	block        int // position of the call in that generation's message
 	cwd, command string
+	background   bool // run_in_background: answered before the command ends
+	sidechain    bool // in a subagent transcript, which may still be running
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -576,12 +578,16 @@ func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
 			continue
 		}
 		var input struct {
-			Command string `json:"command"`
+			Command         string `json:"command"`
+			RunInBackground bool   `json:"run_in_background"`
 		}
 		if json.Unmarshal(block.Input, &input) != nil || !strings.Contains(input.Command, "push") {
 			continue
 		}
-		calls[block.ID] = bashCall{gen: gen, block: i, cwd: line.CWD, command: input.Command}
+		calls[block.ID] = bashCall{
+			gen: gen, block: i, cwd: line.CWD, command: input.Command,
+			background: input.RunInBackground, sidechain: line.IsSidechain,
+		}
 	}
 }
 
@@ -601,7 +607,11 @@ func tagPushes(gens []agento11y.Generation, results []agento11y.Message, calls m
 				continue
 			}
 			delete(calls, part.ToolResult.ToolCallID)
-			addPushes(&gens[call.gen], opts.PushedRefs(call.cwd, call.command, part.ToolResult.Content))
+			refs := opts.PushedRefs(call.cwd, call.command, part.ToolResult.Content)
+			if call.background {
+				refs = withoutSHA(refs)
+			}
+			addPushes(&gens[call.gen], refs)
 		}
 	}
 }
@@ -612,13 +622,15 @@ func tagPushes(gens []agento11y.Generation, results []agento11y.Message, calls m
 // the next batch, after this batch has exported the call's generation, so
 // waiting for the result would drop the push.
 //
-// The call may still be running, as a background command or in a background
-// subagent can be. Reading the checkout early is still safe: a branch counts
-// only once its remote-tracking ref equals HEAD, so an unfinished push is
-// missed rather than reported wrong, and a push that had nothing to send
-// reports a commit the remote already has. The same holds for a background
-// call, whose result arrives before its command ends. An importer's callback
-// reads only the output, so it finds nothing here.
+// A call in a subagent transcript may still be running, because a background
+// subagent can outlive the turn; so can a background call, which is answered
+// before its command ends. The checkout is still read, so a finished push is
+// not lost, but such a read can come before the command's own commit, when
+// the branch may already equal its remote-tracking ref at an older commit.
+// Those refs keep the repository and branch and drop the commit. A branch only
+// counts once its remote-tracking ref matches, so an unfinished push is missed
+// rather than reported wrong. An importer's callback reads only the output, so
+// it finds nothing here.
 func tagUnansweredPushes(gens []agento11y.Generation, calls map[string]bashCall, opts Options) {
 	if opts.PushedRefs == nil {
 		return
@@ -628,8 +640,23 @@ func tagUnansweredPushes(gens []agento11y.Generation, calls map[string]bashCall,
 	})
 	clear(calls)
 	for _, call := range pending {
-		addPushes(&gens[call.gen], opts.PushedRefs(call.cwd, call.command, ""))
+		refs := opts.PushedRefs(call.cwd, call.command, "")
+		if call.background || call.sidechain {
+			refs = withoutSHA(refs)
+		}
+		addPushes(&gens[call.gen], refs)
 	}
+}
+
+// withoutSHA drops the commits from refs read while their push may still have
+// been running.
+func withoutSHA(refs []gitbranch.Ref) []gitbranch.Ref {
+	out := make([]gitbranch.Ref, len(refs))
+	for i, ref := range refs {
+		ref.SHA = ""
+		out[i] = ref
+	}
+	return out
 }
 
 func addPushes(gen *agento11y.Generation, refs []gitbranch.Ref) {

@@ -2383,7 +2383,8 @@ func TestProcess_PushedRefsUnansweredInCallOrder(t *testing.T) {
 // be running when the batch is mapped: a background call, answered before its
 // command ends, and an unanswered call in a subagent transcript, which can be
 // finished with its result held back for the next batch. Both are read, so a
-// finished push is never dropped.
+// finished push is not lost, but the commit is dropped because the read can
+// come before the command's own commit. A settled call keeps its commit.
 func TestProcess_PushedRefsResolvesUnsettledCalls(t *testing.T) {
 	background := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
 		{Type: "tool_use", ID: "bg", Name: "Bash", Input: json.RawMessage(`{"command":"git push bg","run_in_background":true}`)},
@@ -2391,19 +2392,23 @@ func TestProcess_PushedRefsResolvesUnsettledCalls(t *testing.T) {
 	subagent := onSidechain(makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
 		{Type: "tool_use", ID: "sub", Name: "Bash", Input: json.RawMessage(`{"command":"git push sub"}`)},
 	}, "tool_use"))
+	foreground := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "fg", Name: "Bash", Input: json.RawMessage(`{"command":"git push fg"}`)},
+	}, "tool_use")
 	type call struct{ command, output string }
 	var calls []call
 	opts := Options{SessionID: "sess-1", PushedRefs: func(_, command, output string) []gitbranch.Ref {
 		calls = append(calls, call{command, output})
-		return []gitbranch.Ref{{Repo: "o/n", Branch: strings.TrimPrefix(command, "git push ")}}
+		return []gitbranch.Ref{{Repo: "o/n", Branch: strings.TrimPrefix(command, "git push "), SHA: "abc"}}
 	}}
-	lines := []transcript.Line{background, makeToolResultLine("bg", "Command running in background"), subagent}
+	lines := []transcript.Line{background, makeToolResultLine("bg", "Command running in background"), subagent, foreground}
 	gens, _ := Process(lines, &state.Session{}, opts, nil)
-	want := []call{{"git push bg", "Command running in background"}, {"git push sub", ""}}
+	want := []call{{"git push bg", "Command running in background"}, {"git push sub", ""}, {"git push fg", ""}}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("PushedRefs calls = %+v, want %+v", calls, want)
 	}
-	if gens[0].Tags[autotag.KeyPushes] != "o/n:bg" || gens[1].Tags[autotag.KeyPushes] != "o/n:sub" {
-		t.Fatalf("tags = %v, %v", gens[0].Tags, gens[1].Tags)
+	got := []string{gens[0].Tags[autotag.KeyPushes], gens[1].Tags[autotag.KeyPushes], gens[2].Tags[autotag.KeyPushes]}
+	if !slices.Equal(got, []string{"o/n:bg", "o/n:sub", "o/n:fg@abc"}) {
+		t.Fatalf("%s values = %q", autotag.KeyPushes, got)
 	}
 }
