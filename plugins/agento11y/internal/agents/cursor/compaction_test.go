@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
@@ -330,5 +331,141 @@ func TestHookCompactionEdgesSurviveFailedStopExport(t *testing.T) {
 	}
 	if got := parentIDs(byID["gen-3"]); !reflect.DeepEqual(got, []string{second}) {
 		t.Errorf("turn after second compaction parents = %v, want %s", got, second)
+	}
+}
+
+// preCompact is the only compaction signal, so a failed export must wait on
+// disk for the sessionEnd sweep, which exports it once with the id and parent
+// preCompact gave it. A confirmed export leaves nothing behind.
+func TestHookFailedPreCompactExportIsRetriedAtSessionEnd(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
+	t.Setenv("HOME", state)
+
+	var (
+		mu          sync.Mutex
+		generations []map[string]any
+		rejecting   bool
+	)
+	isCompaction := func(g map[string]any) bool {
+		tags, _ := g["tags"].(map[string]any)
+		return tags["cursor.call_kind"] == "compaction"
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Generations []map[string]any `json:"generations"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, g := range request.Generations {
+			if rejecting && isCompaction(g) {
+				http.Error(w, "rejected", http.StatusBadRequest)
+				return
+			}
+		}
+		results := make([]map[string]any, 0, len(request.Generations))
+		for _, g := range request.Generations {
+			generations = append(generations, g)
+			results = append(results, map[string]any{"generation_id": g["id"], "accepted": true})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer server.Close()
+
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	t.Setenv("SIGIL_PROTOCOL", "http")
+	t.Setenv("SIGIL_USER_ID", "")
+	t.Setenv("SIGIL_TAGS", "")
+	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("AGENTO11Y_AUTO_CODING_AGENT_TAGS", "false")
+
+	var logs bytes.Buffer
+	send := func(event map[string]any) {
+		t.Helper()
+		event["conversation_id"] = "conv-lumen"
+		raw, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Hook(context.Background(), bytes.NewReader(raw), &bytes.Buffer{}, log.New(&logs, "", 0)); err != nil {
+			t.Fatalf("Hook(%s): %v", event["hook_event_name"], err)
+		}
+	}
+	turn := func(generationID, at string) {
+		t.Helper()
+		send(map[string]any{"hook_event_name": "beforeSubmitPrompt", "generation_id": generationID, "prompt": "next step", "timestamp": at + ":01Z"})
+		send(map[string]any{"hook_event_name": "stop", "generation_id": generationID, "model": "gpt-5", "status": "completed", "timestamp": at + ":03Z"})
+	}
+	compact := func(generationID, at string) {
+		t.Helper()
+		send(map[string]any{"hook_event_name": "preCompact", "generation_id": generationID, "trigger": "manual", "context_tokens": 120000, "timestamp": at})
+	}
+	sessionEnd := func(at string) {
+		t.Helper()
+		send(map[string]any{"hook_event_name": "sessionEnd", "reason": "window_close", "timestamp": at})
+	}
+	pending := func() int { return len(fragment.CompactionFilePaths("conv-lumen")) }
+
+	turn("gen-1", "2026-11-04T08:00")
+	mu.Lock()
+	rejecting = true
+	mu.Unlock()
+	compact("gen-2", "2026-11-04T08:05:00Z")
+	if !strings.Contains(logs.String(), "(preserving compaction for sessionEnd retry)") || pending() != 1 {
+		t.Fatalf("failed preCompact export left %d records\nhook log:\n%s", pending(), logs.String())
+	}
+	mu.Lock()
+	rejecting = false
+	mu.Unlock()
+	turn("gen-2", "2026-11-04T08:10")
+	sessionEnd("2026-11-04T08:15:00Z")
+	if pending() != 0 {
+		t.Fatalf("sweep left %d compaction records\nhook log:\n%s", pending(), logs.String())
+	}
+	compact("gen-3", "2026-11-04T08:20:00Z")
+	if pending() != 0 {
+		t.Fatalf("confirmed preCompact export left %d records", pending())
+	}
+	sessionEnd("2026-11-04T08:25:00Z")
+
+	mu.Lock()
+	defer mu.Unlock()
+	var compactions []map[string]any
+	var turn2 map[string]any
+	for _, g := range generations {
+		if isCompaction(g) {
+			compactions = append(compactions, g)
+		}
+		if g["id"] == "gen-2" {
+			turn2 = g
+		}
+	}
+	if len(compactions) != 2 || turn2 == nil {
+		t.Fatalf("exported %d compactions (want 2, each once), turn 2 found=%v\nhook log:\n%s", len(compactions), turn2 != nil, logs.String())
+	}
+	retried, later := compactions[0], compactions[1]
+	if got := parentIDs(retried); !reflect.DeepEqual(got, []string{"gen-1"}) {
+		t.Errorf("retried compaction parents = %v, want gen-1", got)
+	}
+	if got := parentIDs(turn2); !reflect.DeepEqual(got, []string{retried["id"].(string)}) {
+		t.Errorf("turn after the retried compaction parents = %v, want %v", got, retried["id"])
+	}
+	if got := parentIDs(later); !reflect.DeepEqual(got, []string{"gen-2"}) {
+		t.Errorf("later compaction parents = %v, want gen-2", got)
+	}
+	metadata, _ := retried["metadata"].(map[string]any)
+	if metadata["cursor.compaction.reason"] != "manual" || metadata["cursor.compaction.tokens_before"] != float64(120000) {
+		t.Errorf("retried compaction metadata = %v", metadata)
 	}
 }
