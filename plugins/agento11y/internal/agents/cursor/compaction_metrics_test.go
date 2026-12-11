@@ -23,10 +23,10 @@ import (
 
 // A preCompact whose export fails is sent again by the sessionEnd sweep. The
 // backend stores the compaction once, so its operation metric must count it
-// once too: not again when preCompact's metrics arrived, and still once when
-// they did not.
+// once too: not again when preCompact's metrics arrived, still once when they
+// did not, and not again when a first sweep delivered them but failed itself.
 func TestHookRetriedCompactionCountsMetricsOnce(t *testing.T) {
-	for _, metrics := range []string{"delivered", "rejected"} {
+	for _, metrics := range []string{"delivered", "rejected", "sweep failed after delivery"} {
 		t.Run(metrics, func(t *testing.T) {
 			state := t.TempDir()
 			t.Setenv("XDG_STATE_HOME", state)
@@ -36,6 +36,7 @@ func TestHookRetriedCompactionCountsMetricsOnce(t *testing.T) {
 			var (
 				mu                sync.Mutex
 				failing           = true
+				rejectMetrics     = metrics != "delivered"
 				failedMetricPosts int
 				stored            = map[string]int{}
 				// Cumulative histograms repeat their running count on every
@@ -75,7 +76,7 @@ func TestHookRetriedCompactionCountsMetricsOnce(t *testing.T) {
 				case "/v1/metrics":
 					if failing {
 						failedMetricPosts++
-						if metrics == "rejected" {
+						if rejectMetrics {
 							// A permanent rejection, so the exporter doesn't back off.
 							w.WriteHeader(http.StatusBadRequest)
 							return
@@ -154,6 +155,24 @@ func TestHookRetriedCompactionCountsMetricsOnce(t *testing.T) {
 			if failedMetricPosts == 0 {
 				t.Error("failed preCompact did not attempt a metric export")
 			}
+			if metrics == "sweep failed after delivery" {
+				// The first sweep's metrics arrive, its export does not.
+				rejectMetrics = false
+				mu.Unlock()
+				send(map[string]any{"hook_event_name": "sessionEnd", "reason": "window_close", "timestamp": "2026-11-05T14:05:00Z"})
+				paths := fragment.CompactionFilePaths("conv-birke")
+				if len(paths) != 1 {
+					t.Fatalf("failed sweep left %v, want the compaction kept\nhook log:\n%s", paths, logs.String())
+				}
+				raw, err := readFile(paths[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(raw, `"metricsRecorded":true`) {
+					t.Fatalf("failed sweep did not mark the delivered metrics: %s", raw)
+				}
+				mu.Lock()
+			}
 			failing = false
 			mu.Unlock()
 
@@ -186,4 +205,74 @@ func TestHookRetriedCompactionCountsMetricsOnce(t *testing.T) {
 func readFile(path string) (string, error) {
 	data, err := os.ReadFile(path)
 	return string(data), err
+}
+
+// A saved compaction another hook still holds, as preCompact does while it
+// exports, is left alone by the sweep: not exported, not removed.
+func TestHookSweepLeavesCompactionHeldByAnotherHook(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
+	t.Setenv("HOME", state)
+
+	var (
+		mu       sync.Mutex
+		exported int
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path == "/api/v1/generations:export" {
+			exported++
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+
+	var logs bytes.Buffer
+	send := func(event map[string]any) {
+		t.Helper()
+		event["conversation_id"] = "conv-birke"
+		raw, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Hook(context.Background(), bytes.NewReader(raw), io.Discard, log.New(&logs, "", 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(map[string]any{"hook_event_name": "preCompact", "generation_id": "gen-1", "model": "gpt-5", "trigger": "auto", "timestamp": "2026-11-05T15:00:00Z"})
+	paths := fragment.CompactionFilePaths("conv-birke")
+	if len(paths) != 1 {
+		t.Fatalf("saved compactions = %v", paths)
+	}
+	// Another process holds the record's lock.
+	if err := os.WriteFile(paths[0]+".lock", []byte("pid=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	before := exported
+	mu.Unlock()
+
+	send(map[string]any{"hook_event_name": "sessionEnd", "reason": "window_close", "timestamp": "2026-11-05T15:05:00Z"})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if exported != before {
+		t.Errorf("sweep exported a compaction another hook holds")
+	}
+	if left := fragment.CompactionFilePaths("conv-birke"); len(left) != 1 {
+		t.Errorf("sweep removed a held compaction: %v", left)
+	}
+	if !strings.Contains(logs.String(), "is held by another hook, leaving it") {
+		t.Errorf("hook log:\n%s", logs.String())
+	}
 }
