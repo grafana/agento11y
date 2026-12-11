@@ -3,6 +3,7 @@ package gitbranch
 import (
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -42,9 +43,11 @@ func pushDirs(cwd, command string) []string {
 		cur = filepath.Clean(cwd)
 	}
 	var (
-		dirs  []string
-		seen  = map[string]bool{}
-		stack []string
+		dirs []string
+		seen = map[string]bool{}
+		// stack saves the directory and the pushd stack at each subshell
+		// boundary, because neither change leaves the subshell.
+		stack []subshell
 		// pushed is the `pushd` directory stack, which `popd` returns to.
 		pushed []string
 		vars   = map[string]string{}
@@ -52,11 +55,11 @@ func pushDirs(cwd, command string) []string {
 	for _, seg := range splitCommand(command) {
 		switch {
 		case seg.open:
-			stack = append(stack, cur)
+			stack = append(stack, subshell{cur: cur, pushed: slices.Clone(pushed)})
 			continue
 		case seg.close:
 			if n := len(stack); n > 0 {
-				cur, stack = stack[n-1], stack[:n-1]
+				cur, pushed, stack = stack[n-1].cur, stack[n-1].pushed, stack[:n-1]
 			}
 			continue
 		}
@@ -116,6 +119,12 @@ func pushDirs(cwd, command string) []string {
 		}
 	}
 	return dirs
+}
+
+// subshell is the state a closing parenthesis restores.
+type subshell struct {
+	cur    string
+	pushed []string
 }
 
 // arg is an expanded word. known is false when the word could not be

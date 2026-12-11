@@ -224,6 +224,8 @@ func TestPushDirs(t *testing.T) {
 		{"nested pushd", "/repo", "pushd /a; pushd /b; popd; git push", []string{"/a"}},
 		{"popd with an empty stack", "/repo", "popd; git push", nil},
 		{"bare pushd swaps", "/repo", "pushd /a; pushd; git push", nil},
+		{"subshell restores the pushd stack", "/repo", "pushd /a; (pushd /b); popd; git push", []string{"/repo"}},
+		{"subshell restores an emptied pushd stack", "/repo", "pushd /a; (popd); popd; git push", []string{"/repo"}},
 		{"env -C", "/repo", "env -C /other git push -q", []string{"/other"}},
 		{"env --chdir and a relative git -C", "/work", "env --chdir=a FOO=1 git -C b push", []string{"/work/a/b"}},
 		{"env -C with an unknown directory", "/repo", "env -C $X git push", nil},
