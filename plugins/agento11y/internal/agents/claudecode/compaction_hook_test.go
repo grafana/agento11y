@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -563,5 +564,23 @@ func TestFirstHeldTurnAtOffsetZeroStillHoldsCompactions(t *testing.T) {
 	raw := []transcript.Line{{Type: "assistant", StartOffset: 0, EndOffset: 40}}
 	if got := firstHeldTurn(raw, 0); got <= 0 {
 		t.Fatalf("firstHeldTurn = %d, want a positive limit: zero means no limit to Process", got)
+	}
+}
+
+// A tool call Claude Code wrote without a stop reason is answered by its tool
+// result and then continues; the read holds it until the next assistant line.
+// A compaction after that tool result waits with the turn at SessionEnd. An
+// interrupted tool call ends the turn, so a compaction after it goes out.
+func TestFirstHeldTurnToolResultsAndInterrupts(t *testing.T) {
+	toolUse := transcript.Line{Type: "assistant", StartOffset: 10, EndOffset: 20}
+	result := func(text string) transcript.Line {
+		msg, _ := json.Marshal(map[string]any{"role": "user", "content": []map[string]any{{"type": "tool_result", "tool_use_id": "toolu_1", "content": text}}})
+		return transcript.Line{Type: "user", StartOffset: 20, EndOffset: 30, Message: msg}
+	}
+	if got := firstHeldTurn([]transcript.Line{toolUse, result("file contents for Acme")}, 0); got != 10 {
+		t.Errorf("answered tool call without a stop reason: firstHeldTurn = %d, want it held at 10", got)
+	}
+	if got := firstHeldTurn([]transcript.Line{toolUse, result("[Request interrupted by user for tool use]")}, 0); got != math.MaxInt64 {
+		t.Errorf("interrupted tool call: firstHeldTurn = %d, want no held turn", got)
 	}
 }
