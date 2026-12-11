@@ -233,42 +233,40 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 // to a stranded turn that never reached stop, as stop would have: the turn in
 // progress when it happened, else the earliest one started after it. A turn
 // that may not take it, such as one an earlier failed sweep left behind, is
-// passed over for the next. The parent is saved on the fragment before the
-// sweep exports it, so a retried sweep carries the same edge. A turn stop saw
-// already had its parent decided there.
+// passed over for the next. A turn whose stop claimed a compaction but could
+// not save it gets that parent back. Parents are saved on the fragments
+// before the sweep exports them, so a retried sweep carries the same edges.
 func claimCompactionForStrandedTurn(conversationID string, ids []string, logger *log.Logger) {
 	session := fragment.LoadSession(conversationID, logger)
-	if session == nil || session.PendingCompaction == nil {
+	if session == nil || (session.PendingCompaction == nil && len(session.CompactionClaims) == 0) {
 		return
 	}
-	pc := session.PendingCompaction
-	var candidates []*fragment.Fragment
+	openTurn := ""
+	if session.PendingCompaction != nil {
+		openTurn = session.PendingCompaction.OpenTurnID
+	}
+	var stranded []*fragment.Fragment
 	for _, gid := range ids {
 		frag := fragment.LoadTolerant(conversationID, gid, logger)
-		if frag == nil || frag.PendingStop != nil || len(frag.ParentGenerationIDs) > 0 || isThoughtOnlyFragment(frag) {
+		if frag == nil || len(frag.ParentGenerationIDs) > 0 || isThoughtOnlyFragment(frag) {
 			continue
 		}
-		if mayClaimCompaction(frag, pc) {
-			candidates = append(candidates, frag)
-		}
+		stranded = append(stranded, frag)
 	}
-	slices.SortStableFunc(candidates, func(a, b *fragment.Fragment) int {
-		if c := boolOrder(a.GenerationID == pc.OpenTurnID, b.GenerationID == pc.OpenTurnID); c != 0 {
+	slices.SortStableFunc(stranded, func(a, b *fragment.Fragment) int {
+		if c := boolOrder(a.GenerationID == openTurn, b.GenerationID == openTurn); c != 0 {
 			return c
 		}
 		return compareStart(a, b)
 	})
-	for _, frag := range candidates {
-		claimed := claimCompactionParent(frag, logger)
-		if claimed == "" {
+	for _, frag := range stranded {
+		// A turn stop saw decided its parent there and claims nothing new.
+		if claimCompactionParent(frag, frag.PendingStop == nil, logger) == "" {
 			continue
 		}
 		if err := fragment.Save(frag); err != nil {
 			logger.Printf("sessionEnd: save compaction parent gen=%s: %v", frag.GenerationID, err)
-			return
 		}
-		releasePendingCompaction(conversationID, claimed, logger)
-		return
 	}
 }
 

@@ -136,6 +136,11 @@ type Session struct {
 	// would count it twice, and a parent worked out from the session as it is
 	// now could change its edge or let a turn claim it a second time.
 	HandledCompactions []string `json:"handledCompactions,omitempty"`
+	// CompactionClaims are the latest compactions turns claimed, oldest
+	// first. A claim moves the compaction here from PendingCompaction in one
+	// session write, so no second turn can claim it, and a turn whose
+	// fragment save failed finds its parent here when it is retried.
+	CompactionClaims []CompactionClaim `json:"compactionClaims,omitempty"`
 	// OpenGenerationID is the turn beforeSubmitPrompt opened and stop has not
 	// closed yet. Grok Build sends tool hooks with the conversation ID as their
 	// generation_id; see hook.Normalize.
@@ -154,6 +159,29 @@ type PendingCompaction struct {
 	OpenTurnID string `json:"openTurnId,omitempty"`
 	// At is the preCompact event time.
 	At string `json:"at,omitempty"`
+}
+
+// CompactionClaim is one turn's claim on the compaction it follows.
+type CompactionClaim struct {
+	TurnID       string `json:"turnId"`
+	CompactionID string `json:"compactionId"`
+}
+
+// MaxCompactionClaims caps Session.CompactionClaims. A claim matters only
+// until its turn is exported, by stop or by the next sessionEnd.
+const MaxCompactionClaims = 64
+
+// ClaimedCompaction returns the compaction turnID claimed, or "".
+func (s *Session) ClaimedCompaction(turnID string) string {
+	if s == nil {
+		return ""
+	}
+	for _, c := range s.CompactionClaims {
+		if c.TurnID == turnID {
+			return c.CompactionID
+		}
+	}
+	return ""
 }
 
 // MaxHandledCompactions caps Session.HandledCompactions. Cursor delivers a

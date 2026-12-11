@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -75,15 +76,12 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		Status: p.Status,
 		Error:  stripJSONNull(p.Error),
 	}
-	claimed := claimCompactionParent(frag, logger)
+	claimCompactionParent(frag, true, logger)
 	saved := true
-	if err := fragment.Save(frag); err != nil {
+	if err := saveFragment(frag); err != nil {
 		saved = false
 		logger.Printf("stop: save pending status: %v", err)
 	} else {
-		if claimed != "" {
-			releasePendingCompaction(p.ConversationID, claimed, logger)
-		}
 		// The turn is finished and reaches the backend under this id now or
 		// at the sessionEnd retry, so a compaction after it follows it either
 		// way.
@@ -159,21 +157,47 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	logger.Printf("stop: emitted gen=%s stopReason=%s", p.GenerationID, mapped.StopStatus)
 }
 
-// claimCompactionParent makes the compaction no turn has claimed yet this
-// turn's parent and returns its id, or "" when there is none. The parent is
-// decided here, once, and kept on the fragment, so the export stop makes and
-// a later sessionEnd retry carry the same edge. Only a turn the compaction
-// belongs to may claim it; see mayClaimCompaction.
-func claimCompactionParent(frag *fragment.Fragment, logger *log.Logger) string {
+// saveFragment is fragment.Save; tests replace it to make a save fail.
+var saveFragment = fragment.Save
+
+// claimCompactionParent sets the compaction this turn follows as its parent
+// and returns its id, or "" when there is none. A compaction the turn claimed
+// before, in a stop whose fragment save failed, is found again. Otherwise,
+// when takePending is set, the turn claims the compaction no turn has
+// claimed yet, if it belongs to it (see mayClaimCompaction): the claim moves
+// it out of the session's pending slot in the same write, so no other turn
+// can claim it whether or not the fragment is saved. The parent is kept on
+// the fragment, so the export stop makes and a later sessionEnd retry carry
+// the same edge.
+func claimCompactionParent(frag *fragment.Fragment, takePending bool, logger *log.Logger) string {
 	if len(frag.ParentGenerationIDs) > 0 {
 		return ""
 	}
-	session := fragment.LoadSession(frag.ConversationID, logger)
-	if session == nil || session.PendingCompaction == nil || !mayClaimCompaction(frag, session.PendingCompaction) {
+	claimed := ""
+	err := fragment.UpdateSession(frag.ConversationID, logger, func(s *fragment.Session) bool {
+		if claimed = s.ClaimedCompaction(frag.GenerationID); claimed != "" {
+			return false
+		}
+		pc := s.PendingCompaction
+		if !takePending || pc == nil || !mayClaimCompaction(frag, pc) {
+			return false
+		}
+		claimed = pc.ID
+		s.PendingCompaction = nil
+		s.CompactionClaims = append(s.CompactionClaims, fragment.CompactionClaim{TurnID: frag.GenerationID, CompactionID: pc.ID})
+		if over := len(s.CompactionClaims) - fragment.MaxCompactionClaims; over > 0 {
+			s.CompactionClaims = slices.Delete(s.CompactionClaims, 0, over)
+		}
+		return true
+	})
+	if err != nil {
+		logger.Printf("claim compaction gen=%s: %v", frag.GenerationID, err)
 		return ""
 	}
-	frag.ParentGenerationIDs = []string{session.PendingCompaction.ID}
-	return session.PendingCompaction.ID
+	if claimed != "" {
+		frag.ParentGenerationIDs = []string{claimed}
+	}
+	return claimed
 }
 
 // mayClaimCompaction reports whether a turn may take a pending compaction as
@@ -192,22 +216,6 @@ func mayClaimCompaction(frag *fragment.Fragment, pc *fragment.PendingCompaction)
 	startedAt := timeutil.ParseTimestamp(frag.StartedAt, time.Time{})
 	compactedAt := timeutil.ParseTimestamp(pc.At, time.Time{})
 	return startedAt.IsZero() || compactedAt.IsZero() || !startedAt.Before(compactedAt)
-}
-
-// releasePendingCompaction clears the compaction a turn just claimed, so the
-// turns after it do not link to it too. A newer compaction that arrived in
-// between stays for the next turn.
-func releasePendingCompaction(conversationID, claimed string, logger *log.Logger) {
-	err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
-		if s.PendingCompaction == nil || s.PendingCompaction.ID != claimed {
-			return false
-		}
-		s.PendingCompaction = nil
-		return true
-	})
-	if err != nil {
-		logger.Printf("save session: %v", err)
-	}
 }
 
 // rememberFinishedTurn saves a finished turn as the conversation's latest,
