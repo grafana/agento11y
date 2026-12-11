@@ -3,6 +3,7 @@ package mapper
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -299,5 +300,28 @@ func TestProcess_BoundaryWithoutUUIDIsExportedOnce(t *testing.T) {
 		if IsCompaction(g) {
 			t.Fatal("UUID-less compaction exported twice")
 		}
+	}
+}
+
+// Forked or resumed desktop transcripts can carry another session's id on
+// their lines. The turn after a compaction exported in an earlier run still
+// names it, whatever session id the hook reports.
+func TestProcess_TurnAfterCompactionWhenLinesCarryAnotherSessionID(t *testing.T) {
+	const (
+		nextPrompt    = `{"type":"user","uuid":"u4","sessionId":"sess-c","timestamp":"2026-06-01T10:03:00Z","message":{"role":"user","content":"Go on with the Birke chapter"}}`
+		nextAssistant = `{"type":"assistant","uuid":"a3","sessionId":"sess-c","timestamp":"2026-06-01T10:03:10Z","version":"2.1.0","requestId":"req-3","message":{"model":"claude-sonnet-5-5","id":"msg-3","content":[{"type":"text","text":"Written."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}}`
+	)
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, manualBoundary, manualSummary, manualCommand, nextPrompt, nextAssistant)
+	split := slices.IndexFunc(lines, func(l transcript.Line) bool { return l.UUID == "u4" })
+	st := &state.Session{}
+	opts := Options{SessionID: "hook-session", Titles: titles, TrailingCompactions: true}
+	first, _ := Process(lines[:split], st, opts, nil)
+	if len(first) != 2 || !IsCompaction(first[1]) {
+		t.Fatalf("first run: got %d generations", len(first))
+	}
+	opts.TrailingCompactions = false
+	second, _ := Process(lines[split:], st, opts, nil)
+	if len(second) != 1 || len(second[0].ParentGenerationIDs) != 1 || second[0].ParentGenerationIDs[0] != first[1].ID {
+		t.Fatalf("turn after the compaction has parents %v, want [%s]", second[0].ParentGenerationIDs, first[1].ID)
 	}
 }

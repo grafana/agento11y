@@ -505,7 +505,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		lastMain      = st.LastGenerationID
 		lastModel     = st.LastModel
 		lastAgent     = st.LastAgentName
-		pendingParent = pendingCompactionParent(st, opts.SessionID)
+		pendingParent = pendingCompactionParent(st)
 	)
 	noteTitles(st, opts.Titles)
 
@@ -523,9 +523,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 				gen.AgentName = lastAgent
 			}
 			gens = append(gens, gen)
-			if key := compactionKey(c.Boundary); key != "" {
-				st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, key)
-			}
+			st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, gen.ID)
 			lastMain = gen.ID
 			pendingParent = gen.ID
 		}

@@ -48,7 +48,8 @@ type Session struct {
 	LastGenerationID string `json:"last_generation_id,omitempty"`
 	LastModel        string `json:"last_model,omitempty"`
 	LastAgentName    string `json:"last_agent_name,omitempty"`
-	// ExportedCompactions lists the boundary line UUIDs already exported. A
+	// ExportedCompactions lists the generation ids of compactions already
+	// exported, from the session transcript and its subagents. A
 	// compaction after the last turn is exported at SessionEnd without moving
 	// the offset past it, so a resumed session reads it again.
 	ExportedCompactions []string `json:"exported_compactions,omitempty"`
