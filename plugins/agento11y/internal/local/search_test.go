@@ -367,3 +367,18 @@ func TestSearchBase64ToolInputAndEscapedUnicode(t *testing.T) {
 		assert.Equal(t, "conv-escaped", hits[0].ID, q)
 	}
 }
+
+func TestDecodeSummaryRecord_RejectsMissingOrNullGeneration(t *testing.T) {
+	for _, raw := range []string{
+		`{}`,
+		`{"generation_id":"g1","generation":null}`,
+		`{"generation_id":"g1","generation":"not-an-object"}`,
+	} {
+		if _, ok := decodeSummaryRecord([]byte(raw)); ok {
+			t.Fatalf("decodeSummaryRecord(%s) = ok, want false", raw)
+		}
+		if _, ok := decodeGenerationRecord([]byte(raw)); ok {
+			t.Fatalf("decodeGenerationRecord(%s) = ok, want false", raw)
+		}
+	}
+}
