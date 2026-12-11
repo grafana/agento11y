@@ -1,0 +1,230 @@
+package mapper
+
+import (
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
+)
+
+const (
+	// CallKindTag marks a generation Claude Code made outside a user turn.
+	// The opencode and pi plugins use the same key under their own prefix.
+	CallKindTag = "claude_code.call_kind"
+	// CallKindCompaction is the CallKindTag value of a context compaction.
+	CallKindCompaction = "compaction"
+
+	metaCompactionReason      = "claude_code.compaction.reason"
+	metaCompactionTokensPre   = "claude_code.compaction.tokens_before"
+	metaCompactionTokensPost  = "claude_code.compaction.tokens_after"
+	metaCompactionDurationMs  = "claude_code.compaction.duration_ms"
+	metaCompactionPrecomputed = "claude_code.compaction.precomputed"
+	metaCompactionModelSource = "claude_code.compaction.model_source"
+	metaSessionStartSource    = "claude_code.session_start_source"
+	metaPreviousSessionID     = "claude_code.previous_session_id"
+)
+
+// IsCompaction reports whether gen is a compaction generation from this
+// mapper.
+func IsCompaction(gen agento11y.Generation) bool {
+	return gen.Tags[CallKindTag] == CallKindCompaction
+}
+
+// compactionQueue hands out the compactions of one Process call in file
+// order, so each lands between the turns it sat between in the transcript.
+type compactionQueue struct {
+	items []transcript.Compaction
+}
+
+// newCompactionQueue keeps the compactions that are new to this session: at or
+// after the exported offset, and not exported before. The live hook reads from
+// an earlier offset when it replays tool state, so the offset filter matters.
+func newCompactionQueue(all []transcript.Compaction, st *state.Session) compactionQueue {
+	var q compactionQueue
+	for _, c := range all {
+		if c.Boundary.StartOffset < st.Offset {
+			continue
+		}
+		if c.Boundary.UUID != "" && slices.Contains(st.ExportedCompactions, c.Boundary.UUID) {
+			continue
+		}
+		q.items = append(q.items, c)
+	}
+	return q
+}
+
+// before removes and returns the compactions that start before offset.
+func (q *compactionQueue) before(offset int64) []transcript.Compaction {
+	n := 0
+	for n < len(q.items) && q.items[n].Boundary.StartOffset < offset {
+		n++
+	}
+	out := q.items[:n]
+	q.items = q.items[n:]
+	return out
+}
+
+// rest removes and returns every compaction left.
+func (q *compactionQueue) rest() []transcript.Compaction {
+	out := q.items
+	q.items = nil
+	return out
+}
+
+// compactionGeneration maps one compaction to its own generation, shaped like
+// the compaction generations of the opencode and pi plugins.
+//
+// The transcript keeps no usage for the summarising call, only Claude Code's
+// own context size before and after, so Usage stays empty rather than
+// guessed. The model is the one of the turn before it: Claude Code compacts
+// with the session's main model.
+func compactionGeneration(c transcript.Compaction, opts Options, r *redact.Redactor, parentID, model string) agento11y.Generation {
+	line := c.Boundary
+	meta := c.Boundary.CompactMetadata
+	completedAt := timeutil.ParseTimestamp(line.Timestamp, time.Time{})
+	startedAt := completedAt
+	if meta.DurationMs > 0 && !completedAt.IsZero() {
+		startedAt = completedAt.Add(-time.Duration(meta.DurationMs) * time.Millisecond)
+	}
+
+	tags := buildTags(line, line.IsSidechain, opts.ExtraTags, opts.ContentCapture)
+	if tags == nil {
+		tags = map[string]string{}
+	}
+	tags[CallKindTag] = CallKindCompaction
+
+	metadata := map[string]any{
+		metaCompactionReason: compactionReason(meta.Trigger),
+	}
+	if meta.PreTokens > 0 {
+		metadata[metaCompactionTokensPre] = meta.PreTokens
+	}
+	if meta.PostTokens > 0 {
+		metadata[metaCompactionTokensPost] = meta.PostTokens
+	}
+	if meta.DurationMs > 0 {
+		metadata[metaCompactionDurationMs] = meta.DurationMs
+	}
+	if meta.Precomputed != nil {
+		metadata[metaCompactionPrecomputed] = *meta.Precomputed
+	}
+	if model == "" {
+		model = "unknown"
+	}
+	metadata[metaCompactionModelSource] = "session"
+
+	gen := agento11y.Generation{
+		ID:                compactionGenerationID(line),
+		ConversationID:    opts.SessionID,
+		ConversationTitle: opts.SessionID,
+		AgentName:         lineAgentName(line, opts.agent()),
+		AgentVersion:      opts.version(line),
+		EffectiveVersion:  opts.version(line),
+		Mode:              agento11y.GenerationModeSync,
+		OperationName:     "generateText",
+		Model:             agento11y.ModelRef{Provider: "anthropic", Name: model},
+		ResponseModel:     model,
+		StopReason:        "end_turn",
+		StartedAt:         startedAt,
+		CompletedAt:       completedAt,
+		Tags:              tags,
+		Metadata:          metadata,
+	}
+	if parentID != "" {
+		gen.ParentGenerationIDs = []string{parentID}
+	}
+	// The summary is model output that restates the whole session, tool
+	// results and config included, so it gets the full redaction a prompt
+	// gets, not the lighter pass for assistant text, and only where content
+	// is exported at all.
+	if summary := strings.TrimSpace(c.Summary); summary != "" && opts.ContentCapture != agento11y.ContentCaptureModeMetadataOnly {
+		if r != nil {
+			summary = r.Redact(summary)
+		}
+		// Bounded like a tool result, so one runaway summary cannot push the
+		// generation past the SDK's payload limit.
+		summary = mapperutil.BoundText(summary, mapperutil.MaxToolResultBytes)
+		gen.Output = []agento11y.Message{{
+			Role:  agento11y.RoleAssistant,
+			Parts: []agento11y.Part{{Kind: agento11y.PartKindText, Text: summary}},
+		}}
+	}
+	return gen
+}
+
+// compactionReason keeps the two values Claude Code writes and folds anything
+// new into "auto", the case where Claude Code decided on its own.
+func compactionReason(trigger string) string {
+	if strings.TrimSpace(trigger) == "manual" {
+		return "manual"
+	}
+	return "auto"
+}
+
+// compactionGenerationID derives the id from the boundary line's UUID, so a
+// compaction read again on resume maps to the same generation.
+func compactionGenerationID(line transcript.Line) string {
+	key := line.UUID
+	if key == "" {
+		key = line.Timestamp
+	}
+	return compactionIDFor(line.SessionID, key)
+}
+
+func compactionIDFor(sessionID, key string) string {
+	return uuid.NewSHA1(uuid.NameSpaceDNS, []byte(sessionID+":compaction:"+key)).String()
+}
+
+// pendingCompactionParent returns the compaction the next turn descends from
+// when the last generation an earlier run exported was a compaction: /compact
+// right before quitting goes out at SessionEnd, and the turn after it only in
+// the run after a resume. The state keeps no flag for it; LastGenerationID
+// names a compaction exactly when it is the id of one of ExportedCompactions.
+func pendingCompactionParent(st *state.Session, sessionID string) string {
+	if st.LastGenerationID == "" {
+		return ""
+	}
+	for _, key := range st.ExportedCompactions {
+		if compactionIDFor(sessionID, key) == st.LastGenerationID {
+			return st.LastGenerationID
+		}
+	}
+	return ""
+}
+
+// noteStartSource puts the way the session started on its first generation,
+// once per session.
+func noteStartSource(gen *agento11y.Generation, st *state.Session) {
+	if st.StartSource == "" || st.StartSourceExported {
+		return
+	}
+	if gen.Metadata == nil {
+		gen.Metadata = map[string]any{}
+	}
+	gen.Metadata[metaSessionStartSource] = st.StartSource
+	if st.PreviousSessionID != "" {
+		gen.Metadata[metaPreviousSessionID] = st.PreviousSessionID
+	}
+	st.StartSourceExported = true
+}
+
+// maxExportedCompactions bounds the remembered boundary UUIDs. Only a
+// compaction after the last turn is ever read twice, so the newest few
+// suffice; the cap keeps a very long session's state small.
+const maxExportedCompactions = 64
+
+func rememberCompaction(ids []string, id string) []string {
+	ids = append(ids, id)
+	if len(ids) > maxExportedCompactions {
+		ids = slices.Clone(ids[len(ids)-maxExportedCompactions:])
+	}
+	return ids
+}

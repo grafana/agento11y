@@ -223,6 +223,35 @@ func TestIDsUniqueSuffixesCollisions(t *testing.T) {
 	}
 }
 
+// A parent outside the transcript, such as a subagent's last turn from an
+// earlier hook that a compaction links to, keeps its ID even when another
+// transcript in the same hook renamed a turn with that original ID.
+func TestIDsUniqueRewritesOnlyParentsInTheSameTranscript(t *testing.T) {
+	ids := NewIDs()
+	ids.Observe([]agento11y.Generation{{ID: "req-9"}})
+	first := []agento11y.Generation{{ID: "req-9"}}
+	ids.Unique(first)
+	if first[0].ID != "req-9#1" {
+		t.Fatalf("colliding ID = %q, want req-9#1", first[0].ID)
+	}
+
+	second := []agento11y.Generation{
+		{ID: "compaction-1", ParentGenerationIDs: []string{"req-9"}},
+		{ID: "req-9"},
+		{ID: "req-10", ParentGenerationIDs: []string{"req-9"}},
+	}
+	ids.Unique(second)
+	if got := second[0].ParentGenerationIDs[0]; got != "req-9" {
+		t.Errorf("parent from outside the transcript relinked to %q, want req-9", got)
+	}
+	if second[1].ID != "req-9#2" {
+		t.Fatalf("second collision = %q, want req-9#2", second[1].ID)
+	}
+	if got := second[2].ParentGenerationIDs[0]; got != "req-9#2" {
+		t.Errorf("parent inside the transcript = %q, want the renamed req-9#2", got)
+	}
+}
+
 func toolResultLine(t *testing.T, toolUseID, content string) transcript.Line {
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{

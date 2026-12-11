@@ -78,6 +78,22 @@ type Options struct {
 	// parse the output, because the checkouts have moved on. nil adds no tag,
 	// which is what a session without the repo and branch opt-in gets.
 	PushedRefs func(cwd, command, output string) []gitbranch.Ref
+	// TrailingCompactions also maps the compactions after the last line
+	// passed in. Live capture holds them back until a turn follows, because
+	// the offset only moves past complete turns; SessionEnd and the history
+	// importer have no later read and set it.
+	TrailingCompactions bool
+	// Subagent says the lines are a subagent's own transcript. Compaction
+	// parents then follow that transcript's turns rather than the main
+	// thread's, and the /clear mark stays off: it belongs on the session's
+	// own first turn.
+	Subagent bool
+	// CompactionsBefore is the end of the read this call covers. A
+	// compaction before it goes out even when it lies past the last line
+	// passed in, because callers drop lines (covered sidechains, uncovered
+	// tool lines) from that read and still move the offset to its end. Zero
+	// means the end of the last line.
+	CompactionsBefore int64
 }
 
 // bashCall is a Bash tool call whose result Process has not seen yet.
@@ -503,10 +519,42 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		// bashCalls indexes Bash calls that may push, so their results can tag
 		// the generation that made them.
 		bashCalls = map[string]bashCall{}
+		// compactions are placed between the turns by file offset. lastMain
+		// and lastModel follow the main thread, so a compaction names the
+		// turn it summarised after and the first turn after it names the
+		// compaction, also when an earlier run exported the compaction.
+		compactions   = newCompactionQueue(opts.Titles.Compactions, st)
+		lastMain      = st.LastGenerationID
+		lastModel     = st.LastModel
+		lastAgent     = st.LastAgentName
+		pendingParent = pendingCompactionParent(st, opts.SessionID)
 	)
 	noteTitles(st, opts.Titles)
 
+	emitCompactions := func(cs []transcript.Compaction) {
+		for _, c := range cs {
+			model := lastModel
+			if model == "" {
+				model = st.Model
+			}
+			gen := compactionGeneration(c, opts, r, lastMain, model)
+			// A subagent's boundary line names no subagent type, so it takes
+			// the name of the subagent's turns rather than whatever the
+			// spawn call said.
+			if opts.Subagent && lastAgent != "" {
+				gen.AgentName = lastAgent
+			}
+			gens = append(gens, gen)
+			if c.Boundary.UUID != "" {
+				st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, c.Boundary.UUID)
+			}
+			lastMain = gen.ID
+			pendingParent = gen.ID
+		}
+	}
+
 	for _, line := range lines {
+		emitCompactions(compactions.before(line.StartOffset))
 		switch line.Type {
 		case "user":
 			results := processUserLine(line, &uctx, st, r, opts, toolResultAt)
@@ -536,6 +584,15 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 						}
 					}
 				}
+				if opts.Subagent || !line.IsSidechain {
+					if pendingParent != "" && len(gen.ParentGenerationIDs) == 0 {
+						gen.ParentGenerationIDs = []string{pendingParent}
+					}
+					pendingParent = ""
+					lastMain = gen.ID
+					lastModel = gen.Model.Name
+					lastAgent = gen.AgentName
+				}
 				if opts.GenerationSources != nil {
 					opts.GenerationSources[len(gens)] = line
 				}
@@ -551,6 +608,20 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		if at := timeutil.ParseTimestamp(line.Timestamp, time.Time{}); !at.IsZero() {
 			prevAt[line.IsSidechain] = at
 		}
+	}
+
+	if opts.TrailingCompactions {
+		emitCompactions(compactions.rest())
+	} else if opts.CompactionsBefore > 0 {
+		emitCompactions(compactions.before(opts.CompactionsBefore))
+	} else if len(lines) > 0 {
+		emitCompactions(compactions.before(lines[len(lines)-1].EndOffset))
+	}
+	st.LastGenerationID = lastMain
+	st.LastModel = lastModel
+	st.LastAgentName = lastAgent
+	if len(gens) > 0 && !opts.Subagent {
+		noteStartSource(&gens[0], st)
 	}
 
 	title := opts.SessionID
@@ -841,6 +912,13 @@ func subagentGenID(sessionID, toolCallID string) string {
 // give the execute_tool span a real end time. It returns the line's own tool
 // results.
 func processUserLine(line transcript.Line, uctx *userContext, st *state.Session, r *redact.Redactor, opts Options, toolResultAt map[string]time.Time) []agento11y.Message {
+	// The compact summary is Claude Code's own text, exported as the
+	// compaction's output. As a prompt it would replace what the user typed
+	// just before an auto-compaction and count as a prompt they never sent.
+	if line.IsCompactSummary {
+		return nil
+	}
+
 	var msg transcript.UserMessage
 	if err := json.Unmarshal(line.Message, &msg); err != nil {
 		opts.logf("unmarshal user message: %v", err)

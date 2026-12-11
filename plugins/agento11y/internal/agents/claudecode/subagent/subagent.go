@@ -503,13 +503,19 @@ func (u *IDs) Observe(gens []agento11y.Generation) {
 // Unique renames the duplicate IDs in one transcript's turns, continuing from
 // the transcripts already seen. A parent link always names an earlier turn, so
 // the first turn under an ID keeps it and every repeat takes a suffixed one.
+//
+// Only parents that name a turn of this transcript follow its rename. A parent
+// from outside it, such as the turn from an earlier hook that a subagent's
+// compaction links to, keeps its ID even when another transcript renamed a
+// turn with the same original ID.
 func (u *IDs) Unique(gens []agento11y.Generation) {
 	if u == nil {
 		return
 	}
+	renamed := map[string]string{}
 	for i := range gens {
 		for j, parent := range gens[i].ParentGenerationIDs {
-			if id, ok := u.current[parent]; ok {
+			if id, ok := renamed[parent]; ok {
 				gens[i].ParentGenerationIDs[j] = id
 			}
 		}
@@ -522,5 +528,6 @@ func (u *IDs) Unique(gens []agento11y.Generation) {
 		}
 		u.seen[id]++
 		u.current[id] = gens[i].ID
+		renamed[id] = gens[i].ID
 	}
 }
