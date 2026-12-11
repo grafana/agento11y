@@ -162,17 +162,18 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 // claimCompactionParent makes the compaction no turn has claimed yet this
 // turn's parent and returns its id, or "" when there is none. The parent is
 // decided here, once, and kept on the fragment, so the export stop makes and
-// a later sessionEnd retry carry the same edge.
+// a later sessionEnd retry carry the same edge. The turn the compaction's
+// chain follows never claims it, as that would close a cycle.
 func claimCompactionParent(frag *fragment.Fragment, logger *log.Logger) string {
 	if len(frag.ParentGenerationIDs) > 0 {
 		return ""
 	}
 	session := fragment.LoadSession(frag.ConversationID, logger)
-	if session == nil || session.PendingCompactionID == "" {
+	if session == nil || session.PendingCompaction == nil || session.PendingCompaction.RootTurnID == frag.GenerationID {
 		return ""
 	}
-	frag.ParentGenerationIDs = []string{session.PendingCompactionID}
-	return session.PendingCompactionID
+	frag.ParentGenerationIDs = []string{session.PendingCompaction.ID}
+	return session.PendingCompaction.ID
 }
 
 // releasePendingCompaction clears the compaction a turn just claimed, so the
@@ -180,11 +181,10 @@ func claimCompactionParent(frag *fragment.Fragment, logger *log.Logger) string {
 // between stays for the next turn.
 func releasePendingCompaction(conversationID, claimed string, logger *log.Logger) {
 	err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
-		if s.PendingCompactionID != claimed {
+		if s.PendingCompaction == nil || s.PendingCompaction.ID != claimed {
 			return false
 		}
-		s.PendingCompactionID = ""
-		s.PendingCompactionParentID = ""
+		s.PendingCompaction = nil
 		return true
 	})
 	if err != nil {

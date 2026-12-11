@@ -138,6 +138,48 @@ func (h *linkHarness) exported() (order []string, byID map[string]map[string]any
 	return order, byID, count
 }
 
+// assertNoCycles walks the parent edges of every stored copy of every
+// generation and fails when one leads back to where it started.
+func (h *linkHarness) assertNoCycles() {
+	h.t.Helper()
+	h.mu.Lock()
+	parents := map[string]map[string]bool{}
+	for _, g := range h.generations {
+		id := g["id"].(string)
+		if parents[id] == nil {
+			parents[id] = map[string]bool{}
+		}
+		for _, p := range parentIDs(g) {
+			parents[id][p] = true
+		}
+	}
+	h.mu.Unlock()
+	const (
+		unseen = iota
+		walking
+		done
+	)
+	state := map[string]int{}
+	var walk func(id string, path []string)
+	walk = func(id string, path []string) {
+		switch state[id] {
+		case walking:
+			h.t.Errorf("parent edges form a cycle: %v -> %s", path, id)
+			return
+		case done:
+			return
+		}
+		state[id] = walking
+		for p := range parents[id] {
+			walk(p, append(path, id))
+		}
+		state[id] = done
+	}
+	for id := range parents {
+		walk(id, nil)
+	}
+}
+
 func isCompactionGeneration(g map[string]any) bool {
 	tags, _ := g["tags"].(map[string]any)
 	return tags["cursor.call_kind"] == "compaction"
@@ -171,6 +213,7 @@ func TestHookCompactionAfterFailedStopLinksTheFinishedTurn(t *testing.T) {
 	if got := parentIDs(byID["gen-3"]); !reflect.DeepEqual(got, []string{compaction}) {
 		t.Errorf("turn after the compaction parents = %v, want %s", got, compaction)
 	}
+	h.assertNoCycles()
 }
 
 // Two compactions before the next stop, as a long turn can fill the context
@@ -209,6 +252,7 @@ func TestHookSecondCompactionBeforeStopChainsToTheFirst(t *testing.T) {
 	if got := parentIDs(byID["gen-2"]); !reflect.DeepEqual(got, []string{second}) {
 		t.Errorf("turn after the compactions parents = %v, want %s", got, second)
 	}
+	h.assertNoCycles()
 }
 
 // A turn that never reaches stop, because the window closed mid-turn, is
@@ -234,4 +278,42 @@ func TestHookSweptTurnClaimsThePendingCompaction(t *testing.T) {
 	if got := parentIDs(byID["gen-3"]); len(got) != 0 {
 		t.Errorf("turn after the swept one parents = %v, want none", got)
 	}
+	h.assertNoCycles()
+}
+
+// A turn an earlier failed sweep left on disk is older than a compaction in
+// the reopened chat. The next sweep exports it without claiming that
+// compaction, which follows it, so the turn after the compaction keeps the
+// link and the graph has no cycle.
+func TestHookLeftoverTurnDoesNotClaimALaterCompaction(t *testing.T) {
+	h := newLinkHarness(t, "conv-birke")
+
+	h.turn("gen-1", "2026-11-10T09:00")
+	h.submit("gen-2", "2026-11-10T09:10")
+	h.setReject(func(g map[string]any) bool { return g["id"] == "gen-2" })
+	h.sessionEnd("2026-11-10T09:15:00Z")
+	h.setReject(nil)
+	// The chat is reopened, compacted, and closed before the next prompt.
+	h.compact("gen-3", "2026-11-10T10:00:00Z", 140000)
+	h.sessionEnd("2026-11-10T10:05:00Z")
+	h.turn("gen-3", "2026-11-10T10:10")
+
+	order, byID, count := h.exported()
+	if len(order) != 4 || count["gen-2"] != 1 {
+		t.Fatalf("exported %v (%v), want gen-1, compaction, gen-2 from the sweep, gen-3, each once\nhook log:\n%s", order, count, h.logs.String())
+	}
+	compaction := order[1]
+	if !isCompactionGeneration(byID[compaction]) {
+		t.Fatalf("second export %s is not the compaction: %v", compaction, order)
+	}
+	if got := parentIDs(byID[compaction]); !reflect.DeepEqual(got, []string{"gen-2"}) {
+		t.Errorf("compaction parents = %v, want the leftover turn gen-2", got)
+	}
+	if got := parentIDs(byID["gen-2"]); len(got) != 0 {
+		t.Errorf("leftover turn parents = %v, want none", got)
+	}
+	if got := parentIDs(byID["gen-3"]); !reflect.DeepEqual(got, []string{compaction}) {
+		t.Errorf("turn after the compaction parents = %v, want %s", got, compaction)
+	}
+	h.assertNoCycles()
 }

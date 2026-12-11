@@ -92,13 +92,13 @@ func CompactionParentID(in CompactionInputs) string {
 	if s == nil {
 		return ""
 	}
-	switch s.PendingCompactionID {
-	case "":
+	switch pc := s.PendingCompaction; {
+	case pc == nil:
 		return s.LastGenerationID
-	case CompactionID(in):
-		return s.PendingCompactionParentID
+	case pc.ID == CompactionID(in):
+		return pc.ParentID
 	default:
-		return s.PendingCompactionID
+		return pc.ID
 	}
 }
 

@@ -71,7 +71,7 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 	} else {
 		// The compaction reaches the backend now or at the sweep, so the next
 		// turn can point at it either way.
-		markPendingCompaction(p.ConversationID, id, mapper.CompactionParentID(in), logger)
+		markPendingCompaction(p.ConversationID, pendingCompactionFor(in, p.ResolvedTimestamp()), logger)
 	}
 
 	if transportErr != nil {
@@ -125,12 +125,33 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 	logger.Printf("preCompact: emitted compaction gen=%s reason=%v", id, mapped.Generation.Metadata[mapper.MetaCompactionReason])
 }
 
+// pendingCompactionFor describes the compaction in for the session: its
+// parent, the turn its chain follows, which that turn must never claim, and
+// the turn in progress when it happened. A compaction Cursor delivers again
+// keeps what it was given.
+func pendingCompactionFor(in mapper.CompactionInputs, at string) fragment.PendingCompaction {
+	pc := fragment.PendingCompaction{ID: mapper.CompactionID(in), ParentID: mapper.CompactionParentID(in), At: at}
+	s := in.Session
+	if s == nil {
+		return pc
+	}
+	if prev := s.PendingCompaction; prev != nil {
+		if prev.ID == pc.ID {
+			return *prev
+		}
+		pc.RootTurnID = prev.RootTurnID
+	} else {
+		pc.RootTurnID = s.LastGenerationID
+	}
+	pc.OpenTurnID = s.OpenGenerationID
+	return pc
+}
+
 // markPendingCompaction makes the compaction the parent the next turn, or
-// the next compaction, claims, and keeps the parent it was given.
-func markPendingCompaction(conversationID, id, parent string, logger *log.Logger) {
+// the next compaction, claims.
+func markPendingCompaction(conversationID string, pc fragment.PendingCompaction, logger *log.Logger) {
 	if err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
-		s.PendingCompactionID = id
-		s.PendingCompactionParentID = parent
+		s.PendingCompaction = &pc
 		return true
 	}); err != nil {
 		logger.Printf("preCompact: save session: %v", err)

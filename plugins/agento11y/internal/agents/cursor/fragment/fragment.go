@@ -123,19 +123,34 @@ type Session struct {
 	// LastTurnAt is that turn's last event time. A turn the sessionEnd sweep
 	// exports late must not replace a newer turn stop already finished.
 	LastTurnAt string `json:"lastTurnAt,omitempty"`
-	// PendingCompactionID is the compaction preCompact exported that no turn
+	// PendingCompaction is the compaction preCompact exported that no turn
 	// has claimed yet. The next turn to reach stop claims it as its parent,
 	// so the graph reads turn, compaction, turn. A second compaction before
 	// that takes the first as its parent and replaces it here, so the chain
 	// reads turn, compaction, compaction, turn.
-	PendingCompactionID string `json:"pendingCompactionId,omitempty"`
-	// PendingCompactionParentID is the parent PendingCompactionID was given,
-	// so a preCompact Cursor delivers again gets the same parent.
-	PendingCompactionParentID string `json:"pendingCompactionParentId,omitempty"`
+	PendingCompaction *PendingCompaction `json:"pendingCompaction,omitempty"`
 	// OpenGenerationID is the turn beforeSubmitPrompt opened and stop has not
 	// closed yet. Grok Build sends tool hooks with the conversation ID as their
 	// generation_id; see hook.Normalize.
 	OpenGenerationID string `json:"openGenerationId,omitempty"`
+}
+
+// PendingCompaction is a compaction no turn has claimed yet, and what decides
+// which turn may claim it.
+type PendingCompaction struct {
+	ID string `json:"id"`
+	// ParentID is the parent it was given, so a preCompact Cursor delivers
+	// again gets the same parent.
+	ParentID string `json:"parentId,omitempty"`
+	// RootTurnID is the turn the chain of unclaimed compactions follows. That
+	// turn never claims it, which would close a cycle.
+	RootTurnID string `json:"rootTurnId,omitempty"`
+	// OpenTurnID is the turn in progress when it happened, if any. The
+	// sessionEnd sweep lets a stranded turn claim it only when it is that
+	// turn or started after At.
+	OpenTurnID string `json:"openTurnId,omitempty"`
+	// At is the preCompact event time.
+	At string `json:"at,omitempty"`
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.

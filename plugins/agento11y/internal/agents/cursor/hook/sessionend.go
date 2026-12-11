@@ -219,15 +219,29 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 
 // claimCompactionForStrandedTurn gives the compaction no turn has claimed yet
 // to the newest stranded turn that never reached stop, as stop would have.
-// The parent is saved on the fragment before the sweep exports it, so a
-// retried sweep carries the same edge. A turn stop saw already had its parent
-// decided there.
+// Only a turn the compaction belongs to may take it: the one in progress when
+// it happened, or one started after it. A turn an earlier failed sweep left
+// behind is older, and the compaction stays for the next stop. The parent is
+// saved on the fragment before the sweep exports it, so a retried sweep
+// carries the same edge. A turn stop saw already had its parent decided
+// there.
 func claimCompactionForStrandedTurn(conversationID string, ids []string, logger *log.Logger) {
+	session := fragment.LoadSession(conversationID, logger)
+	if session == nil || session.PendingCompaction == nil {
+		return
+	}
+	pc := session.PendingCompaction
+	compactedAt := timeutil.ParseTimestamp(pc.At, time.Time{})
 	var newest *fragment.Fragment
 	var newestAt time.Time
 	for _, gid := range ids {
 		frag := fragment.LoadTolerant(conversationID, gid, logger)
 		if frag == nil || frag.PendingStop != nil || isThoughtOnlyFragment(frag) {
+			continue
+		}
+		startedAt := timeutil.ParseTimestamp(frag.StartedAt, time.Time{})
+		startedAfter := !compactedAt.IsZero() && !startedAt.IsZero() && !startedAt.Before(compactedAt)
+		if frag.GenerationID != pc.OpenTurnID && !startedAfter {
 			continue
 		}
 		at := timeutil.ParseTimestamp(frag.LastEventAt, time.Time{})
