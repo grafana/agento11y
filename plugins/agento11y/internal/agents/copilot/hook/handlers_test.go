@@ -157,7 +157,7 @@ func TestSessionEndRemovesStrandedTurnFiles(t *testing.T) {
 	if err := fragment.ClearActiveTurn("sess", "turn-000001", logger); err != nil {
 		t.Fatalf("ClearActiveTurn: %v", err)
 	}
-	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess"}, logger)
+	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess"}, config.Config{}, logger)
 	if got := fragment.LoadTolerant("sess", "turn-000001", logger); got != nil {
 		t.Fatalf("expected fragment deleted, got %+v", got)
 	}
@@ -178,7 +178,7 @@ func TestSessionEndKeepsActiveTurnUntilStop(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess"}, logger)
+	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess"}, config.Config{}, logger)
 	if got := fragment.LoadTolerant("sess", "turn-000001", logger); got == nil {
 		t.Fatal("expected active fragment to remain")
 	}

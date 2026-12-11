@@ -1,8 +1,13 @@
 package transcript
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -30,7 +35,8 @@ type Compaction struct {
 	TokensRemoved        *int64
 	TokenLimit           *int64
 
-	// Summary is only filled when the caller asked for it; see ReadCompactions.
+	// Summary is only filled when the caller asked for it; see
+	// CompactionScanOptions.IncludeSummary.
 	Summary string
 
 	// The fields below come from compactionTokensUsed, the only place the CLI
@@ -99,83 +105,198 @@ type compactionCompleteData struct {
 	} `json:"compactionTokensUsed"`
 }
 
-// ReadCompactions returns every session.compaction_complete in the transcript,
-// oldest first. The summary text is only kept when includeSummary is true, so
-// a metadata_only export never holds it.
+// CompactionScan is how far [ScanCompactions] has read a transcript and what
+// it needs to carry on from there. The hook saves it in the session state, so
+// each Stop reads only the lines written since the last one. Rereading the
+// whole file each time would pass the byte budget in a long session, which is
+// the kind that compacts, and lose every compaction from then on.
+type CompactionScan struct {
+	Path   string `json:"path,omitempty"`
+	Offset int64  `json:"offset,omitempty"`
+	// OpenedAt is the timestamp of a compaction_start whose complete event
+	// has not been read yet.
+	OpenedAt string `json:"openedAt,omitempty"`
+}
+
+// CompactionScanOptions bounds one [ScanCompactions] call.
+type CompactionScanOptions struct {
+	// MaxBytes caps the bytes one call reads; the next call goes on from
+	// there. Zero means no cap.
+	MaxBytes int64
+	// MaxLineBytes caps a single line. A longer line is skipped, never
+	// buffered. Zero uses the turn reader's cap.
+	MaxLineBytes int
+	// IncludeSummary keeps the summary text. A metadata_only export leaves it
+	// out, so the summary is never held in memory.
+	IncludeSummary bool
+}
+
+// LiveCompactionScanOptions are the budgets the hook uses, the same as the
+// turn reader's.
+func LiveCompactionScanOptions(includeSummary bool) CompactionScanOptions {
+	return CompactionScanOptions{MaxBytes: maxTranscriptBytes, MaxLineBytes: maxLineBytes, IncludeSummary: includeSummary}
+}
+
+// ScanCompactions reads the transcript from where scan stopped and returns the
+// session.compaction_complete events on the way, oldest first, with the state
+// for the next call. A line still being written (no newline yet) is left for
+// the next call. A line over the cap and a line that does not decode are
+// skipped, so one large event costs only itself. A scan of another path, or
+// of a file shorter than the saved offset, starts over.
 //
-// It scans the file on its own instead of extending readTranscriptSnapshot:
+// It reads the file on its own instead of extending readTranscriptSnapshot:
 // compactions belong to the session, not to the turn that snapshot matches.
-func ReadCompactions(path string, includeSummary bool) ([]Compaction, error) {
+func ScanCompactions(path string, scan CompactionScan, opts CompactionScanOptions) ([]Compaction, CompactionScan, error) {
 	if strings.TrimSpace(path) == "" {
-		return nil, nil
+		return nil, scan, nil
 	}
-	var (
-		out        []Compaction
-		openedAt   string
-		haveOpened bool
-	)
-	err := scanJSONLines(path, func(raw []byte) error {
-		// Cheap pre-filter: most lines are messages and tool events.
-		if !bytes.Contains(raw, compactionMarker) {
-			return nil
-		}
-		var item eventLine
-		if err := json.Unmarshal(raw, &item); err != nil {
-			return nil
-		}
-		switch item.Type {
-		case "session.compaction_start":
-			openedAt = strings.TrimSpace(item.Timestamp)
-			haveOpened = true
-		case "session.compaction_complete":
-			var data compactionCompleteData
-			if err := json.Unmarshal(item.Data, &data); err != nil {
-				return nil
-			}
-			c := Compaction{
-				EventID:              strings.TrimSpace(item.ID),
-				CompletedAt:          strings.TrimSpace(item.Timestamp),
-				Trigger:              strings.TrimSpace(data.Trigger),
-				Success:              data.Success,
-				RequestID:            strings.TrimSpace(data.RequestID),
-				CheckpointNumber:     data.CheckpointNumber,
-				PreCompactionTokens:  data.PreCompactionTokens,
-				PostCompactionTokens: data.PostCompactionTokens,
-				MessagesRemoved:      data.MessagesRemoved,
-				TokensRemoved:        data.TokensRemoved,
-				TokenLimit:           data.TokenLimit,
-			}
-			if haveOpened {
-				c.StartedAt = openedAt
-				haveOpened = false
-			}
-			if includeSummary && len(data.SummaryContent) > 0 {
-				var summary string
-				if err := json.Unmarshal(data.SummaryContent, &summary); err == nil {
-					c.Summary = strings.TrimSpace(summary)
-				}
-			}
-			if used := data.CompactionTokensUsed; used != nil {
-				c.Model = strings.TrimSpace(used.Model)
-				c.InputTokens = used.InputTokens
-				c.OutputTokens = used.OutputTokens
-				c.CacheReadTokens = used.CacheReadTokens
-				c.CacheWriteTokens = used.CacheWriteTokens
-				c.DurationMs = used.Duration
-				c.RequestCount = used.RequestCount
-				if used.Provider != nil {
-					c.ProviderID = strings.TrimSpace(used.Provider.ID)
-				}
-			}
-			if c.Key() == "" {
-				return nil
-			}
-			out = append(out, c)
-		}
-		return nil
-	})
+	if scan.Path != path || scan.Offset > fileSize(path) {
+		scan = CompactionScan{Path: path}
+	}
+	maxLine := opts.MaxLineBytes
+	if maxLine <= 0 {
+		maxLine = maxLineBytes
+	}
+	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, scan, err
 	}
-	return out, nil
+	defer func() { _ = f.Close() }()
+	if scan.Offset > 0 {
+		if _, err := f.Seek(scan.Offset, io.SeekStart); err != nil {
+			return nil, scan, fmt.Errorf("copilot transcript: seek: %w", err)
+		}
+	}
+
+	var (
+		out  []Compaction
+		read int64
+	)
+	next := scan
+	r := bufio.NewReaderSize(f, 64*1024)
+	for {
+		raw, consumed, tooLong, terminated, err := readLine(r, maxLine)
+		if errors.Is(err, io.EOF) || (err == nil && !terminated) {
+			break
+		}
+		if err != nil {
+			return out, next, fmt.Errorf("copilot transcript: scan: %w", err)
+		}
+		read += consumed
+		next.Offset += consumed
+		if !tooLong {
+			if c, ok := next.visit(raw, opts.IncludeSummary); ok {
+				out = append(out, c)
+			}
+		}
+		if opts.MaxBytes > 0 && read >= opts.MaxBytes {
+			break
+		}
+	}
+	return out, next, nil
+}
+
+// visit reads one line and returns the compaction it completes, if any.
+func (scan *CompactionScan) visit(raw []byte, includeSummary bool) (Compaction, bool) {
+	// Cheap pre-filter: most lines are messages and tool events.
+	if !bytes.Contains(raw, compactionMarker) {
+		return Compaction{}, false
+	}
+	var item eventLine
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return Compaction{}, false
+	}
+	switch item.Type {
+	case "session.compaction_start":
+		scan.OpenedAt = strings.TrimSpace(item.Timestamp)
+	case "session.compaction_complete":
+		var data compactionCompleteData
+		if err := json.Unmarshal(item.Data, &data); err != nil {
+			return Compaction{}, false
+		}
+		c := Compaction{
+			EventID:              strings.TrimSpace(item.ID),
+			CompletedAt:          strings.TrimSpace(item.Timestamp),
+			StartedAt:            scan.OpenedAt,
+			Trigger:              strings.TrimSpace(data.Trigger),
+			Success:              data.Success,
+			RequestID:            strings.TrimSpace(data.RequestID),
+			CheckpointNumber:     data.CheckpointNumber,
+			PreCompactionTokens:  data.PreCompactionTokens,
+			PostCompactionTokens: data.PostCompactionTokens,
+			MessagesRemoved:      data.MessagesRemoved,
+			TokensRemoved:        data.TokensRemoved,
+			TokenLimit:           data.TokenLimit,
+		}
+		scan.OpenedAt = ""
+		if includeSummary && len(data.SummaryContent) > 0 {
+			var summary string
+			if err := json.Unmarshal(data.SummaryContent, &summary); err == nil {
+				c.Summary = strings.TrimSpace(summary)
+			}
+		}
+		if used := data.CompactionTokensUsed; used != nil {
+			c.Model = strings.TrimSpace(used.Model)
+			c.InputTokens = used.InputTokens
+			c.OutputTokens = used.OutputTokens
+			c.CacheReadTokens = used.CacheReadTokens
+			c.CacheWriteTokens = used.CacheWriteTokens
+			c.DurationMs = used.Duration
+			c.RequestCount = used.RequestCount
+			if used.Provider != nil {
+				c.ProviderID = strings.TrimSpace(used.Provider.ID)
+			}
+		}
+		if c.Key() != "" {
+			return c, true
+		}
+	}
+	return Compaction{}, false
+}
+
+func fileSize(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// readLine returns the next line without its newline, and the bytes consumed
+// including the newline. A line longer than max streams past without being
+// buffered and comes back with tooLong set, so it costs itself and nothing
+// after it; bufio.Scanner's ErrTooLong would end the scan there. terminated
+// reports whether the line ended in a newline. io.EOF is returned only when
+// nothing remains. It follows the Codex reader (codexlog.readLine).
+func readLine(r *bufio.Reader, max int) (line []byte, consumed int64, tooLong, terminated bool, err error) {
+	var buf []byte
+	for {
+		chunk, rerr := r.ReadSlice('\n')
+		consumed += int64(len(chunk))
+		if !tooLong {
+			if len(buf)+len(chunk) > max {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		if rerr == nil {
+			terminated = true
+			break
+		}
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(rerr, io.EOF) {
+			if consumed == 0 {
+				return nil, 0, false, false, io.EOF
+			}
+			break
+		}
+		return nil, consumed, tooLong, false, rerr
+	}
+	line = bytes.TrimSuffix(buf, []byte("\n"))
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	return line, consumed, tooLong, terminated, nil
 }

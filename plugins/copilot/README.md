@@ -209,7 +209,7 @@ Copilot CLI compacts the conversation in the background and no hook fires for it
 - a failed compaction is exported with stop reason `error`
 - the parent is the turn that was running when the compaction started, and the first turn that starts after the compaction completes gets the compaction as its parent
 
-Exported compactions are remembered per session, and the generation id is derived from the compaction's request id, so a later `agentStop` that reads the transcript again does not send them twice. Only compactions that completed after the plugin started tracking the session are exported: a resumed session or a first install finds older compactions in `events.jsonl`, and those are skipped. A compaction that completes after the last turn before `sessionEnd` is therefore not exported.
+Each `agentStop` reads only what was added to `events.jsonl` since the last one, up to 32 MiB at a time, so a long session keeps exporting its compactions; a line over 1 MiB is skipped. A compaction that completes after the last turn is exported at `sessionEnd`. Only compactions that completed after the plugin started tracking the session are exported: a resumed session or a first install finds older compactions in `events.jsonl`, and those are skipped. The generation id is derived from the compaction's request id, so a reread does not create duplicates.
 
 Exported generations are tagged with:
 

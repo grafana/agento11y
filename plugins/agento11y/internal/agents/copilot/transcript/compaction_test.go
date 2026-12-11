@@ -31,10 +31,10 @@ func writeTranscript(t *testing.T, lines []string) string {
 	return path
 }
 
-func TestReadCompactions(t *testing.T) {
+func TestScanCompactions(t *testing.T) {
 	path := writeTranscript(t, compactionFixture)
 
-	got, err := ReadCompactions(path, true)
+	got, err := readAllCompactions(path, true)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 
@@ -71,10 +71,10 @@ func TestReadCompactions(t *testing.T) {
 	assert.Nil(t, manual.MessagesRemoved)
 }
 
-func TestReadCompactionsWithoutSummary(t *testing.T) {
+func TestScanCompactionsWithoutSummary(t *testing.T) {
 	path := writeTranscript(t, compactionFixture)
 
-	got, err := ReadCompactions(path, false)
+	got, err := readAllCompactions(path, false)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	for _, c := range got {
@@ -82,14 +82,14 @@ func TestReadCompactionsWithoutSummary(t *testing.T) {
 	}
 }
 
-func TestReadCompactionsKeyFallbacks(t *testing.T) {
+func TestScanCompactionsKeyFallbacks(t *testing.T) {
 	path := writeTranscript(t, []string{
 		`{"type":"session.compaction_complete","id":"ev-a","timestamp":"2026-05-03T12:00:00Z","data":{"checkpointNumber":3}}`,
 		`{"type":"session.compaction_complete","timestamp":"2026-05-03T12:00:01Z","data":{"checkpointNumber":4}}`,
 		`{"type":"session.compaction_complete","timestamp":"2026-05-03T12:00:02Z","data":{}}`,
 	})
 
-	got, err := ReadCompactions(path, false)
+	got, err := readAllCompactions(path, false)
 	require.NoError(t, err)
 	require.Len(t, got, 2, "a compaction with no stable key is skipped")
 	assert.Equal(t, "compaction:event:ev-a", got[0].Key())
@@ -107,4 +107,117 @@ func TestReadAssistantTurnIgnoresCompactionSummary(t *testing.T) {
 	assert.Equal(t, "now add tests", got.UserPrompt)
 	assert.Equal(t, "tests added", got.AssistantText)
 	assert.NotContains(t, got.UserPrompt, "summary")
+}
+
+// readAllCompactions scans a whole file in one call.
+func readAllCompactions(path string, includeSummary bool) ([]Compaction, error) {
+	got, _, err := ScanCompactions(path, CompactionScan{}, CompactionScanOptions{IncludeSummary: includeSummary})
+	return got, err
+}
+
+func compactionLine(id, ts, requestID string) string {
+	return `{"type":"session.compaction_complete","id":"` + id + `","timestamp":"` + ts + `","data":{"success":true,"trigger":"threshold","requestId":"` + requestID + `"}}`
+}
+
+// fillerLine is an invented tool event of about n bytes.
+func fillerLine(n int) string {
+	return `{"type":"tool.execution_complete","data":{"result":"` + strings.Repeat("x", n) + `"}}`
+}
+
+func TestScanCompactionsResumesFromOffset(t *testing.T) {
+	path := writeTranscript(t, compactionFixture[:3])
+
+	got, scan, err := ScanCompactions(path, CompactionScan{}, CompactionScanOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	assert.Equal(t, path, scan.Path)
+	assert.Equal(t, fileSize(path), scan.Offset)
+	assert.Equal(t, "2026-05-03T12:00:10Z", scan.OpenedAt, "the open compaction_start is carried to the next call")
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.WriteString(strings.Join(compactionFixture[3:], "\n") + "\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	got, scan, err = ScanCompactions(path, scan, CompactionScanOptions{})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, "2026-05-03T12:00:10Z", got[0].StartedAt)
+	assert.Equal(t, "cmp-req-2", got[1].RequestID)
+
+	got, _, err = ScanCompactions(path, scan, CompactionScanOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, got, "a second call with the saved state reads nothing again")
+}
+
+func TestScanCompactionsLeavesHalfWrittenLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	full := compactionLine("ev-1", "2026-05-03T12:00:00Z", "cmp-req-1")
+	require.NoError(t, os.WriteFile(path, []byte(full[:40]), 0o600))
+
+	got, scan, err := ScanCompactions(path, CompactionScan{}, CompactionScanOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	assert.Zero(t, scan.Offset, "the unterminated line is left for the next call")
+
+	require.NoError(t, os.WriteFile(path, []byte(full+"\n"), 0o600))
+	got, _, err = ScanCompactions(path, scan, CompactionScanOptions{})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "cmp-req-1", got[0].RequestID)
+}
+
+func TestScanCompactionsSkipsOversizedLine(t *testing.T) {
+	path := writeTranscript(t, []string{
+		compactionLine("ev-1", "2026-05-03T12:00:00Z", "cmp-req-1"),
+		fillerLine(4096),
+		compactionLine("ev-3", "2026-05-03T12:00:02Z", "cmp-req-2"),
+	})
+
+	got, scan, err := ScanCompactions(path, CompactionScan{}, CompactionScanOptions{MaxLineBytes: 1024})
+	require.NoError(t, err)
+	require.Len(t, got, 2, "one oversized line costs only itself")
+	assert.Equal(t, "cmp-req-2", got[1].RequestID)
+	assert.Equal(t, fileSize(path), scan.Offset)
+}
+
+func TestScanCompactionsReadsPastTheBudgetInPieces(t *testing.T) {
+	lines := []string{compactionLine("ev-1", "2026-05-03T12:00:00Z", "cmp-req-1")}
+	for range 8 {
+		lines = append(lines, fillerLine(512))
+	}
+	lines = append(lines, compactionLine("ev-9", "2026-05-03T12:00:09Z", "cmp-req-9"))
+	path := writeTranscript(t, lines)
+	opts := CompactionScanOptions{MaxBytes: 1024}
+
+	var (
+		all   []Compaction
+		scan  CompactionScan
+		calls int
+	)
+	for calls = 1; calls < 50; calls++ {
+		got, next, err := ScanCompactions(path, scan, opts)
+		require.NoError(t, err)
+		all = append(all, got...)
+		if next.Offset == scan.Offset {
+			break
+		}
+		scan = next
+	}
+	assert.Greater(t, calls, 2, "the budget splits the file over several calls")
+	require.Len(t, all, 2)
+	assert.Equal(t, "cmp-req-1", all[0].RequestID)
+	assert.Equal(t, "cmp-req-9", all[1].RequestID)
+}
+
+func TestScanCompactionsStartsOverOnShorterOrOtherFile(t *testing.T) {
+	path := writeTranscript(t, []string{compactionLine("ev-1", "2026-05-03T12:00:00Z", "cmp-req-1")})
+	got, _, err := ScanCompactions(path, CompactionScan{Path: path, Offset: 1 << 20}, CompactionScanOptions{})
+	require.NoError(t, err)
+	assert.Len(t, got, 1, "an offset past the end means the file was replaced")
+
+	got, _, err = ScanCompactions(path, CompactionScan{Path: path + ".old", Offset: 10}, CompactionScanOptions{})
+	require.NoError(t, err)
+	assert.Len(t, got, 1)
 }
