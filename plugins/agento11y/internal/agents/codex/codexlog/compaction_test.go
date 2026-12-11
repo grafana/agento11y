@@ -1,7 +1,9 @@
 package codexlog
 
 import (
+	"encoding/json"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -203,5 +205,175 @@ func TestReadCompactionsStableAcrossRereads(t *testing.T) {
 	}
 	if second[0].Key() != first[0].Key() || second[1].Key() == first[0].Key() {
 		t.Fatalf("keys: first %q, then %q and %q", first[0].Key(), second[0].Key(), second[1].Key())
+	}
+}
+
+// roundTrip saves and loads the scan state the way the hook keeps it in the
+// session file between Stops.
+func roundTrip(t *testing.T, scan CompactionScan) CompactionScan {
+	t.Helper()
+	raw, err := json.Marshal(scan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out CompactionScan
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func appendRollout(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Each call reads only what was written since the last one, and a manual
+// /compact split across two calls is still settled with its model and next
+// turn.
+func TestScanCompactionsReadsOnlyTheNewTail(t *testing.T) {
+	path := writeTranscript(t,
+		`{"type":"turn_context","payload":{"turn_id":"turn-1","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	)
+	ready, scan, err := ScanCompactions(path, CompactionScan{}, LiveScanOptions())
+	if err != nil || len(ready) != 0 || scan.Offset != fileSize(path) || scan.Line != 2 {
+		t.Fatalf("first scan: ready=%+v scan=%+v err=%v", ready, scan, err)
+	}
+
+	appendRollout(t, path,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
+		`{"type":"token_usage_record","payload":{"response_id":"resp_manual","turn_id":"turn-2","usage":{"total_tokens":800}}}`,
+		`{"type":"compacted","payload":{"message":"Acme summary","compaction_response_id":"resp_manual"}}`,
+	)
+	ready, scan, err = ScanCompactions(path, roundTrip(t, scan), LiveScanOptions())
+	if err != nil || len(ready) != 0 || len(scan.Pending) != 1 {
+		t.Fatalf("second scan: the compaction waits for the next activity: ready=%+v pending=%+v err=%v", ready, scan.Pending, err)
+	}
+
+	appendRollout(t, path,
+		`{"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-5.5-mini"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-3"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-3","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	)
+	ready, scan, err = ScanCompactions(path, roundTrip(t, scan), LiveScanOptions())
+	if err != nil || len(ready) != 1 || len(scan.Pending) != 0 {
+		t.Fatalf("third scan: ready=%+v pending=%+v err=%v", ready, scan.Pending, err)
+	}
+	c := ready[0]
+	if c.Key() != "compaction:resp_manual" || c.Line != 5 || !c.Standalone || c.Model != "gpt-5.5-mini" ||
+		c.PreviousTurnID != "turn-1" || c.NextTurnID != "turn-3" || c.Usage == nil || c.Usage.TotalTokens != 800 {
+		t.Fatalf("compaction: %+v", c)
+	}
+
+	ready, _, err = ScanCompactions(path, roundTrip(t, scan), LiveScanOptions())
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("a scan with nothing new found %+v, %v", ready, err)
+	}
+}
+
+// Codex may be halfway through writing the last line. It is left for the next
+// call instead of being skipped for good.
+func TestScanCompactionsLeavesAnUnfinishedLine(t *testing.T) {
+	path := writeTranscript(t,
+		`{"type":"turn_context","payload":{"turn_id":"turn-1"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"type":"compacted","payload":{"message":"","compac`)
+	_ = f.Close()
+	before := fileSize(path)
+
+	_, scan, err := ScanCompactions(path, CompactionScan{}, LiveScanOptions())
+	if err != nil || scan.Offset >= before || scan.Line != 2 {
+		t.Fatalf("scan consumed the unfinished line: %+v, %v", scan, err)
+	}
+	f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`tion_response_id":"resp_late"}}` + "\n" + `{"type":"response_item","payload":{"type":"reasoning"}}` + "\n")
+	_ = f.Close()
+	ready, _, err := ScanCompactions(path, roundTrip(t, scan), LiveScanOptions())
+	if err != nil || len(ready) != 1 || ready[0].Key() != "compaction:resp_late" || ready[0].Line != 3 {
+		t.Fatalf("ready = %+v, %v", ready, err)
+	}
+}
+
+// One call reads at most MaxBytes. A rollout of any size is read in pieces and
+// every compaction in it is found once.
+func TestScanCompactionsReadsALargeRolloutInPieces(t *testing.T) {
+	filler := `{"type":"response_item","payload":{"type":"message","role":"user","content":"` + strings.Repeat("x", 900) + `"}}`
+	var lines []string
+	lines = append(lines, `{"type":"turn_context","payload":{"turn_id":"turn-1"}}`, `{"type":"response_item","payload":{"type":"reasoning"}}`)
+	for i := range 5 {
+		for range 20 {
+			lines = append(lines, filler)
+		}
+		lines = append(lines,
+			`{"type":"compacted","payload":{"message":"","compaction_response_id":"resp_`+strconv.Itoa(i)+`"}}`,
+			`{"type":"response_item","payload":{"type":"reasoning"}}`)
+	}
+	path := writeTranscript(t, lines...)
+	opts := LiveScanOptions()
+	opts.MaxBytes = 4096
+
+	var scan CompactionScan
+	seen := map[string]int{}
+	calls := 0
+	for scan.Offset < fileSize(path) {
+		calls++
+		if calls > 1000 {
+			t.Fatal("scan makes no progress")
+		}
+		ready, next, err := ScanCompactions(path, roundTrip(t, scan), opts)
+		if err != nil {
+			t.Fatalf("call %d: %v", calls, err)
+		}
+		for _, c := range ready {
+			seen[c.Key()]++
+		}
+		scan = next
+	}
+	if calls < 10 || len(seen) != 5 {
+		t.Fatalf("calls=%d seen=%v", calls, seen)
+	}
+	for key, n := range seen {
+		if n != 1 {
+			t.Fatalf("%s found %d times", key, n)
+		}
+	}
+}
+
+// A rollout shorter than the saved offset, or another rollout, starts over.
+func TestScanCompactionsStartsOverOnAnotherRollout(t *testing.T) {
+	path := writeTranscript(t,
+		`{"type":"turn_context","payload":{"turn_id":"turn-1"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+		`{"type":"compacted","payload":{"message":"","compaction_response_id":"resp_a"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	)
+	stale := CompactionScan{Path: path, ScanPosition: ScanPosition{Offset: fileSize(path) + 100, Line: 99}, SeenTurn: true, ActiveTurnID: "gone"}
+	ready, _, err := ScanCompactions(path, stale, LiveScanOptions())
+	if err != nil || len(ready) != 1 || ready[0].TurnID != "turn-1" {
+		t.Fatalf("stale offset: %+v, %v", ready, err)
+	}
+	other := CompactionScan{Path: path + ".old", ScanPosition: ScanPosition{Offset: 10, Line: 1}}
+	ready, _, err = ScanCompactions(path, other, LiveScanOptions())
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("other path: %+v, %v", ready, err)
 	}
 }

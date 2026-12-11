@@ -277,7 +277,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	subagentLink := resolveSubagentLinkForStop(p, frag, logger)
 	tokenSnapshot := tokenSnapshotForStop(p, frag, logger)
-	compactions := compactionsForStop(p, frag, logger)
+	compactions := compactionsForStop(p, frag, cfg, logger)
 	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
 	defer cancel()
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
@@ -467,27 +467,58 @@ func tokenSnapshotForStop(p Payload, frag *fragment.Fragment, logger *log.Logger
 	return &snapshot
 }
 
-// compactionsForStop reads the session's compactions from the rollout. Stop
-// exports the ones not sent yet, and links the turn to the compaction it
-// follows.
-func compactionsForStop(p Payload, frag *fragment.Fragment, logger *log.Logger) []codexlog.Compaction {
+// compactionsForStop returns the session's compactions that are settled but
+// not exported yet. It reads only the rollout lines written since the last
+// Stop, from the scan state kept in the session, and saves the new state
+// before anything is exported: a Stop that fails later keeps the compactions
+// it found in ReadyCompactions for the next one. Stop exports them and links
+// the turn to the compaction it follows.
+func compactionsForStop(p Payload, frag *fragment.Fragment, cfg config.Config, logger *log.Logger) []codexlog.Compaction {
 	path := firstNonEmpty(frag.TranscriptPath, p.TranscriptPath)
 	if path == "" {
 		return nil
 	}
-	compactions, err := codexlog.ReadCompactions(path, codexlog.LiveScanOptions())
+	var scan codexlog.CompactionScan
+	var ready []codexlog.Compaction
+	if sess := fragment.LoadSessionTolerant(p.SessionID, logger); sess != nil {
+		if sess.CompactionScan != nil {
+			scan = *sess.CompactionScan
+		}
+		ready = sess.ReadyCompactions
+	}
+	found, next, err := codexlog.ScanCompactions(path, scan, codexlog.LiveScanOptions())
 	if err != nil {
 		logger.Printf("compaction: read %s: %v", path, err)
-		return nil
+		return ready
 	}
-	return compactions
+	ready = append(ready, found...)
+	if mapperutil.NormalizePayloadContentMode(cfg.ContentCapture) == agento11y.ContentCaptureModeMetadataOnly {
+		// The summary is never exported in this mode, so it is not kept on
+		// disk either.
+		for i := range ready {
+			ready[i].Summary = ""
+		}
+		for i := range next.Pending {
+			next.Pending[i].Summary = ""
+		}
+	}
+	if err := fragment.UpdateSession(p.SessionID, logger, func(s *fragment.Session) bool {
+		s.CompactionScan = &next
+		s.ReadyCompactions = ready
+		return true
+	}); err != nil {
+		logger.Printf("compaction: save scan state: %v", err)
+	}
+	return ready
 }
 
-// sentCompaction is a compaction enqueued on the client, to be marked
-// exported once the client flushed.
-type sentCompaction struct {
+// handledCompaction is a ready compaction this Stop dealt with: enqueued on the
+// client (sent), or dropped as already exported or older than the session
+// state. Both leave ReadyCompactions once the client flushed.
+type handledCompaction struct {
 	key    string
 	turnID string
+	sent   bool
 }
 
 // emitCompactions records one generation per compaction this session has not
@@ -496,7 +527,7 @@ type sentCompaction struct {
 // compactions of its first life, which were exported then or predate this
 // plugin. A failed compaction is logged and retried on the next Stop; it
 // never costs the turn its export.
-func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) []sentCompaction {
+func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) []handledCompaction {
 	if len(compactions) == 0 {
 		return nil
 	}
@@ -511,16 +542,12 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		hooks = sess.Compactions
 		since = timeutil.ParseTimestamp(sess.StartedAt, time.Time{})
 	}
-	var sent []sentCompaction
+	var handled []handledCompaction
 	for _, c := range compactions {
 		key := c.Key()
-		if exported[key] {
+		if exported[key] || olderThan(c, since) {
+			handled = append(handled, handledCompaction{key: key, turnID: c.TurnID})
 			continue
-		}
-		if !since.IsZero() {
-			if at := timeutil.ParseTimestamp(c.Timestamp, time.Time{}); !at.IsZero() && at.Before(since) {
-				continue
-			}
 		}
 		h := hooks[c.TurnID]
 		mapped := mapper.MapCompaction(mapper.CompactionInputs{
@@ -540,22 +567,43 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 			logger.Printf("stop: emit compaction: %v", err)
 			continue
 		}
-		sent = append(sent, sentCompaction{key: key, turnID: c.TurnID})
+		exported[key] = true
+		handled = append(handled, handledCompaction{key: key, turnID: c.TurnID, sent: true})
 	}
-	return sent
+	return handled
 }
 
-// markCompactionsExported records the compactions a flushed Stop sent and
-// drops their hook entries, which nothing reads after the export.
-func markCompactionsExported(sessionID string, sent []sentCompaction, logger *log.Logger) {
-	if len(sent) == 0 {
+func olderThan(c codexlog.Compaction, since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	at := timeutil.ParseTimestamp(c.Timestamp, time.Time{})
+	return !at.IsZero() && at.Before(since)
+}
+
+// markCompactionsExported records the compactions a flushed Stop sent, drops
+// their hook entries, which nothing reads after the export, and takes every
+// handled compaction out of ReadyCompactions.
+func markCompactionsExported(sessionID string, handled []handledCompaction, logger *log.Logger) {
+	if len(handled) == 0 {
 		return
 	}
 	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
-		for _, c := range sent {
-			s.ExportedCompactions = append(s.ExportedCompactions, c.key)
-			delete(s.Compactions, c.turnID)
+		done := map[string]bool{}
+		for _, c := range handled {
+			done[c.key] = true
+			if c.sent {
+				s.ExportedCompactions = append(s.ExportedCompactions, c.key)
+				delete(s.Compactions, c.turnID)
+			}
 		}
+		ready := s.ReadyCompactions[:0]
+		for _, c := range s.ReadyCompactions {
+			if !done[c.Key()] {
+				ready = append(ready, c)
+			}
+		}
+		s.ReadyCompactions = ready
 		return true
 	}); err != nil {
 		logger.Printf("stop: mark compactions exported: %v", err)

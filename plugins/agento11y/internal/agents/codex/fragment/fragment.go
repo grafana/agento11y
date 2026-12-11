@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
@@ -47,6 +48,11 @@ type Session struct {
 	// ExportedCompactions are the keys of the compactions already exported,
 	// so a later Stop does not send them again.
 	ExportedCompactions []string `json:"exportedCompactions,omitempty"`
+	// CompactionScan is how far Stop has read the rollout for compactions,
+	// so the next Stop reads only what was written since.
+	CompactionScan *codexlog.CompactionScan `json:"compactionScan,omitempty"`
+	// ReadyCompactions were found by a Stop and wait for a flushed export.
+	ReadyCompactions []codexlog.Compaction `json:"readyCompactions,omitempty"`
 }
 
 // CompactionHook is what one PostCompact hook reported for a turn.

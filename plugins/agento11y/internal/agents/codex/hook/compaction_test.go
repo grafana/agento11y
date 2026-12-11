@@ -273,3 +273,141 @@ func TestStartupDoesNotMarkFirstTurn(t *testing.T) {
 	require.Len(t, gens, 1)
 	assert.NotContains(t, gens[0].Metadata, mapper.MetaSessionStartSource)
 }
+
+func compactionLines(responseID, turnID, ts string) []string {
+	return []string{
+		`{"type":"token_usage_record","payload":{"response_id":"` + responseID + `","turn_id":"` + turnID + `","usage":{"input_tokens":1000,"output_tokens":100,"total_tokens":1100}}}`,
+		`{"timestamp":"` + ts + `","type":"compacted","payload":{"message":"","compaction_response_id":"` + responseID + `","latest_token_usage_record":{"response_id":"` + responseID + `","turn_id":"` + turnID + `","usage":{"input_tokens":1000,"output_tokens":100,"total_tokens":1100}}}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	}
+}
+
+func turnLines(turnID string) []string {
+	return []string{
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + turnID + `"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"` + turnID + `","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	}
+}
+
+func runTurn(t *testing.T, sessionID, turnID, transcript string, cfg config.Config, logger *log.Logger) {
+	t.Helper()
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: sessionID, TurnID: turnID, TranscriptPath: transcript, Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: sessionID, TurnID: turnID, TranscriptPath: transcript}, cfg, logger)
+}
+
+func compactionIDs(t *testing.T, gens []exportedGeneration) []string {
+	t.Helper()
+	_, compactions := byKind(t, gens)
+	ids := make([]string, 0, len(compactions))
+	for _, c := range compactions {
+		ids = append(ids, c.ID)
+	}
+	return ids
+}
+
+func scanOffset(t *testing.T, sessionID string, logger *log.Logger) int64 {
+	t.Helper()
+	sess := fragment.LoadSessionTolerant(sessionID, logger)
+	require.NotNil(t, sess)
+	require.NotNil(t, sess.CompactionScan)
+	return sess.CompactionScan.Offset
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	return info.Size()
+}
+
+// Long sessions are the ones that compact, and their rollouts pass the live
+// 32 MiB scan budget. Each Stop reads only the lines since the last Stop, so a
+// compaction written past the budget is still exported.
+func TestStopExportsCompactionPastTheLiveScanBudget(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	filler := `{"type":"response_item","payload":{"type":"message","role":"user","content":"` + strings.Repeat("x", 512*1024) + `"}}`
+	fill := func(n int) []string {
+		lines := make([]string, n)
+		for i := range lines {
+			lines[i] = filler
+		}
+		return lines
+	}
+	transcript := writeHookTranscript(t, append([]string{`{"type":"session_meta","payload":{"id":"acme"}}`}, append(turnLines("turn-1"), fill(40)...)...)...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	require.Len(t, sink.take(), 1)
+	require.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
+
+	appendLines(t, transcript, append(append(turnLines("turn-2"), fill(30)...), compactionLines("resp_late", "turn-2", "2026-11-02T10:00:00Z")...)...)
+	require.Greater(t, fileSize(t, transcript), int64(32*1024*1024), "the rollout must pass the live budget")
+	runTurn(t, "acme", "turn-2", transcript, cfg, logger)
+
+	turns, compactions := byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1)
+	assert.Equal(t, []string{mapper.GenerationID("acme", "turn-2")}, compactions[0].Parents)
+	assert.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
+}
+
+// Every Stop moves the saved offset to the end of the rollout and exports the
+// compactions written since, each once.
+func TestStopExportsEachCompactionOnceWithTheSavedOffset(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, append(turnLines("turn-1"), compactionLines("resp_a", "turn-1", "2026-11-02T09:10:00Z")...)...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	first := compactionIDs(t, sink.take())
+	require.Len(t, first, 1)
+	assert.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
+
+	appendLines(t, transcript, append(turnLines("turn-2"), compactionLines("resp_b", "turn-2", "2026-11-02T09:20:00Z")...)...)
+	runTurn(t, "acme", "turn-2", transcript, cfg, logger)
+	second := compactionIDs(t, sink.take())
+	require.Len(t, second, 1)
+	assert.NotEqual(t, first[0], second[0])
+	assert.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
+
+	appendLines(t, transcript, turnLines("turn-3")...)
+	runTurn(t, "acme", "turn-3", transcript, cfg, logger)
+	assert.Empty(t, compactionIDs(t, sink.take()))
+
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	assert.Empty(t, sess.ReadyCompactions)
+	assert.Equal(t, []string{"compaction:resp_a", "compaction:resp_b"}, sess.ExportedCompactions)
+}
+
+// When the session state is gone, as after a day idle, the next Stop rescans
+// the rollout from the start. The new state's StartedAt keeps it from sending
+// the compactions of the session's first life again; new ones still go out.
+func TestStopAfterLostStateDoesNotResendOldCompactions(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, append(turnLines("turn-1"), compactionLines("resp_a", "turn-1", "2026-11-02T09:10:00Z")...)...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	require.Len(t, compactionIDs(t, sink.take()), 1)
+
+	require.NoError(t, os.Remove(fragment.SessionFilePath("acme")))
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "resume", TranscriptPath: transcript, Timestamp: "2026-11-04T08:00:00Z"}, cfg, logger)
+	appendLines(t, transcript, turnLines("turn-2")...)
+	runTurn(t, "acme", "turn-2", transcript, cfg, logger)
+	turns, compactions := byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	assert.Empty(t, compactions, "a compaction from before the lost state is not sent again")
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	assert.Empty(t, sess.ReadyCompactions, "skipped compactions do not pile up")
+
+	appendLines(t, transcript, append(turnLines("turn-3"), compactionLines("resp_c", "turn-3", "2026-11-04T08:30:00Z")...)...)
+	runTurn(t, "acme", "turn-3", transcript, cfg, logger)
+	assert.Len(t, compactionIDs(t, sink.take()), 1)
+}
