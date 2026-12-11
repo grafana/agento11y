@@ -399,6 +399,54 @@ func TestStopLinksTurnToCompactionPastTheBudgetOnAFreshScan(t *testing.T) {
 	assert.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
 }
 
+// One Stop reads at most compactionScanMaxBytes of the rollout. A scan past
+// the cap stops there and saves its position; the turn is still exported, and
+// each later Stop carries on from the saved position rather than starting
+// over, until the compaction is found and exported once.
+func TestStopBoundsTheCompactionScanAndSavesItsPosition(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	saved := compactionScanMaxBytes
+	compactionScanMaxBytes = 1024 * 1024
+	t.Cleanup(func() { compactionScanMaxBytes = saved })
+
+	lines := append([]string{`{"type":"session_meta","payload":{"id":"acme"}}`}, turnLines("turn-1")...)
+	lines = append(lines, fillerLines(4)...)
+	lines = append(lines, compactionLines("resp_capped", "turn-1", "2026-11-02T09:10:00Z")...)
+	transcript := writeHookTranscript(t, lines...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	turns, compactions := byKind(t, sink.take())
+	require.Len(t, turns, 1, "the turn is exported even though the scan stopped at the cap")
+	assert.Empty(t, compactions)
+	first := scanOffset(t, "acme", logger)
+	assert.GreaterOrEqual(t, first, compactionScanMaxBytes)
+	assert.Less(t, first, fileSize(t, transcript), "the scan stops at the cap")
+
+	appendLines(t, transcript, turnLines("turn-2")...)
+	runTurn(t, "acme", "turn-2", transcript, cfg, logger)
+	turns, compactions = byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	assert.Empty(t, compactions)
+	second := scanOffset(t, "acme", logger)
+	assert.GreaterOrEqual(t, second-first, compactionScanMaxBytes, "the next Stop carries on from the saved position")
+	assert.Less(t, second, fileSize(t, transcript))
+
+	appendLines(t, transcript, turnLines("turn-3")...)
+	runTurn(t, "acme", "turn-3", transcript, cfg, logger)
+	turns, compactions = byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1, "the compaction is exported once the scan reaches it")
+	assert.Equal(t, []string{mapper.GenerationID("acme", "turn-1")}, compactions[0].Parents)
+	assert.Equal(t, fileSize(t, transcript), scanOffset(t, "acme", logger))
+
+	appendLines(t, transcript, turnLines("turn-4")...)
+	runTurn(t, "acme", "turn-4", transcript, cfg, logger)
+	assert.Empty(t, compactionIDs(t, sink.take()), "an exported compaction is not sent again")
+}
+
 // Every Stop moves the saved offset to the end of the rollout and exports the
 // compactions written since, each once.
 func TestStopExportsEachCompactionOnceWithTheSavedOffset(t *testing.T) {
