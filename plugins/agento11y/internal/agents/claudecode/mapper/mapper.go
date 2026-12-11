@@ -510,7 +510,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		switch line.Type {
 		case "user":
 			results := processUserLine(line, &uctx, st, r, opts, toolResultAt)
-			tagPushes(gens, results, bashCalls, opts)
+			tagPushes(gens, line, results, bashCalls, opts)
 			// Synthesise subagent generations from Agent tool results.
 			gens = append(gens, synthesiseSubagentGens(line, results, agentCalls, opts)...)
 
@@ -593,7 +593,7 @@ func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
 
 // tagPushes adds the branches each answered Bash call pushed to the
 // generation that made it.
-func tagPushes(gens []agento11y.Generation, results []agento11y.Message, calls map[string]bashCall, opts Options) {
+func tagPushes(gens []agento11y.Generation, line transcript.Line, results []agento11y.Message, calls map[string]bashCall, opts Options) {
 	if opts.PushedRefs == nil || len(calls) == 0 {
 		return
 	}
@@ -608,7 +608,9 @@ func tagPushes(gens []agento11y.Generation, results []agento11y.Message, calls m
 			}
 			delete(calls, part.ToolResult.ToolCallID)
 			refs := opts.PushedRefs(call.cwd, call.command, part.ToolResult.Content)
-			if call.background {
+			// A call answered from the background, whether it asked to run
+			// there or Claude Code moved it there, can still be pushing.
+			if call.background || line.ToolUseResult.BackgroundTaskID != "" {
 				refs = withoutSHA(refs)
 			}
 			addPushes(&gens[call.gen], refs)

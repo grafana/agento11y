@@ -2412,3 +2412,21 @@ func TestProcess_PushedRefsResolvesUnsettledCalls(t *testing.T) {
 		t.Fatalf("%s values = %q", autotag.KeyPushes, got)
 	}
 }
+
+// TestProcess_PushedRefsMovedToBackground covers a call that did not ask to
+// run in the background but was moved there once it ran long: its result
+// line carries a background task ID, so the commit is dropped.
+func TestProcess_PushedRefsMovedToBackground(t *testing.T) {
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "slow", Name: "Bash", Input: json.RawMessage(`{"command":"git push"}`)},
+	}, "tool_use")
+	result := makeToolResultLine("slow", "")
+	result.ToolUseResult.BackgroundTaskID = "b1"
+	opts := Options{SessionID: "sess-1", PushedRefs: func(string, string, string) []gitbranch.Ref {
+		return []gitbranch.Ref{{Repo: "o/n", Branch: "main", SHA: "abc"}}
+	}}
+	gens, _ := Process([]transcript.Line{assistant, result}, &state.Session{}, opts, nil)
+	if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:main" {
+		t.Fatalf("%s = %q, want the branch without its commit", autotag.KeyPushes, got)
+	}
+}
