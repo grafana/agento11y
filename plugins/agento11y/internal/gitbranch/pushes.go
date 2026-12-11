@@ -56,15 +56,23 @@ func PushedRefs(cwd, command string) []Ref {
 	return refs
 }
 
-// PushedRefsOrOutput is PushedRefs for live capture, falling back to
-// ParsePushOutput when no checkout confirms a push. That happens when the
-// checkout moved on between the push and the read, for example with a commit
-// made after the push in the same turn.
+// PushedRefsOrOutput is PushedRefs for live capture, plus the branches the
+// push output names that no checkout confirmed. A checkout cannot confirm a
+// push when it moved on between the push and the read, for example with a
+// commit made after the push in the same turn. A branch both sources name
+// keeps the checkout's full commit rather than the output's short one.
 func PushedRefsOrOutput(cwd, command, output string) []Ref {
-	if refs := PushedRefs(cwd, command); len(refs) > 0 {
-		return refs
+	refs := PushedRefs(cwd, command)
+	confirmed := make(map[[2]string]bool, len(refs))
+	for _, ref := range refs {
+		confirmed[[2]string{ref.Repo, ref.Branch}] = true
 	}
-	return ParsePushOutput(output)
+	for _, ref := range ParsePushOutput(output) {
+		if !confirmed[[2]string{ref.Repo, ref.Branch}] {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
 }
 
 // pushedRef reads the branch checked out at dir and reports it when its

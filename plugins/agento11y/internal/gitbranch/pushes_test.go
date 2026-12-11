@@ -170,6 +170,23 @@ func TestPushedRefsAfterRealPush(t *testing.T) {
 	assertRefs(t, PushedRefs(t.TempDir(), "cd "+wt+" && git push -q origin HEAD"), want)
 }
 
+func TestPushedRefsOrOutput(t *testing.T) {
+	setHome(t, "/home/agent")
+	a := pushCheckout(t, "main", "git@github.com:grafana/one.git", "")
+	b := pushCheckout(t, "feat", "git@github.com:grafana/two.git", "")
+	// b moved on after its push, so only the output names it.
+	writeFile(t, filepath.Join(b, ".git/refs/heads/feat"), staleSHA+"\n")
+	cmd := "git -C " + a + " push && git -C " + b + " push"
+	output := "To https://github.com/grafana/one.git\n   aaaa111..8f0063b  main -> main\n" +
+		"To https://github.com/grafana/two.git\n   aaaa111..bbbb222  feat -> feat\n"
+	want := []Ref{
+		{Repo: "grafana/one", Branch: "main", SHA: headSHA},
+		{Repo: "grafana/two", Branch: "feat", SHA: "bbbb222"},
+	}
+	assertRefs(t, PushedRefsOrOutput("/", cmd, output), want)
+	assertRefs(t, PushedRefsOrOutput("/", "git status", ""), nil)
+}
+
 func TestPushDirs(t *testing.T) {
 	setHome(t, "/home/agent")
 	cases := []struct {
