@@ -85,6 +85,9 @@ type bashCall struct {
 	gen          int // index of the generation that made the call
 	block        int // position of the call in that generation's message
 	cwd, command string
+	// sidechain marks a call in a subagent transcript, which can be mapped
+	// while the subagent is still running.
+	sidechain bool
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -565,7 +568,9 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 
 // noteBashCalls records the Bash calls in an assistant line whose command
 // mentions a push. line.CWD is the shell's directory when the call was made:
-// Claude Code updates it as the shell changes directory.
+// Claude Code updates it as the shell changes directory. A background call is
+// skipped: its result arrives while the command still runs, so no read of
+// the checkout can confirm its push.
 func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
 	var msg transcript.AssistantMessage
 	if err := json.Unmarshal(line.Message, &msg); err != nil {
@@ -576,12 +581,13 @@ func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
 			continue
 		}
 		var input struct {
-			Command string `json:"command"`
+			Command         string `json:"command"`
+			RunInBackground bool   `json:"run_in_background"`
 		}
-		if json.Unmarshal(block.Input, &input) != nil || !strings.Contains(input.Command, "push") {
+		if json.Unmarshal(block.Input, &input) != nil || input.RunInBackground || !strings.Contains(input.Command, "push") {
 			continue
 		}
-		calls[block.ID] = bashCall{gen: gen, block: i, cwd: line.CWD, command: input.Command}
+		calls[block.ID] = bashCall{gen: gen, block: i, cwd: line.CWD, command: input.Command, sidechain: line.IsSidechain}
 	}
 }
 
@@ -610,9 +616,10 @@ func tagPushes(gens []agento11y.Generation, results []agento11y.Message, calls m
 // Claude Code can fire Stop before the turn's last lines reach the
 // transcript, and the coalescer then holds the trailing tool result back for
 // the next batch, after this batch has exported the call's generation. The
-// hook only runs once the turn's tools have finished, so the checkouts
-// already show the push; only the output is missing. An importer's callback
-// reads only the output, so it finds nothing here.
+// hook only runs once the main turn's tools have finished, so the checkouts
+// already show the push; only the output is missing. A subagent call is left
+// alone, because a background subagent can still be running it. An
+// importer's callback reads only the output, so it finds nothing here.
 func tagUnansweredPushes(gens []agento11y.Generation, calls map[string]bashCall, opts Options) {
 	if opts.PushedRefs == nil {
 		return
@@ -622,7 +629,9 @@ func tagUnansweredPushes(gens []agento11y.Generation, calls map[string]bashCall,
 	})
 	clear(calls)
 	for _, call := range pending {
-		addPushes(&gens[call.gen], opts.PushedRefs(call.cwd, call.command, ""))
+		if !call.sidechain {
+			addPushes(&gens[call.gen], opts.PushedRefs(call.cwd, call.command, ""))
+		}
 	}
 }
 
