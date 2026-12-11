@@ -340,3 +340,105 @@ func TestHookSessionEndExportsSubagentCompactionBeforeHalfWrittenLine(t *testing
 		t.Fatalf("exported %d compactions, want the subagent's compaction once", compactions)
 	}
 }
+
+// A compaction that follows a turn the growing read still holds waits with
+// that turn, also at SessionEnd, so the turn and the compaction keep their
+// order when a resumed session reads them.
+func TestHookSessionEndHoldsSubagentCompactionAfterHeldTurn(t *testing.T) {
+	path, _ := liveReviewEnv(t)
+	var (
+		mu   sync.Mutex
+		gens []map[string]any
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/generations:export" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Generations []map[string]any `json:"generations"`
+		}
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		gens = append(gens, req.Generations...)
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		acceptGenerationExport(w, r)
+	}))
+	defer server.Close()
+	setHookExportEnv(t, server.URL)
+
+	child := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "agent-child.jsonl")
+	liveReviewPut(t, child, strings.Join([]string{
+		buildHookSidechainAssistantLineID(liveReviewSession, "child-1", "child", "general-purpose", "m-1", "end_turn", []any{map[string]any{"type": "text", "text": "read the Acme files"}}, 9),
+		buildHookSidechainAssistantLineID(liveReviewSession, "child-held", "child", "general-purpose", "m-held", "", []any{map[string]any{"type": "text", "text": "still writing"}}, 9),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-tail","sessionId":"` + liveReviewSession + `","isSidechain":true,"agentId":"child","timestamp":"2025-06-01T12:00:20Z","version":"2.1.0","compactMetadata":{"trigger":"auto","preTokens":150000,"postTokens":20000}}`,
+		`{"type":"user","uuid":"s-tail","parentUuid":"cb-tail","sessionId":"` + liveReviewSession + `","isSidechain":true,"agentId":"child","timestamp":"2025-06-01T12:00:20Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Nordwind search."}}`,
+	}, "\n")+"\n"+`{"type":"assistant","uuid":"child-half","sessionId":"`+liveReviewSession+`"`)
+	liveReviewPut(t, path, liveReviewSpawn("spawn", "spawn-call", true)+buildHookToolResultJSONL(liveReviewSession, "spawn-call", "Async agent launched. agentId: child")+"\n"+buildHookAssistantJSONL(liveReviewSession, "parent-close", "end_turn", "started it", 5)+"\n")
+
+	liveReviewHook(t, path, "Stop")
+	liveReviewHook(t, path, "SessionEnd")
+
+	mu.Lock()
+	defer mu.Unlock()
+	var compactions int
+	for _, g := range gens {
+		if tags, _ := g["tags"].(map[string]any); tags["claude_code.call_kind"] == "compaction" {
+			compactions++
+		}
+	}
+	// The turn before the compaction is still streaming (no stop reason), so
+	// the growing read holds it and the compaction waits with it: exported
+	// now, it would link past that turn.
+	if compactions != 0 {
+		t.Fatalf("exported %d compactions ahead of the held turn before them", compactions)
+	}
+}
+
+// At SessionEnd the session transcript sends its remaining compactions too,
+// but not one behind a turn that is still streaming: that turn has no stop
+// reason yet, the read holds it, and the compaction waits with it.
+func TestHookSessionEndHoldsCompactionAfterStreamingTurn(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var (
+		mu     sync.Mutex
+		bodies []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/generations:export" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		acceptGenerationExport(w, r)
+	}))
+	defer server.Close()
+	setHookExportEnv(t, server.URL)
+
+	sessionID := "sess-streaming"
+	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
+	text := strings.Join([]string{
+		buildHookUserJSONL(sessionID, "write the Acme summary"),
+		buildHookAssistantJSONL(sessionID, "req-1", "end_turn", "done", 5),
+		buildHookAssistantJSONL(sessionID, "req-2", "", "still writing", 5),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-stream","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","version":"2.1.0","compactMetadata":{"trigger":"auto","preTokens":40000,"postTokens":8000}}`,
+		`{"type":"user","uuid":"s-stream","parentUuid":"cb-stream","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Acme work."}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: sessionID, TranscriptPath: path})
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Contains(strings.Join(bodies, "\n"), "claude_code.call_kind") {
+		t.Fatal("SessionEnd exported a compaction ahead of the streaming turn before it")
+	}
+}

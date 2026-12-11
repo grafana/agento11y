@@ -269,9 +269,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		TitleDropped:        contentMode == agento11y.ContentCaptureModeMetadataOnly,
 		ContentCapture:      contentMode,
 		GenerationSources:   map[int]transcript.Line{},
-		// SessionEnd is the last read: a /compact right before /exit or /clear
-		// has no later turn to carry it out.
-		TrailingCompactions: sessionEnd,
 		// Covered sidechain lines are dropped below, yet the offset moves to
 		// safeOffset, so compactions up to it go out now.
 		CompactionsBefore: safeOffset,
@@ -280,6 +277,12 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		// The Stop hook runs at the end of the turn, right after the turn's
 		// pushes, so the checkouts still show them.
 		opts.PushedRefs = gitbranch.PushedRefsOrOutput
+	}
+	if sessionEnd {
+		// SessionEnd is the last read: a /compact right before /exit or /clear
+		// has no later turn to carry it out. A compaction behind a turn the
+		// read still holds waits with that turn, so the two keep their order.
+		opts.CompactionsBefore = firstHeldTurn(raw, safeOffset)
 	}
 
 	var parentGens []agento11y.Generation
