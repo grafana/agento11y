@@ -196,6 +196,12 @@ func TestPushedRefsRefspecs(t *testing.T) {
 		{"git push -q origin main &", []Ref{{Repo: "grafana/sigil", Branch: "main"}}},
 		{"git push -q origin main 2>&1 | tail -1", []Ref{main}},
 		{"git push -q origin main &>/dev/null", []Ref{main}},
+		{"git push -q origin main && echo pushed &", []Ref{{Repo: "grafana/sigil", Branch: "main"}}},
+		{"git push -q origin main | tail -1 &", []Ref{{Repo: "grafana/sigil", Branch: "main"}}},
+		{"(git push -q origin main; echo done) &", []Ref{{Repo: "grafana/sigil", Branch: "main"}}},
+		{"sleep 1 & git push -q origin main", []Ref{main}},
+		{"git push -q origin main |& tail -1", []Ref{main}},
+		{"(sleep 1 &); git push -q origin main", []Ref{main}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.command, func(t *testing.T) {
@@ -243,6 +249,10 @@ func TestPushedRefsBranchSubstitutionInShellDir(t *testing.T) {
 
 	// An unknown shell directory leaves the branch unknown.
 	assertRefs(t, PushedRefs("", cmd), nil)
+
+	// So does a missing one, rather than the branch of a checkout above it.
+	missing := filepath.Join(shell, "no", "such", "dir")
+	assertRefs(t, PushedRefs(missing, cmd), nil)
 }
 
 // TestPushedRefsAfterRealPush checks the file reads against what git itself

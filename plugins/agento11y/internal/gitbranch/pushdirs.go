@@ -161,11 +161,12 @@ func resolveCurrentBranch(args []arg, shell, dir string) []arg {
 		}
 		branch := "HEAD"
 		if shell != dir {
+			// openCheckout requires the directory to exist, so a missing
+			// one cannot resolve to an ancestor checkout's branch.
+			c, ok := openCheckout(shell)
 			branch = ""
-			if shell != "" {
-				if gitDir := findGitDir(shell); gitDir != "" {
-					branch = headSymbolicBranch(gitDir)
-				}
+			if ok {
+				branch = c.branch
 			}
 		}
 		if branch == "" {
@@ -405,6 +406,11 @@ type splitter struct {
 	// after the current line; pendingHeredoc marks that the next word is one.
 	heredocs       []string
 	pendingHeredoc bool
+	// listStart is the index in segs where the current list began: the
+	// commands a trailing `&` sends to the background together. listStarts
+	// saves the enclosing list's start at each open parenthesis.
+	listStart  int
+	listStarts []int
 }
 
 // step consumes one token starting at s.i.
@@ -437,6 +443,7 @@ func (s *splitter) step() {
 		}
 	case c == '\n':
 		s.endSegment()
+		s.listStart = len(s.segs)
 		s.i++
 		for _, delim := range s.heredocs {
 			s.i = skipHeredoc(src, s.i, delim)
@@ -461,18 +468,34 @@ func (s *splitter) step() {
 		// `2>&1`, `<&3` and `&>file` redirect; they do not end the command.
 		s.add("&", false)
 		s.i++
-	case c == '&' && !strings.HasPrefix(src[s.i:], "&&") && (s.i == 0 || src[s.i-1] != '&'):
+	case c == '&' && !strings.HasPrefix(src[s.i:], "&&") && (s.i == 0 || (src[s.i-1] != '&' && src[s.i-1] != '|')):
+		// A single `&` backgrounds the whole list before it: a pipeline, an
+		// `&&` or `||` chain, or a subshell. `|&` is a pipe, not this.
 		s.endSegment()
-		if n := len(s.segs); n > 0 && !s.segs[n-1].open && !s.segs[n-1].close {
-			s.segs[n-1].background = true
+		for i := s.listStart; i < len(s.segs); i++ {
+			s.segs[i].background = true
 		}
+		s.listStart = len(s.segs)
 		s.i++
-	case c == ';' || c == '&' || c == '|':
+	case c == ';':
+		s.endSegment()
+		s.listStart = len(s.segs)
+		s.i++
+	case c == '&' || c == '|':
 		s.endSegment()
 		s.i++
-	case c == '(' || c == ')':
+	case c == '(':
 		s.endSegment()
-		s.segs = append(s.segs, segment{open: c == '(', close: c == ')'})
+		s.segs = append(s.segs, segment{open: true})
+		s.listStarts = append(s.listStarts, s.listStart)
+		s.listStart = len(s.segs)
+		s.i++
+	case c == ')':
+		s.endSegment()
+		s.segs = append(s.segs, segment{close: true})
+		if n := len(s.listStarts); n > 0 {
+			s.listStart, s.listStarts = s.listStarts[n-1], s.listStarts[:n-1]
+		}
 		s.i++
 	default:
 		s.add(src[s.i:s.i+1], false)
