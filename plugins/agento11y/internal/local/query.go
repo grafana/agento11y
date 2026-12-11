@@ -36,6 +36,8 @@ type ConversationSummary struct {
 	// conversation, for the list's token breakdown tooltip.
 	TokenBuckets        TokenBuckets            `json:"token_buckets"`
 	TokenBucketsByModel map[string]TokenBuckets `json:"token_buckets_by_model,omitempty"`
+	TotalTokensByModel  map[string]int64        `json:"-"`
+	SkippedRecords      int                     `json:"-"`
 	Agents              []string                `json:"agents"`
 	Models              []string                `json:"models"`
 	// Status is "ok" or "err". "err" means at least one generation in
@@ -831,6 +833,41 @@ func (s *Storage) conversationFiles() ([]conversationFile, error) {
 	return out, nil
 }
 
+// ConversationSummary returns the summary row for one conversation by id.
+// Returns (nil, nil) when no decodable generations are recorded for the id.
+func (s *Storage) ConversationSummary(id string) (*ConversationSummary, error) {
+	if !validConversationID(id) {
+		return nil, errors.New("invalid conversation id")
+	}
+	path := filepath.Join(s.dir, ConversationsDir, id+".jsonl")
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	entry, err := s.summaries.get(conversationFile{
+		id:      id,
+		path:    path,
+		size:    info.Size(),
+		modTime: info.ModTime(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.logSkipped("conversation summary "+id, entry.skipped)
+	if !entry.ok {
+		if entry.skipped > 0 {
+			return nil, fmt.Errorf("conversation %q has %d unreadable record(s) and no decodable generations", id, entry.skipped)
+		}
+		return nil, nil
+	}
+	cp := entry.summary
+	cp.SkippedRecords = entry.skipped
+	return &cp, nil
+}
+
 // ConversationDetail returns the chronological generation list for one
 // conversation. Returns (nil, nil) when no generations are recorded for
 // the given id, so the handler can answer 404 cleanly.
@@ -1537,19 +1574,37 @@ func scanLatestSummaryRecords(path string, visit func(summaryRecord)) (int, erro
 }
 
 func decodeSummaryRecord(line []byte) (summaryRecord, bool) {
-	var rec summaryRecord
-	if err := json.Unmarshal(line, &rec); err == nil {
-		return rec, true
+	var rec struct {
+		ReceivedAt     string             `json:"received_at"`
+		GenerationID   string             `json:"generation_id"`
+		ConversationID string             `json:"conversation_id"`
+		Generation     *summaryGeneration `json:"generation"`
 	}
-	var fallback summaryRecordWithoutTools
-	if err := json.Unmarshal(line, &fallback); err != nil {
+	if err := json.Unmarshal(line, &rec); err == nil {
+		if rec.Generation == nil {
+			return summaryRecord{}, false
+		}
+		return summaryRecord{
+			ReceivedAt:     rec.ReceivedAt,
+			GenerationID:   rec.GenerationID,
+			ConversationID: rec.ConversationID,
+			Generation:     *rec.Generation,
+		}, true
+	}
+	var fallback struct {
+		ReceivedAt     string                 `json:"received_at"`
+		GenerationID   string                 `json:"generation_id"`
+		ConversationID string                 `json:"conversation_id"`
+		Generation     *summaryGenerationCore `json:"generation"`
+	}
+	if err := json.Unmarshal(line, &fallback); err != nil || fallback.Generation == nil {
 		return summaryRecord{}, false
 	}
 	return summaryRecord{
 		ReceivedAt:     fallback.ReceivedAt,
 		GenerationID:   fallback.GenerationID,
 		ConversationID: fallback.ConversationID,
-		Generation:     summaryGeneration{summaryGenerationCore: fallback.Generation},
+		Generation:     summaryGeneration{summaryGenerationCore: *fallback.Generation},
 	}, true
 }
 
