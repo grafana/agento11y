@@ -435,15 +435,20 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		usage := gen.Usage.toSDK()
 		sum.InputTokens += usage.InputTokens
 		sum.OutputTokens += usage.OutputTokens
-		sum.TotalTokens += totalTokensForView(usage, gen.Model.Provider)
+		tokens := totalTokensForView(usage, gen.Model.Provider)
+		sum.TotalTokens += tokens
 		disjoint := disjointTokenUsage(usage, gen.Model.Provider)
 		sum.TokenBuckets = sum.TokenBuckets.plus(disjoint)
 		name := gen.modelName()
 		if sum.TokenBucketsByModel == nil {
 			sum.TokenBucketsByModel = make(map[string]TokenBuckets, 1)
 		}
+		if sum.TotalTokensByModel == nil {
+			sum.TotalTokensByModel = make(map[string]int64, 1)
+		}
 		// The empty key keeps unlabelled usage in the reconciliation total.
 		sum.TokenBucketsByModel[name] = sum.TokenBucketsByModel[name].plus(disjoint)
+		sum.TotalTokensByModel[name] += tokens
 
 		if !gen.StartedAt.IsZero() && (sum.StartedAt.IsZero() || gen.StartedAt.Before(sum.StartedAt)) {
 			sum.StartedAt = gen.StartedAt
