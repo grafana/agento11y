@@ -71,14 +71,17 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 // holds the record's lock.
 func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, path string, transportErr error, logger *log.Logger) {
 	id := mapper.CompactionID(in)
-	if err := fragmentstore.WriteJSON(path, compactionRecord{CompactionInputs: in}); err != nil {
+	pending := pendingCompactionFor(in, p.ResolvedTimestamp())
+	marked := false
+	if err := saveRecord(path, compactionRecord{CompactionInputs: in}); err != nil {
 		// Without the saved copy a failed export is lost, but the export
-		// itself can still work, so go on.
+		// itself can still work, so go on and mark it once it is confirmed.
 		logger.Printf("preCompact: save compaction gen=%s: %v", id, err)
 	} else {
 		// The compaction reaches the backend now or at the sweep, so the next
 		// turn can point at it either way.
-		markPendingCompaction(p.ConversationID, pendingCompactionFor(in, p.ResolvedTimestamp()), logger)
+		markPendingCompaction(p.ConversationID, pending, logger)
+		marked = true
 	}
 
 	if transportErr != nil {
@@ -125,6 +128,9 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 	}
 	if err := providers.ForceFlush(); err != nil {
 		logger.Printf("preCompact: otel flush: %v", err)
+	}
+	if !marked {
+		markPendingCompaction(p.ConversationID, pending, logger)
 	}
 	if _, err := settleCompaction(recorded[0].c); err != nil {
 		logger.Printf("preCompact: delete compaction gen=%s: %v", id, err)
@@ -301,6 +307,10 @@ func loadPendingCompactions(paths []string, logger *log.Logger) []pendingCompact
 	}
 	return out
 }
+
+// saveRecord saves a new compaction record; tests replace it to make the
+// save fail.
+var saveRecord = func(path string, rec compactionRecord) error { return fragmentstore.WriteJSON(path, rec) }
 
 // removeFile is os.Remove; tests replace it to make a delete fail.
 var removeFile = os.Remove

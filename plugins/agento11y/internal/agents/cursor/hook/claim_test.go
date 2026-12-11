@@ -17,6 +17,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 )
 
 // claimHarness drives the handlers for one conversation against a backend
@@ -199,4 +200,28 @@ func TestStopClaimSurvivesAFailedFragmentSave(t *testing.T) {
 			h.assertNoCycles()
 		})
 	}
+}
+
+// A compaction whose record cannot be saved still goes out. Once the export
+// is confirmed, the next turn links to it and a repeated delivery is not
+// exported again.
+func TestCompactionWithoutRecordIsStillLinkedAndHandled(t *testing.T) {
+	h := newClaimHarness(t, "conv-nordwind")
+	h.submit("gen-1", "2026-11-16T09:00")
+	h.stop("gen-1", "2026-11-16T09:00")
+	h.submit("gen-2", "2026-11-16T09:10")
+	saveRecord = func(string, compactionRecord) error { return errors.New("disk full") }
+	h.compact("gen-2", "2026-11-16T09:10:30Z", 150000)
+	saveRecord = func(path string, rec compactionRecord) error { return fragmentstore.WriteJSON(path, rec) }
+	h.compact("gen-2", "2026-11-16T09:10:30Z", 150000)
+	h.stop("gen-2", "2026-11-16T09:10")
+
+	parents, compaction := h.parents()
+	if compaction == "" || len(parents[compaction]) != 1 {
+		t.Fatalf("stored %v, want the compaction once\nhook log:\n%s", parents, h.logs.String())
+	}
+	if got := parents["gen-2"]; len(got) != 1 || !reflect.DeepEqual(got[0], []string{compaction}) {
+		t.Errorf("gen-2 parents = %v, want the compaction %s", got, compaction)
+	}
+	h.assertNoCycles()
 }
