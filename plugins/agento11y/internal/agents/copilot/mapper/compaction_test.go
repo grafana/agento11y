@@ -15,33 +15,30 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/transcript"
 )
 
-func i64(v int64) *int64     { return &v }
-func f64(v float64) *float64 { return &v }
-func boolPtr(v bool) *bool   { return &v }
 func autoCompaction() transcript.Compaction {
 	return transcript.Compaction{
 		EventID:              "ev-5",
 		CompletedAt:          "2026-05-18T12:01:10Z",
 		StartedAt:            "2026-05-18T12:00:10Z",
 		Trigger:              "threshold",
-		Success:              boolPtr(true),
+		Success:              new(true),
 		RequestID:            "cmp-req-1",
-		CheckpointNumber:     i64(1),
-		PreCompactionTokens:  i64(150000),
-		PostCompactionTokens: i64(40000),
-		MessagesRemoved:      i64(90),
-		TokensRemoved:        i64(110000),
-		TokenLimit:           i64(160000),
+		CheckpointNumber:     new(int64(1)),
+		PreCompactionTokens:  new(int64(150000)),
+		PostCompactionTokens: new(int64(40000)),
+		MessagesRemoved:      new(int64(90)),
+		TokensRemoved:        new(int64(110000)),
+		TokenLimit:           new(int64(160000)),
 		// A tier 1 token and a tier 2 pair: the summary needs both tiers.
 		Summary:          "Acme deploy notes " + testSecret + " and DB_PASSWORD=hunter2",
 		Model:            "claude-sonnet-4.6",
 		ProviderID:       "copilot",
-		InputTokens:      i64(151000),
-		OutputTokens:     i64(3000),
-		CacheReadTokens:  i64(20000),
-		CacheWriteTokens: i64(500),
-		DurationMs:       f64(45000),
-		RequestCount:     i64(1),
+		InputTokens:      new(int64(151000)),
+		OutputTokens:     new(int64(3000)),
+		CacheReadTokens:  new(int64(20000)),
+		CacheWriteTokens: new(int64(500)),
+		DurationMs:       new(float64(45000)),
+		RequestCount:     new(int64(1)),
 	}
 }
 
@@ -143,10 +140,10 @@ func TestMapCompactionManual(t *testing.T) {
 		CompletedAt:          "2026-05-18T12:02:30Z",
 		StartedAt:            "2026-05-18T12:02:05Z",
 		Trigger:              "manual",
-		Success:              boolPtr(true),
+		Success:              new(true),
 		RequestID:            "cmp-req-2",
-		PreCompactionTokens:  i64(60000),
-		PostCompactionTokens: i64(20000),
+		PreCompactionTokens:  new(int64(60000)),
+		PostCompactionTokens: new(int64(20000)),
 		Summary:              "Second summary",
 	}
 	got := MapCompaction(CompactionInputs{
@@ -197,7 +194,7 @@ func TestMapCompactionIDIsStable(t *testing.T) {
 
 func TestMapCompactionFailure(t *testing.T) {
 	c := autoCompaction()
-	c.Success = boolPtr(false)
+	c.Success = new(false)
 	c.Summary = ""
 	got := MapCompaction(CompactionInputs{Compaction: c, Fragment: compactionFragment(), ContentCapture: agento11y.ContentCaptureModeFull})
 	require.Error(t, got.CallError)

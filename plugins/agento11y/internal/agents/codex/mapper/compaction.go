@@ -1,6 +1,7 @@
 package mapper
 
 import (
+	"maps"
 	"strings"
 	"time"
 
@@ -118,9 +119,7 @@ func MapCompaction(in CompactionInputs) Mapped {
 	// turns do. The spawn edge stays on the turns: the compaction's parent is
 	// the turn before it.
 	conversationID, agentName, linkParents, linkMeta := linkFields(sess, in.SubagentLink, tags, base)
-	for k, v := range linkMeta {
-		metadata[k] = v
-	}
+	maps.Copy(metadata, linkMeta)
 	title := conversationTitle(sess, conversationID)
 	if len(linkParents) > 0 {
 		title = strings.TrimSpace(in.ParentTitle)
