@@ -278,3 +278,21 @@ func TestCompactionsWithoutTimestampOrCountsKeepApart(t *testing.T) {
 	}
 	h.assertNoCycles()
 }
+
+// A long conversation compacts many times. A late repeated delivery of an
+// early compaction is still recognized and not exported again.
+func TestLateRedeliveryAfterManyCompactionsIsSkipped(t *testing.T) {
+	h := newClaimHarness(t, "conv-acme")
+	h.submit("gen-1", "2026-11-19T09:00")
+	for i := range 40 {
+		h.compact("gen-1", "2026-11-19T09:00:30Z", float64(100000+i))
+	}
+	h.compact("gen-1", "2026-11-19T09:00:30Z", 100000)
+	h.stop("gen-1", "2026-11-19T09:00")
+
+	parents, first := h.parents()
+	if n := len(parents[first]); n != 1 {
+		t.Fatalf("first compaction stored %d times, want once\nhook log:\n%s", n, h.logs.String())
+	}
+	h.assertNoCycles()
+}

@@ -185,8 +185,10 @@ func (s *Session) ClaimedCompaction(turnID string) string {
 }
 
 // MaxHandledCompactions caps Session.HandledCompactions. Cursor delivers a
-// preCompact again right away, if at all, so the latest few are enough.
-const MaxHandledCompactions = 32
+// preCompact again soon, if at all, and an id is about 32 bytes, so the cap
+// covers far more compactions than a conversation has in practice for under
+// 10 KB of session.
+const MaxHandledCompactions = 256
 
 // HandledCompaction reports whether preCompact already saved compaction id.
 func (s *Session) HandledCompaction(id string) bool {
