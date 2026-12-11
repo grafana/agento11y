@@ -202,6 +202,9 @@ func TestPushedRefsRefspecs(t *testing.T) {
 		{"sleep 1 & git push -q origin main", []Ref{main}},
 		{"git push -q origin main |& tail -1", []Ref{main}},
 		{"(sleep 1 &); git push -q origin main", []Ref{main}},
+		{"git push -q origin main &&\n  echo pushed &", []Ref{{Repo: "grafana/sigil", Branch: "main"}}},
+		{"git push -q origin main |\n  tail -1 &", []Ref{{Repo: "grafana/sigil", Branch: "main"}}},
+		{"git push -q origin main\nsleep 1 &", []Ref{main}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.command, func(t *testing.T) {

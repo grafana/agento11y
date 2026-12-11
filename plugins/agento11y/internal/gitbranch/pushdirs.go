@@ -443,7 +443,10 @@ func (s *splitter) step() {
 		}
 	case c == '\n':
 		s.endSegment()
-		s.listStart = len(s.segs)
+		// A line ending in `&&`, `||` or `|` continues the same list.
+		if line := strings.TrimRight(src[:s.i], " \t\r"); !strings.HasSuffix(line, "&&") && !strings.HasSuffix(line, "|") {
+			s.listStart = len(s.segs)
+		}
 		s.i++
 		for _, delim := range s.heredocs {
 			s.i = skipHeredoc(src, s.i, delim)
