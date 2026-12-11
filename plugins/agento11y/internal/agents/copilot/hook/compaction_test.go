@@ -2,6 +2,7 @@ package hook
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/mapper"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/transcript"
 )
 
 // Invented transcript pieces. Turn 1 starts an automatic compaction that only
@@ -199,11 +201,29 @@ func TestStopDoesNotResendCompactionsAfterResume(t *testing.T) {
 	_, firstCompactions := splitByKind(first)
 	require.Len(t, firstCompactions, 2)
 
-	// sessionEnd drops the plugin's session state; a resume then writes to the
-	// same events.jsonl. The compactions of the first life must not be sent
-	// again, but one that completes after the resume is.
-	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:03:00Z"`)}, logger)
+	// A compaction that completes after the last Stop goes out at sessionEnd,
+	// the last point before the session state is dropped.
+	appendTranscript(t, transcriptPath, []string{
+		`{"type":"session.compaction_start","id":"ev-12","timestamp":"2026-05-18T12:02:50Z","data":{"trigger":"threshold"}}`,
+		`{"type":"session.compaction_complete","id":"ev-13","timestamp":"2026-05-18T12:02:55Z","data":{"success":true,"trigger":"threshold","requestId":"cmp-req-late","summaryContent":"Nordwind late summary"}}`,
+	})
+	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:03:00Z"`)}, cfg, logger)
 	require.Nil(t, fragment.LoadSessionTolerant("sess", logger))
+	atEnd, endBody := rec.take()
+	endTurns, endCompactions := splitByKind(atEnd)
+	assert.Empty(t, endTurns)
+	require.Len(t, endCompactions, 1, "only the late compaction is new at sessionEnd")
+	late := endCompactions[0]
+	assert.Equal(t, []string{mapper.GenerationID("sess", "turn-000001")}, late.ParentGenerationIDs)
+	assert.Equal(t, "session", late.Metadata["copilot.compaction.model_source"])
+	assert.Contains(t, endBody, `"name":"claude-sonnet-4.6"`)
+	assert.Contains(t, endBody, "Nordwind late summary")
+
+	// A resume then writes to the same events.jsonl. Nothing of the first
+	// life is sent again, but a compaction after the resume is.
+	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:03:01Z"`)}, cfg, logger)
+	again, _ := rec.take()
+	assert.Empty(t, again, "a second sessionEnd has no state and sends nothing")
 	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
 	appendTranscript(t, transcriptPath, []string{
 		`{"type":"user.message","id":"ev-20","timestamp":"2026-05-18T12:10:01Z","data":{"content":"keep going","interactionId":"int-4"}}`,
@@ -220,9 +240,51 @@ func TestStopDoesNotResendCompactionsAfterResume(t *testing.T) {
 	assert.Equal(t, []string{turns[0].ID}, secondCompactions[0].ParentGenerationIDs)
 	assert.NotContains(t, body, "Nordwind summary one")
 	assert.NotContains(t, body, "Nordwind summary two")
-	for _, g := range firstCompactions {
+	assert.NotContains(t, body, "Nordwind late summary")
+	for _, g := range append(firstCompactions, late) {
 		assert.NotEqual(t, g.ID, secondCompactions[0].ID)
 	}
+}
+
+// A long session's transcript outgrows the per-Stop byte budget. The scan
+// goes on from where it stopped, so a compaction past the budget is still
+// exported, once, and an oversized line on the way costs only itself.
+func TestStopFindsCompactionPastTheByteBudget(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+
+	f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	// About 33 MiB of invented tool output, in lines under the 1 MiB cap,
+	// plus one line over it.
+	filler := `{"type":"tool.execution_complete","id":"ev-f","timestamp":"2026-05-18T12:00:02Z","data":{"result":"` + strings.Repeat("x", 512*1024) + `"}}` + "\n"
+	for range 66 {
+		_, err = f.WriteString(filler)
+		require.NoError(t, err)
+	}
+	_, err = f.WriteString(`{"type":"tool.execution_complete","id":"ev-big","data":{"result":"` + strings.Repeat("y", 2*1024*1024) + `"}}` + "\n")
+	require.NoError(t, err)
+	_, err = f.WriteString(`{"type":"session.compaction_complete","id":"ev-c","timestamp":"2026-05-18T12:00:20Z","data":{"success":true,"trigger":"threshold","requestId":"cmp-req-far","preCompactionTokens":150000}}` + "\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	var compactions []exportedGeneration
+	foundAt := -1
+	for i := range 3 {
+		promptAt := fmt.Sprintf("2026-05-18T12:00:%02dZ", 21+10*i)
+		stopAt := fmt.Sprintf("2026-05-18T12:00:%02dZ", 29+10*i)
+		runTurn(cfg, logger, transcriptPath, "keep going", promptAt, stopAt)
+		gens, _ := rec.take()
+		_, got := splitByKind(gens)
+		if len(got) > 0 && foundAt < 0 {
+			foundAt = i
+		}
+		compactions = append(compactions, got...)
+	}
+	assert.Equal(t, 1, foundAt, "the first Stop stops at the budget, the second reads on")
+	require.Len(t, compactions, 1)
+	assert.Equal(t, mapper.CompactionGenerationID("sess", transcript.Compaction{RequestID: "cmp-req-far"}), compactions[0].ID)
 }
 
 // A first install finds a transcript that already holds compactions; they
