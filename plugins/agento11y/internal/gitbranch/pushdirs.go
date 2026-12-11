@@ -30,9 +30,9 @@ type segment struct {
 var varNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 
 // pushDirs returns the absolute directories command runs `git push` in, in
-// order and without duplicates. It follows `cd`, `pushd`, subshells,
-// `git -C` and plain variable assignments; a directory that depends on
-// anything else is skipped.
+// order and without duplicates. It follows `cd`, `pushd`, `popd`, subshells,
+// `env -C`, `git -C` and plain variable assignments; a directory that depends
+// on anything else is skipped.
 func pushDirs(cwd, command string) []string {
 	if !strings.Contains(command, "push") {
 		return nil
@@ -45,7 +45,9 @@ func pushDirs(cwd, command string) []string {
 		dirs  []string
 		seen  = map[string]bool{}
 		stack []string
-		vars  = map[string]string{}
+		// pushed is the `pushd` directory stack, which `popd` returns to.
+		pushed []string
+		vars   = map[string]string{}
 	)
 	for _, seg := range splitCommand(command) {
 		switch {
@@ -77,15 +79,37 @@ func pushDirs(cwd, command string) []string {
 			}
 			continue
 		}
-		args := commandArgs(words[i:], vars)
+		args, chdir := commandArgs(words[i:], vars)
 		if len(args) == 0 {
 			continue
 		}
 		switch filepath.Base(args[0].text) {
-		case "cd", "pushd":
+		case "cd":
 			cur = changeDir(cur, args[1:])
+		case "pushd":
+			if len(args) == 1 {
+				// A bare pushd swaps the top two directories.
+				cur, pushed = "", nil
+				continue
+			}
+			pushed = append(pushed, cur)
+			cur = changeDir(cur, args[1:])
+		case "popd":
+			if n := len(pushed); n > 0 {
+				cur, pushed = pushed[n-1], pushed[:n-1]
+			} else {
+				cur = ""
+			}
 		case "git":
-			if dir, ok := gitPushDir(cur, args[1:]); ok && !seen[dir] {
+			base := cur
+			for _, d := range chdir {
+				if !d.known {
+					base = ""
+					break
+				}
+				base = resolveDir(base, d.text)
+			}
+			if dir, ok := gitPushDir(base, args[1:]); ok && !seen[dir] {
 				seen[dir] = true
 				dirs = append(dirs, dir)
 			}
@@ -102,9 +126,10 @@ type arg struct {
 }
 
 // commandArgs expands words and skips the wrappers agents put in front of
-// git, such as `timeout 180` or `env FOO=bar`.
-func commandArgs(words []word, vars map[string]string) []arg {
-	args := make([]arg, 0, len(words))
+// git, such as `timeout 180` or `env FOO=bar`. chdir lists the directories
+// `env -C` changes to before running the command, in order.
+func commandArgs(words []word, vars map[string]string) (args, chdir []arg) {
+	args = make([]arg, 0, len(words))
 	for _, w := range words {
 		text, ok := expand(w, vars)
 		args = append(args, arg{text: text, known: ok})
@@ -116,9 +141,9 @@ func commandArgs(words []word, vars map[string]string) []arg {
 			"do", "then", "else", "elif", "if", "while", "until", "!", "{":
 			args = args[1:]
 		case "env":
-			args = skipOptions(args[1:], "-u", "--unset", "-C", "--chdir", "-S", "--split-string")
-			for len(args) > 0 && strings.Contains(args[0].text, "=") {
-				args = args[1:]
+			var ok bool
+			if args, chdir, ok = envArgs(args[1:], chdir); !ok {
+				return nil, nil
 			}
 		case "nice":
 			args = skipOptions(args[1:], "-n", "--adjustment")
@@ -128,10 +153,39 @@ func commandArgs(words []word, vars map[string]string) []arg {
 				args = args[1:] // the duration
 			}
 		default:
-			return args
+			return args, chdir
 		}
 	}
-	return args
+	return args, chdir
+}
+
+// envArgs reads `env`'s options and assignments and returns the command it
+// runs. `-C dir` and `--chdir dir` add to chdir. `-S` splits one argument
+// into a new command line, which this parser does not follow, so ok is false.
+func envArgs(args, chdir []arg) (rest, dirs []arg, ok bool) {
+	for len(args) > 0 && strings.HasPrefix(args[0].text, "-") {
+		opt := args[0].text
+		args = args[1:]
+		switch {
+		case opt == "-C" || opt == "--chdir":
+			if len(args) == 0 {
+				return nil, nil, false
+			}
+			chdir, args = append(chdir, args[0]), args[1:]
+		case strings.HasPrefix(opt, "--chdir="):
+			chdir = append(chdir, arg{text: strings.TrimPrefix(opt, "--chdir="), known: true})
+		case opt == "-S" || opt == "--split-string" || strings.HasPrefix(opt, "--split-string="):
+			return nil, nil, false
+		case opt == "-u" || opt == "--unset":
+			if len(args) > 0 {
+				args = args[1:]
+			}
+		}
+	}
+	for len(args) > 0 && strings.Contains(args[0].text, "=") {
+		args = args[1:]
+	}
+	return args, chdir, true
 }
 
 // skipOptions drops leading options, and the value after any option in
