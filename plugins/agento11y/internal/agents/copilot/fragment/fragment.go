@@ -78,10 +78,10 @@ type Session struct {
 	// starts inside a turn but is often read only at a later Stop, so its
 	// parent is found by time.
 	TurnMarks []TurnMark `json:"turnMarks,omitempty"`
-	// PendingTurnParentID is a compaction that completed while the last
-	// exported turn was still running. The next turn is the first one built on
-	// the compacted context and gets it as its parent.
-	PendingTurnParentID string `json:"pendingTurnParentId,omitempty"`
+	// LastCompaction is the exported compaction that completed last. The next
+	// compaction chains to it when no turn started in between, and the next
+	// turn follows it when it completed after the turn before started.
+	LastCompaction *CompactionMark `json:"lastCompaction,omitempty"`
 	// CompactionScan is how far the transcript was read for compactions, so
 	// each Stop reads only what was written since the last one. sessionEnd
 	// keeps it, with the export lists, StartedAt and NextTurnIndex, for a
@@ -97,6 +97,13 @@ type Session struct {
 type TurnMark struct {
 	GenerationID string `json:"generationId"`
 	StartedAt    string `json:"startedAt"`
+}
+
+// CompactionMark ties an exported compaction generation to the time it
+// completed.
+type CompactionMark struct {
+	GenerationID string `json:"generationId"`
+	CompletedAt  string `json:"completedAt"`
 }
 
 // Bounds for the per-session lists above, so a long session's state file stays

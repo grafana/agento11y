@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -182,7 +183,8 @@ func TestStopExportsCompactionsWithParentEdges(t *testing.T) {
 	session := fragment.LoadSessionTolerant("sess", logger)
 	require.NotNil(t, session)
 	assert.Len(t, session.ExportedCompactions, 2)
-	assert.Empty(t, session.PendingTurnParentID)
+	require.NotNil(t, session.LastCompaction)
+	assert.Equal(t, manualGen.ID, session.LastCompaction.GenerationID)
 }
 
 func startSession(cfg config.Config, logger *log.Logger, source, at string) {
@@ -220,7 +222,8 @@ func TestStopDoesNotResendCompactionsAfterResume(t *testing.T) {
 	assert.Empty(t, endTurns)
 	require.Len(t, endCompactions, 1, "only the late compaction is new at sessionEnd")
 	late := endCompactions[0]
-	assert.Equal(t, []string{mapper.GenerationID("sess", "turn-000001")}, late.ParentGenerationIDs)
+	// It follows the manual compaction that ran during the last turn.
+	assert.Equal(t, []string{compactionID("cmp-req-2")}, late.ParentGenerationIDs)
 	assert.Equal(t, "session", late.Metadata["copilot.compaction.model_source"])
 	assert.Contains(t, endBody, `"name":"claude-sonnet-4.6"`)
 	assert.Contains(t, endBody, "Nordwind late summary")
@@ -561,4 +564,142 @@ func TestCompactionDuringAFailedTurnFollowsThatTurn(t *testing.T) {
 	parents := parentsByID(gens)
 	assert.Equal(t, []string{turnGenID(2)}, parents[compactionID("cmp-after-failed")])
 	assert.Equal(t, []string{compactionID("cmp-after-failed")}, parents[turnGenID(3)])
+}
+
+// Several compactions between two turns form one chain: the turn, each
+// compaction after the one before it, then the next turn after the last.
+func TestCompactionsBetweenTwoTurnsFormAChain(t *testing.T) {
+	cases := map[string]struct {
+		afterTurn1 []string
+		beforeStop []string
+	}{
+		"both read at the next Stop": {
+			beforeStop: append(compactionLines("ev-a", "2026-05-18T12:00:40Z", "2026-05-18T12:00:50Z", "cmp-chain-1"),
+				compactionLines("ev-b", "2026-05-18T12:01:00Z", "2026-05-18T12:01:10Z", "cmp-chain-2")...),
+		},
+		"the first one read at the Stop of the turn it interrupted": {
+			afterTurn1: compactionLines("ev-a", "2026-05-18T12:00:10Z", "2026-05-18T12:00:20Z", "cmp-chain-1"),
+			beforeStop: compactionLines("ev-b", "2026-05-18T12:00:40Z", "2026-05-18T12:00:50Z", "cmp-chain-2"),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+			logger := log.New(io.Discard, "", 0)
+			startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+			appendTranscript(t, transcriptPath, compactionTurn1[:3])
+			appendTranscript(t, transcriptPath, tc.afterTurn1)
+			runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+			appendTranscript(t, transcriptPath, tc.beforeStop)
+			runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:02:00Z", "2026-05-18T12:02:30Z")
+			runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:03:00Z", "2026-05-18T12:03:30Z")
+			gens, _ := rec.take()
+			assertNoParentCycle(t, gens)
+			parents := parentsByID(gens)
+			assert.Equal(t, []string{turnGenID(1)}, parents[compactionID("cmp-chain-1")])
+			assert.Equal(t, []string{compactionID("cmp-chain-1")}, parents[compactionID("cmp-chain-2")])
+			assert.Equal(t, []string{compactionID("cmp-chain-2")}, parents[turnGenID(2)])
+			assert.Empty(t, parents[turnGenID(3)])
+		})
+	}
+}
+
+// The first turn after a resume runs on the context the last compaction of
+// the earlier life left, whether the last Stop or sessionEnd exported it.
+func TestResumedFirstTurnFollowsTheLastCompaction(t *testing.T) {
+	cases := map[string]struct {
+		duringTurn []string
+		afterStop  []string
+		want       string
+	}{
+		"completed during the last turn": {
+			duringTurn: compactionLines("ev-a", "2026-05-18T12:00:10Z", "2026-05-18T12:00:20Z", "cmp-last-stop"),
+			want:       "cmp-last-stop",
+		},
+		"exported at sessionEnd": {
+			afterStop: compactionLines("ev-b", "2026-05-18T12:00:40Z", "2026-05-18T12:00:50Z", "cmp-last-end"),
+			want:      "cmp-last-end",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+			logger := log.New(io.Discard, "", 0)
+			startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+			appendTranscript(t, transcriptPath, compactionTurn1[:3])
+			appendTranscript(t, transcriptPath, tc.duringTurn)
+			runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+			appendTranscript(t, transcriptPath, tc.afterStop)
+			endSession(cfg, logger, "2026-05-18T12:01:00Z")
+
+			startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
+			runTurn(cfg, logger, transcriptPath, "keep going", "2026-05-18T12:10:01Z", "2026-05-18T12:10:30Z")
+			runTurn(cfg, logger, transcriptPath, "and again", "2026-05-18T12:11:00Z", "2026-05-18T12:11:30Z")
+			gens, _ := rec.take()
+			assertNoParentCycle(t, gens)
+			parents := parentsByID(gens)
+			assert.Equal(t, []string{turnGenID(1)}, parents[compactionID(tc.want)])
+			assert.Equal(t, []string{compactionID(tc.want)}, parents[turnGenID(2)], "the first resumed turn follows the compaction")
+			assert.Empty(t, parents[turnGenID(3)])
+		})
+	}
+}
+
+// The scan can fall more than one piece behind (a first install in a long
+// session). A compaction from turn 1 that only turn 3's Stop reads is not
+// turn 3's parent: turn 2 ran on it and is already exported.
+func TestLaggingScanDoesNotLinkTheWrongTurn(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendFiller(t, transcriptPath)
+	appendFiller(t, transcriptPath)
+	appendTranscript(t, transcriptPath, compactionLines("ev-a", "2026-05-18T12:00:10Z", "2026-05-18T12:00:20Z", "cmp-lagging"))
+	runTurn(cfg, logger, transcriptPath, "summarise the Nordwind logs", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	runTurn(cfg, logger, transcriptPath, "go on", "2026-05-18T12:01:00Z", "2026-05-18T12:01:30Z")
+	runTurn(cfg, logger, transcriptPath, "and on", "2026-05-18T12:02:00Z", "2026-05-18T12:02:30Z")
+	gens, _ := rec.take()
+	assertNoParentCycle(t, gens)
+	parents := parentsByID(gens)
+	require.Contains(t, parents, compactionID("cmp-lagging"), "the third Stop reads the compaction")
+	assert.Equal(t, []string{turnGenID(1)}, parents[compactionID("cmp-lagging")])
+	assert.Empty(t, parents[turnGenID(3)], "turn 3 did not run right after it")
+}
+
+// failCompactionEnqueue makes the export of one compaction fail with err,
+// the first times attempts, or every attempt when times is negative.
+func failCompactionEnqueue(t *testing.T, requestID string, err error, times int) {
+	t.Helper()
+	orig := recordCompaction
+	id := compactionID(requestID)
+	recordCompaction = func(ctx context.Context, client *agento11y.Client, start agento11y.GenerationStart, gen agento11y.Generation, callErr error, tools func(context.Context)) error {
+		if gen.ID == id && times != 0 {
+			times--
+			return err
+		}
+		return orig(ctx, client, start, gen, callErr, tools)
+	}
+	t.Cleanup(func() { recordCompaction = orig })
+}
+
+// A compaction that failed to enqueue is read again at the next Stop and
+// sent then. The turn that ran on it already took it as its parent; the
+// later turn does not take it too.
+func TestRetriedCompactionParentsOnlyOneTurn(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	failCompactionEnqueue(t, "cmp-retried", fmt.Errorf("%w: queue full", agento11y.ErrEnqueueFailed), 1)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, transcriptPath, compactionTurn1[:3])
+	runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	appendTranscript(t, transcriptPath, compactionLines("ev-a", "2026-05-18T12:00:40Z", "2026-05-18T12:00:50Z", "cmp-retried"))
+	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:01:00Z", "2026-05-18T12:01:30Z")
+	runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:02:00Z", "2026-05-18T12:02:30Z")
+	gens, _ := rec.take()
+	assertNoParentCycle(t, gens)
+	_, compactions := splitByKind(gens)
+	require.Len(t, compactions, 1, "sent once, at the retry")
+	parents := parentsByID(gens)
+	assert.Equal(t, []string{compactionID("cmp-retried")}, parents[turnGenID(2)])
+	assert.Empty(t, parents[turnGenID(3)])
 }

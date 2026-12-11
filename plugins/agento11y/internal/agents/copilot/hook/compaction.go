@@ -19,8 +19,11 @@ import (
 
 type plannedCompaction struct {
 	compaction transcript.Compaction
-	// parentID is the turn generation that was running when the compaction
-	// started; blank when no turn this plugin exported covers that time.
+	// id is the compaction's generation id.
+	id string
+	// parentID is the compaction just before it when no turn started in
+	// between, else the turn that was running when it started; blank when
+	// neither is known.
 	parentID string
 }
 
@@ -28,9 +31,6 @@ type compactionPlan struct {
 	items []plannedCompaction
 	// turnParentID is the compaction the stopping turn follows.
 	turnParentID string
-	// nextPendingID is a compaction that completed during the stopping turn;
-	// the next turn is the first one that runs on the compacted context.
-	nextPendingID string
 	// scan is where the next scan starts. Nil when nothing was read.
 	scan *transcript.CompactionScan
 }
@@ -48,15 +48,69 @@ const (
 
 // planCompactions reads the transcript from where the last scan stopped,
 // keeps the compactions not exported yet, and works out the parent edges:
-// turn, then compaction, then the next turn. Copilot compacts in the
-// background and no hook fires for it, so the transcript is the only evidence
-// and the edges are found by time. current is the stopping turn; nil at
-// sessionEnd, where no turn is running.
+// turn, then each compaction in turn, then the next turn. Copilot compacts in
+// the background and no hook fires for it, so the transcript is the only
+// evidence and the edges are found by time. current is the stopping turn; nil
+// at sessionEnd, where no turn is running.
+//
+// Every edge points back in time: a compaction's parent turn started no later
+// than the compaction, the compaction before it completed earlier, and a
+// turn's compaction completed before the turn started. With distinct ids no
+// generation can become its own ancestor.
 func planCompactions(path, sessionID string, session *fragment.Session, current *fragment.TurnMark, mode agento11y.ContentCaptureMode, pieces int, logger *log.Logger) compactionPlan {
-	plan := compactionPlan{turnParentID: session.PendingTurnParentID}
-	if path == "" {
-		return plan
+	var plan compactionPlan
+	// A first install finds a transcript full of old compactions, and so does
+	// a session whose state the stale-state cleanup removed after a day idle.
+	// Only compactions that completed after the plugin started tracking this
+	// session are new; the older ones were exported before the state was lost
+	// or predate the plugin. sessionEnd keeps the scan and StartedAt (see
+	// carriedSession), so a resume that follows soon goes on from the cursor
+	// and still counts from the first life's start.
+	since := timeutil.ParseTimestamp(session.StartedAt, time.Time{})
+	marks := append([]fragment.TurnMark(nil), session.TurnMarks...)
+	if current != nil {
+		marks = append(marks, *current)
 	}
+	// known holds the compactions a turn can follow: the last one exported
+	// before this plan, then the ones read now.
+	var known []compactionMark
+	last := markOf(session.LastCompaction)
+	if !last.at.IsZero() {
+		known = append(known, last)
+	}
+	if path != "" {
+		plan.scan = scanCompactions(path, session, mode, pieces, since, logger, func(c transcript.Compaction) {
+			completed := timeutil.ParseTimestamp(c.CompletedAt, time.Time{})
+			started := mapper.CompactionStartedAt(c, completed)
+			id := mapper.CompactionGenerationID(sessionID, c)
+			parent, parentStarted := parentTurnAt(marks, started)
+			// Compactions in a row between the same two turns form a chain:
+			// the one before completed after that turn started, and before
+			// this one started.
+			if last.id != "" && !started.IsZero() && !last.at.After(started) && last.at.Before(completed) &&
+				(parent == "" || !last.at.Before(parentStarted)) {
+				parent = last.id
+			}
+			plan.items = append(plan.items, plannedCompaction{compaction: c, id: id, parentID: parent})
+			if !completed.IsZero() {
+				m := compactionMark{id: id, at: completed}
+				known = append(known, m)
+				if completed.After(last.at) {
+					last = m
+				}
+			}
+		})
+	}
+	if current != nil {
+		plan.turnParentID = turnParent(marks, *current, known, since)
+	}
+	return plan
+}
+
+// scanCompactions reads up to pieces budgets of the transcript and calls
+// visit for each compaction not exported yet that completed after since,
+// oldest first. It returns where the next scan starts.
+func scanCompactions(path string, session *fragment.Session, mode agento11y.ContentCaptureMode, pieces int, since time.Time, logger *log.Logger, visit func(transcript.Compaction)) *transcript.CompactionScan {
 	var scan transcript.CompactionScan
 	if session.CompactionScan != nil {
 		scan = *session.CompactionScan
@@ -76,27 +130,10 @@ func planCompactions(path, sessionID string, session *fragment.Session, current 
 			break
 		}
 	}
-	plan.scan = &scan
-
 	exported := make(map[string]bool, len(session.ExportedCompactions))
 	for _, key := range session.ExportedCompactions {
 		exported[key] = true
 	}
-	// A first install finds a transcript full of old compactions, and so does
-	// a session whose state the stale-state cleanup removed after a day idle.
-	// Only compactions that completed after the plugin started tracking this
-	// session are new; the older ones were exported before the state was lost
-	// or predate the plugin. sessionEnd keeps the scan and StartedAt (see
-	// carriedSession), so a resume that follows soon goes on from the cursor
-	// and still counts from the first life's start.
-	since := timeutil.ParseTimestamp(session.StartedAt, time.Time{})
-	marks := append([]fragment.TurnMark(nil), session.TurnMarks...)
-	var turnStart time.Time
-	if current != nil {
-		marks = append(marks, *current)
-		turnStart = timeutil.ParseTimestamp(current.StartedAt, time.Time{})
-	}
-	var latestBeforeTurn time.Time
 	for _, c := range found {
 		key := c.Key()
 		if exported[key] {
@@ -107,33 +144,77 @@ func planCompactions(path, sessionID string, session *fragment.Session, current 
 		if !since.IsZero() && !completed.IsZero() && completed.Before(since) {
 			continue
 		}
-		parent := parentTurnAt(marks, mapper.CompactionStartedAt(c, completed))
-		plan.items = append(plan.items, plannedCompaction{compaction: c, parentID: parent})
-		// A compaction with no parent turn still completed in this session
-		// (older ones were skipped above), for example a /compact before the
-		// first turn, so the next turn follows it. Only without a session
-		// start to compare with could it predate the state; linking a turn
-		// to it would then claim an order nobody saw.
-		if (parent == "" && since.IsZero()) || completed.IsZero() || turnStart.IsZero() {
-			continue
-		}
-		id := mapper.CompactionGenerationID(sessionID, c)
-		if completed.Before(turnStart) {
-			if !completed.Before(latestBeforeTurn) {
-				plan.turnParentID = id
-				latestBeforeTurn = completed
-			}
-			continue
-		}
-		plan.nextPendingID = id
+		visit(c)
 	}
-	return plan
+	return &scan
 }
 
-// parentTurnAt returns the turn that had started most recently at t.
-func parentTurnAt(marks []fragment.TurnMark, t time.Time) string {
-	if t.IsZero() {
+// turnParent returns the compaction the turn follows: the latest one that
+// completed before the turn started and after the turn before it started.
+// One that completed earlier was already there for the turn before, which is
+// exported, so it is not given to a second turn. That also covers a scan that
+// reads a compaction late, and one read again after its export failed. With
+// no turn before, the session start is the lower bound; with neither, no
+// order is known and the turn gets no parent.
+func turnParent(marks []fragment.TurnMark, current fragment.TurnMark, known []compactionMark, since time.Time) string {
+	start := timeutil.ParseTimestamp(current.StartedAt, time.Time{})
+	if start.IsZero() {
 		return ""
+	}
+	lower := since
+	for _, m := range marks {
+		if m.GenerationID == current.GenerationID {
+			continue
+		}
+		started := timeutil.ParseTimestamp(m.StartedAt, time.Time{})
+		if !started.IsZero() && started.Before(start) && started.After(lower) {
+			lower = started
+		}
+	}
+	if lower.IsZero() {
+		return ""
+	}
+	var best compactionMark
+	for _, k := range known {
+		if k.at.Before(lower) || !k.at.Before(start) || k.at.Before(best.at) {
+			continue
+		}
+		best = k
+	}
+	return best.id
+}
+
+type compactionMark struct {
+	id string
+	at time.Time
+}
+
+func markOf(m *fragment.CompactionMark) compactionMark {
+	if m == nil {
+		return compactionMark{}
+	}
+	return compactionMark{id: m.GenerationID, at: timeutil.ParseTimestamp(m.CompletedAt, time.Time{})}
+}
+
+// laterCompaction returns whichever of the saved last compaction and the
+// ones just sent completed last.
+func laterCompaction(saved *fragment.CompactionMark, sent []plannedCompaction) *fragment.CompactionMark {
+	best, out := markOf(saved), saved
+	for _, item := range sent {
+		at := timeutil.ParseTimestamp(item.compaction.CompletedAt, time.Time{})
+		if !at.IsZero() && at.After(best.at) {
+			best = compactionMark{id: item.id, at: at}
+			out = &fragment.CompactionMark{GenerationID: item.id, CompletedAt: item.compaction.CompletedAt}
+		}
+	}
+	return out
+}
+
+// parentTurnAt returns the turn that had started most recently at t, and
+// when it started.
+func parentTurnAt(marks []fragment.TurnMark, t time.Time) (string, time.Time) {
+	if t.IsZero() {
+		return "", time.Time{}
 	}
 	var (
 		best     string
@@ -146,7 +227,7 @@ func parentTurnAt(marks []fragment.TurnMark, t time.Time) string {
 		}
 		best, bestTime = m.GenerationID, started
 	}
-	return best
+	return best, bestTime
 }
 
 // rememberFinishedTurn records a turn once it has finished, before its export
@@ -172,12 +253,20 @@ func rememberFinishedTurn(s *fragment.Session, turn fragment.TurnMark, frag *fra
 // re-sends those compactions nor loses the edge to the next turn. scan is nil
 // when a compaction failed to export: the next Stop then reads the same range
 // again, and the saved keys keep the ones that did go out from going twice.
-func recordExport(s *fragment.Session, compactionKeys []string, pendingParentID string, scan *transcript.CompactionScan) {
-	s.ExportedCompactions = appendCapped(s.ExportedCompactions, compactionKeys, fragment.MaxExportedCompactions)
-	s.PendingTurnParentID = pendingParentID
+func recordExport(s *fragment.Session, sent []plannedCompaction, scan *transcript.CompactionScan) {
+	s.ExportedCompactions = appendCapped(s.ExportedCompactions, compactionKeys(sent), fragment.MaxExportedCompactions)
+	s.LastCompaction = laterCompaction(s.LastCompaction, sent)
 	if scan != nil {
 		s.CompactionScan = scan
 	}
+}
+
+func compactionKeys(items []plannedCompaction) []string {
+	keys := make([]string, 0, len(items))
+	for _, item := range items {
+		keys = append(keys, item.compaction.Key())
+	}
+	return keys
 }
 
 func appendCapped[T any](list, add []T, limit int) []T {
@@ -188,9 +277,9 @@ func appendCapped[T any](list, add []T, limit int) []T {
 	return list
 }
 
-// emitCompactions records one generation per planned compaction. allSent is
-// false when any of them failed to enqueue.
-func emitCompactions(ctx context.Context, client *agento11y.Client, items []plannedCompaction, frag *fragment.Fragment, session *fragment.Session, cfg config.Config, userID string, logger *log.Logger) (keys []string, allSent bool) {
+// emitCompactions records one generation per planned compaction and returns
+// the ones that went out. allSent is false when any of them failed to enqueue.
+func emitCompactions(ctx context.Context, client *agento11y.Client, items []plannedCompaction, frag *fragment.Fragment, session *fragment.Session, cfg config.Config, userID string, logger *log.Logger) (sent []plannedCompaction, allSent bool) {
 	allSent = true
 	for _, item := range items {
 		cm := mapper.MapCompaction(mapper.CompactionInputs{
@@ -208,9 +297,9 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 			continue
 		}
 		logger.Printf("export compaction id=%s conversation=%s", cm.Generation.ID, cm.Generation.ConversationID)
-		keys = append(keys, item.compaction.Key())
+		sent = append(sent, item)
 	}
-	return keys, allSent
+	return sent, allSent
 }
 
 // carriedSession is what sessionEnd keeps of a session that has read its
@@ -225,7 +314,7 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 // and a reused id would make that turn its own ancestor. The rest of the
 // state belongs to one life and is dropped, as before. Nil when nothing was
 // scanned: the session state is then deleted.
-func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, keys []string) *fragment.Session {
+func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, sent []plannedCompaction) *fragment.Session {
 	if scan == nil {
 		scan = s.CompactionScan
 	}
@@ -236,7 +325,8 @@ func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, keys [
 		SessionID:           s.SessionID,
 		StartedAt:           s.StartedAt,
 		NextTurnIndex:       s.NextTurnIndex,
-		ExportedCompactions: appendCapped(append([]string(nil), s.ExportedCompactions...), keys, fragment.MaxExportedCompactions),
+		ExportedCompactions: appendCapped(append([]string(nil), s.ExportedCompactions...), compactionKeys(sent), fragment.MaxExportedCompactions),
+		LastCompaction:      laterCompaction(s.LastCompaction, sent),
 		TurnMarks:           s.TurnMarks,
 		CompactionScan:      scan,
 		LastModel:           s.LastModel,
@@ -247,11 +337,11 @@ func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, keys [
 // exportSessionEndCompactions exports the compactions written after the last
 // Stop. Copilot compacts in the background, so one can complete after the
 // session's last turn, when no Stop follows. It returns how far the
-// transcript was read and the keys of the compactions it sent, for
+// transcript was read and the compactions it sent, for
 // carriedSession. The scan is nil when an export failed: the compaction is
 // not done then, and the resumed session reads it again from the old cursor.
 // It completed after the carried StartedAt, so the resume does not skip it.
-func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []string) {
+func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []plannedCompaction) {
 	if session.CompactionScan == nil || session.CompactionScan.Path == "" {
 		return nil, nil
 	}
@@ -303,7 +393,7 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 		defer cleanupCancel()
 		_ = client.Shutdown(cleanupCtx)
 	}()
-	keys, allSent := emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
+	sent, allSent := emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
 	if err := client.Flush(ctx); err != nil {
 		logger.Printf("sessionEnd: agento11y flush: %v", err)
 		return nil, nil
@@ -315,7 +405,7 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 	}
 	if !allSent {
 		// As in Stop: the keys keep the ones that went out from going twice.
-		return nil, keys
+		return nil, sent
 	}
-	return plan.scan, keys
+	return plan.scan, sent
 }

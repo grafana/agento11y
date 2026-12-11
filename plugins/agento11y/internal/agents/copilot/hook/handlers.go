@@ -83,8 +83,8 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	var carry *fragment.Session
 	if session != nil {
-		scan, keys := exportSessionEndCompactions(sessionID, session, cfg, logger)
-		carry = carriedSession(session, scan, keys)
+		scan, sent := exportSessionEndCompactions(sessionID, session, cfg, logger)
+		carry = carriedSession(session, scan, sent)
 	}
 	for _, turnID := range fragment.ListTurnIDs(sessionID, logger) {
 		if err := fragment.Delete(sessionID, turnID); err != nil {
@@ -583,7 +583,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Printf("stop: emit: %v", err)
 		return
 	}
-	exportedKeys, allSent := emitCompactions(ctx, client, compactions.items, frag, session, cfg, userID, logger)
+	sent, allSent := emitCompactions(ctx, client, compactions.items, frag, session, cfg, userID, logger)
 	nextScan := compactions.scan
 	if !allSent {
 		nextScan = nil
@@ -598,7 +598,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		}
 	}
 	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
-		recordExport(s, exportedKeys, compactions.nextPendingID, nextScan)
+		recordExport(s, sent, nextScan)
 		return true
 	}); err != nil {
 		logger.Printf("stop: save session export state: %v", err)
