@@ -3,6 +3,7 @@ package claudecode
 import (
 	"log"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -157,12 +158,17 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		subOpts.Titles = transcript.Titles{Compactions: item.compactions}
 		subOpts.Subagent = true
 		// When the whole file is consumed the offset moves to its end, so a
-		// compaction after its last turn has no later read either. SessionEnd
-		// is the last read even when the file ends in a half-written line, as
-		// for the session transcript; ExportedCompactions keeps a resumed
-		// session from sending it again.
-		subOpts.TrailingCompactions = wholeFile || sessionEnd
+		// compaction after its last turn has no later read either.
+		subOpts.TrailingCompactions = wholeFile
 		subOpts.CompactionsBefore = next
+		if sessionEnd && !wholeFile {
+			// SessionEnd is the last read even when the file ends in a
+			// half-written line, so its compactions go out now, but only up to
+			// the first turn the read still holds: a compaction after that
+			// turn waits with it, so the two keep their order on a resumed
+			// read. ExportedCompactions keeps that read from sending one twice.
+			subOpts.CompactionsBefore = firstHeldTurn(raw, next)
+		}
 		subOpts.GenerationSources = map[int]transcript.Line{}
 		subOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(files))
 		gens, _ := mapper.Process(lines, &subSt, subOpts, r)
@@ -207,6 +213,19 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 	}
 	rememberToolChildren(st, base)
 	return out, associated
+}
+
+// firstHeldTurn returns the offset of the first assistant line at or after
+// next, which the growing read holds back, or math.MaxInt64 when there is
+// none. A held prompt does not count: an automatic compaction lands between
+// the prompt and its answer, and the answer links to the compaction anyway.
+func firstHeldTurn(raw []transcript.Line, next int64) int64 {
+	for _, line := range raw {
+		if line.StartOffset >= next && line.Type == "assistant" {
+			return line.StartOffset
+		}
+	}
+	return math.MaxInt64
 }
 
 // lastGenerationIndex returns the index of the last generation with id, or -1.
