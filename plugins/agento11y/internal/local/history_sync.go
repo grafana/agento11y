@@ -92,6 +92,7 @@ type historySyncState struct {
 	reloadCh           chan struct{}
 	started            bool
 	runSeq             uint64
+	terminalSeq        uint64
 	lastRunAt          time.Time
 	lastSuccessAt      time.Time
 	firstRunAnchor     time.Time
@@ -882,7 +883,7 @@ func (s *Server) nextHistorySyncSeq() uint64 {
 func (s *Server) recordHistorySyncStarted(attemptSeq uint64) {
 	s.historySync.mu.Lock()
 	defer s.historySync.mu.Unlock()
-	if attemptSeq != s.historySync.runSeq {
+	if attemptSeq != s.historySync.runSeq || s.historySync.terminalSeq >= attemptSeq {
 		return
 	}
 	s.historySync.lastRunAt = s.now()
@@ -927,6 +928,12 @@ func (s *Server) recordHistorySyncSuccess(attemptSeq uint64, at time.Time, warni
 		shouldPersist = true
 	}
 	if attemptSeq == s.historySync.runSeq {
+		if attemptSeq > s.historySync.terminalSeq {
+			s.historySync.terminalSeq = attemptSeq
+		}
+		if s.historySync.lastRunAt.Before(now) {
+			s.historySync.lastRunAt = now
+		}
 		s.historySync.lastStatus = "completed"
 		s.historySync.lastError = warning
 	}
@@ -950,6 +957,12 @@ func (s *Server) recordHistorySyncTerminal(attemptSeq uint64, status, errMsg str
 	defer s.historySync.mu.Unlock()
 	if attemptSeq != s.historySync.runSeq {
 		return
+	}
+	if attemptSeq > s.historySync.terminalSeq {
+		s.historySync.terminalSeq = attemptSeq
+	}
+	if now := s.now(); s.historySync.lastRunAt.Before(now) {
+		s.historySync.lastRunAt = now
 	}
 	s.historySync.lastStatus = status
 	s.historySync.lastError = errMsg

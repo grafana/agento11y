@@ -1183,3 +1183,32 @@ func TestHistorySync_DisablePutAndImportRegistrationAreSerialized(t *testing.T) 
 		t.Fatal("scheduled import started after disable PUT returned 200 OK")
 	}
 }
+
+func TestHistorySync_StartedDoesNotOverwriteTerminalStatus(t *testing.T) {
+	store, err := NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
+	srv := NewServer(store, nil, "")
+	defer srv.Close()
+	srv.now = func() time.Time { return now }
+
+	// Simulate a fast import finishing with an error before recordHistorySyncStarted runs.
+	seq := srv.nextHistorySyncSeq()
+	srv.recordHistorySyncTerminal(seq, "error", "export failed")
+	srv.recordHistorySyncStarted(seq)
+
+	if st := srv.historySyncStatus(); st.LastStatus != "error" || st.LastError != "export failed" {
+		t.Fatalf("after terminal error + late started: got %+v, want error/export failed", st)
+	}
+
+	// Same check for fast completion.
+	seq2 := srv.nextHistorySyncSeq()
+	srv.recordHistorySyncSuccess(seq2, now, "")
+	srv.recordHistorySyncStarted(seq2)
+
+	if st := srv.historySyncStatus(); st.LastStatus != "completed" || st.LastError != "" {
+		t.Fatalf("after terminal completed + late started: got %+v, want completed", st)
+	}
+}
