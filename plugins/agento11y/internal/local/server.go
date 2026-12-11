@@ -1333,7 +1333,7 @@ func limitParam(w http.ResponseWriter, r *http.Request, def int) (int, bool) {
 // when the client does not pass a limit. The cap exists to bound the
 // response body on stores with thousands of conversations; the viewer
 // renders the full list it receives.
-const searchResultLimit = 100
+const searchResultLimit = DefaultSearchLimit
 
 // handleSearch runs a full-text search across every recorded conversation
 // and returns the hits as JSON. Empty/whitespace queries are not an

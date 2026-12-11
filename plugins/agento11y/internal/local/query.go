@@ -2,6 +2,7 @@ package local
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -878,6 +879,9 @@ func (s *Storage) ConversationDetail(id string) (*ConversationDetail, error) {
 		return nil, err
 	}
 	if len(out.Generations) == 0 {
+		if skipped > 0 {
+			return nil, fmt.Errorf("conversation %q has %d unreadable record(s) and no decodable generations", id, skipped)
+		}
 		return nil, nil
 	}
 	out.Resume = resume.result(id)
@@ -1393,6 +1397,13 @@ func threadMessages(input, output []agento11y.Message) []agento11y.Message {
 // mid-append is the usual reason), so the caller can report a file the
 // viewer is only partly reading.
 func scanJSONL[T any](path string, decode func([]byte) (T, bool), visit func(T)) (skipped int, err error) {
+	return scanJSONLContext(context.Background(), path, decode, visit)
+}
+
+func scanJSONLContext[T any](ctx context.Context, path string, decode func([]byte) (T, bool), visit func(T)) (skipped int, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1406,6 +1417,9 @@ func scanJSONL[T any](path string, decode func([]byte) (T, bool), visit func(T))
 	// the default 64 KiB.
 	sc.Buffer(make([]byte, 64*1024), maxJSONLRecordBytes)
 	for sc.Scan() {
+		if err := ctx.Err(); err != nil {
+			return skipped, err
+		}
 		line := sc.Bytes()
 		if len(line) == 0 {
 			continue
@@ -1424,9 +1438,13 @@ func scanJSONL[T any](path string, decode func([]byte) (T, bool), visit func(T))
 // re-exported generation replaces the earlier copy of itself. Values whose
 // key is empty are all kept, in file order.
 func scanLatestJSONL[T any](path string, decode func([]byte) (T, bool), keyOf func(T) string, visit func(T)) (int, error) {
+	return scanLatestJSONLContext(context.Background(), path, decode, keyOf, visit)
+}
+
+func scanLatestJSONLContext[T any](ctx context.Context, path string, decode func([]byte) (T, bool), keyOf func(T) string, visit func(T)) (int, error) {
 	indexByKey := map[string]int{}
 	var values []T
-	skipped, err := scanJSONL(path, decode, func(value T) {
+	skipped, err := scanJSONLContext(ctx, path, decode, func(value T) {
 		key := keyOf(value)
 		if key == "" {
 			values = append(values, value)
@@ -1443,6 +1461,9 @@ func scanLatestJSONL[T any](path string, decode func([]byte) (T, bool), keyOf fu
 		return skipped, err
 	}
 	for _, value := range values {
+		if err := ctx.Err(); err != nil {
+			return skipped, err
+		}
 		visit(value)
 	}
 	return skipped, nil
@@ -1467,6 +1488,10 @@ func decodeGenerationRecord(line []byte) (scannedGenerationRecord, bool) {
 	if err := json.Unmarshal(line, &rec); err != nil {
 		return scannedGenerationRecord{}, false
 	}
+	trimmedGen := bytes.TrimSpace(rec.Generation)
+	if len(trimmedGen) == 0 || trimmedGen[0] != '{' {
+		return scannedGenerationRecord{}, false
+	}
 	var gen storedGeneration
 	if err := json.Unmarshal(rec.Generation, &gen); err != nil {
 		var summary summaryGenerationCore
@@ -1485,7 +1510,7 @@ func decodeGenerationRecord(line []byte) (scannedGenerationRecord, bool) {
 // visit for the newest copy of every decodable record. The detail view and
 // search need the full stored generation, message trees included.
 func scanLatestGenerationRecords(path string, visit func(generationRecord, storedGeneration)) (int, error) {
-	return scanLatestJSONL(path, decodeGenerationRecord, func(r scannedGenerationRecord) string {
+	return scanLatestJSONLContext(context.Background(), path, decodeGenerationRecord, func(r scannedGenerationRecord) string {
 		return r.generationID()
 	}, func(r scannedGenerationRecord) {
 		visit(r.record, r.gen)
@@ -1493,10 +1518,13 @@ func scanLatestGenerationRecords(path string, visit func(generationRecord, store
 }
 
 func (r scannedGenerationRecord) generationID() string {
-	if id := strings.TrimSpace(r.record.GenerationID); id != "" {
-		return id
+	if strings.TrimSpace(r.record.GenerationID) != "" {
+		return r.record.GenerationID
 	}
-	return strings.TrimSpace(r.gen.ID)
+	if strings.TrimSpace(r.gen.ID) != "" {
+		return r.gen.ID
+	}
+	return ""
 }
 
 // scanLatestSummaryRecords walks one per-conversation JSONL file decoding
@@ -1509,19 +1537,37 @@ func scanLatestSummaryRecords(path string, visit func(summaryRecord)) (int, erro
 }
 
 func decodeSummaryRecord(line []byte) (summaryRecord, bool) {
-	var rec summaryRecord
-	if err := json.Unmarshal(line, &rec); err == nil {
-		return rec, true
+	var rec struct {
+		ReceivedAt     string             `json:"received_at"`
+		GenerationID   string             `json:"generation_id"`
+		ConversationID string             `json:"conversation_id"`
+		Generation     *summaryGeneration `json:"generation"`
 	}
-	var fallback summaryRecordWithoutTools
-	if err := json.Unmarshal(line, &fallback); err != nil {
+	if err := json.Unmarshal(line, &rec); err == nil {
+		if rec.Generation == nil {
+			return summaryRecord{}, false
+		}
+		return summaryRecord{
+			ReceivedAt:     rec.ReceivedAt,
+			GenerationID:   rec.GenerationID,
+			ConversationID: rec.ConversationID,
+			Generation:     *rec.Generation,
+		}, true
+	}
+	var fallback struct {
+		ReceivedAt     string                 `json:"received_at"`
+		GenerationID   string                 `json:"generation_id"`
+		ConversationID string                 `json:"conversation_id"`
+		Generation     *summaryGenerationCore `json:"generation"`
+	}
+	if err := json.Unmarshal(line, &fallback); err != nil || fallback.Generation == nil {
 		return summaryRecord{}, false
 	}
 	return summaryRecord{
 		ReceivedAt:     fallback.ReceivedAt,
 		GenerationID:   fallback.GenerationID,
 		ConversationID: fallback.ConversationID,
-		Generation:     summaryGeneration{summaryGenerationCore: fallback.Generation},
+		Generation:     summaryGeneration{summaryGenerationCore: *fallback.Generation},
 	}, true
 }
 
