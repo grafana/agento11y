@@ -53,7 +53,7 @@ func newCompactionQueue(all []transcript.Compaction, st *state.Session) compacti
 		if c.Boundary.StartOffset < st.Offset {
 			continue
 		}
-		if c.Boundary.UUID != "" && slices.Contains(st.ExportedCompactions, c.Boundary.UUID) {
+		if key := compactionKey(c.Boundary); key != "" && slices.Contains(st.ExportedCompactions, key) {
 			continue
 		}
 		q.items = append(q.items, c)
@@ -172,11 +172,17 @@ func compactionReason(trigger string) string {
 // compactionGenerationID derives the id from the boundary line's UUID, so a
 // compaction read again on resume maps to the same generation.
 func compactionGenerationID(line transcript.Line) string {
-	key := line.UUID
-	if key == "" {
-		key = line.Timestamp
+	return compactionIDFor(line.SessionID, compactionKey(line))
+}
+
+// compactionKey is what identifies a compaction: its boundary line's UUID,
+// or its timestamp for a boundary without one. ExportedCompactions keeps the
+// same key, so both kinds are exported once.
+func compactionKey(line transcript.Line) string {
+	if line.UUID != "" {
+		return line.UUID
 	}
-	return compactionIDFor(line.SessionID, key)
+	return line.Timestamp
 }
 
 func compactionIDFor(sessionID, key string) string {
@@ -216,10 +222,11 @@ func noteStartSource(gen *agento11y.Generation, st *state.Session) {
 	st.StartSourceExported = true
 }
 
-// maxExportedCompactions bounds the remembered boundary UUIDs. Only a
-// compaction after the last turn is ever read twice, so the newest few
-// suffice; the cap keeps a very long session's state small.
-const maxExportedCompactions = 64
+// maxExportedCompactions bounds the remembered compaction keys. Only a
+// compaction after the last turn of a transcript is ever read twice, so the
+// newest ones suffice; the list is shared by the session transcript and its
+// subagents, and the cap keeps a very long session's state small.
+const maxExportedCompactions = 256
 
 func rememberCompaction(ids []string, id string) []string {
 	ids = append(ids, id)

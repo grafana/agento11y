@@ -523,8 +523,8 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 				gen.AgentName = lastAgent
 			}
 			gens = append(gens, gen)
-			if c.Boundary.UUID != "" {
-				st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, c.Boundary.UUID)
+			if key := compactionKey(c.Boundary); key != "" {
+				st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, key)
 			}
 			lastMain = gen.ID
 			pendingParent = gen.ID

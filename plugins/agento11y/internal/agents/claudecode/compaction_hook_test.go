@@ -15,6 +15,7 @@ import (
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
 )
 
 func TestHookClearLinksTheNewSession(t *testing.T) {
@@ -506,5 +507,61 @@ func TestHookSessionEndSendsCompactionWhenTheReadReplaysExportedTurns(t *testing
 	defer mu.Unlock()
 	if !strings.Contains(strings.Join(bodies, "\n"), "claude_code.call_kind") {
 		t.Fatal("SessionEnd held back the compaction behind a turn it had already exported")
+	}
+}
+
+// An answer the user interrupts keeps no stop reason, forever. It is not a
+// turn still being written: Claude Code writes the interrupt marker after it.
+// A /compact after it, right before exit, still goes out at SessionEnd.
+func TestHookSessionEndSendsCompactionAfterInterruptedAnswer(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var (
+		mu     sync.Mutex
+		bodies []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/generations:export" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		acceptGenerationExport(w, r)
+	}))
+	defer server.Close()
+	setHookExportEnv(t, server.URL)
+
+	sessionID := "sess-interrupt"
+	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
+	text := strings.Join([]string{
+		buildHookUserJSONL(sessionID, "write the Acme summary"),
+		buildHookAssistantJSONL(sessionID, "req-1", "end_turn", "done", 5),
+		buildHookUserJSONL(sessionID, "now the Nordwind one"),
+		buildHookAssistantJSONL(sessionID, "req-2", "", "starting on Nordw", 5),
+		buildHookUserJSONL(sessionID, "[Request interrupted by user]"),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-int","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","version":"2.1.0","compactMetadata":{"trigger":"manual","preTokens":40000,"postTokens":8000}}`,
+		`{"type":"user","uuid":"s-int","parentUuid":"cb-int","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Acme work."}}`,
+		`{"type":"user","uuid":"c-int","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","message":{"role":"user","content":"<command-name>/compact</command-name>"}}`,
+		`{"type":"user","uuid":"o-int","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: sessionID, TranscriptPath: path})
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(strings.Join(bodies, "\n"), "claude_code.call_kind") {
+		t.Fatal("SessionEnd held the compaction back behind the interrupted answer")
+	}
+}
+
+func TestFirstHeldTurnAtOffsetZeroStillHoldsCompactions(t *testing.T) {
+	raw := []transcript.Line{{Type: "assistant", StartOffset: 0, EndOffset: 40}}
+	if got := firstHeldTurn(raw, 0); got <= 0 {
+		t.Fatalf("firstHeldTurn = %d, want a positive limit: zero means no limit to Process", got)
 	}
 }
