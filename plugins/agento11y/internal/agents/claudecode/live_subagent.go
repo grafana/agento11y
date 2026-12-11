@@ -222,8 +222,11 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 //
 // An assistant line counts only when no new exchange follows it. An answer
 // the user interrupted keeps no stop reason forever, but Claude Code writes
-// the interrupt marker after it, so a user line (a prompt, a tool result, the
-// marker) means that answer is over. The compact summary and local-command
+// the interrupt marker after it, so a prompt or the marker means that answer
+// is over. A plain tool result does not: Claude Code often writes a tool call
+// without a stop reason, its result follows, and the model goes on in a later
+// assistant line, which the read waits for. An interrupted tool call gets a
+// tool result carrying the marker. The compact summary and local-command
 // records are bookkeeping around a compaction and do not count. A held
 // prompt does not count either: an automatic compaction lands between the
 // prompt and its answer, and the answer links to the compaction anyway.
@@ -242,13 +245,51 @@ func firstHeldTurn(raw []transcript.Line, next int64) int64 {
 				held = max(line.StartOffset, 1)
 			}
 		case "user":
-			if !compactionBookkeeping(line) {
+			if endsExchange(line) {
 				held = math.MaxInt64
 			}
 		}
 	}
 	return held
 }
+
+// endsExchange reports whether a user line ends the assistant turn before it:
+// a prompt, or the marker Claude Code writes when the user interrupts, also
+// inside a tool result. A plain tool result and compaction or local-command
+// bookkeeping do not.
+func endsExchange(line transcript.Line) bool {
+	if compactionBookkeeping(line) {
+		return false
+	}
+	var msg transcript.UserMessage
+	if json.Unmarshal(line.Message, &msg) != nil {
+		return true
+	}
+	text, blocks, err := transcript.ParseUserContent(msg.Content)
+	if err != nil {
+		return true
+	}
+	if strings.TrimSpace(text) != "" {
+		return true
+	}
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			if strings.TrimSpace(b.Text) != "" {
+				return true
+			}
+		case "tool_result":
+			if strings.Contains(b.Content(), interruptMarker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// interruptMarker starts the text Claude Code writes when the user
+// interrupts a turn or a tool call.
+const interruptMarker = "[Request interrupted by user"
 
 // compactionBookkeeping reports whether a user line is one Claude Code writes
 // around a compaction or a local command rather than a new exchange.
