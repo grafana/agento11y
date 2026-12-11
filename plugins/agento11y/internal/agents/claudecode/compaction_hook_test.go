@@ -442,3 +442,69 @@ func TestHookSessionEndHoldsCompactionAfterStreamingTurn(t *testing.T) {
 		t.Fatal("SessionEnd exported a compaction ahead of the streaming turn before it")
 	}
 }
+
+// A hook can read from before the saved offset, to replay lines for a tool
+// it still tracks. At SessionEnd those replayed turns were exported long ago
+// and are not held, so a compaction after the saved offset still goes out.
+func TestHookSessionEndSendsCompactionWhenTheReadReplaysExportedTurns(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var (
+		mu     sync.Mutex
+		bodies []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/generations:export" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		acceptGenerationExport(w, r)
+	}))
+	defer server.Close()
+	setHookExportEnv(t, server.URL)
+
+	sessionID := "sess-replay"
+	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
+	first := strings.Join([]string{
+		buildHookUserJSONL(sessionID, "write the Acme summary"),
+		buildHookAssistantJSONL(sessionID, "req-1", "end_turn", "done", 5),
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runHookForTest(t, hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path})
+
+	// A tool checkpoint from before the saved offset makes the next read
+	// start at the beginning of the transcript again.
+	st := state.Load(sessionID)
+	if st.Offset == 0 {
+		t.Fatal("Stop did not save an offset")
+	}
+	if st.Tools.Offsets == nil {
+		st.Tools.Offsets = map[string]int64{}
+	}
+	st.Tools.Offsets[toolPath(path)] = 0
+	if err := state.Save(sessionID, st); err != nil {
+		t.Fatal(err)
+	}
+
+	more := strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-replay","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","version":"2.1.0","compactMetadata":{"trigger":"manual","preTokens":40000,"postTokens":8000}}`,
+		`{"type":"user","uuid":"s-replay","parentUuid":"cb-replay","sessionId":"` + sessionID + `","timestamp":"2025-06-01T12:00:10Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Acme work."}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(first+more), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: sessionID, TranscriptPath: path})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(strings.Join(bodies, "\n"), "claude_code.call_kind") {
+		t.Fatal("SessionEnd held back the compaction behind a turn it had already exported")
+	}
+}

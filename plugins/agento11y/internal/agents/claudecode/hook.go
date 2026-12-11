@@ -276,7 +276,9 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		// SessionEnd is the last read: a /compact right before /exit or /clear
 		// has no later turn to carry it out. A compaction behind a turn the
 		// read still holds waits with that turn, so the two keep their order.
-		opts.CompactionsBefore = firstHeldTurn(raw, safeOffset)
+		// The read can start before the saved offset to replay lines for a
+		// tracked tool; turns there were exported already and are not held.
+		opts.CompactionsBefore = firstHeldTurn(raw, max(safeOffset, st.Offset))
 	}
 
 	var parentGens []agento11y.Generation
