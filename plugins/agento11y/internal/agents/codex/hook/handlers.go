@@ -314,6 +314,9 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	}()
 
 	originator := originatorForStop(p, frag, logger)
+	// The compactions go first, so the turn links only to one that was sent
+	// now or before, never to one that is skipped or failed.
+	handledCompactions, linkable := emitCompactions(ctx, client, frag, subagentLink, compactions, cfg, userID, originator, logger)
 	mapped := mapper.Map(mapper.Inputs{
 		Fragment:            frag,
 		SubagentLink:        subagentLink,
@@ -324,7 +327,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		SkipPromptRedaction: cfg.SkipPromptRedaction,
 		Originator:          originator,
 		UserID:              userID,
-		CompactionParentID:  mapper.FollowingCompaction(p.SessionID, p.TurnID, compactions),
+		CompactionParentID:  mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable),
 	})
 	logger.Printf("stop: export id=%s conversation=%s agent=%s model=%s", mapped.Generation.ID, mapped.Generation.ConversationID, mapped.Generation.AgentName, mapped.Generation.Model.Name)
 	if err := emitGeneration(ctx, client, frag, mapped, cfg.ContentCapture, logger); err != nil {
@@ -332,13 +335,12 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		markPendingRetry(p.SessionID, p.TurnID, logger)
 		return
 	}
-	sentCompactions := emitCompactions(ctx, client, frag, subagentLink, compactions, cfg, userID, originator, logger)
 
 	// Retry any prior turns flagged for retry on a previous Stop failure.
 	// We enqueue them before flushing the clients. Their on-disk fragments
 	// are deleted only after their client's Flush succeeds; failed retries
 	// stay on disk with PendingRetry set, ready for the next Stop to try again.
-	sweptPaths := sweepPendingRetries(ctx, clients, providers, cfg, p.SessionID, p.TurnID, userID, compactions, logger)
+	sweptPaths := sweepPendingRetries(ctx, clients, providers, cfg, p.SessionID, p.TurnID, userID, linkable, logger)
 
 	currentFlushed := false
 	for cwd, client := range clients {
@@ -366,7 +368,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if !currentFlushed {
 		return
 	}
-	markCompactionsExported(p.SessionID, sentCompactions, logger)
+	markCompactionsExported(p.SessionID, handledCompactions, logger)
 	if err := fragment.Delete(p.SessionID, p.TurnID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 		return
@@ -542,11 +544,15 @@ type handledCompaction struct {
 // exported yet. A compaction older than the session state is skipped: the
 // state is dropped after a day idle or lost when unreadable, and the rollout
 // still holds the compactions of its first life, which were exported then or
-// predate this plugin. A failed compaction is logged and retried on the next Stop; it
-// never costs the turn its export.
-func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) []handledCompaction {
+// predate this plugin. A failed compaction is logged and retried on the next
+// Stop; it never costs the turn its export.
+//
+// It returns the compactions it handled and, in order, the ones a parent edge
+// may point to: sent now or exported before. A compaction whose predecessor in
+// a chain is not one of them continues from the turn before instead.
+func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) (handled []handledCompaction, linkable []codexlog.Compaction) {
 	if len(compactions) == 0 {
-		return nil
+		return nil, nil
 	}
 	sess := fragment.LoadSessionTolerant(frag.SessionID, logger)
 	exported := map[string]bool{}
@@ -559,15 +565,22 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		hooks = sess.Compactions
 		since = stateSince(sess)
 	}
-	var handled []handledCompaction
 	for _, c := range compactions {
 		key := c.Key()
+		if exported[key] {
+			handled = append(handled, handledCompaction{key: key, turnID: c.TurnID})
+			linkable = append(linkable, c)
+			continue
+		}
 		// A PostCompact entry means the hook saw the compaction live, even
 		// when it recreated a lost state a moment after the record.
 		_, hooked := hooks[c.TurnID]
-		if exported[key] || (olderThan(c, since) && !hooked) {
+		if olderThan(c, since) && !hooked {
 			handled = append(handled, handledCompaction{key: key, turnID: c.TurnID})
 			continue
+		}
+		if c.PreviousKey != "" && !exported[c.PreviousKey] {
+			c.PreviousKey = ""
 		}
 		h := hooks[c.TurnID]
 		mapped := mapper.MapCompaction(mapper.CompactionInputs{
@@ -589,8 +602,9 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		}
 		exported[key] = true
 		handled = append(handled, handledCompaction{key: key, turnID: c.TurnID, sent: true})
+		linkable = append(linkable, c)
 	}
-	return handled
+	return handled, linkable
 }
 
 // stateSince is when the session state began: the earlier of SessionStart's
