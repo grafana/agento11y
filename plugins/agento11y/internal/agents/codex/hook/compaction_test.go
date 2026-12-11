@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -410,4 +411,28 @@ func TestStopAfterLostStateDoesNotResendOldCompactions(t *testing.T) {
 	appendLines(t, transcript, append(turnLines("turn-3"), compactionLines("resp_c", "turn-3", "2026-11-04T08:30:00Z")...)...)
 	runTurn(t, "acme", "turn-3", transcript, cfg, logger)
 	assert.Len(t, compactionIDs(t, sink.take()), 1)
+}
+
+// The exported keys only guard a rescan from the start, so they are capped,
+// keeping the newest.
+func TestStopCapsExportedCompactionKeys(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, append(turnLines("turn-1"), compactionLines("resp_new", "turn-1", "2026-11-02T09:10:00Z")...)...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	require.NoError(t, fragment.UpdateSession("acme", logger, func(s *fragment.Session) bool {
+		for i := range fragment.MaxExportedCompactions {
+			s.ExportedCompactions = append(s.ExportedCompactions, "compaction:resp_old_"+strconv.Itoa(i))
+		}
+		return true
+	}))
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	require.Len(t, compactionIDs(t, sink.take()), 1)
+
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	require.Len(t, sess.ExportedCompactions, fragment.MaxExportedCompactions)
+	assert.Equal(t, "compaction:resp_new", sess.ExportedCompactions[len(sess.ExportedCompactions)-1])
+	assert.Equal(t, "compaction:resp_old_1", sess.ExportedCompactions[0], "the oldest key is dropped")
 }

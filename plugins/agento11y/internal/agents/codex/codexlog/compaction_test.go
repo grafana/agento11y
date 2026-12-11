@@ -177,6 +177,86 @@ func TestReadCompactionsOversizedRecord(t *testing.T) {
 	if c.Usage == nil || c.Usage.TotalTokens != 233000 {
 		t.Fatalf("usage = %+v", c.Usage)
 	}
+	if c.SummaryOmitted != "too_large" {
+		t.Fatalf("summary omitted = %q, want too_large", c.SummaryOmitted)
+	}
+}
+
+// A remote compaction writes an empty message. Passing the line cap then drops
+// nothing, so it is not flagged.
+func TestReadCompactionsOversizedRemoteRecordIsNotFlagged(t *testing.T) {
+	big := `{"timestamp":"2026-11-02T09:10:00.020Z","type":"compacted","payload":{"message":"","replacement_history":[{"type":"compaction","encrypted_content":"` + strings.Repeat("x", 4096) + `"}],"compaction_response_id":"resp_auto"}}`
+	lines := inlineAutoRollout()
+	lines[9] = big
+	opts := LiveScanOptions()
+	opts.MaxLineBytes = 2048
+	got, err := ReadCompactions(writeTranscript(t, lines...), opts)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("ReadCompactions = %+v, %v", got, err)
+	}
+	if got[0].SummaryOmitted != "" {
+		t.Fatalf("summary omitted = %q, want none", got[0].SummaryOmitted)
+	}
+}
+
+// forkRollout is a forked or subagent rollout as Codex writes it: the child's
+// session_meta, the parent's copied items with turns and a compaction, the
+// child's own thread_settings_applied that ends the copy, then its own turns.
+func forkRollout() []string {
+	return []string{
+		`{"type":"session_meta","payload":{"id":"child","forked_from_id":"parent","thread_source":"subagent"}}`,
+		`{"type":"session_meta","payload":{"id":"parent"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"parent-1"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"parent-1","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+		`{"type":"compacted","payload":{"message":"Nordwind parent summary","compaction_response_id":"resp_parent"}}`,
+		`{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"parent"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+		`{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"child"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"child-1"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"child-1","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+		`{"type":"compacted","payload":{"message":"","compaction_response_id":"resp_child"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	}
+}
+
+// The parent's turns in the copy come before its compaction, so the
+// first-turn guard alone would let the parent's compaction through.
+func TestReadCompactionsSkipsCopiedForkHistory(t *testing.T) {
+	got, err := ReadCompactions(writeTranscript(t, forkRollout()...), LiveScanOptions())
+	if err != nil || len(got) != 1 {
+		t.Fatalf("ReadCompactions = %+v, %v; want only the child's", got, err)
+	}
+	if c := got[0]; c.Key() != "compaction:resp_child" || c.TurnID != "child-1" || c.PreviousTurnID != "child-1" {
+		t.Fatalf("compaction: %+v", c)
+	}
+}
+
+// The copy can end in a later call than it started.
+func TestScanCompactionsKeepsForkStateAcrossCalls(t *testing.T) {
+	lines := forkRollout()
+	path := writeTranscript(t, lines[:5]...)
+	ready, scan, err := ScanCompactions(path, CompactionScan{}, LiveScanOptions())
+	if err != nil || len(ready) != 0 || !scan.Inherited {
+		t.Fatalf("first scan: %+v %+v %v", ready, scan, err)
+	}
+	appendRollout(t, path, lines[5:]...)
+	ready, _, err = ScanCompactions(path, roundTrip(t, scan), LiveScanOptions())
+	if err != nil || len(ready) != 1 || ready[0].Key() != "compaction:resp_child" {
+		t.Fatalf("second scan: %+v, %v", ready, err)
+	}
+}
+
+// Without the child's own thread_settings_applied there is no telling where
+// the copy ends. Nothing is exported rather than the parent's compactions.
+func TestReadCompactionsForkWithoutBoundaryExportsNothing(t *testing.T) {
+	lines := forkRollout()
+	lines = append(lines[:8], lines[9:]...)
+	got, err := ReadCompactions(writeTranscript(t, lines...), LiveScanOptions())
+	if err != nil || len(got) != 0 {
+		t.Fatalf("ReadCompactions = %+v, %v; want none", got, err)
+	}
 }
 
 // The rollout keeps growing while the session runs. Rereading it must give

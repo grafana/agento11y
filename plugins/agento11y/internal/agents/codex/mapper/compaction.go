@@ -29,6 +29,9 @@ const (
 	metaCompactionWindowNumber = "codex.compaction.window_number"
 	metaCompactionTokensBefore = "codex.compaction.tokens_before"
 	metaCompactionTokensAfter  = "codex.compaction.tokens_after"
+	// metaCompactionSummaryOmitted says why the output has no summary even
+	// though Codex wrote one.
+	metaCompactionSummaryOmitted = "codex.compaction.summary_omitted"
 
 	// MetaSessionStartSource is set on the first generation of a session that
 	// Codex started because the user ran /clear.
@@ -96,6 +99,9 @@ func MapCompaction(in CompactionInputs) Mapped {
 	}
 	if c.TokensAfter > 0 {
 		metadata[metaCompactionTokensAfter] = c.TokensAfter
+	}
+	if c.SummaryOmitted != "" {
+		metadata[metaCompactionSummaryOmitted] = c.SummaryOmitted
 	}
 
 	// The same built-in tags as the session's turns, minus the Stop payload's

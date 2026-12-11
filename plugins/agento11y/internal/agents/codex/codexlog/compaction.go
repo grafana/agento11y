@@ -27,6 +27,10 @@ type Compaction struct {
 	// compacted remotely and returned only encrypted content, and when the
 	// record was too large to read.
 	Summary string
+	// SummaryOmitted says why a summary Codex wrote is missing: "too_large"
+	// when the compacted record passed the line cap and its message was not
+	// empty, or could not be told apart from empty.
+	SummaryOmitted string
 	// WindowNumber counts the context windows of the thread, when recorded.
 	WindowNumber *int64
 	// Usage is the compaction call's own token usage. token_count totals leave
@@ -85,7 +89,12 @@ type compactedPayload struct {
 type CompactionScan struct {
 	Path string `json:"path,omitempty"`
 	ScanPosition
-	SeenTurn        bool   `json:"seenTurn,omitempty"`
+	SeenTurn bool `json:"seenTurn,omitempty"`
+	// SeenMeta, OwnID and Inherited track the copied prefix of a forked or
+	// subagent rollout; see [compactionReader.inherited].
+	SeenMeta        bool   `json:"seenMeta,omitempty"`
+	OwnID           string `json:"ownId,omitempty"`
+	Inherited       bool   `json:"inherited,omitempty"`
 	ActiveTurnID    string `json:"activeTurnId,omitempty"`
 	ActiveTurnModel string `json:"activeTurnModel,omitempty"`
 	LastActiveTurn  string `json:"lastActiveTurn,omitempty"`
@@ -156,7 +165,43 @@ type compactionReader struct {
 	ready []Compaction
 }
 
+// inherited reports whether rec belongs to the history a forked or subagent
+// rollout copied from its parent. Codex writes the parent's rollout items,
+// turn_context and compacted records included, right after the child's
+// session_meta, and ends the copy with a thread_settings_applied event of the
+// child thread (codex-rs/core/src/session/mod.rs, InitialHistory::Forked).
+// Those compactions ran in the parent, which exports them, so nothing is read
+// until that event. A fork whose copy has no such event exports no
+// compactions rather than the parent's.
+func (r *compactionReader) inherited(rec Record) bool {
+	st := &r.state
+	if !st.SeenMeta && rec.Type == "session_meta" {
+		st.SeenMeta = true
+		if meta, ok := ParseSessionMeta(rec.Payload); ok && meta.ForkedFromID != "" {
+			st.OwnID = meta.SessionID
+			st.Inherited = st.OwnID != ""
+		}
+		return false
+	}
+	if !st.Inherited {
+		return false
+	}
+	if rec.Type == "event_msg" {
+		var ev struct {
+			Type     string `json:"type"`
+			ThreadID string `json:"thread_id"`
+		}
+		if json.Unmarshal(rec.Payload, &ev) == nil && ev.Type == "thread_settings_applied" && ev.ThreadID == st.OwnID {
+			st.Inherited = false
+		}
+	}
+	return true
+}
+
 func (r *compactionReader) visit(rec Record) (bool, error) {
+	if r.inherited(rec) {
+		return false, nil
+	}
 	switch rec.Type {
 	case "turn_context":
 		r.turnContext(ParseTurnContext(rec.Payload))
@@ -186,9 +231,21 @@ func (r *compactionReader) visit(rec Record) (bool, error) {
 // paired through the usage record on the line before.
 func (r *compactionReader) skipped(line int, prefix []byte) (bool, error) {
 	ts, recordType, payloadType := oversizedLineHead(prefix)
+	if r.state.Inherited {
+		return false, nil
+	}
+	if !r.state.SeenMeta && recordType == "session_meta" {
+		// Too large to read whether it is a fork. The first-turn guard in
+		// addCompaction still holds.
+		r.state.SeenMeta = true
+	}
 	switch recordType {
 	case "compacted":
-		r.addCompaction(Compaction{Timestamp: ts}, line)
+		c := Compaction{Timestamp: ts}
+		if !oversizedMessageEmpty(prefix) {
+			c.SummaryOmitted = "too_large"
+		}
+		r.addCompaction(c, line)
 	case "turn_context":
 		// The turn changed, but to a turn we cannot name.
 		r.state.SeenTurn = true
@@ -372,4 +429,45 @@ func oversizedLineHead(prefix []byte) (timestamp, recordType, payloadType string
 		}
 	}
 	return timestamp, recordType, payloadType
+}
+
+// oversizedMessageEmpty reports whether the prefix of a compacted line shows
+// an empty summary message. Codex writes message first in the payload, so the
+// prefix usually reaches it. Remote compaction leaves it empty, and then
+// nothing was dropped.
+func oversizedMessageEmpty(prefix []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if key != "payload" {
+			if err := dec.Decode(new(json.RawMessage)); err != nil {
+				return false
+			}
+			continue
+		}
+		if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+			return false
+		}
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			if key == "message" {
+				var msg string
+				return dec.Decode(&msg) == nil && msg == ""
+			}
+			if err := dec.Decode(new(json.RawMessage)); err != nil {
+				return false
+			}
+		}
+		return false
+	}
+	return false
 }

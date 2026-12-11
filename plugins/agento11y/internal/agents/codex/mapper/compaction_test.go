@@ -213,3 +213,17 @@ func TestMapTurnLinksCompactionAndStartSource(t *testing.T) {
 		t.Fatalf("plain turn: parents %v metadata %+v", plain.ParentGenerationIDs, plain.Metadata)
 	}
 }
+
+func TestMapCompactionFlagsAnOmittedSummary(t *testing.T) {
+	c := compactionFixture()
+	c.Summary = ""
+	c.SummaryOmitted = "too_large"
+	g := MapCompaction(CompactionInputs{Session: compactionSession(), Compaction: c, ContentCapture: agento11y.ContentCaptureModeFull}).Generation
+	if g.Metadata["codex.compaction.summary_omitted"] != "too_large" || len(g.Output) != 0 {
+		t.Fatalf("metadata %+v output %+v", g.Metadata, g.Output)
+	}
+	plain := MapCompaction(CompactionInputs{Session: compactionSession(), Compaction: compactionFixture(), ContentCapture: agento11y.ContentCaptureModeFull}).Generation
+	if _, ok := plain.Metadata["codex.compaction.summary_omitted"]; ok {
+		t.Fatalf("flag set on a readable summary: %+v", plain.Metadata)
+	}
+}

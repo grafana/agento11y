@@ -47,6 +47,9 @@ type SessionMeta struct {
 	// "Codex Desktop" for the chatgpt desktop app. hook payloads do not carry
 	// it, so the transcript is the only way to tell the app from the cli.
 	Originator string
+	// ForkedFromID names the thread a forked or subagent rollout copied its
+	// history from.
+	ForkedFromID string
 }
 
 type SpawnLink struct {
@@ -541,6 +544,7 @@ func ParseSessionMeta(raw json.RawMessage) (SessionMeta, bool) {
 		AgentDepth      int             `json:"agent_depth"`
 		Depth           int             `json:"depth"`
 		Originator      string          `json:"originator"`
+		ForkedFromID    string          `json:"forked_from_id"`
 		Source          json.RawMessage `json:"source"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -555,6 +559,7 @@ func ParseSessionMeta(raw json.RawMessage) (SessionMeta, bool) {
 		AgentNickname:   p.AgentNickname,
 		AgentDepth:      firstNonZero(p.AgentDepth, p.Depth),
 		Originator:      p.Originator,
+		ForkedFromID:    p.ForkedFromID,
 	}
 	var source struct {
 		Subagent struct {
