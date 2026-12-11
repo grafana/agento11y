@@ -194,7 +194,7 @@ func TestProcess_ClearedSessionMarksFirstGeneration(t *testing.T) {
 
 	// A subagent run leaves the mark for the session's own first turn.
 	sub := &state.Session{StartSource: "clear"}
-	gens, _ = Process(lines, sub, Options{SessionID: "sess-c", SkipSessionStartMark: true}, nil)
+	gens, _ = Process(lines, sub, Options{SessionID: "sess-c", Subagent: true}, nil)
 	if gens[0].Metadata != nil || sub.StartSourceExported {
 		t.Errorf("subagent run took the mark: %v", gens[0].Metadata)
 	}

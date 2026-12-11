@@ -73,9 +73,11 @@ type Options struct {
 	// the offset only moves past complete turns; SessionEnd and the history
 	// importer have no later read and set it.
 	TrailingCompactions bool
-	// SkipSessionStartMark keeps the /clear mark off this run's generations.
-	// Subagent runs set it: the mark belongs on the session's own first turn.
-	SkipSessionStartMark bool
+	// Subagent says the lines are a subagent's own transcript. Compaction
+	// parents then follow that transcript's turns rather than the main
+	// thread's, and the /clear mark stays off: it belongs on the session's
+	// own first turn.
+	Subagent bool
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -546,7 +548,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 						}
 					}
 				}
-				if !line.IsSidechain {
+				if opts.Subagent || !line.IsSidechain {
 					if pendingParent != "" && len(gen.ParentGenerationIDs) == 0 {
 						gen.ParentGenerationIDs = []string{pendingParent}
 					}
@@ -575,7 +577,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 	}
 	st.LastGenerationID = lastMain
 	st.LastModel = lastModel
-	if len(gens) > 0 && !opts.SkipSessionStartMark {
+	if len(gens) > 0 && !opts.Subagent {
 		noteStartSource(&gens[0], st)
 	}
 

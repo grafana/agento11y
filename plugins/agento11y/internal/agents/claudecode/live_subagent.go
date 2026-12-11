@@ -21,6 +21,10 @@ type liveSubagentRead struct {
 	raw        []transcript.Line
 	readPos    int64
 	unreadTail bool
+	// compactions are the subagent's own compaction boundaries in the read.
+	// Claude Code compacts a subagent's context on its own and logs it in the
+	// subagent transcript.
+	compactions []transcript.Compaction
 }
 
 // liveSubagentFiles lists sibling subagent transcripts of the session file the
@@ -69,7 +73,7 @@ func readLiveSubagentFiles(files []string, parent string, st *state.Session, log
 		}
 		seen[canonical] = true
 		offset := toolReadOffset(st, path, st.SubagentOffsets[subagent.FileKey(path)])
-		raw, pos, _, err := readLiveComplete(path, offset)
+		raw, pos, titles, err := readLiveComplete(path, offset)
 		var size int64
 		if err == nil {
 			var info os.FileInfo
@@ -85,7 +89,7 @@ func readLiveSubagentFiles(files []string, parent string, st *state.Session, log
 			readErr = err
 			continue
 		}
-		reads = append(reads, liveSubagentRead{path: path, raw: raw, readPos: pos, unreadTail: size > pos})
+		reads = append(reads, liveSubagentRead{path: path, raw: raw, readPos: pos, unreadTail: size > pos, compactions: titles.Compactions})
 	}
 	return reads, readErr
 }
@@ -121,11 +125,13 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		raw := afterOffset(item.raw, st.SubagentOffsets[key])
 		var lines []transcript.Line
 		var next int64
+		wholeFile := false
 		// Completion cannot finalize a prefix while a later fragment is still
 		// unread: that fragment may reuse the prefix's generation ID.
 		if (sessionEnd || blockingDone[key]) && !item.unreadTail {
 			lines = mapper.CoalesceSession(raw)
 			next = item.readPos
+			wholeFile = true
 			delete(st.Tools.CompletedChildren, key)
 		} else {
 			lines, next = mapper.CoalesceGrowing(raw)
@@ -135,12 +141,23 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		}
 		lines = uncoveredToolLines(lines, files, item.path)
 		subSt := *st
+		// The subagent's compactions are filtered and linked against its own
+		// transcript: its exported offset, its last turn and model.
+		subSt.Offset = st.SubagentOffsets[key]
+		subSt.LastGenerationID = st.SubagentLastGenerations[key]
+		subSt.LastModel = st.SubagentLastModels[key]
+		subSt.ExportedCompactions = slices.Clone(st.ExportedCompactions)
 		subOpts := opts
-		subOpts.Titles = transcript.Titles{}
-		subOpts.SkipSessionStartMark = true
+		subOpts.Titles = transcript.Titles{Compactions: item.compactions}
+		subOpts.Subagent = true
+		// When the whole file is consumed the offset moves to its end, so a
+		// compaction after its last turn has no later read either.
+		subOpts.TrailingCompactions = wholeFile
 		subOpts.GenerationSources = map[int]transcript.Line{}
 		subOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(files))
 		gens, _ := mapper.Process(lines, &subSt, subOpts, r)
+		st.ExportedCompactions = subSt.ExportedCompactions
+		rememberSubagentTurn(st, key, subSt.LastGenerationID, subSt.LastModel)
 		ids.Unique(gens)
 		mapped = append(mapped, subagent.Transcript{Path: item.path, Lines: lines, Gens: gens})
 		sources = append(sources, subOpts.GenerationSources)
@@ -173,4 +190,22 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 	}
 	rememberToolChildren(st, base)
 	return out, associated
+}
+
+// rememberSubagentTurn keeps a subagent transcript's newest turn and model for
+// the next hook, when one of its compactions may open the read.
+func rememberSubagentTurn(st *state.Session, key, genID, model string) {
+	if genID == "" {
+		return
+	}
+	if st.SubagentLastGenerations == nil {
+		st.SubagentLastGenerations = map[string]string{}
+	}
+	if st.SubagentLastModels == nil {
+		st.SubagentLastModels = map[string]string{}
+	}
+	st.SubagentLastGenerations[key] = genID
+	if model != "" {
+		st.SubagentLastModels[key] = model
+	}
 }

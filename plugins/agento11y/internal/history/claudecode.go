@@ -276,7 +276,7 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 				yield(HistoricalGeneration{}, err)
 				return
 			}
-			subLines, _, err := transcript.Read(subPath, 0)
+			subLines, _, subTitles, err := transcript.ReadWithTitles(subPath, 0)
 			if err != nil {
 				yield(HistoricalGeneration{}, fmt.Errorf("read claude subagent transcript %s: %w", subPath, err))
 				return
@@ -285,7 +285,11 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 			// they carry its title. The mapper never takes one from a subagent's
 			// own (sidechain) prompts.
 			sub := *st
-			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{}))
+			// A subagent's compactions link to its own turns, never the parent's.
+			sub.LastGenerationID, sub.LastModel = "", ""
+			// Only the subagent's compactions: its title lines are not the
+			// session's title.
+			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{Compactions: subTitles.Compactions}))
 		}
 
 		parents := subagent.ParentMap(claudeTranscripts(processed), refs)
@@ -404,6 +408,7 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		// The transcript is complete, so a compaction after the last turn
 		// belongs in the import too.
 		TrailingCompactions: true,
+		Subagent:            sourcePath != sess.SourcePath,
 		// Full capture, as the codex and cursor imports map: the exporter drops
 		// what the target's mode may not carry.
 		ContentCapture: agento11y.ContentCaptureModeFull,

@@ -48,6 +48,11 @@ type Session struct {
 	// compaction after the last turn is exported at SessionEnd without moving
 	// the offset past it, so a resumed session reads it again.
 	ExportedCompactions []string `json:"exported_compactions,omitempty"`
+	// SubagentLastGenerations and SubagentLastModels are LastGenerationID and
+	// LastModel per subagent transcript, keyed like SubagentOffsets, so a
+	// compaction inside a subagent links to that subagent's turn before it.
+	SubagentLastGenerations map[string]string `json:"subagent_last_generations,omitempty"`
+	SubagentLastModels      map[string]string `json:"subagent_last_models,omitempty"`
 	// StartSource is the SessionStart source when it says how the session came
 	// to be ("clear"), and PreviousSessionID the session the user cleared,
 	// when the hook could tell. StartSourceExported is set once a generation

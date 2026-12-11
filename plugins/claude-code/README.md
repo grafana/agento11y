@@ -103,7 +103,7 @@ For local capture, open **Analytics > Skills**. See [Local skill analytics](../a
 
 When Claude Code compacts the context, on `/compact` or when the context fills up, the compaction is exported as a generation of its own, tagged `claude_code.call_kind=compaction`. Its metadata says whether it was `manual` or `auto`, how large the context was before and after (`claude_code.compaction.tokens_before`, `tokens_after`) and how long it took. The summary is its output, redacted like assistant text and left out under `metadata_only`. The transcript records no token usage for the summarising call, so the generation has none. It links to the turn before it, and the next turn links to it. The summary is no longer exported as the next turn's prompt.
 
-A compaction after the last turn goes out with the next turn, or when the session ends. Imported history includes compactions too.
+A compaction after the last turn goes out with the next turn, or when the session ends. Subagents compact their own context too; those compactions go out under the subagent, between its turns. Imported history includes compactions too.
 
 `/clear` starts a new session with a new ID. Its first generation carries `claude_code.session_start_source=clear` and, when the plugin saw the old session end with `/clear` in the same project a moment before, `claude_code.previous_session_id`.
 

@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -110,5 +111,83 @@ func TestHookSessionEndExportsTrailingCompaction(t *testing.T) {
 		if strings.Contains(body, "claude_code.call_kind") {
 			t.Fatalf("compaction exported twice")
 		}
+	}
+}
+
+// A subagent compacts its own context, and Claude Code logs that in the
+// subagent's transcript. The compaction goes out once, under the subagent,
+// between that subagent's turns.
+func TestHookExportsSubagentCompaction(t *testing.T) {
+	path, _ := liveReviewEnv(t)
+	var (
+		mu   sync.Mutex
+		gens []map[string]any
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/generations:export" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":["otel_generation_ingest_v1"]}`)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Generations []map[string]any `json:"generations"`
+		}
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		gens = append(gens, req.Generations...)
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		acceptGenerationExport(w, r)
+	}))
+	defer server.Close()
+	setHookExportEnv(t, server.URL)
+
+	child := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "agent-child.jsonl")
+	childText := strings.Join([]string{
+		buildHookSidechainAssistantLineID(liveReviewSession, "child-1", "child", "explorer", "m-1", "end_turn", []any{map[string]any{"type": "text", "text": "read the Acme files"}}, 9),
+		`{"type":"system","subtype":"compact_boundary","uuid":"cb-child","sessionId":"` + liveReviewSession + `","isSidechain":true,"agentId":"child","timestamp":"2025-06-01T12:00:20Z","version":"2.1.0","compactMetadata":{"trigger":"auto","preTokens":150000,"postTokens":20000,"durationMs":900}}`,
+		`{"type":"user","uuid":"s-child","parentUuid":"cb-child","sessionId":"` + liveReviewSession + `","isSidechain":true,"agentId":"child","timestamp":"2025-06-01T12:00:20Z","isCompactSummary":true,"message":{"role":"user","content":"Summary of the Nordwind search."}}`,
+		buildHookSidechainAssistantLineID(liveReviewSession, "child-2", "child", "explorer", "m-2", "end_turn", []any{map[string]any{"type": "text", "text": "found it"}}, 9),
+	}, "\n") + "\n"
+	liveReviewPut(t, child, childText)
+	liveReviewPut(t, path, liveReviewSpawn("spawn", "spawn-call", false)+buildHookToolResultJSONL(liveReviewSession, "spawn-call", "agentId: child")+"\n"+buildHookAssistantJSONL(liveReviewSession, "parent-close", "end_turn", "done", 5)+"\n")
+
+	liveReviewHook(t, path, "Stop")
+	liveReviewHook(t, path, "Stop")
+	liveReviewHook(t, path, "SessionEnd")
+
+	mu.Lock()
+	defer mu.Unlock()
+	byID := map[string]map[string]any{}
+	var compactions []map[string]any
+	for _, g := range gens {
+		byID[g["id"].(string)] = g
+		if tags, _ := g["tags"].(map[string]any); tags["claude_code.call_kind"] == "compaction" {
+			compactions = append(compactions, g)
+		}
+	}
+	if len(compactions) != 1 {
+		t.Fatalf("exported %d compactions, want 1", len(compactions))
+	}
+	c := compactions[0]
+	if name, _ := c["agent_name"].(string); !strings.HasPrefix(name, "claude-code/") {
+		t.Errorf("compaction agent = %q, want the subagent", name)
+	}
+	parents, _ := c["parent_generation_ids"].([]any)
+	if len(parents) != 1 {
+		t.Fatalf("compaction parents = %v", c["parent_generation_ids"])
+	}
+	if before := byID[parents[0].(string)]; before == nil || !strings.HasPrefix(before["agent_name"].(string), "claude-code/") {
+		t.Errorf("compaction parent %v is not the subagent's turn", parents[0])
+	}
+	var after int
+	for _, g := range gens {
+		if ps, _ := g["parent_generation_ids"].([]any); len(ps) == 1 && ps[0] == c["id"] {
+			after++
+		}
+	}
+	if after != 1 {
+		t.Errorf("%d generations follow the compaction, want the subagent's next turn", after)
 	}
 }
