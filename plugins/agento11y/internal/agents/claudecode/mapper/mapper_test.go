@@ -2379,35 +2379,31 @@ func TestProcess_PushedRefsUnansweredInCallOrder(t *testing.T) {
 	}
 }
 
-// TestProcess_PushedRefsSkipsUnsettledCalls leaves calls that may still be
-// running untagged: a background call, which is answered before it ends, and
-// an unanswered call in a subagent transcript.
-func TestProcess_PushedRefsSkipsUnsettledCalls(t *testing.T) {
+// TestProcess_PushedRefsResolvesUnsettledCalls covers calls that may still
+// be running when the batch is mapped: a background call, answered before its
+// command ends, and an unanswered call in a subagent transcript, which can be
+// finished with its result held back for the next batch. Both are read, so a
+// finished push is never dropped.
+func TestProcess_PushedRefsResolvesUnsettledCalls(t *testing.T) {
 	background := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
-		{Type: "tool_use", ID: "bg", Name: "Bash", Input: json.RawMessage(`{"command":"git push","run_in_background":true}`)},
+		{Type: "tool_use", ID: "bg", Name: "Bash", Input: json.RawMessage(`{"command":"git push bg","run_in_background":true}`)},
 	}, "tool_use")
 	subagent := onSidechain(makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
-		{Type: "tool_use", ID: "sub", Name: "Bash", Input: json.RawMessage(`{"command":"git push"}`)},
+		{Type: "tool_use", ID: "sub", Name: "Bash", Input: json.RawMessage(`{"command":"git push sub"}`)},
 	}, "tool_use"))
-	opts := Options{SessionID: "sess-1", PushedRefs: func(_, command, _ string) []gitbranch.Ref {
-		t.Fatalf("PushedRefs called for %q", command)
-		return nil
+	type call struct{ command, output string }
+	var calls []call
+	opts := Options{SessionID: "sess-1", PushedRefs: func(_, command, output string) []gitbranch.Ref {
+		calls = append(calls, call{command, output})
+		return []gitbranch.Ref{{Repo: "o/n", Branch: strings.TrimPrefix(command, "git push ")}}
 	}}
-	gens, _ := Process([]transcript.Line{background, makeToolResultLine("bg", "Command running in background"), subagent}, &state.Session{}, opts, nil)
-	for _, gen := range gens {
-		if _, ok := gen.Tags[autotag.KeyPushes]; ok {
-			t.Fatalf("tag set on %s: %v", gen.ID, gen.Tags)
-		}
+	lines := []transcript.Line{background, makeToolResultLine("bg", "Command running in background"), subagent}
+	gens, _ := Process(lines, &state.Session{}, opts, nil)
+	want := []call{{"git push bg", "Command running in background"}, {"git push sub", ""}}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("PushedRefs calls = %+v, want %+v", calls, want)
 	}
-
-	// A subagent call whose result is in the batch is settled.
-	var calls int
-	opts.PushedRefs = func(string, string, string) []gitbranch.Ref {
-		calls++
-		return []gitbranch.Ref{{Repo: "o/n", Branch: "b"}}
-	}
-	gens, _ = Process([]transcript.Line{subagent, onSidechain(makeToolResultLine("sub", ""))}, &state.Session{}, opts, nil)
-	if calls != 1 || gens[0].Tags[autotag.KeyPushes] != "o/n:b" {
-		t.Fatalf("answered subagent call: %d calls, tags %v", calls, gens[0].Tags)
+	if gens[0].Tags[autotag.KeyPushes] != "o/n:bg" || gens[1].Tags[autotag.KeyPushes] != "o/n:sub" {
+		t.Fatalf("tags = %v, %v", gens[0].Tags, gens[1].Tags)
 	}
 }
