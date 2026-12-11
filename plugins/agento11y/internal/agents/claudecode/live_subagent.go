@@ -136,7 +136,12 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		} else {
 			lines, next = mapper.CoalesceGrowing(raw)
 			if next == 0 {
-				continue
+				// No complete turn yet. SessionEnd still sends the read's
+				// compactions; the offset stays where it was.
+				if !sessionEnd || len(item.compactions) == 0 {
+					continue
+				}
+				next = st.SubagentOffsets[key]
 			}
 		}
 		lines = uncoveredToolLines(lines, files, item.path)
@@ -152,8 +157,11 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		subOpts.Titles = transcript.Titles{Compactions: item.compactions}
 		subOpts.Subagent = true
 		// When the whole file is consumed the offset moves to its end, so a
-		// compaction after its last turn has no later read either.
-		subOpts.TrailingCompactions = wholeFile
+		// compaction after its last turn has no later read either. SessionEnd
+		// is the last read even when the file ends in a half-written line, as
+		// for the session transcript; ExportedCompactions keeps a resumed
+		// session from sending it again.
+		subOpts.TrailingCompactions = wholeFile || sessionEnd
 		subOpts.CompactionsBefore = next
 		subOpts.GenerationSources = map[int]transcript.Line{}
 		subOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(files))
