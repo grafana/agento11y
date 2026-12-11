@@ -104,6 +104,12 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		_ = client.Shutdown(cleanupCtx)
 	}()
 
+	// The first turn stop exports after a compaction points at it.
+	var parents []string
+	if session != nil && session.PendingCompactionID != "" {
+		parents = []string{session.PendingCompactionID}
+	}
+
 	mapped := mapper.MapFragment(mapper.Inputs{
 		Fragment:            frag,
 		Session:             session,
@@ -113,6 +119,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		SkipPromptRedaction: cfg.SkipPromptRedaction,
 		AgentName:           cfg.Agent(),
 		AgentVersion:        cfg.AgentVersion,
+		ParentGenerationIDs: parents,
 		Now:                 time.Now(),
 	})
 
@@ -140,7 +147,31 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if err := fragment.Delete(p.ConversationID, p.GenerationID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 	}
+	rememberExportedTurn(frag, parents, logger)
 	logger.Printf("stop: emitted gen=%s stopReason=%s", p.GenerationID, mapped.StopStatus)
+}
+
+// rememberExportedTurn saves the turn stop just exported, which a later
+// compaction takes as its parent and, when its payload names no model, as its
+// model. It also clears the compaction this turn pointed to, so only the first
+// turn after a compaction links to it.
+func rememberExportedTurn(frag *fragment.Fragment, parents []string, logger *log.Logger) {
+	err := fragment.UpdateSession(frag.ConversationID, logger, func(s *fragment.Session) bool {
+		s.LastGenerationID = frag.GenerationID
+		if frag.Model != "" {
+			s.LastModel = frag.Model
+			s.LastProvider = frag.Provider
+		}
+		// A compaction that landed while this turn was exporting stays for
+		// the next turn.
+		if len(parents) > 0 && s.PendingCompactionID == parents[0] {
+			s.PendingCompactionID = ""
+		}
+		return true
+	})
+	if err != nil {
+		logger.Printf("stop: save session: %v", err)
+	}
 }
 
 // stripJSONNull turns a literal JSON `null` into nil bytes so the mapper

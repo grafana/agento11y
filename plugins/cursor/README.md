@@ -102,6 +102,12 @@ If nothing shows up, add `AGENTO11Y_DEBUG=true` to `~/.config/agento11y/config.e
 tail -f ~/.local/state/agento11y/logs/agento11y.log
 ```
 
+## Compactions
+
+When Grok Build compacts the context, on `/compact` or when the context fills up, its `preCompact` hook exports one extra generation tagged `cursor.call_kind=compaction`. Its metadata says whether it was `manual` or `auto` and how full the context was (`cursor.compaction.tokens_before`, `context_usage_percent`, `context_window_size`, `message_count`, `messages_to_compact`). The hook reports no summary and no token usage, so the generation has neither. It links to the last turn before it, and the next turn links to it.
+
+Hooks wired by an older release do not include `preCompact`. Run `agento11y grok-build install` again to add it.
+
 ## Guards
 
 Guards apply [Agent Observability rules](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/guides/guards/) to submitted messages and tool calls.
