@@ -107,6 +107,18 @@ type Session struct {
 	IsBackgroundAgent bool     `json:"isBackgroundAgent,omitempty"`
 	ConversationTitle string   `json:"conversationTitle,omitempty"`
 	StartedAt         string   `json:"startedAt,omitempty"`
+
+	// LastGenerationID, LastModel and LastProvider describe the last turn stop
+	// exported. preCompact cannot tell whether its own generation_id was
+	// exported yet, so the compaction takes its parent from here, and its
+	// model too when the payload names none.
+	LastGenerationID string `json:"lastGenerationId,omitempty"`
+	LastModel        string `json:"lastModel,omitempty"`
+	LastProvider     string `json:"lastProvider,omitempty"`
+	// PendingCompactionID is the compaction preCompact exported that no turn
+	// points to yet. The next turn stop exports takes it as its parent, so
+	// the graph reads turn, compaction, turn.
+	PendingCompactionID string `json:"pendingCompactionId,omitempty"`
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.

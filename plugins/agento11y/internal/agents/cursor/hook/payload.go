@@ -5,7 +5,8 @@
 // payload, then read-modify-write the per-generation fragment file. The
 // fragment package does not lock — Cursor dispatches events serially per
 // conversation/generation in practice (see fragment package doc). Telemetry
-// itself is emitted by stop and sessionEnd, not by these accumulators.
+// itself is emitted by stop, sessionEnd and preCompact, not by these
+// accumulators.
 package hook
 
 import (
@@ -52,6 +53,15 @@ type Payload struct {
 
 	// stop / postToolUseFailure: error is `string | {message,code}`
 	Error json.RawMessage `json:"error"`
+
+	// preCompact. The counts decode as float64 so a count sent as 12.0 does
+	// not fail the whole payload.
+	Trigger             string   `json:"trigger"`
+	ContextUsagePercent *float64 `json:"context_usage_percent"`
+	ContextTokens       *float64 `json:"context_tokens"`
+	ContextWindowSize   *float64 `json:"context_window_size"`
+	MessageCount        *float64 `json:"message_count"`
+	MessagesToCompact   *float64 `json:"messages_to_compact"`
 }
 
 // Timestamp returns the payload timestamp, falling back to the current time

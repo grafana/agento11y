@@ -109,6 +109,8 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		hook.Stop(payload, cfg, logger)
 	case "sessionEnd":
 		hook.SessionEnd(payload, cfg, logger)
+	case "preCompact":
+		hook.PreCompact(payload, cfg, logger)
 	default:
 		logger.Printf("dispatch: unknown event %q", event)
 	}
