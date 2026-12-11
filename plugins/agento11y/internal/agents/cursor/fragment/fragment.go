@@ -17,6 +17,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -129,6 +130,12 @@ type Session struct {
 	// that takes the first as its parent and replaces it here, so the chain
 	// reads turn, compaction, compaction, turn.
 	PendingCompaction *PendingCompaction `json:"pendingCompaction,omitempty"`
+	// HandledCompactions are the latest compactions preCompact saved, oldest
+	// first. A preCompact Cursor delivers again for one of them is already
+	// exported or waits for the sweep, so it is skipped: exporting it again
+	// would count it twice, and a parent worked out from the session as it is
+	// now could change its edge or let a turn claim it a second time.
+	HandledCompactions []string `json:"handledCompactions,omitempty"`
 	// OpenGenerationID is the turn beforeSubmitPrompt opened and stop has not
 	// closed yet. Grok Build sends tool hooks with the conversation ID as their
 	// generation_id; see hook.Normalize.
@@ -139,9 +146,6 @@ type Session struct {
 // which turn may claim it.
 type PendingCompaction struct {
 	ID string `json:"id"`
-	// ParentID is the parent it was given, so a preCompact Cursor delivers
-	// again gets the same parent.
-	ParentID string `json:"parentId,omitempty"`
 	// RootTurnID is the turn the chain of unclaimed compactions follows. That
 	// turn never claims it, which would close a cycle.
 	RootTurnID string `json:"rootTurnId,omitempty"`
@@ -151,6 +155,15 @@ type PendingCompaction struct {
 	OpenTurnID string `json:"openTurnId,omitempty"`
 	// At is the preCompact event time.
 	At string `json:"at,omitempty"`
+}
+
+// MaxHandledCompactions caps Session.HandledCompactions. Cursor delivers a
+// preCompact again right away, if at all, so the latest few are enough.
+const MaxHandledCompactions = 32
+
+// HandledCompaction reports whether preCompact already saved compaction id.
+func (s *Session) HandledCompaction(id string) bool {
+	return s != nil && slices.Contains(s.HandledCompactions, id)
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.

@@ -85,21 +85,17 @@ func CompactionID(in CompactionInputs) string {
 // for the sessionEnd retry under its id; preCompact's own generation_id can
 // name a turn still in progress, which may never finish if the window closes
 // first. A compaction no turn has claimed yet comes after that turn, so a
-// second compaction follows it instead, and the same compaction delivered
-// again keeps the parent it was given.
+// second compaction follows it instead. preCompact never maps a compaction it
+// already handled again, so the pending one is never in itself.
 func CompactionParentID(in CompactionInputs) string {
 	s := in.Session
 	if s == nil {
 		return ""
 	}
-	switch pc := s.PendingCompaction; {
-	case pc == nil:
-		return s.LastGenerationID
-	case pc.ID == CompactionID(in):
-		return pc.ParentID
-	default:
+	if pc := s.PendingCompaction; pc != nil {
 		return pc.ID
 	}
+	return s.LastGenerationID
 }
 
 // MapCompaction builds the generation for one Cursor compaction.

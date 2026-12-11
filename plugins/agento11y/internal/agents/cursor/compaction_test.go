@@ -123,7 +123,7 @@ func TestHookPreCompactExportsCompactionGenerations(t *testing.T) {
 			send(preCompact("gen-2", "auto", "2026-11-02T09:10:30Z"))
 			finish("gen-2", "2026-11-02T09:10")
 			// The user runs /compact between turns. Cursor delivering the same
-			// payload twice must not give two different generations.
+			// payload twice must not export it twice.
 			manual := preCompact("gen-3", "manual", "2026-11-02T09:20:00Z")
 			send(manual)
 			send(manual)
@@ -138,15 +138,15 @@ func TestHookPreCompactExportsCompactionGenerations(t *testing.T) {
 			for _, g := range generations {
 				ids = append(ids, g["id"].(string))
 			}
-			if len(generations) != 7 {
-				t.Fatalf("exported %v, want 7 generations\nhook log:\n%s", ids, logs.String())
+			if len(generations) != 6 {
+				t.Fatalf("exported %v, want 6 generations\nhook log:\n%s", ids, logs.String())
 			}
-			turn1, auto, turn2, manual1, manual2, turn3, turn4 := generations[0], generations[1], generations[2], generations[3], generations[4], generations[5], generations[6]
+			turn1, auto, turn2, manual1, turn3, turn4 := generations[0], generations[1], generations[2], generations[3], generations[4], generations[5]
 			if turn1["id"] != "gen-1" || turn2["id"] != "gen-2" || turn3["id"] != "gen-3" || turn4["id"] != "gen-4" {
 				t.Fatalf("turn ids out of order: %v", ids)
 			}
-			if manual1["id"] != manual2["id"] {
-				t.Errorf("redelivered preCompact ids differ: %v vs %v", manual1["id"], manual2["id"])
+			if !strings.Contains(logs.String(), "already handled, skipping the repeated delivery") {
+				t.Errorf("redelivered preCompact was not skipped\nhook log:\n%s", logs.String())
 			}
 			if auto["id"] == manual1["id"] || strings.HasPrefix(auto["id"].(string), "gen-") {
 				t.Errorf("compaction ids = %v, %v", auto["id"], manual1["id"])

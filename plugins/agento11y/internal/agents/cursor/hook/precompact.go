@@ -27,7 +27,8 @@ import (
 // because Cursor reports neither. The mapped inputs are saved first and
 // removed once the export is confirmed, so a failed export is retried by the
 // sessionEnd sweep instead of being lost. The saved inputs include the session
-// as it was here, so the retry exports the same id, parent and model.
+// as it was here, so the retry exports the same id, parent and model. A
+// payload Cursor delivers again for a compaction already handled is skipped.
 func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 	if p.ConversationID == "" {
 		logger.Print("preCompact: missing conversation_id")
@@ -40,17 +41,23 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 
-	in := compactionInputs(p, fragment.LoadSession(p.ConversationID, logger), cfg)
-	id := mapper.CompactionID(in)
+	// The id comes from the payload alone.
+	id := mapper.CompactionID(compactionInputs(p, nil, cfg))
 	path := fragment.CompactionFilePath(p.ConversationID, id)
 	// The record's lock is held from the save to the delete or the metrics
 	// mark. A sweep in another hook takes the same lock, so it never exports
 	// a compaction this hook is still exporting, and this hook never writes
-	// back a record the sweep already exported and removed.
+	// back a record the sweep already exported and removed. A delivery of the
+	// same payload waits for it too, and then finds it handled.
 	locked := false
 	err := fragmentstore.WithFileLock(path, func() error {
 		locked = true
-		exportCompaction(p, cfg, in, path, transportErr, logger)
+		session := fragment.LoadSession(p.ConversationID, logger)
+		if session.HandledCompaction(id) {
+			logger.Printf("preCompact: compaction gen=%s already handled, skipping the repeated delivery", id)
+			return nil
+		}
+		exportCompaction(p, cfg, compactionInputs(p, session, cfg), path, transportErr, logger)
 		return nil
 	})
 	if !locked {
@@ -126,19 +133,15 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 }
 
 // pendingCompactionFor describes the compaction in for the session: its
-// parent, the turn its chain follows, which that turn must never claim, and
-// the turn in progress when it happened. A compaction Cursor delivers again
-// keeps what it was given.
+// the turn its chain follows, which that turn must never claim, and the turn
+// in progress when it happened.
 func pendingCompactionFor(in mapper.CompactionInputs, at string) fragment.PendingCompaction {
-	pc := fragment.PendingCompaction{ID: mapper.CompactionID(in), ParentID: mapper.CompactionParentID(in), At: at}
+	pc := fragment.PendingCompaction{ID: mapper.CompactionID(in), At: at}
 	s := in.Session
 	if s == nil {
 		return pc
 	}
 	if prev := s.PendingCompaction; prev != nil {
-		if prev.ID == pc.ID {
-			return *prev
-		}
 		pc.RootTurnID = prev.RootTurnID
 	} else {
 		pc.RootTurnID = s.LastGenerationID
@@ -148,10 +151,16 @@ func pendingCompactionFor(in mapper.CompactionInputs, at string) fragment.Pendin
 }
 
 // markPendingCompaction makes the compaction the parent the next turn, or
-// the next compaction, claims.
+// the next compaction, claims, and records it as handled.
 func markPendingCompaction(conversationID string, pc fragment.PendingCompaction, logger *log.Logger) {
 	if err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
 		s.PendingCompaction = &pc
+		if !s.HandledCompaction(pc.ID) {
+			s.HandledCompactions = append(s.HandledCompactions, pc.ID)
+			if over := len(s.HandledCompactions) - fragment.MaxHandledCompactions; over > 0 {
+				s.HandledCompactions = slices.Delete(s.HandledCompactions, 0, over)
+			}
+		}
 		return true
 	}); err != nil {
 		logger.Printf("preCompact: save session: %v", err)

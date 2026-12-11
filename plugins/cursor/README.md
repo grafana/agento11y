@@ -112,7 +112,7 @@ Cursor is now Grok Build, and its new agent runtime sends less in its hooks than
 
 ## Compactions
 
-When Grok Build compacts the context, on `/compact` or when the context fills up, its `preCompact` hook exports one extra generation tagged `cursor.call_kind=compaction`. Its metadata says whether it was `manual` or `auto` and how full the context was (`cursor.compaction.tokens_before`, `context_usage_percent`, `context_window_size`, `message_count`, `messages_to_compact`). The hook reports no summary and no token usage, so the generation has neither. It links to the last turn before it, and the next turn links to it.
+When Grok Build compacts the context, on `/compact` or when the context fills up, its `preCompact` hook exports one extra generation tagged `cursor.call_kind=compaction`. Its metadata says whether it was `manual` or `auto` and how full the context was (`cursor.compaction.tokens_before`, `context_usage_percent`, `context_window_size`, `message_count`, `messages_to_compact`). The hook reports no summary and no token usage, so the generation has neither. It links to the last turn before it, or to the compaction before it when two happen before the next turn, and the next turn links to it. A `preCompact` delivered again for the same compaction is not exported twice.
 
 Hooks wired by an older release do not include `preCompact`. Run `agento11y grok-build install` again to add it.
 
