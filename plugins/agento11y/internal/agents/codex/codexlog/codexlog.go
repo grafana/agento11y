@@ -88,6 +88,10 @@ type Record struct {
 	Timestamp string          `json:"timestamp"`
 	Type      string          `json:"type"`
 	Payload   json.RawMessage `json:"payload"`
+	// Line is the record's 1-based line in the rollout. A rollout is only
+	// ever appended to, so it stays the same across rereads and can key a
+	// record that carries no id of its own.
+	Line int `json:"-"`
 }
 
 // ScanOptions bounds one rollout scan.
@@ -141,9 +145,9 @@ func ScanRecords(path string, opts ScanOptions, visit func(Record) (bool, error)
 }
 
 // scanRecords is ScanRecords with a hook for skipped lines: when
-// SkipOversizedLines drops a line, skipped gets its first
+// SkipOversizedLines drops a line, skipped gets its line number and first
 // oversizedPrefixBytes and can stop the scan like visit.
-func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error), skipped func(prefix []byte) (bool, error)) error {
+func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error), skipped func(line int, prefix []byte) (bool, error)) error {
 	maxLine := opts.MaxLineBytes
 	if maxLine <= 0 {
 		maxLine = DefaultMaxLineBytes
@@ -173,7 +177,7 @@ func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error)
 		if tooLong {
 			if opts.SkipOversizedLines {
 				if skipped != nil {
-					if done, err := skipped(line); err != nil || done {
+					if done, err := skipped(lineNo, line); err != nil || done {
 						return err
 					}
 				}
@@ -191,6 +195,7 @@ func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error)
 			}
 			return fmt.Errorf("codexlog: line %d: %w", lineNo, err)
 		}
+		rec.Line = lineNo
 		done, err := visit(rec)
 		if err != nil {
 			return err
@@ -405,7 +410,7 @@ func ReadTokenUsageForTurn(path, turnID string, opts ScanOptions) (TokenSnapshot
 	// final count and is ignored. Before that, a skipped token_count, or a
 	// line of unknown type, may have been either, so the turn gets no usage
 	// rather than a wrong one.
-	skipped := func(prefix []byte) (bool, error) {
+	skipped := func(_ int, prefix []byte) (bool, error) {
 		recordType, payloadType := oversizedLineTypes(prefix)
 		switch {
 		case recordType == "turn_context":

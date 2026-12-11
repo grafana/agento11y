@@ -1,0 +1,275 @@
+package hook
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/config"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/mapper"
+)
+
+type exportedGeneration struct {
+	ID       string            `json:"id"`
+	Tags     map[string]string `json:"tags"`
+	Metadata map[string]any    `json:"metadata"`
+	Usage    map[string]any    `json:"usage"`
+	Parents  []string          `json:"parent_generation_ids"`
+	Raw      json.RawMessage   `json:"-"`
+}
+
+// generationSink collects every generation the hooks export, one slice per
+// Stop, through a local test server.
+type generationSink struct {
+	mu   sync.Mutex
+	gens []exportedGeneration
+}
+
+func (s *generationSink) take() []exportedGeneration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := s.gens
+	s.gens = nil
+	return out
+}
+
+func newGenerationSink(t *testing.T) *generationSink {
+	t.Helper()
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	sink := &generationSink{}
+	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read body", http.StatusBadRequest)
+			return
+		}
+		var req struct {
+			Generations []json.RawMessage `json:"generations"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Errorf("decode export body: %v", err)
+		}
+		sink.mu.Lock()
+		for _, raw := range req.Generations {
+			var g exportedGeneration
+			if err := json.Unmarshal(raw, &g); err != nil {
+				t.Errorf("decode generation: %v", err)
+			}
+			g.Raw = raw
+			sink.gens = append(sink.gens, g)
+		}
+		sink.mu.Unlock()
+		writeAcceptedGenerationResponse(t, w, body)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	return sink
+}
+
+func byKind(t *testing.T, gens []exportedGeneration) (turns, compactions []exportedGeneration) {
+	t.Helper()
+	for _, g := range gens {
+		if g.Tags[mapper.CallKindTag] == mapper.CallKindCompaction {
+			compactions = append(compactions, g)
+		} else {
+			turns = append(turns, g)
+		}
+	}
+	return turns, compactions
+}
+
+func appendLines(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.WriteString(strings.Join(lines, "\n") + "\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
+// An automatic compaction between model calls of a turn is exported at that
+// turn's Stop, beside the turn, with the turn as its parent. The summary
+// becomes the compaction's output and never the turn's prompt.
+func TestStopExportsInlineCompaction(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+	transcript := writeHookTranscript(t,
+		`{"type":"session_meta","payload":{"id":"acme"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-1","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"exec","call_id":"c1"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":229000,"output_tokens":1000,"total_tokens":230000},"last_token_usage":{"input_tokens":229000,"output_tokens":1000,"total_tokens":230000}}}}`,
+		`{"timestamp":"2026-11-02T09:10:00.000Z","type":"token_usage_record","payload":{"response_id":"resp_auto","turn_id":"turn-1","usage":{"input_tokens":230000,"cached_input_tokens":200000,"output_tokens":3000,"reasoning_output_tokens":100,"total_tokens":233000}}}`,
+		`{"timestamp":"2026-11-02T09:10:00.020Z","type":"compacted","payload":{"message":"Nordwind summary","replacement_history":[],"compaction_response_id":"resp_auto","window_number":1,"latest_token_usage_record":{"response_id":"resp_auto","turn_id":"turn-1","usage":{"input_tokens":230000,"cached_input_tokens":200000,"output_tokens":3000,"reasoning_output_tokens":100,"total_tokens":233000}}}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-1","model":"gpt-5.5"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":229000,"output_tokens":1000,"total_tokens":230000},"last_token_usage":{"total_tokens":20000}}}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":250000,"output_tokens":1500,"total_tokens":251500},"last_token_usage":{"input_tokens":21000,"output_tokens":500,"total_tokens":21500}}}}`,
+	)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "acme", TurnID: "turn-1", TranscriptPath: transcript, Model: "gpt-5.5", Prompt: "Ship the Acme release"}, cfg, logger)
+	PostCompact(Payload{HookEventName: "PostCompact", SessionID: "acme", TurnID: "turn-1", TranscriptPath: transcript, Model: "gpt-5.5", Trigger: "auto"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: "turn-1", TranscriptPath: transcript, Timestamp: "2026-11-02T09:11:00Z"}, cfg, logger)
+
+	turns, compactions := byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1)
+	turn, c := turns[0], compactions[0]
+
+	assert.Equal(t, mapper.GenerationID("acme", "turn-1"), turn.ID)
+	assert.Empty(t, turn.Parents, "a mid-turn compaction does not become the turn's parent")
+	assert.NotContains(t, string(turn.Raw), "Nordwind summary")
+	assert.Contains(t, string(turn.Raw), "Ship the Acme release")
+
+	assert.Equal(t, []string{turn.ID}, c.Parents)
+	assert.Equal(t, "auto", c.Metadata["codex.compaction.reason"])
+	assert.Equal(t, "hook", c.Metadata["codex.compaction.reason_source"])
+	assert.Equal(t, "hook", c.Metadata["codex.compaction.model_source"])
+	assert.EqualValues(t, 230000, jsonInt64(t, c.Metadata["codex.compaction.tokens_before"]))
+	assert.EqualValues(t, 20000, jsonInt64(t, c.Metadata["codex.compaction.tokens_after"]))
+	assert.EqualValues(t, 1, jsonInt64(t, c.Metadata["codex.compaction.window_number"]))
+	assert.EqualValues(t, 233000, jsonInt64(t, c.Usage["total_tokens"]))
+	assert.EqualValues(t, 200000, jsonInt64(t, c.Usage["cache_read_input_tokens"]))
+	assert.Contains(t, string(c.Raw), "Nordwind summary")
+
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	assert.Equal(t, []string{"compaction:resp_auto"}, sess.ExportedCompactions)
+	assert.NotContains(t, sess.Compactions, "turn-1", "the hook entry is dropped once exported")
+}
+
+// A manual /compact runs as a turn of its own and gets no Stop, so the next
+// turn's Stop exports it. That turn's parent is the compaction, the
+// compaction's parent is the turn before, and a later Stop does not send it
+// again.
+func TestStopExportsManualCompactionOnce(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t,
+		`{"type":"session_meta","payload":{"id":"acme"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-1","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":"done"}}`,
+		`{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":49000,"output_tokens":1000,"total_tokens":50000},"last_token_usage":{"input_tokens":49000,"output_tokens":1000,"total_tokens":50000}}}}`,
+	)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "acme", TurnID: "turn-1", TranscriptPath: transcript, Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: "turn-1", TranscriptPath: transcript}, cfg, logger)
+	turns, compactions := byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	require.Empty(t, compactions)
+
+	appendLines(t, transcript,
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1"}}`,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
+		`{"type":"token_usage_record","payload":{"response_id":"resp_manual","turn_id":"turn-2","usage":{"input_tokens":50000,"output_tokens":800,"total_tokens":50800}}}`,
+		`{"timestamp":"2026-11-02T10:00:00Z","type":"compacted","payload":{"message":"Nordwind summary","replacement_history":[],"compaction_response_id":"resp_manual","latest_token_usage_record":{"response_id":"resp_manual","turn_id":"turn-2","usage":{"input_tokens":50000,"output_tokens":800,"total_tokens":50800}}}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-5.5"}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-2"}}`,
+	)
+	PostCompact(Payload{HookEventName: "PostCompact", SessionID: "acme", TurnID: "turn-2", TranscriptPath: transcript, Model: "gpt-5.5", Trigger: "manual"}, cfg, logger)
+	appendLines(t, transcript,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-3"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-3","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "acme", TurnID: "turn-3", TranscriptPath: transcript, Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: "turn-3", TranscriptPath: transcript}, cfg, logger)
+
+	turns, compactions = byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1)
+	c := compactions[0]
+	assert.Equal(t, "manual", c.Metadata["codex.compaction.reason"])
+	assert.Equal(t, []string{mapper.GenerationID("acme", "turn-1")}, c.Parents)
+	assert.Equal(t, []string{c.ID}, turns[0].Parents, "the first turn after the compaction continues from it")
+	assert.EqualValues(t, 50800, jsonInt64(t, c.Usage["total_tokens"]))
+	assert.NotContains(t, string(c.Raw), "Nordwind summary", "metadata_only drops the summary")
+
+	appendLines(t, transcript,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-4"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-4","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "acme", TurnID: "turn-4", TranscriptPath: transcript, Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: "turn-4", TranscriptPath: transcript}, cfg, logger)
+	turns, compactions = byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	assert.Empty(t, compactions, "an exported compaction is not sent again")
+	assert.Empty(t, turns[0].Parents)
+}
+
+// A resumed session whose state was cleaned up still has its old compactions
+// in the rollout. They predate the new session state and are not sent.
+func TestStopSkipsCompactionsBeforeSessionState(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t,
+		`{"type":"turn_context","payload":{"turn_id":"turn-1"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+		`{"timestamp":"2026-10-01T08:00:00Z","type":"compacted","payload":{"message":"","compaction_response_id":"resp_old"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-9"}}`,
+		`{"type":"response_item","payload":{"type":"reasoning"}}`,
+	)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "resume", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "acme", TurnID: "turn-9", TranscriptPath: transcript, Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: "turn-9", TranscriptPath: transcript}, cfg, logger)
+	turns, compactions := byKind(t, sink.take())
+	require.Len(t, turns, 1)
+	assert.Empty(t, compactions)
+}
+
+// Codex starts a new session for /clear with SessionStart source clear. The
+// new session's first turn says so; later turns do not, and nothing links
+// back to the cleared session.
+func TestClearMarksFirstTurnOfNewSession(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "nordwind", Source: "clear", Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "nordwind", TurnID: "turn-1", Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "nordwind", TurnID: "turn-1"}, cfg, logger)
+	first := sink.take()
+	require.Len(t, first, 1)
+	assert.Equal(t, "clear", first[0].Metadata[mapper.MetaSessionStartSource])
+	assert.Empty(t, first[0].Parents)
+	assert.NotContains(t, first[0].Metadata, "codex.previous_session_id")
+
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "nordwind", TurnID: "turn-2", Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "nordwind", TurnID: "turn-2"}, cfg, logger)
+	second := sink.take()
+	require.Len(t, second, 1)
+	assert.NotContains(t, second[0].Metadata, mapper.MetaSessionStartSource)
+}
+
+// A plain new session (startup, which /new also uses) carries no start source.
+func TestStartupDoesNotMarkFirstTurn(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "lumen", Source: "startup"}, cfg, logger)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "lumen", TurnID: "turn-1", Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "lumen", TurnID: "turn-1"}, cfg, logger)
+	gens := sink.take()
+	require.Len(t, gens, 1)
+	assert.NotContains(t, gens[0].Metadata, mapper.MetaSessionStartSource)
+}

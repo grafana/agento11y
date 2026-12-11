@@ -57,7 +57,10 @@ type Inputs struct {
 	// Originator is the client named in the rollout's session_meta, such as
 	// "Codex Desktop". blank leaves the codex.originator tag unset.
 	Originator string
-	Now        time.Time
+	// CompactionParentID is the compaction this turn is the first turn after.
+	// It becomes a parent edge, so the graph reads turn, compaction, turn.
+	CompactionParentID string
+	Now                time.Time
 }
 
 type Mapped struct {
@@ -105,6 +108,16 @@ func Map(in Inputs) Mapped {
 		if title == "" {
 			title = conversationID
 		}
+	}
+
+	if id := strings.TrimSpace(in.CompactionParentID); id != "" {
+		parentIDs = append(parentIDs, id)
+	}
+	if src := strings.TrimSpace(frag.SessionStartSource); src != "" {
+		if metadata == nil {
+			metadata = map[string]any{}
+		}
+		metadata[MetaSessionStartSource] = src
 	}
 
 	tools := buildToolDefinitions(frag.Tools)
