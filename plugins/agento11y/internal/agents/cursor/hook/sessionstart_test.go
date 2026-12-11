@@ -97,3 +97,29 @@ func TestSessionStart_PayloadEmailWinsOverSignedInAccount(t *testing.T) {
 		t.Errorf("UserEmail = %q; want the payload email", got.UserEmail)
 	}
 }
+
+func TestSessionStart_FailedAccountLookupKeepsSavedEmail(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.New(&bytes.Buffer{}, "", 0)
+
+	if err := fragment.SaveSession(fragment.Session{
+		ConversationID: "conv",
+		UserEmail:      "seat@example.com",
+	}); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+
+	SessionStart(Payload{
+		HookEventName:  "sessionStart",
+		ConversationID: "conv",
+		CursorVersion:  "headless",
+	}, logger)
+
+	got := fragment.LoadSession("conv", logger)
+	if got == nil {
+		t.Fatal("expected session")
+	}
+	if got.UserEmail != "seat@example.com" {
+		t.Errorf("UserEmail = %q; want the email beforeSubmit saved", got.UserEmail)
+	}
+}

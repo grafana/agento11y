@@ -34,7 +34,10 @@ func SessionStart(p Payload, logger *log.Logger) {
 	// keep a title that beforeSubmit already stamped).
 	err := fragment.UpdateSession(p.ConversationID, logger, func(s *fragment.Session) bool {
 		s.WorkspaceRoots = p.WorkspaceRoots
-		s.UserEmail = payloadUserEmail(p)
+		// A failed account lookup must not clear an email beforeSubmit saved.
+		if email := payloadUserEmail(p); email != "" {
+			s.UserEmail = email
+		}
 		s.CursorVersion = p.CursorVersion
 		s.IsBackgroundAgent = p.IsBackgroundAgent
 		if ts := p.ResolvedTimestamp(); ts != "" {
