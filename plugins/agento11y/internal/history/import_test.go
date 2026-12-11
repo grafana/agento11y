@@ -7,6 +7,7 @@ import (
 	"iter"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1011,5 +1012,48 @@ func TestBuildPlansCoversEveryAgentAndKeepsGoingPastAFailure(t *testing.T) {
 	cancel()
 	if _, err := BuildPlans(ctx, nil, NewFilter()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled context must stop planning, got %v", err)
+	}
+}
+
+// TestBuildPlansDiscoversAgentsConcurrently holds each agent's discovery open
+// until every agent has started. Planning one agent after another would never
+// start the second, and the first preview would time out.
+func TestBuildPlansDiscoversAgentsConcurrently(t *testing.T) {
+	isolateRegistry(t)
+	agents := []AgentID{AgentClaudeCode, AgentCodex}
+	var started sync.WaitGroup
+	started.Add(len(agents))
+	allStarted := make(chan struct{})
+	go func() { started.Wait(); close(allStarted) }()
+	for _, id := range agents {
+		root := t.TempDir()
+		setModTime(t, writeFile(t, filepath.Join(root, string(id)+".jsonl"), "x"), time.Now().Add(-time.Hour))
+		Register(AgentSpec{ID: id, DisplayName: string(id)}, func() Importer {
+			return &stubImporter{
+				roots: []string{root},
+				preview: func(_ context.Context, path string) (SessionPreview, bool, error) {
+					started.Done()
+					select {
+					case <-allStarted:
+						return SessionPreview{SessionID: filepath.Base(path)}, true, nil
+					case <-time.After(5 * time.Second):
+						return SessionPreview{}, false, errors.New("the other agent never started")
+					}
+				},
+			}
+		})
+	}
+
+	plans, err := BuildPlans(context.Background(), agents, NewFilter())
+	if err != nil {
+		t.Fatalf("BuildPlans: %v", err)
+	}
+	for i, plan := range plans {
+		if plan.Agent != agents[i] {
+			t.Fatalf("plans[%d] is %s, want %s: plans must keep the agents' order", i, plan.Agent, agents[i])
+		}
+		if len(plan.Sessions) != 1 || len(plan.Warnings) != 0 {
+			t.Fatalf("%s: sessions=%d warnings=%v; its discovery did not overlap the other's", plan.Agent, len(plan.Sessions), plan.Warnings)
+		}
 	}
 }

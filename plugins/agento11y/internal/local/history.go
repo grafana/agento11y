@@ -251,13 +251,16 @@ func formatHistoryTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-// historyPlanAgent is one agent's share of a plan.
+// historyPlanAgent is one agent's share of a plan. Warnings are that agent's
+// discovery warnings, so an agent whose sources could not be read is told
+// apart from one that has no history.
 type historyPlanAgent struct {
-	Agent       string `json:"agent"`
-	DisplayName string `json:"display_name"`
-	Sessions    int    `json:"sessions"`
-	Turns       int    `json:"turns"`
-	ApproxTurns bool   `json:"approx_turns"`
+	Agent       string   `json:"agent"`
+	DisplayName string   `json:"display_name"`
+	Sessions    int      `json:"sessions"`
+	Turns       int      `json:"turns"`
+	ApproxTurns bool     `json:"approx_turns"`
+	Warnings    []string `json:"warnings"`
 }
 
 // handleHistoryPlan runs metadata-only discovery and returns what an import
@@ -287,7 +290,12 @@ func (s *Server) handleHistoryPlan(w http.ResponseWriter, r *http.Request) {
 	summaries := make([]historyPlanAgent, 0, len(plans))
 	for _, plan := range plans {
 		spec, _ := history.Spec(plan.Agent)
-		summary := historyPlanAgent{Agent: string(plan.Agent), DisplayName: spec.DisplayName, Sessions: len(plan.Sessions)}
+		summary := historyPlanAgent{
+			Agent:       string(plan.Agent),
+			DisplayName: spec.DisplayName,
+			Sessions:    len(plan.Sessions),
+			Warnings:    append([]string{}, plan.Warnings...),
+		}
 		for _, sess := range plan.Sessions {
 			summary.Turns += sess.TurnCount
 			summary.ApproxTurns = summary.ApproxTurns || sess.ApproxTurns

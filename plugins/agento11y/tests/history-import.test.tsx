@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localDateStartISO } from '../internal/local/web/src/history-date-picker';
 import {
@@ -6,6 +6,7 @@ import {
   HistoryImportBanner,
   type ImportRunView,
   SettingsHistoryTab,
+  useHistoryImport,
 } from '../internal/local/web/src/settings-screen';
 import type { HistoryOffer, HistoryPlan } from '../internal/local/web/src/types';
 
@@ -133,7 +134,7 @@ describe('HistoryImportBanner', () => {
   });
 
   // Dismissing with no agent silences every offer, which is what "Not now"
-  // means on a banner that shows one agent at a time.
+  // means on a banner that offers every agent at once.
   it('dismisses every offer from Not now', () => {
     const history = historyImport();
     render(<HistoryImportBanner history={history} />);
@@ -505,6 +506,26 @@ describe('importing every agent at once', () => {
     expect(history.start).toHaveBeenCalledWith('', {});
   });
 
+  it('tells an agent whose sources could not be read from one with no history', async () => {
+    const warning = 'codex: discovery failed: permission denied';
+    const body = allAgentsPlan();
+    body.warnings = [warning];
+    body.agents = (body.agents || []).map((a) =>
+      a.agent === 'codex' ? { ...a, sessions: 0, turns: 0, warnings: [warning] } : a,
+    );
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(body)));
+    render(<SettingsHistoryTab history={multiAgentHistory()} />);
+
+    const byAgent = await screen.findByRole('list', { name: 'Sessions by agent' });
+    const rows = within(byAgent)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent);
+    expect(rows).toContain('Codex · could not be read (see warnings)');
+    expect(rows).toContain('Pi · nothing found');
+    const warnings = screen.getByRole('list', { name: 'Scan warnings' });
+    expect(within(warnings).getByText(warning)).toBeTruthy();
+  });
+
   it('keeps a single registered agent selected by name', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(plan('2020-01-10T12:00:00Z', 1))));
     render(<SettingsHistoryTab history={settingsHistory()} />);
@@ -547,5 +568,29 @@ describe('importing every agent at once', () => {
       'Claude Code: 4 imported · 0 already imported · 0 failed',
       'Codex: 1 imported · 1 already imported · 0 failed',
     ]);
+  });
+});
+
+describe('useHistoryImport', () => {
+  // A run over several agents answers each agent's offer as that agent
+  // finishes, so a run that stops early has still changed the offers.
+  it.each(['completed', 'cancelled', 'failed'])('reloads the offers once a run is %s', async (status) => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) =>
+      Promise.resolve(response(String(input).includes('/offer') ? { offers: [] } : { agents: [] })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const offerCalls = () => fetchMock.mock.calls.filter(([input]) => String(input).includes('/offer')).length;
+
+    const view = renderHook(({ live }) => useHistoryImport(live), {
+      initialProps: { live: null as ImportRunView | null },
+    });
+    await waitFor(() => expect(offerCalls()).toBe(1));
+
+    view.rerender({ live: run({ status: 'running' }) });
+    await act(async () => {});
+    expect(offerCalls()).toBe(1);
+
+    view.rerender({ live: run({ status }) });
+    await waitFor(() => expect(offerCalls()).toBe(2));
   });
 });

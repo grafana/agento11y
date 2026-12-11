@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -73,7 +74,14 @@ func BuildPlan(ctx context.Context, opts PlanOptions) (ImportPlan, error) {
 	}, nil
 }
 
-// BuildPlans runs [BuildPlan] for each agent, in order. An empty agents list
+// planAgentWorkers is how many agents [BuildPlans] discovers at once. Each
+// discovery already previews up to [previewWorkers] files in parallel, so a
+// small cap overlaps the agents' walks without multiplying the open files
+// past what a laptop's disk queue handles.
+const planAgentWorkers = 3
+
+// BuildPlans runs [BuildPlan] for each agent, a few agents at a time, and
+// returns the plans in the order the agents were given. An empty agents list
 // means every registered agent. An agent whose discovery fails gets a plan
 // with no sessions and the failure as its warning, so one broken source does
 // not hide every other agent's history. Only cancellation is returned as an
@@ -82,19 +90,29 @@ func BuildPlans(ctx context.Context, agents []AgentID, filter Filter) ([]ImportP
 	if len(agents) == 0 {
 		agents = AgentIDs()
 	}
-	plans := make([]ImportPlan, 0, len(agents))
-	for _, agent := range agents {
-		if err := ctx.Err(); err != nil {
-			return plans, err
-		}
-		plan, err := BuildPlan(ctx, PlanOptions{Agent: agent, Filter: filter})
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return plans, ctxErr
+	plans := make([]ImportPlan, len(agents))
+	slots := make(chan struct{}, planAgentWorkers)
+	var wg sync.WaitGroup
+	for i, agent := range agents {
+		wg.Go(func() {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
 			}
-			plan = ImportPlan{Agent: agent, Warnings: []string{fmt.Sprintf("%s: discovery failed: %v", agent, err)}}
-		}
-		plans = append(plans, plan)
+			defer func() { <-slots }()
+			plan, err := BuildPlan(ctx, PlanOptions{Agent: agent, Filter: filter})
+			if err != nil {
+				plan = ImportPlan{Agent: agent, Warnings: []string{fmt.Sprintf("%s: discovery failed: %v", agent, err)}}
+			}
+			plans[i] = plan
+		})
+	}
+	wg.Wait()
+	// A discovery cut short by cancellation fails like a broken source would,
+	// so the context, not the plans, says whether the result is complete.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return plans, nil
 }
