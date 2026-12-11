@@ -87,10 +87,12 @@ agento11y local show --json -- "$conv_id" \
 When scripting over `--json` output, both `local show --json` and
 `local cost --json -- "$conv_id"` expose the conversation ID as top-level `.id`
 (not `.conversation_id`), and `local show --json` exposes each turn's ID as
-`.generations[].generation_id`. In Claude Code transcripts, `tool_result.name`
-is often empty -- join `tool_result.tool_call_id` to `tool_call.id` in
-occurrence order, and report the outcome as unknown if a reused ID makes it
-ambiguous which call produced which result.
+`.generations[].generation_id`. A `tool_call` emitted in turn `i`'s `output`
+typically has its `tool_result` recorded in turn `i + 1`'s `input` (not on
+turn `i`), and in Claude Code transcripts `tool_result.name` is often empty --
+match `tool_result.tool_call_id` across subsequent turns' `input` in
+occurrence order, and report the outcome as unknown if no result appears in a
+later turn or a reused ID is ambiguous.
 
 Optionally pull recorded token usage to prioritize expensive matches. Project
 `local cost --query` to IDs and counts only (omitting `title`, which can hold
