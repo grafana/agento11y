@@ -162,18 +162,36 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 // claimCompactionParent makes the compaction no turn has claimed yet this
 // turn's parent and returns its id, or "" when there is none. The parent is
 // decided here, once, and kept on the fragment, so the export stop makes and
-// a later sessionEnd retry carry the same edge. The turn the compaction's
-// chain follows never claims it, as that would close a cycle.
+// a later sessionEnd retry carry the same edge. Only a turn the compaction
+// belongs to may claim it; see mayClaimCompaction.
 func claimCompactionParent(frag *fragment.Fragment, logger *log.Logger) string {
 	if len(frag.ParentGenerationIDs) > 0 {
 		return ""
 	}
 	session := fragment.LoadSession(frag.ConversationID, logger)
-	if session == nil || session.PendingCompaction == nil || session.PendingCompaction.RootTurnID == frag.GenerationID {
+	if session == nil || session.PendingCompaction == nil || !mayClaimCompaction(frag, session.PendingCompaction) {
 		return ""
 	}
 	frag.ParentGenerationIDs = []string{session.PendingCompaction.ID}
 	return session.PendingCompaction.ID
+}
+
+// mayClaimCompaction reports whether a turn may take a pending compaction as
+// its parent. The turn the compaction's chain follows never may, as that
+// would close a cycle. Otherwise the turn in progress when it happened may,
+// and so may one that did not start before it. A turn that started earlier,
+// such as a stop that arrives after the next turn was submitted, may not.
+// When either time is unknown the turn may, as it always could before.
+func mayClaimCompaction(frag *fragment.Fragment, pc *fragment.PendingCompaction) bool {
+	if frag.GenerationID == pc.RootTurnID {
+		return false
+	}
+	if frag.GenerationID == pc.OpenTurnID {
+		return true
+	}
+	startedAt := timeutil.ParseTimestamp(frag.StartedAt, time.Time{})
+	compactedAt := timeutil.ParseTimestamp(pc.At, time.Time{})
+	return startedAt.IsZero() || compactedAt.IsZero() || !startedAt.Before(compactedAt)
 }
 
 // releasePendingCompaction clears the compaction a turn just claimed, so the

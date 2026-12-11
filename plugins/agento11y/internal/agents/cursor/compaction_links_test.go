@@ -385,3 +385,84 @@ func TestHookSweepClosesTheOpenTurnWhenACompactionIsLocked(t *testing.T) {
 	}
 	h.assertNoCycles()
 }
+
+// With two stranded turns after a compaction, the one in progress when it
+// happened claims it, not the newer one. When that turn is the one the
+// compaction follows, it cannot claim, and the next turn after the
+// compaction does.
+func TestHookSweepGivesTheCompactionToTheTurnItBelongsTo(t *testing.T) {
+	t.Run("open turn first", func(t *testing.T) {
+		h := newLinkHarness(t, "conv-acme")
+		h.turn("gen-1", "2026-11-13T09:00")
+		h.submit("gen-2", "2026-11-13T09:10")
+		h.compact("gen-2", "2026-11-13T09:10:30Z", 150000)
+		// The window crashed; the chat is reopened and crashes again.
+		h.submit("gen-3", "2026-11-13T09:20")
+		h.sessionEnd("2026-11-13T09:25:00Z")
+
+		order, byID, _ := h.exported()
+		if len(order) != 4 {
+			t.Fatalf("exported %v\nhook log:\n%s", order, h.logs.String())
+		}
+		compaction := order[1]
+		if got := parentIDs(byID["gen-2"]); !reflect.DeepEqual(got, []string{compaction}) {
+			t.Errorf("gen-2 parents = %v, want the compaction %s", got, compaction)
+		}
+		if got := parentIDs(byID["gen-3"]); len(got) != 0 {
+			t.Errorf("gen-3 parents = %v, want none", got)
+		}
+		h.assertNoCycles()
+	})
+	t.Run("falls through past the turn it follows", func(t *testing.T) {
+		h := newLinkHarness(t, "conv-nordwind")
+		h.turn("gen-1", "2026-11-13T10:00")
+		h.submit("gen-2", "2026-11-13T10:10")
+		// The first sweep fails, so gen-2 stays the open turn.
+		h.setReject(func(g map[string]any) bool { return g["id"] == "gen-2" })
+		h.sessionEnd("2026-11-13T10:15:00Z")
+		h.setReject(nil)
+		h.compact("gen-2", "2026-11-13T11:00:00Z", 120000)
+		h.submit("gen-3", "2026-11-13T11:05")
+		h.sessionEnd("2026-11-13T11:10:00Z")
+
+		order, byID, _ := h.exported()
+		if len(order) != 4 {
+			t.Fatalf("exported %v\nhook log:\n%s", order, h.logs.String())
+		}
+		compaction := order[1]
+		if got := parentIDs(byID[compaction]); !reflect.DeepEqual(got, []string{"gen-2"}) {
+			t.Errorf("compaction parents = %v, want gen-2", got)
+		}
+		if got := parentIDs(byID["gen-3"]); !reflect.DeepEqual(got, []string{compaction}) {
+			t.Errorf("gen-3 parents = %v, want the compaction %s", got, compaction)
+		}
+		h.assertNoCycles()
+	})
+}
+
+// A stop that arrives late, after the next turn was submitted and compacted,
+// does not take that turn's compaction.
+func TestHookLateStopDoesNotClaimTheNextTurnsCompaction(t *testing.T) {
+	h := newLinkHarness(t, "conv-birke")
+	h.submit("gen-1", "2026-11-14T08:00")
+	h.submit("gen-2", "2026-11-14T08:05")
+	h.compact("gen-2", "2026-11-14T08:05:30Z", 160000)
+	h.stop("gen-1", "2026-11-14T08:00")
+	h.stop("gen-2", "2026-11-14T08:05")
+
+	order, byID, _ := h.exported()
+	if len(order) != 3 {
+		t.Fatalf("exported %v\nhook log:\n%s", order, h.logs.String())
+	}
+	compaction := order[0]
+	if !isCompactionGeneration(byID[compaction]) {
+		t.Fatalf("first export %s is not the compaction: %v", compaction, order)
+	}
+	if got := parentIDs(byID["gen-1"]); len(got) != 0 {
+		t.Errorf("late gen-1 parents = %v, want none", got)
+	}
+	if got := parentIDs(byID["gen-2"]); !reflect.DeepEqual(got, []string{compaction}) {
+		t.Errorf("gen-2 parents = %v, want the compaction %s", got, compaction)
+	}
+	h.assertNoCycles()
+}

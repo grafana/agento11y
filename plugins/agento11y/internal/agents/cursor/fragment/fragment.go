@@ -149,9 +149,8 @@ type PendingCompaction struct {
 	// RootTurnID is the turn the chain of unclaimed compactions follows. That
 	// turn never claims it, which would close a cycle.
 	RootTurnID string `json:"rootTurnId,omitempty"`
-	// OpenTurnID is the turn in progress when it happened, if any. The
-	// sessionEnd sweep lets a stranded turn claim it only when it is that
-	// turn or started after At.
+	// OpenTurnID is the turn in progress when it happened, if any. Only that
+	// turn or one that did not start before At may claim it.
 	OpenTurnID string `json:"openTurnId,omitempty"`
 	// At is the preCompact event time.
 	At string `json:"at,omitempty"`

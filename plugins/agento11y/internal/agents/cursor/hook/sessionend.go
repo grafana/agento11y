@@ -230,49 +230,68 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 }
 
 // claimCompactionForStrandedTurn gives the compaction no turn has claimed yet
-// to the newest stranded turn that never reached stop, as stop would have.
-// Only a turn the compaction belongs to may take it: the one in progress when
-// it happened, or one started after it. A turn an earlier failed sweep left
-// behind is older, and the compaction stays for the next stop. The parent is
-// saved on the fragment before the sweep exports it, so a retried sweep
-// carries the same edge. A turn stop saw already had its parent decided
-// there.
+// to a stranded turn that never reached stop, as stop would have: the turn in
+// progress when it happened, else the earliest one started after it. A turn
+// that may not take it, such as one an earlier failed sweep left behind, is
+// passed over for the next. The parent is saved on the fragment before the
+// sweep exports it, so a retried sweep carries the same edge. A turn stop saw
+// already had its parent decided there.
 func claimCompactionForStrandedTurn(conversationID string, ids []string, logger *log.Logger) {
 	session := fragment.LoadSession(conversationID, logger)
 	if session == nil || session.PendingCompaction == nil {
 		return
 	}
 	pc := session.PendingCompaction
-	compactedAt := timeutil.ParseTimestamp(pc.At, time.Time{})
-	var newest *fragment.Fragment
-	var newestAt time.Time
+	var candidates []*fragment.Fragment
 	for _, gid := range ids {
 		frag := fragment.LoadTolerant(conversationID, gid, logger)
-		if frag == nil || frag.PendingStop != nil || isThoughtOnlyFragment(frag) {
+		if frag == nil || frag.PendingStop != nil || len(frag.ParentGenerationIDs) > 0 || isThoughtOnlyFragment(frag) {
 			continue
 		}
-		startedAt := timeutil.ParseTimestamp(frag.StartedAt, time.Time{})
-		startedAfter := !compactedAt.IsZero() && !startedAt.IsZero() && !startedAt.Before(compactedAt)
-		if frag.GenerationID != pc.OpenTurnID && !startedAfter {
+		if mayClaimCompaction(frag, pc) {
+			candidates = append(candidates, frag)
+		}
+	}
+	slices.SortStableFunc(candidates, func(a, b *fragment.Fragment) int {
+		if c := boolOrder(a.GenerationID == pc.OpenTurnID, b.GenerationID == pc.OpenTurnID); c != 0 {
+			return c
+		}
+		return compareStart(a, b)
+	})
+	for _, frag := range candidates {
+		claimed := claimCompactionParent(frag, logger)
+		if claimed == "" {
 			continue
 		}
-		at := timeutil.ParseTimestamp(frag.LastEventAt, time.Time{})
-		if newest == nil || at.After(newestAt) {
-			newest, newestAt = frag, at
+		if err := fragment.Save(frag); err != nil {
+			logger.Printf("sessionEnd: save compaction parent gen=%s: %v", frag.GenerationID, err)
+			return
 		}
-	}
-	if newest == nil {
+		releasePendingCompaction(conversationID, claimed, logger)
 		return
 	}
-	claimed := claimCompactionParent(newest, logger)
-	if claimed == "" {
-		return
+}
+
+// boolOrder sorts true before false.
+func boolOrder(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	default:
+		return 1
 	}
-	if err := fragment.Save(newest); err != nil {
-		logger.Printf("sessionEnd: save compaction parent gen=%s: %v", newest.GenerationID, err)
-		return
+}
+
+// compareStart orders turns by start, those with no known start last.
+func compareStart(a, b *fragment.Fragment) int {
+	at := timeutil.ParseTimestamp(a.StartedAt, time.Time{})
+	bt := timeutil.ParseTimestamp(b.StartedAt, time.Time{})
+	if at.IsZero() || bt.IsZero() {
+		return boolOrder(!at.IsZero(), !bt.IsZero())
 	}
-	releasePendingCompaction(conversationID, claimed, logger)
+	return at.Compare(bt)
 }
 
 // Emitted fragments must remain on disk until the caller confirms the batch.
