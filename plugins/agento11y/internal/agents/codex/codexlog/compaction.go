@@ -56,6 +56,10 @@ type Compaction struct {
 	// compaction ran in the middle of a turn, which then continues on the
 	// compacted history.
 	NextTurnID string
+	// PreviousKey is the Key of the compaction just before this one when no
+	// model activity came between them, as with /compact run twice. This
+	// compaction continues from that one rather than from PreviousTurnID.
+	PreviousKey string
 }
 
 // Key identifies the compaction within its session, stable across rereads of
@@ -369,6 +373,9 @@ func (r *compactionReader) addCompaction(c Compaction, line int) {
 		c.PreviousTurnID = st.LastActiveTurn
 	}
 	c.TokensBefore = st.LastContext
+	if n := len(st.Pending); n > 0 {
+		c.PreviousKey = st.Pending[n-1].Key()
+	}
 	st.Pending = append(st.Pending, c)
 	// The compaction's turn continues on the compacted history.
 	if st.ActiveTurnID != c.TurnID {

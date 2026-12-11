@@ -600,3 +600,84 @@ func TestStopSendsCompactionWhosePostCompactRecreatedTheState(t *testing.T) {
 	assert.Equal(t, "hook", compactions[0].Metadata["codex.compaction.reason_source"])
 	assert.Equal(t, []string{compactions[0].ID}, turns[0].Parents)
 }
+
+// assertLinkGraph checks the parent edges of everything a test exported: each
+// parent is a generation that was exported, and following parents never comes
+// back to where it started.
+func assertLinkGraph(t *testing.T, gens []exportedGeneration) {
+	t.Helper()
+	parents := map[string][]string{}
+	for _, g := range gens {
+		parents[g.ID] = g.Parents
+	}
+	for _, g := range gens {
+		for _, p := range g.Parents {
+			_, ok := parents[p]
+			assert.True(t, ok, "generation %s has a parent %s that was never exported", g.ID, p)
+		}
+	}
+	const (
+		visiting = 1
+		done     = 2
+	)
+	state := map[string]int{}
+	var visit func(id string) bool
+	visit = func(id string) bool {
+		switch state[id] {
+		case visiting:
+			return false
+		case done:
+			return true
+		}
+		state[id] = visiting
+		for _, p := range parents[id] {
+			if !visit(p) {
+				return false
+			}
+		}
+		state[id] = done
+		return true
+	}
+	for id := range parents {
+		assert.True(t, visit(id), "the parent edges from %s form a cycle", id)
+	}
+}
+
+func manualCompactionLines(turnID, responseID, ts string) []string {
+	return []string{
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"` + turnID + `"}}`,
+		`{"type":"token_usage_record","payload":{"response_id":"` + responseID + `","turn_id":"` + turnID + `","usage":{"input_tokens":50000,"output_tokens":800,"total_tokens":50800}}}`,
+		`{"timestamp":"` + ts + `","type":"compacted","payload":{"message":"","compaction_response_id":"` + responseID + `","latest_token_usage_record":{"response_id":"` + responseID + `","turn_id":"` + turnID + `","usage":{"input_tokens":50000,"output_tokens":800,"total_tokens":50800}}}}`,
+		`{"type":"turn_context","payload":{"turn_id":"` + turnID + `","model":"gpt-5.5"}}`,
+		`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"` + turnID + `"}}`,
+	}
+}
+
+// Two compactions with no model activity between them, such as /compact run
+// twice, form a chain: the turn before, the first compaction, the second, and
+// the next turn. Neither compaction is left as a dead end.
+func TestStopChainsConsecutiveCompactions(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, turnLines("turn-1")...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	all := sink.take()
+
+	appendLines(t, transcript, manualCompactionLines("turn-2", "resp_first", "2026-11-02T10:00:00Z")...)
+	appendLines(t, transcript, manualCompactionLines("turn-3", "resp_second", "2026-11-02T10:01:00Z")...)
+	appendLines(t, transcript, turnLines("turn-4")...)
+	runTurn(t, "acme", "turn-4", transcript, cfg, logger)
+	gens := sink.take()
+	all = append(all, gens...)
+
+	turns, compactions := byKind(t, gens)
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 2)
+	first, second := compactions[0], compactions[1]
+	assert.Equal(t, []string{mapper.GenerationID("acme", "turn-1")}, first.Parents)
+	assert.Equal(t, []string{first.ID}, second.Parents, "the second compaction continues from the first")
+	assert.Equal(t, []string{second.ID}, turns[0].Parents)
+	assertLinkGraph(t, all)
+}

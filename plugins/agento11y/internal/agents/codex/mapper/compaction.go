@@ -63,12 +63,18 @@ type CompactionInputs struct {
 // CompactionID is the generation id of a compaction. It hashes the session and
 // the compaction's key, so every reread of the rollout gives the same id.
 func CompactionID(sessionID string, c codexlog.Compaction) string {
-	return mapperutil.DeterministicID("codex", sessionID, c.Key())
+	return CompactionKeyID(sessionID, c.Key())
+}
+
+// CompactionKeyID is [CompactionID] from a compaction's key.
+func CompactionKeyID(sessionID, key string) string {
+	return mapperutil.DeterministicID("codex", sessionID, key)
 }
 
 // MapCompaction builds the generation for one compaction, the way OpenCode
 // exports its compactions: no input, the summary as the output, the
-// compaction call's own usage, and a parent edge to the turn before.
+// compaction call's own usage, and a parent edge to the turn before, or to
+// the compaction before when nothing ran between the two.
 func MapCompaction(in CompactionInputs) Mapped {
 	sess := in.Session
 	c := in.Compaction
@@ -135,7 +141,10 @@ func MapCompaction(in CompactionInputs) Mapped {
 	}
 
 	var parentIDs []string
-	if c.PreviousTurnID != "" {
+	switch {
+	case c.PreviousKey != "":
+		parentIDs = []string{CompactionKeyID(sess.SessionID, c.PreviousKey)}
+	case c.PreviousTurnID != "":
 		parentIDs = []string{GenerationID(sess.SessionID, c.PreviousTurnID)}
 	}
 
@@ -239,8 +248,9 @@ func compactionReason(in CompactionInputs) (reason, source string) {
 }
 
 // FollowingCompaction returns the id of the compaction the turn continues
-// from, when the turn is the first one after it. A compaction in the middle of
-// a turn gets no such edge: that turn is already its parent.
+// from, when the turn is the first one after it. Of several compactions in a
+// row it is the last, which chains to the ones before. A compaction in the
+// middle of a turn gets no such edge: that turn is already its parent.
 func FollowingCompaction(sessionID, turnID string, compactions []codexlog.Compaction) string {
 	id := ""
 	for _, c := range compactions {
