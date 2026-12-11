@@ -161,6 +161,19 @@ func TestSessionEndRemovesStrandedTurnFiles(t *testing.T) {
 	if got := fragment.LoadTolerant("sess", "turn-000001", logger); got != nil {
 		t.Fatalf("expected fragment deleted, got %+v", got)
 	}
+	// Only the turn numbering outlives the session, so a resume does not
+	// reuse turn ids.
+	got := fragment.LoadSessionTolerant("sess", logger)
+	if got == nil || got.ActiveTurnID != "" || got.NextTurnIndex != 1 || got.TurnMarks != nil {
+		t.Fatalf("expected only the turn numbering kept, got %+v", got)
+	}
+}
+
+func TestSessionEndDeletesSessionWithoutTurns(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.New(io.Discard, "", 0)
+	SessionStart(Payload{HookEventNameJSON: "SessionStart", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:00Z"`)}, config.Config{}, logger)
+	SessionEnd(Payload{HookEventNameJSON: "SessionEnd", SessionIDJSON: "sess"}, config.Config{}, logger)
 	if got := fragment.LoadSessionTolerant("sess", logger); got != nil {
 		t.Fatalf("expected session deleted, got %+v", got)
 	}

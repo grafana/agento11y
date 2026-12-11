@@ -724,3 +724,19 @@ func TestRejectedCompactionDoesNotStallTheScan(t *testing.T) {
 	require.Len(t, compactions, 1, "the compaction behind the rejected one is reached")
 	assert.Equal(t, compactionID("cmp-behind"), compactions[0].ID)
 }
+
+// A session whose transcript was never read still ends with turns. A resume
+// goes on numbering them, so no turn id of the earlier life is reused.
+func TestResumeWithoutTranscriptKeepsTurnNumbering(t *testing.T) {
+	rec, _, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	runTurn(cfg, logger, "", "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	endSession(cfg, logger, "2026-05-18T12:01:00Z")
+	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
+	runTurn(cfg, logger, "", "keep going", "2026-05-18T12:10:01Z", "2026-05-18T12:10:30Z")
+	gens, _ := rec.take()
+	require.Len(t, gens, 2)
+	assert.NotEqual(t, gens[0].ID, gens[1].ID)
+	assert.Equal(t, turnGenID(2), gens[1].ID)
+}

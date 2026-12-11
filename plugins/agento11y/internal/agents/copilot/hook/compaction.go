@@ -317,8 +317,8 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 	return done, allSent
 }
 
-// carriedSession is what sessionEnd keeps of a session that has read its
-// transcript: where the scan stopped and what it exported. A resume
+// carriedSession is what sessionEnd keeps of a session for a resume: its turn
+// numbering, where the transcript scan stopped and what it exported. A resume
 // (copilot --resume) writes to the same events.jsonl under the same session
 // id; without the cursor its first Stops would spend their budget rereading
 // the earlier life and miss the new compactions. StartedAt stays the first
@@ -326,14 +326,22 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 // NextTurnIndex stays too, so the resumed turns go on numbering instead of
 // reusing the ids of the turns in TurnMarks: a compaction from the earlier
 // life can have such a turn as its parent and the next turn as its child,
-// and a reused id would make that turn its own ancestor. The rest of the
-// state belongs to one life and is dropped, as before. Nil when nothing was
-// scanned: the session state is then deleted.
+// and a reused id would make that turn its own ancestor. The numbering is
+// kept even when no transcript was read: a reused id would also overwrite
+// the earlier turn's generation. The rest of the state belongs to one life
+// and is dropped, as before. Nil when the session has neither a scan nor a
+// turn: the session state is then deleted.
+//
+// The stale-state cleanup still removes this file after a day idle, so a
+// resume after that starts over as a new session would.
 func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, sent []plannedCompaction) *fragment.Session {
 	if scan == nil {
 		scan = s.CompactionScan
 	}
-	if scan == nil || scan.Path == "" {
+	if scan != nil && scan.Path == "" {
+		scan = nil
+	}
+	if scan == nil && s.NextTurnIndex <= 0 {
 		return nil
 	}
 	return &fragment.Session{
