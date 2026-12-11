@@ -681,3 +681,51 @@ func TestStopChainsConsecutiveCompactions(t *testing.T) {
 	assert.Equal(t, []string{second.ID}, turns[0].Parents)
 	assertLinkGraph(t, all)
 }
+
+// A /compact as the last thing before exit is settled only by the next turn.
+// When the state is lost and the session resumed, that compaction predates the
+// new state and is skipped, so nothing may point at it: not the next turn,
+// and not a second /compact run after the resume, which falls back to the
+// turn before.
+func TestStopLinksOnlyToExportedCompactions(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		secondCompact bool
+	}{
+		{"next turn", false},
+		{"second compaction", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := newGenerationSink(t)
+			logger := log.New(io.Discard, "", 0)
+			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+			transcript := writeHookTranscript(t, turnLines("turn-1")...)
+			SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+			runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+			all := sink.take()
+			appendLines(t, transcript, manualCompactionLines("turn-2", "resp_before_exit", "2026-11-02T10:00:00Z")...)
+
+			require.NoError(t, os.Remove(fragment.SessionFilePath("acme")))
+			SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "resume", TranscriptPath: transcript, Timestamp: "2026-11-04T08:00:00Z"}, cfg, logger)
+			if tc.secondCompact {
+				appendLines(t, transcript, manualCompactionLines("turn-3", "resp_after_resume", "2026-11-04T08:05:00Z")...)
+			}
+			appendLines(t, transcript, turnLines("turn-4")...)
+			runTurn(t, "acme", "turn-4", transcript, cfg, logger)
+			gens := sink.take()
+			all = append(all, gens...)
+
+			turns, compactions := byKind(t, gens)
+			require.Len(t, turns, 1)
+			if tc.secondCompact {
+				require.Len(t, compactions, 1)
+				assert.Equal(t, []string{mapper.GenerationID("acme", "turn-1")}, compactions[0].Parents)
+				assert.Equal(t, []string{compactions[0].ID}, turns[0].Parents)
+			} else {
+				assert.Empty(t, compactions)
+				assert.Empty(t, turns[0].Parents)
+			}
+			assertLinkGraph(t, all)
+		})
+	}
+}
