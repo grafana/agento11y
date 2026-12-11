@@ -122,6 +122,11 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	if flushOK {
 		for _, gid := range emittedIDs {
+			// The sweep exports turns whose stop export failed, so they
+			// count as the conversation's latest turn just as stop's do.
+			if frag := fragment.LoadTolerant(p.ConversationID, gid, logger); frag != nil {
+				rememberExportedTurn(frag, logger)
+			}
 			if err := fragment.Delete(p.ConversationID, gid); err != nil {
 				logger.Printf("sessionEnd: delete gen=%s: %v", gid, err)
 				allEmitted = false

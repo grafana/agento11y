@@ -84,6 +84,10 @@ type Fragment struct {
 	// fails the fragment stays on disk with this set so sessionEnd can replay
 	// with the original status instead of "aborted". Absent → stop never ran.
 	PendingStop *PendingStop `json:"pendingStop,omitempty"`
+	// ParentGenerationIDs is the compaction this turn follows. Stop decides
+	// it and stores it here before it exports, so a turn the sessionEnd sweep
+	// exports after a failed stop keeps the same edge.
+	ParentGenerationIDs []string `json:"parentGenerationIds,omitempty"`
 	// MetricsRecorded is set when a hook delivered this generation's metrics
 	// but failed to export the generation. The sessionEnd retry then sends it
 	// without metrics, so the turn is counted once.
@@ -115,9 +119,12 @@ type Session struct {
 	LastGenerationID string `json:"lastGenerationId,omitempty"`
 	LastModel        string `json:"lastModel,omitempty"`
 	LastProvider     string `json:"lastProvider,omitempty"`
+	// LastTurnAt is that turn's last event time. A turn the sessionEnd sweep
+	// exports late must not replace a newer turn stop already exported.
+	LastTurnAt string `json:"lastTurnAt,omitempty"`
 	// PendingCompactionID is the compaction preCompact exported that no turn
-	// points to yet. The next turn stop exports takes it as its parent, so
-	// the graph reads turn, compaction, turn.
+	// has claimed yet. The next turn to reach stop claims it as its parent,
+	// so the graph reads turn, compaction, turn.
 	PendingCompactionID string `json:"pendingCompactionId,omitempty"`
 }
 

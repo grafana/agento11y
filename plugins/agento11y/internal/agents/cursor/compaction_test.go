@@ -220,3 +220,115 @@ func parentIDs(gen map[string]any) []string {
 	}
 	return out
 }
+
+// A turn whose stop export fails is exported later by the sessionEnd sweep.
+// It must keep the compaction it follows as its parent, and count as the
+// latest turn for the next compaction.
+func TestHookCompactionEdgesSurviveFailedStopExport(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
+	t.Setenv("HOME", state)
+
+	var (
+		mu          sync.Mutex
+		generations []map[string]any
+		rejecting   = true
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Generations []map[string]any `json:"generations"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, g := range request.Generations {
+			if rejecting && g["id"] == "gen-2" {
+				http.Error(w, "rejected", http.StatusBadRequest)
+				return
+			}
+		}
+		results := make([]map[string]any, 0, len(request.Generations))
+		for _, g := range request.Generations {
+			generations = append(generations, g)
+			results = append(results, map[string]any{"generation_id": g["id"], "accepted": true})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer server.Close()
+
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("SIGIL_ENDPOINT", server.URL)
+	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	t.Setenv("SIGIL_PROTOCOL", "http")
+	t.Setenv("SIGIL_USER_ID", "")
+	t.Setenv("SIGIL_TAGS", "")
+	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "full")
+	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("AGENTO11Y_AUTO_CODING_AGENT_TAGS", "false")
+
+	var logs bytes.Buffer
+	send := func(event map[string]any) {
+		t.Helper()
+		event["conversation_id"] = "conv-acme"
+		raw, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Hook(context.Background(), bytes.NewReader(raw), &bytes.Buffer{}, log.New(&logs, "", 0)); err != nil {
+			t.Fatalf("Hook(%s): %v", event["hook_event_name"], err)
+		}
+	}
+	turn := func(generationID, at string) {
+		t.Helper()
+		send(map[string]any{"hook_event_name": "beforeSubmitPrompt", "generation_id": generationID, "prompt": "next step", "timestamp": at + ":01Z"})
+		send(map[string]any{"hook_event_name": "afterAgentResponse", "generation_id": generationID, "text": "done", "model": "gpt-5", "timestamp": at + ":02Z"})
+		send(map[string]any{"hook_event_name": "stop", "generation_id": generationID, "model": "gpt-5", "status": "completed", "timestamp": at + ":03Z"})
+	}
+	compact := func(generationID, at string) {
+		t.Helper()
+		send(map[string]any{"hook_event_name": "preCompact", "generation_id": generationID, "model": "gpt-5", "trigger": "auto", "context_tokens": 150000, "timestamp": at})
+	}
+
+	turn("gen-1", "2026-11-03T10:00")
+	compact("gen-1", "2026-11-03T10:05:00Z")
+	turn("gen-2", "2026-11-03T10:10")
+	if !strings.Contains(logs.String(), "gen=gen-2 (preserving fragment for sessionEnd retry)") {
+		t.Fatalf("stop export of gen-2 did not fail\nhook log:\n%s", logs.String())
+	}
+	mu.Lock()
+	rejecting = false
+	mu.Unlock()
+	send(map[string]any{"hook_event_name": "sessionEnd", "reason": "window_close", "timestamp": "2026-11-03T10:15:00Z"})
+	compact("gen-3", "2026-11-03T10:20:00Z")
+	turn("gen-3", "2026-11-03T10:25")
+
+	mu.Lock()
+	defer mu.Unlock()
+	byID := map[string]map[string]any{}
+	var order []string
+	for _, g := range generations {
+		id := g["id"].(string)
+		byID[id] = g
+		order = append(order, id)
+	}
+	if len(generations) != 5 || order[2] != "gen-2" {
+		t.Fatalf("exported %v, want gen-1, compaction, gen-2 (from the sweep), compaction, gen-3\nhook log:\n%s", order, logs.String())
+	}
+	first, second := order[1], order[3]
+	if got := parentIDs(byID["gen-2"]); !reflect.DeepEqual(got, []string{first}) {
+		t.Errorf("swept turn parents = %v, want the compaction before it %s", got, first)
+	}
+	if got := parentIDs(byID[second]); !reflect.DeepEqual(got, []string{"gen-2"}) {
+		t.Errorf("second compaction parents = %v, want the swept turn", got)
+	}
+	if got := parentIDs(byID["gen-3"]); !reflect.DeepEqual(got, []string{second}) {
+		t.Errorf("turn after second compaction parents = %v, want %s", got, second)
+	}
+}
