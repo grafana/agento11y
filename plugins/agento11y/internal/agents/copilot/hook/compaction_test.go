@@ -518,3 +518,47 @@ func TestResumeWithEarlierCompactionHasNoParentCycle(t *testing.T) {
 	assert.Len(t, turnIDs, 3)
 	assertNoParentCycle(t, all)
 }
+
+func compactionLines(id, startAt, completeAt, requestID string) []string {
+	return []string{
+		`{"type":"session.compaction_start","id":"` + id + `-s","timestamp":"` + startAt + `","data":{"trigger":"threshold"}}`,
+		`{"type":"session.compaction_complete","id":"` + id + `-c","timestamp":"` + completeAt + `","data":{"success":true,"trigger":"threshold","requestId":"` + requestID + `"}}`,
+	}
+}
+
+func compactionID(requestID string) string {
+	return mapper.CompactionGenerationID("sess", transcript.Compaction{RequestID: requestID})
+}
+
+func turnGenID(n int) string {
+	return mapper.GenerationID("sess", fmt.Sprintf("turn-%06d", n))
+}
+
+func parentsByID(gens []exportedGeneration) map[string][]string {
+	out := make(map[string][]string, len(gens))
+	for _, g := range gens {
+		out[g.ID] = g.ParentGenerationIDs
+	}
+	return out
+}
+
+// A turn whose export fails is still a turn that ran, and the compaction
+// that started during it follows it, not the turn before.
+func TestCompactionDuringAFailedTurnFollowsThatTurn(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	endpoint := os.Getenv("SIGIL_ENDPOINT")
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, transcriptPath, compactionTurn1[:3])
+	runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	t.Setenv("SIGIL_ENDPOINT", "://bad-endpoint")
+	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:01:00Z", "2026-05-18T12:01:30Z")
+	t.Setenv("SIGIL_ENDPOINT", endpoint)
+	appendTranscript(t, transcriptPath, compactionLines("ev-a", "2026-05-18T12:01:10Z", "2026-05-18T12:01:50Z", "cmp-after-failed"))
+	runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:02:00Z", "2026-05-18T12:02:30Z")
+	gens, _ := rec.take()
+	assertNoParentCycle(t, gens)
+	parents := parentsByID(gens)
+	assert.Equal(t, []string{turnGenID(2)}, parents[compactionID("cmp-after-failed")])
+	assert.Equal(t, []string{compactionID("cmp-after-failed")}, parents[turnGenID(3)])
+}

@@ -3,6 +3,7 @@ package hook
 import (
 	"context"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -33,6 +34,9 @@ type compactionPlan struct {
 	// scan is where the next scan starts. Nil when nothing was read.
 	scan *transcript.CompactionScan
 }
+
+// recordCompaction is emit.Record; tests replace it to make one export fail.
+var recordCompaction = emit.Record
 
 // Scan budgets: a Stop reads one piece of the transcript, so a long backlog
 // (a first install in a large session) cannot stall a turn's export. The
@@ -145,18 +149,14 @@ func parentTurnAt(marks []fragment.TurnMark, t time.Time) string {
 	return best
 }
 
-// recordExport saves what a successful Stop exported, so the next Stop neither
-// re-sends those compactions nor loses the edge to the next turn. scan is nil
-// when a compaction failed to export: the next Stop then reads the same range
-// again, and the saved keys keep the ones that did go out from going twice.
-func recordExport(s *fragment.Session, turn fragment.TurnMark, frag *fragment.Fragment, compactionKeys []string, pendingParentID string, scan *transcript.CompactionScan) {
-	s.ExportedCompactions = appendCapped(s.ExportedCompactions, compactionKeys, fragment.MaxExportedCompactions)
-	if turn.GenerationID != "" && turn.StartedAt != "" {
+// rememberFinishedTurn records a turn once it has finished, before its export
+// can fail: the turn ran whether or not it reached the backend, and Stop
+// retries the export under the same id. A compaction that starts during it
+// then follows it, not the turn before. It also keeps the model and version
+// sessionEnd needs for a late compaction. A retried Stop adds no second mark.
+func rememberFinishedTurn(s *fragment.Session, turn fragment.TurnMark, frag *fragment.Fragment) {
+	if turn.GenerationID != "" && turn.StartedAt != "" && !slices.ContainsFunc(s.TurnMarks, func(m fragment.TurnMark) bool { return m.GenerationID == turn.GenerationID }) {
 		s.TurnMarks = appendCapped(s.TurnMarks, []fragment.TurnMark{turn}, fragment.MaxTurnMarks)
-	}
-	s.PendingTurnParentID = pendingParentID
-	if scan != nil {
-		s.CompactionScan = scan
 	}
 	if frag != nil {
 		if frag.Model != "" {
@@ -165,6 +165,18 @@ func recordExport(s *fragment.Session, turn fragment.TurnMark, frag *fragment.Fr
 		if frag.AgentVersion != "" {
 			s.AgentVersion = frag.AgentVersion
 		}
+	}
+}
+
+// recordExport saves what a successful Stop exported, so the next Stop neither
+// re-sends those compactions nor loses the edge to the next turn. scan is nil
+// when a compaction failed to export: the next Stop then reads the same range
+// again, and the saved keys keep the ones that did go out from going twice.
+func recordExport(s *fragment.Session, compactionKeys []string, pendingParentID string, scan *transcript.CompactionScan) {
+	s.ExportedCompactions = appendCapped(s.ExportedCompactions, compactionKeys, fragment.MaxExportedCompactions)
+	s.PendingTurnParentID = pendingParentID
+	if scan != nil {
+		s.CompactionScan = scan
 	}
 }
 
@@ -190,7 +202,7 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, items []plan
 			AgentName:          cfg.Agent(),
 			ParentGenerationID: item.parentID,
 		})
-		if err := emit.Record(ctx, client, cm.Start, cm.Generation, cm.CallError, nil); err != nil {
+		if err := recordCompaction(ctx, client, cm.Start, cm.Generation, cm.CallError, nil); err != nil {
 			logger.Printf("emit compaction %s: %v", cm.Generation.ID, err)
 			allSent = false
 			continue
