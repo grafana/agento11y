@@ -344,8 +344,8 @@ func extractCallError(stop *StopInput, red *redact.Redactor) error {
 
 // resolveUserID picks the user id for emitted generations: SIGIL_USER_ID
 // override wins, falling back to the payload's user_email. Whitespace-only
-// values are treated as unset. Cursor's payload carries user_email directly,
-// so unlike claude-code there's no ~/.claude.json fallback.
+// values are treated as unset. The session email is the payload's user_email,
+// or the app's signed-in account when a headless payload sends none.
 func resolveUserID(override, payloadEmail string) string {
 	if v := strings.TrimSpace(override); v != "" {
 		return v

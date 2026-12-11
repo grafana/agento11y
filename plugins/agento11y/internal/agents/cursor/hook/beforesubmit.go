@@ -109,9 +109,11 @@ func recordSession(p Payload, logger *log.Logger) {
 			s.WorkspaceRoots = p.WorkspaceRoots
 			changed = true
 		}
-		if s.UserEmail == "" && p.UserEmail != "" {
-			s.UserEmail = p.UserEmail
-			changed = true
+		if s.UserEmail == "" {
+			if email := payloadUserEmail(p); email != "" {
+				s.UserEmail = email
+				changed = true
+			}
 		}
 		if s.CursorVersion == "" && p.CursorVersion != "" {
 			s.CursorVersion = p.CursorVersion
