@@ -33,25 +33,35 @@ func (r Ref) String() string {
 var userHomeDir = os.UserHomeDir
 
 // PushedRefs reports the branches a shell command pushed. It finds every
-// directory the command ran `git push` in, from cwd, `cd` and `git -C`, then
-// reads each checkout from files: the current branch, the remote it pushes
-// to, and the commit HEAD points at. A branch counts only when its
-// remote-tracking ref now equals HEAD, which is what a successful push leaves
-// behind. That holds whether or not `-q` or a pipe hid the output.
+// `git push` in the command and the directory it ran in, from cwd, `cd` and
+// `git -C`, reads its arguments, then reads that checkout from files. A branch
+// counts only when its remote-tracking ref now equals the commit pushed to
+// it, which is what a successful push leaves behind. That holds whether or
+// not `-q` or a pipe hid the output.
+//
+// Without a refspec a push sends the current branch to its push remote. A
+// refspec names the branch instead: `HEAD`, `src` or `src:dst`. Pushes that
+// delete refs or send tags or every branch (`--delete`, `:dst`, `--tags`,
+// `--all`, `--mirror`) and dry runs report nothing, because a remote-tracking
+// ref that already matched would be reported as a push it was not.
 //
 // Call it after the command ran. It never runs git, and it returns nil when
-// the command has no push, when a directory depends on something the command
-// computes at run time, or when nothing confirms a push.
+// the command has no push, when a directory or argument depends on something
+// the command computes at run time, or when nothing confirms a push.
 func PushedRefs(cwd, command string) []Ref {
 	var refs []Ref
 	seen := map[Ref]bool{}
-	for _, dir := range pushDirs(cwd, command) {
-		ref, ok := pushedRef(dir)
-		if !ok || seen[ref] {
+	for _, push := range pushCommands(cwd, command) {
+		spec, ok := parsePush(push.args)
+		if !ok {
 			continue
 		}
-		seen[ref] = true
-		refs = append(refs, ref)
+		for _, ref := range pushedRefs(push.dir, spec) {
+			if !seen[ref] {
+				seen[ref] = true
+				refs = append(refs, ref)
+			}
+		}
 	}
 	return refs
 }
@@ -75,54 +85,216 @@ func PushedRefsOrOutput(cwd, command, output string) []Ref {
 	return refs
 }
 
-// pushedRef reads the branch checked out at dir and reports it when its
-// remote-tracking ref equals HEAD. The push remote is picked the way git picks
-// it: branch.<b>.pushRemote, then remote.pushDefault, then branch.<b>.remote,
-// then origin. The remote branch is the upstream's name when the branch
-// tracks that remote, else the local name, which covers both `push.default`
-// values agents meet in practice.
-func pushedRef(dir string) (Ref, bool) {
+// pushSpec is what a `git push` names: the remote, empty for the push
+// remote of each branch, and its refspecs.
+type pushSpec struct {
+	remote   string
+	refspecs []string
+}
+
+// redirectRe matches a redirection word such as `>/dev/null` or `2>`, with
+// its target, if any, in the second group.
+var redirectRe = regexp.MustCompile(`^[0-9]*(>>?|<|&>)(.*)$`)
+
+// parsePush reads `git push` arguments. ok is false for a push this package
+// does not report, and for an argument it could not expand.
+func parsePush(args []arg) (pushSpec, bool) {
+	var (
+		spec       pushSpec
+		positional []string
+		options    = true
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !a.known {
+			return pushSpec{}, false
+		}
+		text := a.text
+		if m := redirectRe.FindStringSubmatch(text); m != nil {
+			// A redirection is not an argument; `2>` alone takes the next word.
+			if m[2] == "" {
+				i++
+			}
+			continue
+		}
+		if !options || !strings.HasPrefix(text, "-") || text == "-" {
+			positional = append(positional, text)
+			continue
+		}
+		name, value, hasValue := strings.Cut(text, "=")
+		switch {
+		case text == "--":
+			options = false
+		case name == "--delete" || name == "--tags" || name == "--all" || name == "--branches" ||
+			name == "--mirror" || name == "--prune" || name == "--dry-run":
+			return pushSpec{}, false
+		case name == "--repo":
+			if !hasValue {
+				if i+1 >= len(args) || !args[i+1].known {
+					return pushSpec{}, false
+				}
+				i++
+				value = args[i].text
+			}
+			spec.remote = value
+		case name == "-o" || name == "--push-option" || name == "--receive-pack" || name == "--exec":
+			if !hasValue {
+				i++
+			}
+		case !strings.HasPrefix(text, "--") && strings.ContainsAny(text[1:], "dn"):
+			// -d is --delete and -n is --dry-run, also inside a cluster such as -nu.
+			return pushSpec{}, false
+		}
+	}
+	if len(positional) > 0 {
+		spec.remote, spec.refspecs = positional[0], positional[1:]
+	}
+	return spec, true
+}
+
+// checkout is a git checkout read from files.
+type checkout struct {
+	gitDir, commonDir string
+	branch            string // checked out branch, "" on a detached HEAD
+	cfg               map[string]string
+}
+
+func openCheckout(dir string) (checkout, bool) {
 	// git fails in a directory that does not exist, so no push happened
 	// there. Walking up from it would find an unrelated ancestor checkout.
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-		return Ref{}, false
+		return checkout{}, false
 	}
 	gitDir := findGitDir(dir)
 	if gitDir == "" {
-		return Ref{}, false
-	}
-	branch := headSymbolicBranch(gitDir)
-	if branch == "" {
-		return Ref{}, false
+		return checkout{}, false
 	}
 	commonDir := resolveCommonDir(gitDir)
-	cfg := readConfig(filepath.Join(commonDir, "config"))
-	section := "branch." + branch + "."
-	remote := firstNonEmpty(cfg[section+"pushremote"], cfg["remote.pushdefault"], cfg[section+"remote"], "origin")
+	return checkout{
+		gitDir:    gitDir,
+		commonDir: commonDir,
+		branch:    headSymbolicBranch(gitDir),
+		cfg:       readConfig(filepath.Join(commonDir, "config")),
+	}, true
+}
+
+// pushedRefs resolves one push in the checkout at dir.
+func pushedRefs(dir string, spec pushSpec) []Ref {
+	c, ok := openCheckout(dir)
+	if !ok {
+		return nil
+	}
+	if len(spec.refspecs) == 0 {
+		if c.branch == "" {
+			return nil
+		}
+		ref, ok := c.confirm(spec.remote, c.branch, "")
+		if !ok {
+			return nil
+		}
+		return []Ref{ref}
+	}
+	var refs []Ref
+	for _, refspec := range spec.refspecs {
+		src, dst, hasDst := strings.Cut(strings.TrimPrefix(refspec, "+"), ":")
+		if src == "" || strings.Contains(refspec, "*") || (hasDst && dst == "") {
+			// `:dst` deletes; a pattern pushes many refs.
+			continue
+		}
+		if src == "HEAD" {
+			src = c.branch
+			if src == "" {
+				if !hasDst {
+					continue
+				}
+				src = "HEAD"
+			}
+		}
+		src, ok := branchName(src)
+		if !ok {
+			continue
+		}
+		if hasDst {
+			if dst, ok = branchName(dst); !ok {
+				continue
+			}
+		}
+		if ref, ok := c.confirm(spec.remote, src, dst); ok {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// branchName strips refs/heads/ and rejects any other ref, such as a tag.
+// HEAD stands for a detached HEAD.
+func branchName(ref string) (string, bool) {
+	if ref == "HEAD" {
+		return ref, true
+	}
+	if name, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+		return name, name != ""
+	}
+	return ref, ref != "" && !strings.HasPrefix(ref, "refs/")
+}
+
+// confirm reports src as pushed when the remote-tracking ref of the branch it
+// was pushed to equals src's commit. remote is the one the command named, or
+// "" for the push remote git picks: branch.<b>.pushRemote, then
+// remote.pushDefault, then branch.<b>.remote, then origin. dst is the remote
+// branch the command named, or "" for the upstream's name when src tracks that
+// remote, else src's own name, which covers both `push.default` values agents
+// meet in practice. src "HEAD" pushes a detached HEAD.
+func (c checkout) confirm(remote, src, dst string) (Ref, bool) {
+	section := "branch." + src + "."
+	if remote == "" {
+		remote = firstNonEmpty(c.cfg[section+"pushremote"], c.cfg["remote.pushdefault"], c.cfg[section+"remote"], "origin")
+	}
 	if remote == "." {
 		return Ref{}, false
 	}
-	repo := repoFromRemoteURL(firstNonEmpty(cfg["remote."+remote+".pushurl"], cfg["remote."+remote+".url"]))
+	// A remote given as a URL has no remote-tracking refs to confirm against,
+	// and a local remote does not identify a hosted repository.
+	repo := repoFromRemoteURL(firstNonEmpty(c.cfg["remote."+remote+".pushurl"], c.cfg["remote."+remote+".url"]))
 	if !strings.Contains(repo, "/") {
-		// A local or unnamed remote does not identify a hosted repository.
 		return Ref{}, false
 	}
-	head := readRef(commonDir, "refs/heads/"+branch)
+	var head string
+	if src == "HEAD" {
+		head = c.detachedHead()
+	} else {
+		head = readRef(c.commonDir, "refs/heads/"+src)
+	}
 	if head == "" {
 		return Ref{}, false
 	}
-	targets := []string{branch}
-	if cfg[section+"remote"] == remote {
-		if upstream, ok := strings.CutPrefix(cfg[section+"merge"], "refs/heads/"); ok && upstream != branch {
-			targets = []string{upstream, branch}
+	targets := []string{dst}
+	if dst == "" {
+		targets = []string{src}
+		if c.cfg[section+"remote"] == remote {
+			if upstream, ok := strings.CutPrefix(c.cfg[section+"merge"], "refs/heads/"); ok && upstream != src {
+				targets = []string{upstream, src}
+			}
 		}
 	}
 	for _, target := range targets {
-		if readRef(commonDir, "refs/remotes/"+remote+"/"+target) == head {
+		if target != "HEAD" && readRef(c.commonDir, "refs/remotes/"+remote+"/"+target) == head {
 			return Ref{Repo: repo, Branch: target, SHA: head}, true
 		}
 	}
 	return Ref{}, false
+}
+
+// detachedHead returns the commit a detached HEAD points at.
+func (c checkout) detachedHead() string {
+	raw, err := os.ReadFile(filepath.Join(c.gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	if sha := strings.TrimSpace(string(raw)); fullSHARegex.MatchString(sha) {
+		return sha
+	}
+	return ""
 }
 
 func firstNonEmpty(values ...string) string {

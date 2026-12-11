@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -59,7 +60,10 @@ func TestPushedRefs(t *testing.T) {
 	t.Run("detached head", func(t *testing.T) {
 		dir := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "")
 		writeFile(t, filepath.Join(dir, ".git/HEAD"), headSHA+"\n")
-		assertRefs(t, PushedRefs(dir, "git push origin HEAD:main"), nil)
+		// No branch to push without a refspec; HEAD:main names one.
+		assertRefs(t, PushedRefs(dir, "git push"), nil)
+		want := []Ref{{Repo: "grafana/sigil", Branch: "main", SHA: headSHA}}
+		assertRefs(t, PushedRefs(dir, "git push origin HEAD:main"), want)
 	})
 
 	t.Run("packed refs", func(t *testing.T) {
@@ -138,6 +142,60 @@ func TestPushedRefs(t *testing.T) {
 		}
 		assertRefs(t, PushedRefs("", cmd), want)
 	})
+}
+
+// TestPushedRefsRefspecs checks that the refspec, not the checked out branch,
+// decides what a push reports. main is in sync with origin in every case, so
+// reading the checked out branch would report it each time.
+func TestPushedRefsRefspecs(t *testing.T) {
+	const otherSHA = "1111111111111111111111111111111111111111"
+	dir := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "[remote \"fork\"]\n\turl = git@github.com:someone/sigil.git\n")
+	writeFile(t, filepath.Join(dir, ".git/refs/heads/feat"), otherSHA+"\n")
+	writeFile(t, filepath.Join(dir, ".git/refs/remotes/origin/feat"), otherSHA+"\n")
+	writeFile(t, filepath.Join(dir, ".git/refs/remotes/origin/renamed"), headSHA+"\n")
+	writeFile(t, filepath.Join(dir, ".git/refs/remotes/fork/main"), headSHA+"\n")
+	main := Ref{Repo: "grafana/sigil", Branch: "main", SHA: headSHA}
+	feat := Ref{Repo: "grafana/sigil", Branch: "feat", SHA: otherSHA}
+	cases := []struct {
+		command string
+		want    []Ref
+	}{
+		{"git push", []Ref{main}},
+		{"git push -u origin main", []Ref{main}},
+		{"git push origin HEAD", []Ref{main}},
+		{"git push -f origin +main", []Ref{main}},
+		{"git push origin feat", []Ref{feat}},
+		{"git push origin refs/heads/feat:refs/heads/feat", []Ref{feat}},
+		{"git push origin main feat", []Ref{main, feat}},
+		{"git push origin HEAD:renamed", []Ref{{Repo: "grafana/sigil", Branch: "renamed", SHA: headSHA}}},
+		{"git push fork", []Ref{{Repo: "someone/sigil", Branch: "main", SHA: headSHA}}},
+		{"git push --repo=fork", []Ref{{Repo: "someone/sigil", Branch: "main", SHA: headSHA}}},
+		{"git push -o ci.skip origin feat", []Ref{feat}},
+		{"git push origin --delete old", nil},
+		{"git push -d origin old", nil},
+		{"git push origin :old", nil},
+		{"git push --tags", nil},
+		{"git push origin v1.0.0", nil},
+		{"git push origin refs/tags/v1.0.0", nil},
+		{"git push --all origin", nil},
+		{"git push --mirror", nil},
+		{"git push -n origin main", nil},
+		{"git push -nu origin main", nil},
+		{"git push --dry-run", nil},
+		{"git push origin 'refs/heads/*:refs/heads/*'", nil},
+		{"git push https://github.com/grafana/sigil.git main", nil},
+		{"git push origin x-$UNSET", nil},
+		{`git push -q origin "$(git branch --show-current)" 2>&1 | tail -3`, []Ref{main}},
+		{"git push -u origin $(git rev-parse --abbrev-ref HEAD) >/dev/null", []Ref{main}},
+		{"git push origin `git symbolic-ref --short HEAD` 2> /dev/null", []Ref{main}},
+		{"git push origin $(git rev-parse --show-toplevel)", nil},
+		{"git push origin missing", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.command, func(t *testing.T) {
+			assertRefs(t, PushedRefs(dir, tc.command), tc.want)
+		})
+	}
 }
 
 // TestPushedRefsAfterRealPush checks the file reads against what git itself
@@ -359,6 +417,17 @@ func TestRefString(t *testing.T) {
 	if got := (Ref{Repo: "o/n", Branch: "b"}).String(); got != "o/n:b" {
 		t.Fatalf("String without SHA = %q", got)
 	}
+}
+
+// pushDirs lists the directories of the pushes in command.
+func pushDirs(cwd, command string) []string {
+	var dirs []string
+	for _, push := range pushCommands(cwd, command) {
+		if !slices.Contains(dirs, push.dir) {
+			dirs = append(dirs, push.dir)
+		}
+	}
+	return dirs
 }
 
 // sh renders a filesystem path for a shell command. Windows agents run Git

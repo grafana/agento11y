@@ -30,11 +30,18 @@ type segment struct {
 
 var varNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 
-// pushDirs returns the absolute directories command runs `git push` in, in
-// order and without duplicates. It follows `cd`, `pushd`, `popd`, subshells,
-// `env -C`, `git -C` and plain variable assignments; a directory that depends
-// on anything else is skipped.
-func pushDirs(cwd, command string) []string {
+// pushCmd is one `git push` in a shell command: the absolute directory it
+// runs in and the arguments after `push`.
+type pushCmd struct {
+	dir  string
+	args []arg
+}
+
+// pushCommands returns the `git push` commands in command, in order and
+// without duplicates. It follows `cd`, `pushd`, `popd`, subshells, `env -C`,
+// `git -C` and plain variable assignments; a push whose directory depends on
+// anything else is skipped.
+func pushCommands(cwd, command string) []pushCmd {
 	if !strings.Contains(command, "push") {
 		return nil
 	}
@@ -43,8 +50,8 @@ func pushDirs(cwd, command string) []string {
 		cur = filepath.Clean(cwd)
 	}
 	var (
-		dirs []string
-		seen = map[string]bool{}
+		pushes []pushCmd
+		seen   = map[string]bool{}
 		// stack saves the directory and the pushd stack at each subshell
 		// boundary, because neither change leaves the subshell.
 		stack []subshell
@@ -112,13 +119,25 @@ func pushDirs(cwd, command string) []string {
 				}
 				base = resolveDir(base, d.text)
 			}
-			if dir, ok := gitPushDir(base, args[1:]); ok && !seen[dir] {
-				seen[dir] = true
-				dirs = append(dirs, dir)
+			dir, pushArgs, ok := gitPush(base, args[1:])
+			if !ok {
+				continue
+			}
+			var b strings.Builder
+			b.WriteString(dir)
+			for _, a := range pushArgs {
+				b.WriteString("\x00" + a.text)
+				if !a.known {
+					b.WriteString("\x00?")
+				}
+			}
+			if key := b.String(); !seen[key] {
+				seen[key] = true
+				pushes = append(pushes, pushCmd{dir: dir, args: pushArgs})
 			}
 		}
 	}
-	return dirs
+	return pushes
 }
 
 // subshell is the state a closing parenthesis restores.
@@ -233,19 +252,19 @@ func changeDir(cur string, args []arg) string {
 	return resolveDir(cur, args[0].text)
 }
 
-// gitPushDir reads git's global options and reports the directory a
-// `git ... push` runs in, after every `-C`.
-func gitPushDir(cur string, args []arg) (string, bool) {
+// gitPush reads git's global options and reports the directory a
+// `git ... push` runs in, after every `-C`, and the arguments after `push`.
+func gitPush(cur string, args []arg) (string, []arg, bool) {
 	dir := cur
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !a.known {
-			return "", false
+			return "", nil, false
 		}
 		switch {
 		case a.text == "-C":
 			if i+1 >= len(args) || !args[i+1].known {
-				return "", false
+				return "", nil, false
 			}
 			i++
 			dir = resolveDir(dir, args[i].text)
@@ -253,10 +272,13 @@ func gitPushDir(cur string, args []arg) (string, bool) {
 			i++
 		case strings.HasPrefix(a.text, "-"):
 		default:
-			return dir, a.text == "push" && dir != ""
+			if a.text != "push" || dir == "" {
+				return "", nil, false
+			}
+			return dir, args[i+1:], true
 		}
 	}
-	return "", false
+	return "", nil, false
 }
 
 // resolveDir joins target onto cur, expanding a leading `~`. A relative
@@ -459,8 +481,9 @@ func (s *splitter) dollar() {
 		}
 		s.i = i + end + 1
 	case c == '(':
-		s.markDynamic()
-		s.i = skipBalanced(src, i+1)
+		end := skipBalanced(src, i+1)
+		s.substitution(src[i+2 : max(i+2, end-1)])
+		s.i = end
 	default:
 		if name := varNameRe.FindString(src[i+1:]); name != "" {
 			s.add(name, true)
@@ -475,13 +498,29 @@ func (s *splitter) dollar() {
 
 // backtick consumes a backtick command substitution.
 func (s *splitter) backtick() {
-	s.markDynamic()
 	end := strings.IndexByte(s.src[s.i+1:], '`')
 	if end < 0 {
+		s.markDynamic()
 		s.i = len(s.src)
 		return
 	}
+	s.substitution(s.src[s.i+1 : s.i+1+end])
 	s.i += end + 2
+}
+
+// currentBranchRe matches the command substitutions agents use to name the
+// checked out branch, as in `git push origin "$(git branch --show-current)"`.
+var currentBranchRe = regexp.MustCompile(`^\s*git\s+(branch\s+--show-current|rev-parse\s+--abbrev-ref\s+HEAD|symbolic-ref\s+--short\s+HEAD)\s*$`)
+
+// substitution adds a command substitution to the current word. One that
+// names the checked out branch stands for HEAD, which a push resolves the
+// same way; any other makes the word dynamic.
+func (s *splitter) substitution(inner string) {
+	if currentBranchRe.MatchString(inner) {
+		s.add("HEAD", false)
+		return
+	}
+	s.markDynamic()
 }
 
 func (s *splitter) add(text string, isVar bool) {
