@@ -11,6 +11,12 @@ import (
 // genIDPrefix identifies historical turns for agents with separate live and import IDs.
 const genIDPrefix = "histgen"
 
+// IsHistoricalGenerationID reports whether id was synthesized by a history
+// importer for an agent that uses distinct live and historical generation IDs.
+func IsHistoricalGenerationID(id string) bool {
+	return strings.HasPrefix(id, genIDPrefix+"-")
+}
+
 // hashFields joins parts with NUL so ("a","bc") and ("ab","c") cannot collide.
 func hashFields(parts ...string) string {
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))

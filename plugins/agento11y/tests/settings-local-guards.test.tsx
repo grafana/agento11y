@@ -146,6 +146,8 @@ function setup(guardMode = 'failopen') {
     if (url === '/api/v1/config:preview') return Promise.resolve(jsonResponse({ preview: '' }));
     if (url === '/api/v1/history/agents') return Promise.resolve(jsonResponse({ agents: [] }));
     if (url === '/api/v1/history/offer') return Promise.resolve(jsonResponse({ offers: [] }));
+    if (url === '/api/v1/history/sync')
+      return Promise.resolve(jsonResponse({ enabled: false, interval: '1h0m0s', agents: 'all' }));
     if (url.startsWith('/api/v1/conversations?'))
       return Promise.resolve(jsonResponse({ conversations: [], total_conversations: 0 }));
     if (url.startsWith('/api/v1/metrics/conversations?')) return Promise.resolve(jsonResponse(metricsResponse()));

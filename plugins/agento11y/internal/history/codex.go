@@ -286,6 +286,9 @@ func codexApplyPreviewRecord(p *SessionPreview, rec codexlog.Record) {
 		if p.SessionID == "" {
 			p.SessionID = meta.SessionID
 		}
+		if p.ParentSessionID == "" && meta.ThreadSource == "subagent" && meta.ParentSessionID != "" {
+			p.ParentSessionID = meta.ParentSessionID
+		}
 		if p.Workspace == "" {
 			p.Workspace = meta.Cwd
 		}

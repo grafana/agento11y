@@ -83,18 +83,19 @@ type SourceRef struct {
 // the CLI picker and the viewer's import card render, so it deliberately
 // excludes prompt and response snippets.
 type SessionPreview struct {
-	Agent          AgentID
-	SessionID      string
-	ConversationID string // mapped root used for collision detection; empty means SessionID
-	Title          string
-	Workspace      string // workspace or repo path, when known
-	SourcePath     string // file the session lives in
-	TurnCount      int
-	ApproxTurns    bool // TurnCount could not be counted within the preview budget
-	SizeBytes      int64
-	StartedAt      time.Time
-	LastActivityAt time.Time
-	Active         bool // the source file was written recently, so an agent may still be appending
+	Agent           AgentID
+	SessionID       string
+	ConversationID  string // mapped root used for collision detection; empty means SessionID
+	ParentSessionID string // parent session ID for linked subagent files (e.g. Codex subagent rollouts)
+	Title           string
+	Workspace       string // workspace or repo path, when known
+	SourcePath      string // file the session lives in
+	TurnCount       int
+	ApproxTurns     bool // TurnCount could not be counted within the preview budget
+	SizeBytes       int64
+	StartedAt       time.Time
+	LastActivityAt  time.Time
+	Active          bool // the source file was written recently, so an agent may still be appending
 }
 
 // QualityReport records the approximations an importer had to make for a single

@@ -417,8 +417,19 @@ func TestCodexSubagentTurnsLinkToTheParentTurn(t *testing.T) {
 			parentPath, childPath, parentID := writeCodexSubagentPair(t, root, source)
 
 			imp := codexImporterAt(root)
-			childTurns := collectTurns(t, imp, codexPreview(t, imp, childPath))
-			parentTurns := collectTurns(t, imp, codexPreview(t, imp, parentPath))
+			childPreview := codexPreview(t, imp, childPath)
+			parentPreview := codexPreview(t, imp, parentPath)
+			if childPreview.ParentSessionID != parentID {
+				t.Fatalf("childPreview.ParentSessionID = %q, want %q", childPreview.ParentSessionID, parentID)
+			}
+			if parentPreview.ParentSessionID != "" {
+				t.Fatalf("parentPreview.ParentSessionID = %q, want empty", parentPreview.ParentSessionID)
+			}
+			if collisions := DetectCollisions([]SessionPreview{parentPreview, childPreview}); len(collisions) != 0 {
+				t.Fatalf("DetectCollisions(parent, child) = %+v, want none", collisions)
+			}
+			childTurns := collectTurns(t, imp, childPreview)
+			parentTurns := collectTurns(t, imp, parentPreview)
 			if len(parentTurns) != 1 {
 				t.Fatalf("got %d parent turns, want 1", len(parentTurns))
 			}

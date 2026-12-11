@@ -1,7 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { markdownURL } from './detail';
-import { formatInteger } from './formatters';
+import { formatAgo, formatInteger, formatTime } from './formatters';
 import { HistoryDatePicker, localDateStartISO } from './history-date-picker';
 import type { NoticeKind } from './notices';
 import {
@@ -527,15 +527,17 @@ interface ToggleProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label?: string;
+  disabled?: boolean;
 }
 
-function Toggle({ checked, onChange, label }: ToggleProps) {
+function Toggle({ checked, onChange, label, disabled }: ToggleProps) {
   return (
     <button
       type="button"
       role="switch"
       aria-label={label}
       aria-checked={checked}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
       style={{
         position: 'relative',
@@ -543,7 +545,8 @@ function Toggle({ checked, onChange, label }: ToggleProps) {
         height: 22,
         borderRadius: 9999,
         border: 'none',
-        cursor: 'pointer',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.55 : 1,
         padding: 0,
         flexShrink: 0,
         background: checked ? 'var(--primary-main)' : 'var(--toggle-off-bg)',
@@ -3016,6 +3019,278 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
   );
 }
 
+interface HistorySyncStatusResponse {
+  enabled: boolean;
+  interval: string;
+  agents: string;
+  resolved_agents?: string[];
+  last_run_at?: string;
+  next_run_at?: string;
+  last_status?: string;
+  last_error?: string;
+}
+
+const HISTORY_SYNC_INTERVALS = [
+  { value: '15m0s', label: 'Every 15 minutes' },
+  { value: '1h0m0s', label: 'Every hour' },
+  { value: '6h0m0s', label: 'Every 6 hours' },
+  { value: '24h0m0s', label: 'Daily' },
+];
+
+const HISTORY_SYNC_POLL_MS = 30_000;
+
+async function parseHistorySyncResponse(r: Response): Promise<HistorySyncStatusResponse> {
+  if (!r.ok) {
+    const text = await r.text();
+    throw new Error(text.trim() || `HTTP ${r.status}`);
+  }
+  const body: unknown = await r.json();
+  if (
+    typeof body !== 'object' ||
+    body === null ||
+    !('enabled' in body) ||
+    typeof body.enabled !== 'boolean' ||
+    !('interval' in body) ||
+    typeof body.interval !== 'string' ||
+    !('agents' in body) ||
+    typeof body.agents !== 'string'
+  ) {
+    throw new Error('Unexpected response from /api/v1/history/sync');
+  }
+  const rec = body as Record<string, unknown>;
+  return {
+    enabled: body.enabled,
+    interval: body.interval,
+    agents: body.agents,
+    resolved_agents: Array.isArray(rec.resolved_agents)
+      ? rec.resolved_agents.filter((a): a is string => typeof a === 'string')
+      : [],
+    last_run_at: typeof rec.last_run_at === 'string' ? rec.last_run_at : undefined,
+    next_run_at: typeof rec.next_run_at === 'string' ? rec.next_run_at : undefined,
+    last_status: typeof rec.last_status === 'string' ? rec.last_status : undefined,
+    last_error: typeof rec.last_error === 'string' ? rec.last_error : undefined,
+  };
+}
+
+export function HistoryAutoCollectCard({ agents }: { agents: HistoryAgent[] }) {
+  const [status, setStatus] = useState<HistorySyncStatusResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+
+  const seqRef = useRef(0);
+  const savingRef = useRef(false);
+  const getAbortRef = useRef<AbortController | null>(null);
+
+  const loadStatus = useCallback(async (isPoll = false) => {
+    if (isPoll && (savingRef.current || getAbortRef.current !== null)) return;
+    getAbortRef.current?.abort();
+    const controller = new AbortController();
+    getAbortRef.current = controller;
+    const seq = ++seqRef.current;
+    if (!isPoll) {
+      setLoading(true);
+      setLoadErr(null);
+    }
+    try {
+      const body = await parseHistorySyncResponse(await fetch('/api/v1/history/sync', { signal: controller.signal }));
+      if (seq !== seqRef.current || savingRef.current) return;
+      setStatus(body);
+      setLoadErr(null);
+      setLoading(false);
+    } catch (error) {
+      if (controller.signal.aborted || seq !== seqRef.current) return;
+      if (!isPoll) {
+        setLoadErr(error instanceof Error ? error.message : String(error));
+        setLoading(false);
+      }
+    } finally {
+      if (getAbortRef.current === controller) {
+        getAbortRef.current = null;
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStatus(false);
+    const id = window.setInterval(() => {
+      void loadStatus(true);
+    }, HISTORY_SYNC_POLL_MS);
+    return () => {
+      seqRef.current++;
+      window.clearInterval(id);
+      getAbortRef.current?.abort();
+      getAbortRef.current = null;
+    };
+  }, [loadStatus]);
+
+  const save = async (next: Partial<{ enabled: boolean; interval: string; agents: string }>) => {
+    if (!status || savingRef.current) return;
+    getAbortRef.current?.abort();
+    getAbortRef.current = null;
+    const seq = ++seqRef.current;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveErr(null);
+    try {
+      const body = await parseHistorySyncResponse(
+        await fetch('/api/v1/history/sync', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(next),
+        }),
+      );
+      if (seq !== seqRef.current) return;
+      setStatus(body);
+    } catch (error) {
+      if (seq !== seqRef.current) return;
+      setSaveErr(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (seq === seqRef.current) {
+        savingRef.current = false;
+        setSaving(false);
+      }
+    }
+  };
+
+  const controlsDisabled = !status || saving;
+  const enabled = status?.enabled ?? false;
+  const interval = status?.interval || '1h0m0s';
+  const selectedAgents = status?.agents || 'all';
+  const intervalOptions = HISTORY_SYNC_INTERVALS.some((o) => o.value === interval)
+    ? HISTORY_SYNC_INTERVALS
+    : [...HISTORY_SYNC_INTERVALS, { value: interval, label: interval }];
+  const agentOptions = [
+    { value: 'all', label: 'All providers' },
+    ...agents.map((item) => ({
+      value: item.id,
+      label: item.display_name || item.id,
+    })),
+  ];
+  const resolvedAgentOption = agentOptions.some((o) => o.value === selectedAgents)
+    ? agentOptions
+    : [...agentOptions, { value: selectedAgents, label: selectedAgents }];
+  const nowMs = Date.now();
+
+  return (
+    <SettingsCard style={{ overflow: 'visible', marginTop: 16 }}>
+      <SectionLabel>Auto-collect history</SectionLabel>
+      <div
+        style={{
+          fontSize: 12.5,
+          color: 'var(--fg3)',
+          lineHeight: 1.5,
+          padding: '2px 0 12px',
+          borderBottom: '1px solid var(--border-weak)',
+        }}
+      >
+        Periodically import recently completed sessions from local providers while the daemon is running. Auto-collected
+        sessions stay on this machine and skip conversations that already have live-captured turns on providers without
+        shared turn IDs.
+      </div>
+      <SettingRow
+        label="Auto-collect"
+        help={<>Opt-in background sync saved to config.env. Active sessions are skipped until idle.</>}
+      >
+        <Toggle
+          checked={enabled}
+          disabled={controlsDisabled}
+          label="Auto-collect history"
+          onChange={(checked) => save({ enabled: checked })}
+        />
+      </SettingRow>
+      <SettingRow label="Cadence" help={<>How often the local receiver checks recently modified session files.</>}>
+        <Select
+          value={interval}
+          title="Auto-collect cadence"
+          disabled={controlsDisabled}
+          onChange={(val) => save({ interval: val })}
+          trigger={{
+            ...fieldInput,
+            width: 220,
+            display: 'inline-flex',
+          }}
+          options={intervalOptions}
+        />
+      </SettingRow>
+      <SettingRow
+        label="Providers"
+        help={<>Choose all registered importers or narrow background collection to one provider.</>}
+      >
+        <Select
+          value={selectedAgents}
+          title="Auto-collect providers"
+          disabled={controlsDisabled}
+          onChange={(val) => save({ agents: val })}
+          trigger={{
+            ...fieldInput,
+            width: 220,
+            display: 'inline-flex',
+          }}
+          options={resolvedAgentOption}
+        />
+      </SettingRow>
+      {status && (status.last_run_at || (enabled && status.next_run_at)) && (
+        <SettingRow label="Status">
+          <div style={{ fontSize: 12, color: 'var(--fg2)', textAlign: 'right' }}>
+            {status.last_run_at && (
+              <div title={status.last_run_at}>
+                Last run: {status.last_status || 'ok'} ({formatAgo(status.last_run_at, nowMs)},{' '}
+                {formatTime(status.last_run_at)})
+              </div>
+            )}
+            {enabled && status.next_run_at && (
+              <div title={status.next_run_at}>Next run: {formatTime(status.next_run_at)}</div>
+            )}
+          </div>
+        </SettingRow>
+      )}
+      {!status && loadErr && (
+        <div style={{ padding: '0 0 12px' }}>
+          <Notice kind="error" title="Could not load auto-collect settings">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              <span>{loadErr}</span>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => loadStatus(false)}
+                style={{
+                  height: 28,
+                  padding: '0 10px',
+                  background: 'transparent',
+                  border: '1px solid var(--secondary-border)',
+                  color: 'var(--fg1)',
+                  borderRadius: 2,
+                  fontSize: 12,
+                  cursor: loading ? 'not-allowed' : 'pointer',
+                  opacity: loading ? 0.6 : 1,
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          </Notice>
+        </div>
+      )}
+      {status?.last_error && (
+        <div style={{ padding: '0 0 12px' }}>
+          <Notice kind="warning" title="Auto-collect issue">
+            {status.last_error}
+          </Notice>
+        </div>
+      )}
+      {saveErr && (
+        <div style={{ padding: '0 0 12px' }}>
+          <Notice kind="error" title="Could not update auto-collect settings">
+            {saveErr}
+          </Notice>
+        </div>
+      )}
+    </SettingsCard>
+  );
+}
+
 interface HistoryImportStatusProps {
   run: ImportRunView;
 }
@@ -3173,7 +3448,12 @@ function SettingsTabPanels({
           onOpenSecurity={onOpenSecurity}
         />
       )}
-      {activeSettingsTab === 'history' && <SettingsHistoryTab history={history} />}
+      {activeSettingsTab === 'history' && (
+        <>
+          <SettingsHistoryTab history={history} />
+          <HistoryAutoCollectCard agents={history.agents || []} />
+        </>
+      )}
     </>
   );
 }
