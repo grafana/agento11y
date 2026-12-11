@@ -2289,9 +2289,16 @@ func TestProcess_PushedRefs(t *testing.T) {
 		{Type: "tool_use", ID: "ls", Name: "Bash", Input: json.RawMessage(`{"command":"ls"}`)},
 		{Type: "tool_use", ID: "read", Name: "Read", Input: json.RawMessage(`{"file_path":"push.go"}`)},
 	}, "tool_use")
-	results := makeMultiToolResultLine(map[string]string{
-		"push_1": "", "push_2": "To https://github.com/o/b.git", "ls": "push.go", "read": "package push",
-	})
+	// One block per result, in call order: makeMultiToolResultLine ranges over
+	// a map, and the packed value keeps the order results arrive in.
+	var blocks []transcript.UserContentBlock
+	for _, r := range [][2]string{{"push_1", ""}, {"push_2", "To https://github.com/o/b.git"}, {"ls", "push.go"}, {"read", "package push"}} {
+		content, _ := json.Marshal(r[1])
+		blocks = append(blocks, transcript.UserContentBlock{Type: "tool_result", ToolUseID: r[0], RawContent: content})
+	}
+	blocksJSON, _ := json.Marshal(blocks)
+	msgJSON, _ := json.Marshal(transcript.UserMessage{Role: "user", Content: blocksJSON})
+	results := transcript.Line{Type: "user", SessionID: "sess-1", EndOffset: 100, Message: msgJSON}
 
 	type call struct{ cwd, command, output string }
 	var calls []call
@@ -2307,10 +2314,9 @@ func TestProcess_PushedRefs(t *testing.T) {
 	if got, want := gens[0].Tags[autotag.KeyPushes], "o/a:main@abc o/b:feat"; got != want {
 		t.Fatalf("%s = %q, want %q", autotag.KeyPushes, got, want)
 	}
-	slices.SortFunc(calls, func(a, b call) int { return strings.Compare(a.command, b.command) })
 	want := []call{
-		{"/projects/test", "git -C /b push", "To https://github.com/o/b.git"},
 		{"/projects/test", "git push -q", ""},
+		{"/projects/test", "git -C /b push", "To https://github.com/o/b.git"},
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("PushedRefs calls = %+v, want %+v", calls, want)
@@ -2329,18 +2335,46 @@ func TestProcess_PushedRefs(t *testing.T) {
 	}
 }
 
-// TestProcess_PushedRefsWithoutResult leaves a call that has no result yet
-// untagged: the push may still be running.
-func TestProcess_PushedRefsWithoutResult(t *testing.T) {
+// TestProcess_PushedRefsResultInLaterBatch covers a Stop that reads the
+// transcript before the call's result lands: the generation is exported in
+// this batch, so the call is resolved without output instead of never.
+func TestProcess_PushedRefsResultInLaterBatch(t *testing.T) {
 	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
-		{Type: "tool_use", ID: "push", Name: "Bash", Input: json.RawMessage(`{"command":"git push"}`)},
+		{Type: "tool_use", ID: "push", Name: "Bash", Input: json.RawMessage(`{"command":"git push -q"}`)},
 	}, "tool_use")
-	opts := Options{SessionID: "sess-1", PushedRefs: func(string, string, string) []gitbranch.Ref {
-		t.Fatal("PushedRefs called without a result")
-		return nil
+	var outputs []string
+	opts := Options{SessionID: "sess-1", PushedRefs: func(_, _, output string) []gitbranch.Ref {
+		outputs = append(outputs, output)
+		return []gitbranch.Ref{{Repo: "o/n", Branch: "main", SHA: "abc"}}
 	}}
 	gens, _ := Process([]transcript.Line{assistant}, &state.Session{}, opts, nil)
-	if _, ok := gens[0].Tags[autotag.KeyPushes]; ok {
-		t.Fatalf("tag set without a result: %v", gens[0].Tags)
+	if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:main@abc" {
+		t.Fatalf("%s = %q, want o/n:main@abc", autotag.KeyPushes, got)
+	}
+	if !reflect.DeepEqual(outputs, []string{""}) {
+		t.Fatalf("PushedRefs outputs = %q, want one call without output", outputs)
+	}
+
+	// The next batch starts with the held-back result and no call to match.
+	gens, _ = Process([]transcript.Line{makeToolResultLine("push", "")}, &state.Session{}, opts, nil)
+	if len(gens) != 0 || len(outputs) != 1 {
+		t.Fatalf("later batch: %d generations, %d calls; want none and no second call", len(gens), len(outputs))
+	}
+}
+
+func TestProcess_PushedRefsUnansweredInCallOrder(t *testing.T) {
+	var content []transcript.ContentBlock
+	for _, id := range []string{"c", "a", "d", "b"} {
+		content = append(content, transcript.ContentBlock{Type: "tool_use", ID: id, Name: "Bash", Input: json.RawMessage(`{"command":"git push ` + id + `"}`)})
+	}
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, content, "tool_use")
+	opts := Options{SessionID: "sess-1", PushedRefs: func(_, command, _ string) []gitbranch.Ref {
+		return []gitbranch.Ref{{Repo: "o/n", Branch: strings.TrimPrefix(command, "git push ")}}
+	}}
+	for range 20 {
+		gens, _ := Process([]transcript.Line{assistant}, &state.Session{}, opts, nil)
+		if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:c o/n:a o/n:d o/n:b" {
+			t.Fatalf("%s = %q, want the calls in order", autotag.KeyPushes, got)
+		}
 	}
 }

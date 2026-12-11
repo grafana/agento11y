@@ -70,9 +70,10 @@ type Options struct {
 	// output position. Synthetic generations have no entry. Positions, unlike
 	// generation IDs, distinguish separate turns that reuse a request ID.
 	GenerationSources map[int]transcript.Line
-	// PushedRefs, when set, reports the branches a completed Bash call
-	// pushed, from the directory the call ran in, its command and its
-	// output. Process adds them to the generation that made the call, under
+	// PushedRefs, when set, reports the branches a Bash call pushed, from
+	// the directory the call ran in, its command and its output. The output
+	// is empty when the call's result is not in this batch. Process adds the
+	// branches to the generation that made the call, under
 	// autotag.KeyPushes. Live capture reads the checkouts; an import can only
 	// parse the output, because the checkouts have moved on. nil adds no tag,
 	// which is what a session without the repo and branch opt-in gets.
@@ -82,6 +83,7 @@ type Options struct {
 // bashCall is a Bash tool call whose result Process has not seen yet.
 type bashCall struct {
 	gen          int // index of the generation that made the call
+	block        int // position of the call in that generation's message
 	cwd, command string
 }
 
@@ -556,6 +558,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 	for i := range gens {
 		gens[i].ConversationTitle = title
 	}
+	tagUnansweredPushes(gens, bashCalls, opts)
 
 	return gens, toolResultAt
 }
@@ -568,7 +571,7 @@ func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
 	if err := json.Unmarshal(line.Message, &msg); err != nil {
 		return
 	}
-	for _, block := range msg.Content {
+	for i, block := range msg.Content {
 		if block.Type != "tool_use" || block.Name != "Bash" || block.ID == "" {
 			continue
 		}
@@ -578,7 +581,7 @@ func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
 		if json.Unmarshal(block.Input, &input) != nil || !strings.Contains(input.Command, "push") {
 			continue
 		}
-		calls[block.ID] = bashCall{gen: gen, cwd: line.CWD, command: input.Command}
+		calls[block.ID] = bashCall{gen: gen, block: i, cwd: line.CWD, command: input.Command}
 	}
 }
 
@@ -598,17 +601,39 @@ func tagPushes(gens []agento11y.Generation, results []agento11y.Message, calls m
 				continue
 			}
 			delete(calls, part.ToolResult.ToolCallID)
-			refs := opts.PushedRefs(call.cwd, call.command, part.ToolResult.Content)
-			if len(refs) == 0 {
-				continue
-			}
-			gen := &gens[call.gen]
-			if gen.Tags == nil {
-				gen.Tags = map[string]string{}
-			}
-			gen.Tags[autotag.KeyPushes] = autotag.AppendPushes(gen.Tags[autotag.KeyPushes], refs)
+			addPushes(&gens[call.gen], opts.PushedRefs(call.cwd, call.command, part.ToolResult.Content))
 		}
 	}
+}
+
+// tagUnansweredPushes resolves the calls whose result is not in this batch.
+// Claude Code can fire Stop before the turn's last lines reach the
+// transcript, and the coalescer then holds the trailing tool result back for
+// the next batch, after this batch has exported the call's generation. The
+// hook only runs once the turn's tools have finished, so the checkouts
+// already show the push; only the output is missing. An importer's callback
+// reads only the output, so it finds nothing here.
+func tagUnansweredPushes(gens []agento11y.Generation, calls map[string]bashCall, opts Options) {
+	if opts.PushedRefs == nil {
+		return
+	}
+	pending := slices.SortedFunc(maps.Values(calls), func(a, b bashCall) int {
+		return cmp.Or(cmp.Compare(a.gen, b.gen), cmp.Compare(a.block, b.block))
+	})
+	clear(calls)
+	for _, call := range pending {
+		addPushes(&gens[call.gen], opts.PushedRefs(call.cwd, call.command, ""))
+	}
+}
+
+func addPushes(gen *agento11y.Generation, refs []gitbranch.Ref) {
+	if len(refs) == 0 {
+		return
+	}
+	if gen.Tags == nil {
+		gen.Tags = map[string]string{}
+	}
+	gen.Tags[autotag.KeyPushes] = autotag.AppendPushes(gen.Tags[autotag.KeyPushes], refs)
 }
 
 // clampSpanStart returns the start of a generation window whose end is fixed at

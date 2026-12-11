@@ -74,6 +74,11 @@ func PushedRefsOrOutput(cwd, command, output string) []Ref {
 // tracks that remote, else the local name, which covers both `push.default`
 // values agents meet in practice.
 func pushedRef(dir string) (Ref, bool) {
+	// git fails in a directory that does not exist, so no push happened
+	// there. Walking up from it would find an unrelated ancestor checkout.
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return Ref{}, false
+	}
 	gitDir := findGitDir(dir)
 	if gitDir == "" {
 		return Ref{}, false

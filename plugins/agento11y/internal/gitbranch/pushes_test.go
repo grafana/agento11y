@@ -89,6 +89,25 @@ func TestPushedRefs(t *testing.T) {
 		assertRefs(t, PushedRefs(dir, "git push"), want)
 	})
 
+	t.Run("missing directory does not walk up to an ancestor checkout", func(t *testing.T) {
+		// The parent was just pushed, but `git -C <missing>` fails, so the
+		// command pushed nothing.
+		parent := pushCheckout(t, "main", "git@github.com:grafana/parent.git", "")
+		missing := filepath.Join(parent, "no", "such", "dir")
+		assertRefs(t, PushedRefs(parent, "git -C "+missing+" push -q"), nil)
+		assertRefs(t, PushedRefs(parent, "cd "+missing+" && git push -q"), nil)
+	})
+
+	t.Run("existing subdirectory resolves to its checkout", func(t *testing.T) {
+		dir := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "")
+		sub := filepath.Join(dir, "apps", "plugin")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		want := []Ref{{Repo: "grafana/sigil", Branch: "main", SHA: headSHA}}
+		assertRefs(t, PushedRefs(dir, "cd apps/plugin && git push -q"), want)
+	})
+
 	t.Run("local remote is not a hosted repository", func(t *testing.T) {
 		dir := pushCheckout(t, "main", "/srv/git/sigil.git", "")
 		assertRefs(t, PushedRefs(dir, "git push"), nil)
