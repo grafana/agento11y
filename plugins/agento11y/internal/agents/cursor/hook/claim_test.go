@@ -225,3 +225,32 @@ func TestCompactionWithoutRecordIsStillLinkedAndHandled(t *testing.T) {
 	}
 	h.assertNoCycles()
 }
+
+// A sweep without credentials drops the compactions waiting for a retry.
+// One of them must not stay pending, or a later turn would point at a
+// generation that never reached the backend.
+func TestSweepWithoutCredentialsClearsADroppedPendingCompaction(t *testing.T) {
+	h := newClaimHarness(t, "conv-lumen")
+	h.submit("gen-1", "2026-11-17T09:00")
+	h.stop("gen-1", "2026-11-17T09:00")
+	h.setReject(func(id string) bool { return id != "gen-1" && id != "gen-2" })
+	h.compact("gen-1", "2026-11-17T09:05:00Z", 140000)
+	h.setReject(nil)
+	if n := len(fragment.CompactionFilePaths("conv-lumen")); n != 1 {
+		t.Fatalf("saved compactions = %d, want one\nhook log:\n%s", n, h.logs.String())
+	}
+	t.Setenv("SIGIL_AUTH_TOKEN", "")
+	h.sessionEnd("2026-11-17T09:10:00Z")
+	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	h.submit("gen-2", "2026-11-17T09:20")
+	h.stop("gen-2", "2026-11-17T09:20")
+
+	parents, _ := h.parents()
+	if len(parents["gen-2"]) != 1 {
+		t.Fatalf("stored %v\nhook log:\n%s", parents, h.logs.String())
+	}
+	if got := parents["gen-2"][0]; len(got) != 0 {
+		t.Errorf("gen-2 parents = %v, want none: its compaction was dropped", got)
+	}
+	h.assertNoCycles()
+}

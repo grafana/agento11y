@@ -67,11 +67,14 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 
 	if protocol == agento11y.GenerationExportProtocolHTTP && !config.HasCredentials() {
 		logger.Print("sessionEnd: missing credentials — dropping fragments without emission")
+		dropped := make([]string, 0, len(compactions))
 		for _, c := range compactions {
 			if err := removeCompaction(c.path); err != nil {
 				logger.Printf("sessionEnd: delete compaction: %v", err)
 			}
+			dropped = append(dropped, mapper.CompactionID(c.rec.CompactionInputs))
 		}
+		forgetPendingCompaction(p.ConversationID, dropped, logger)
 		finishConversation(p.ConversationID, logger)
 		return
 	}
@@ -226,6 +229,25 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 		}
 		logger.Printf("sessionEnd: preserving conv=%s for retry (emitted=%v flushed=%v)",
 			p.ConversationID, allEmitted, flushOK)
+	}
+}
+
+// forgetPendingCompaction clears the pending compaction when it is one of
+// dropped, compactions removed without an export, so no later turn points at
+// a generation the backend never got.
+func forgetPendingCompaction(conversationID string, dropped []string, logger *log.Logger) {
+	if len(dropped) == 0 {
+		return
+	}
+	err := fragment.UpdateSession(conversationID, logger, func(s *fragment.Session) bool {
+		if s.PendingCompaction == nil || !slices.Contains(dropped, s.PendingCompaction.ID) {
+			return false
+		}
+		s.PendingCompaction = nil
+		return true
+	})
+	if err != nil {
+		logger.Printf("sessionEnd: save session: %v", err)
 	}
 }
 
