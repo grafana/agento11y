@@ -385,6 +385,12 @@ func TestPruneIdleConversations(t *testing.T) {
 				t.Fatalf("Save: %v", err)
 			}
 		}
+		if id == "pending-compaction" {
+			// A compaction whose export failed waits for its own sessionEnd.
+			if err := os.WriteFile(CompactionFilePath(id, "cursor-acme"), []byte(`{"ConversationID":"pending-compaction"}`), 0o600); err != nil {
+				t.Fatalf("write compaction: %v", err)
+			}
+		}
 		if err := os.Chtimes(ConversationDir(id), modTime, modTime); err != nil {
 			t.Fatalf("Chtimes: %v", err)
 		}
@@ -393,6 +399,7 @@ func TestPruneIdleConversations(t *testing.T) {
 	seed("recent", false, now)
 	seed("stranded", true, old)
 	seed("current", false, old)
+	seed("pending-compaction", false, old)
 
 	PruneIdleConversations(cutoff, "current", newTestLogger())
 
@@ -401,6 +408,8 @@ func TestPruneIdleConversations(t *testing.T) {
 		"recent":   true,
 		"stranded": true,
 		"current":  true,
+		// A failed compaction export is retry state just like a fragment.
+		"pending-compaction": true,
 	} {
 		_, err := os.Stat(ConversationDir(id))
 		if kept := err == nil; kept != wantKept {

@@ -352,8 +352,8 @@ const IdleConversationAge = 30 * 24 * time.Hour
 // keepID that hold no fragment and were last used before cutoff. Every turn
 // writes and deletes its fragment in the conversation directory, and so does
 // sessionEnd, so the directory's modification time is when the conversation
-// was last used. A directory that still holds a fragment is left for its own
-// sessionEnd to retry. Errors are logged and never stop the sweep.
+// was last used. A directory that still holds a fragment or a compaction
+// waiting for its export is left for its own sessionEnd to retry. Errors are logged and never stop the sweep.
 func PruneIdleConversations(cutoff time.Time, keepID string, logger *log.Logger) {
 	root := StateRoot()
 	entries, err := os.ReadDir(root)
@@ -382,15 +382,16 @@ func PruneIdleConversations(cutoff time.Time, keepID string, logger *log.Logger)
 	}
 }
 
-// holdsFragment reports whether dir holds a fragment file. An unreadable
-// directory counts as holding one, so the prune leaves it alone.
+// holdsFragment reports whether dir holds a fragment file or a compaction
+// whose export is not confirmed, both of which its sessionEnd retries. An
+// unreadable directory counts as holding one, so the prune leaves it alone.
 func holdsFragment(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return true
 	}
 	for _, e := range entries {
-		if ParseFragmentFilename(e.Name()) != "" {
+		if ParseFragmentFilename(e.Name()) != "" || isCompactionFilename(e.Name()) {
 			return true
 		}
 	}

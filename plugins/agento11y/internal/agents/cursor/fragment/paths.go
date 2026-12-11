@@ -78,11 +78,15 @@ func CompactionFilePaths(conversationID string) []string {
 	}
 	var paths []string
 	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, compactionPrefix) || !strings.HasSuffix(name, fragmentSuffix) {
+		if e.IsDir() || !isCompactionFilename(e.Name()) {
 			continue
 		}
-		paths = append(paths, filepath.Join(ConversationDir(conversationID), name))
+		paths = append(paths, filepath.Join(ConversationDir(conversationID), e.Name()))
 	}
 	return paths
+}
+
+// isCompactionFilename reports whether entry is a saved compaction record.
+func isCompactionFilename(entry string) bool {
+	return strings.HasPrefix(entry, compactionPrefix) && strings.HasSuffix(entry, fragmentSuffix)
 }
