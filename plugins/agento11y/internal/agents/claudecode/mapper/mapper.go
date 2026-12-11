@@ -13,7 +13,9 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
@@ -68,6 +70,19 @@ type Options struct {
 	// output position. Synthetic generations have no entry. Positions, unlike
 	// generation IDs, distinguish separate turns that reuse a request ID.
 	GenerationSources map[int]transcript.Line
+	// PushedRefs, when set, reports the branches a completed Bash call
+	// pushed, from the directory the call ran in, its command and its
+	// output. Process adds them to the generation that made the call, under
+	// autotag.KeyPushes. Live capture reads the checkouts; an import can only
+	// parse the output, because the checkouts have moved on. nil adds no tag,
+	// which is what a session without the repo and branch opt-in gets.
+	PushedRefs func(cwd, command, output string) []gitbranch.Ref
+}
+
+// bashCall is a Bash tool call whose result Process has not seen yet.
+type bashCall struct {
+	gen          int // index of the generation that made the call
+	cwd, command string
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -481,6 +496,9 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		// writes sidechain lines to separate subagent transcripts, so on the
 		// current format only the main-chain key is ever set.
 		prevAt = map[bool]time.Time{}
+		// bashCalls indexes Bash calls that may push, so their results can tag
+		// the generation that made them.
+		bashCalls = map[string]bashCall{}
 	)
 	noteTitles(st, opts.Titles)
 
@@ -488,6 +506,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		switch line.Type {
 		case "user":
 			results := processUserLine(line, &uctx, st, r, opts, toolResultAt)
+			tagPushes(gens, results, bashCalls, opts)
 			// Synthesise subagent generations from Agent tool results.
 			gens = append(gens, synthesiseSubagentGens(line, results, agentCalls, opts)...)
 
@@ -516,6 +535,9 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 				if opts.GenerationSources != nil {
 					opts.GenerationSources[len(gens)] = line
 				}
+				if opts.PushedRefs != nil {
+					noteBashCalls(line, len(gens), bashCalls)
+				}
 				gens = append(gens, gen)
 			}
 		}
@@ -536,6 +558,57 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 	}
 
 	return gens, toolResultAt
+}
+
+// noteBashCalls records the Bash calls in an assistant line whose command
+// mentions a push. line.CWD is the shell's directory when the call was made:
+// Claude Code updates it as the shell changes directory.
+func noteBashCalls(line transcript.Line, gen int, calls map[string]bashCall) {
+	var msg transcript.AssistantMessage
+	if err := json.Unmarshal(line.Message, &msg); err != nil {
+		return
+	}
+	for _, block := range msg.Content {
+		if block.Type != "tool_use" || block.Name != "Bash" || block.ID == "" {
+			continue
+		}
+		var input struct {
+			Command string `json:"command"`
+		}
+		if json.Unmarshal(block.Input, &input) != nil || !strings.Contains(input.Command, "push") {
+			continue
+		}
+		calls[block.ID] = bashCall{gen: gen, cwd: line.CWD, command: input.Command}
+	}
+}
+
+// tagPushes adds the branches each answered Bash call pushed to the
+// generation that made it.
+func tagPushes(gens []agento11y.Generation, results []agento11y.Message, calls map[string]bashCall, opts Options) {
+	if opts.PushedRefs == nil || len(calls) == 0 {
+		return
+	}
+	for _, msg := range results {
+		for _, part := range msg.Parts {
+			if part.ToolResult == nil {
+				continue
+			}
+			call, ok := calls[part.ToolResult.ToolCallID]
+			if !ok {
+				continue
+			}
+			delete(calls, part.ToolResult.ToolCallID)
+			refs := opts.PushedRefs(call.cwd, call.command, part.ToolResult.Content)
+			if len(refs) == 0 {
+				continue
+			}
+			gen := &gens[call.gen]
+			if gen.Tags == nil {
+				gen.Tags = map[string]string{}
+			}
+			gen.Tags[autotag.KeyPushes] = autotag.AppendPushes(gen.Tags[autotag.KeyPushes], refs)
+		}
+	}
 }
 
 // clampSpanStart returns the start of a generation window whose end is fixed at

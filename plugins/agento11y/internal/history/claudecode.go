@@ -17,6 +17,8 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/subagent"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/userid"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 )
 
 func init() {
@@ -380,6 +382,20 @@ func claudeHistorical(sess SessionPreview, gen agento11y.Generation, sourcePath 
 	}
 }
 
+// importPushedRefs reads the branches an imported session pushed from its
+// recorded push output, behind the same opt-in as live capture. Unlike the
+// repo and branch client tags, which describe the checkout at import time,
+// the output describes the session itself. The checkouts have moved on since,
+// so they are not read.
+func importPushedRefs() func(cwd, command, output string) []gitbranch.Ref {
+	if !autotag.PushesEnabled(nil, nil) {
+		return nil
+	}
+	return func(_, _, output string) []gitbranch.Ref {
+		return gitbranch.ParsePushOutput(output)
+	}
+}
+
 type claudeProcessedTranscript struct {
 	sourcePath string
 	lines      []transcript.Line
@@ -410,6 +426,7 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		// nil redactor: Turns returns raw content and the framework Sanitizer
 		// redacts once before export. The title is the exception: the mapper
 		// cuts it, so it redacts it first, as the Sanitizer would.
+		PushedRefs: importPushedRefs(),
 	}, nil)
 	ids.Unique(gens)
 	return claudeProcessedTranscript{

@@ -56,6 +56,17 @@ func PushedRefs(cwd, command string) []Ref {
 	return refs
 }
 
+// PushedRefsOrOutput is PushedRefs for live capture, falling back to
+// ParsePushOutput when no checkout confirms a push. That happens when the
+// checkout moved on between the push and the read, for example with a commit
+// made after the push in the same turn.
+func PushedRefsOrOutput(cwd, command, output string) []Ref {
+	if refs := PushedRefs(cwd, command); len(refs) > 0 {
+		return refs
+	}
+	return ParsePushOutput(output)
+}
+
 // pushedRef reads the branch checked out at dir and reports it when its
 // remote-tracking ref equals HEAD. The push remote is picked the way git picks
 // it: branch.<b>.pushRemote, then remote.pushDefault, then branch.<b>.remote,

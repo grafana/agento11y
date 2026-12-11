@@ -11,6 +11,8 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
@@ -2277,5 +2279,68 @@ func TestProcessBoundsToolResultContent(t *testing.T) {
 	}
 	if len(content) > mapperutil.MaxToolResultBytes+len(" [truncated]") {
 		t.Fatalf("tool result content is %d bytes, want at most %d plus the marker", len(content), mapperutil.MaxToolResultBytes)
+	}
+}
+
+func TestProcess_PushedRefs(t *testing.T) {
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "push_1", Name: "Bash", Input: json.RawMessage(`{"command":"git push -q"}`)},
+		{Type: "tool_use", ID: "push_2", Name: "Bash", Input: json.RawMessage(`{"command":"git -C /b push"}`)},
+		{Type: "tool_use", ID: "ls", Name: "Bash", Input: json.RawMessage(`{"command":"ls"}`)},
+		{Type: "tool_use", ID: "read", Name: "Read", Input: json.RawMessage(`{"file_path":"push.go"}`)},
+	}, "tool_use")
+	results := makeMultiToolResultLine(map[string]string{
+		"push_1": "", "push_2": "To https://github.com/o/b.git", "ls": "push.go", "read": "package push",
+	})
+
+	type call struct{ cwd, command, output string }
+	var calls []call
+	opts := Options{SessionID: "sess-1", ContentCapture: agento11y.ContentCaptureModeFull}
+	opts.PushedRefs = func(cwd, command, output string) []gitbranch.Ref {
+		calls = append(calls, call{cwd, command, output})
+		if command == "git push -q" {
+			return []gitbranch.Ref{{Repo: "o/a", Branch: "main", SHA: "abc"}}
+		}
+		return []gitbranch.Ref{{Repo: "o/b", Branch: "feat"}}
+	}
+	gens, _ := Process([]transcript.Line{assistant, results}, &state.Session{}, opts, nil)
+	if got, want := gens[0].Tags[autotag.KeyPushes], "o/a:main@abc o/b:feat"; got != want {
+		t.Fatalf("%s = %q, want %q", autotag.KeyPushes, got, want)
+	}
+	slices.SortFunc(calls, func(a, b call) int { return strings.Compare(a.command, b.command) })
+	want := []call{
+		{"/projects/test", "git -C /b push", "To https://github.com/o/b.git"},
+		{"/projects/test", "git push -q", ""},
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatalf("PushedRefs calls = %+v, want %+v", calls, want)
+	}
+
+	opts.PushedRefs = nil
+	gens, _ = Process([]transcript.Line{assistant, results}, &state.Session{}, opts, nil)
+	if _, ok := gens[0].Tags[autotag.KeyPushes]; ok {
+		t.Fatalf("tag set without PushedRefs: %v", gens[0].Tags)
+	}
+
+	opts.PushedRefs = func(string, string, string) []gitbranch.Ref { return nil }
+	gens, _ = Process([]transcript.Line{assistant, results}, &state.Session{}, opts, nil)
+	if _, ok := gens[0].Tags[autotag.KeyPushes]; ok {
+		t.Fatalf("tag set when nothing was pushed: %v", gens[0].Tags)
+	}
+}
+
+// TestProcess_PushedRefsWithoutResult leaves a call that has no result yet
+// untagged: the push may still be running.
+func TestProcess_PushedRefsWithoutResult(t *testing.T) {
+	assistant := makeAssistantLine("claude-sonnet-4-20250514", 10, []transcript.ContentBlock{
+		{Type: "tool_use", ID: "push", Name: "Bash", Input: json.RawMessage(`{"command":"git push"}`)},
+	}, "tool_use")
+	opts := Options{SessionID: "sess-1", PushedRefs: func(string, string, string) []gitbranch.Ref {
+		t.Fatal("PushedRefs called without a result")
+		return nil
+	}}
+	gens, _ := Process([]transcript.Line{assistant}, &state.Session{}, opts, nil)
+	if _, ok := gens[0].Tags[autotag.KeyPushes]; ok {
+		t.Fatalf("tag set without a result: %v", gens[0].Tags)
 	}
 }

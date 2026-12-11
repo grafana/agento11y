@@ -383,6 +383,9 @@ Narrow the list with `AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo`. A key
 already in `AGENTO11Y_TAGS` wins, an unresolved value leaves its key off, and an
 unsupported name is logged and skipped. In Prometheus these arrive as
 `agento11y_tag_user`, `agento11y_tag_repo`, and `agento11y_tag_git_branch`.
+With `repo` and `branch` both enabled, Claude Code generations also carry a
+per-generation `git.pushes` tag (`owner/name:branch@sha` values) naming the
+branches the turn pushed from any checkout. It is never a metric label.
 
 Warn the user before enabling this. For Claude Code, Codex, and Grok Build, `user` can be a work email address retained as a Prometheus label.
 Each value combination creates a time series, and branch names are unbounded. Start with `user,repo`.

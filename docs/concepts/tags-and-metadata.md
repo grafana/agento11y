@@ -184,6 +184,8 @@ Rules that apply to every name:
 
 In Prometheus the tags arrive as `agento11y_tag_user`, `agento11y_tag_repo`, and `agento11y_tag_git_branch`.
 
+With both `repo` and `branch` enabled, the Claude Code plugin also sets a per-generation `git.pushes` tag on each generation whose shell commands pushed. Its value lists the pushed branches as space-separated `owner/name:branch@sha` values, at most 20, newest last; a value without `@sha` comes from push output that named no commit. The repository is the push remote of the checkout the command pushed from, not the session's directory, so a push from another clone is attributed to the right repository. Like every per-generation tag it reaches the export only, never span attributes or metric labels.
+
 `agento11y login` asks about this too. Choose On under "Automatic tags" and it opens a checklist of the three values, then writes your answers to `config.env`:
 
 - A first run ticks all three. A rerun ticks the names the saved allowlist holds.
