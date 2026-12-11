@@ -1,0 +1,332 @@
+package gitbranch
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const (
+	headSHA  = "8f0063b6a1c3e5d7f9b1a3c5e7d9f1b3a5c7e9d1"
+	staleSHA = "55c2c04f0a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9d"
+)
+
+// pushCheckout writes a checkout whose branch was just pushed: HEAD on
+// branch, origin at remoteURL, and the remote-tracking ref equal to the
+// branch. extraConfig is appended to the config.
+func pushCheckout(t *testing.T, branch, remoteURL, extraConfig string) string {
+	t.Helper()
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, ".git/HEAD"), "ref: refs/heads/"+branch+"\n")
+	writeFile(t, filepath.Join(root, ".git/config"), gitConfig(remoteURL)+extraConfig)
+	writeFile(t, filepath.Join(root, ".git/refs/heads", branch), headSHA+"\n")
+	writeFile(t, filepath.Join(root, ".git/refs/remotes/origin", branch), headSHA+"\n")
+	return root
+}
+
+func TestPushedRefs(t *testing.T) {
+	setHome(t, "/home/agent")
+
+	t.Run("cwd checkout", func(t *testing.T) {
+		dir := pushCheckout(t, "feat/x", "git@github.com:grafana/sigil.git", "")
+		want := []Ref{{Repo: "grafana/sigil", Branch: "feat/x", SHA: headSHA}}
+		assertRefs(t, PushedRefs(dir, "git push -q -u origin feat/x 2>&1 | tail -3"), want)
+	})
+
+	t.Run("cd into another checkout", func(t *testing.T) {
+		other := pushCheckout(t, "main", "https://github.com/grafana/deployment_tools.git", "")
+		cmd := "cd " + other + " && git add -A && git commit -qm x && git push -q"
+		want := []Ref{{Repo: "grafana/deployment_tools", Branch: "main", SHA: headSHA}}
+		assertRefs(t, PushedRefs(t.TempDir(), cmd), want)
+	})
+
+	t.Run("stale tracking ref", func(t *testing.T) {
+		dir := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "")
+		writeFile(t, filepath.Join(dir, ".git/refs/remotes/origin/main"), staleSHA+"\n")
+		assertRefs(t, PushedRefs(dir, "git push"), nil)
+	})
+
+	t.Run("no push in command", func(t *testing.T) {
+		dir := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "")
+		assertRefs(t, PushedRefs(dir, "git status && git log -1"), nil)
+	})
+
+	t.Run("detached head", func(t *testing.T) {
+		dir := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "")
+		writeFile(t, filepath.Join(dir, ".git/HEAD"), headSHA+"\n")
+		assertRefs(t, PushedRefs(dir, "git push origin HEAD:main"), nil)
+	})
+
+	t.Run("packed refs", func(t *testing.T) {
+		dir := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "")
+		for _, ref := range []string{"heads/main", "remotes/origin/main"} {
+			if err := os.Remove(filepath.Join(dir, ".git/refs", ref)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile(t, filepath.Join(dir, ".git/packed-refs"), "# pack-refs with: peeled fully-peeled sorted\n"+
+			headSHA+" refs/heads/main\n"+headSHA+" refs/remotes/origin/main\n")
+		want := []Ref{{Repo: "grafana/sigil", Branch: "main", SHA: headSHA}}
+		assertRefs(t, PushedRefs(dir, "git push"), want)
+	})
+
+	t.Run("push remote and upstream name", func(t *testing.T) {
+		dir := pushCheckout(t, "local", "git@github.com:grafana/sigil.git",
+			"[remote \"fork\"]\n\turl = git@github.com:someone/sigil.git\n"+
+				"[branch \"local\"]\n\tremote = fork\n\tmerge = refs/heads/remote-name\n")
+		writeFile(t, filepath.Join(dir, ".git/refs/remotes/fork/remote-name"), headSHA+"\n")
+		want := []Ref{{Repo: "someone/sigil", Branch: "remote-name", SHA: headSHA}}
+		assertRefs(t, PushedRefs(dir, "git push"), want)
+	})
+
+	t.Run("pushurl wins over url", func(t *testing.T) {
+		dir := pushCheckout(t, "main", "https://github.com/grafana/read-only.git",
+			"[remote \"origin\"]\n\tpushurl = git@github.com:grafana/writable.git\n")
+		want := []Ref{{Repo: "grafana/writable", Branch: "main", SHA: headSHA}}
+		assertRefs(t, PushedRefs(dir, "git push"), want)
+	})
+
+	t.Run("local remote is not a hosted repository", func(t *testing.T) {
+		dir := pushCheckout(t, "main", "/srv/git/sigil.git", "")
+		assertRefs(t, PushedRefs(dir, "git push"), nil)
+	})
+
+	t.Run("linked worktree", func(t *testing.T) {
+		main := pushCheckout(t, "main", "git@github.com:grafana/sigil.git", "")
+		writeFile(t, filepath.Join(main, ".git/refs/heads/feat"), headSHA+"\n")
+		writeFile(t, filepath.Join(main, ".git/refs/remotes/origin/feat"), headSHA+"\n")
+		wt := t.TempDir()
+		gitDir := filepath.Join(main, ".git/worktrees/feat")
+		writeFile(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/feat\n")
+		writeFile(t, filepath.Join(gitDir, "commondir"), "../..\n")
+		writeFile(t, filepath.Join(wt, ".git"), "gitdir: "+gitDir+"\n")
+		want := []Ref{{Repo: "grafana/sigil", Branch: "feat", SHA: headSHA}}
+		assertRefs(t, PushedRefs("/", "git -C "+wt+" push -q"), want)
+	})
+
+	t.Run("two checkouts in one command", func(t *testing.T) {
+		a := pushCheckout(t, "a", "git@github.com:grafana/one.git", "")
+		b := pushCheckout(t, "b", "git@github.com:grafana/two.git", "")
+		cmd := "for r in x; do :; done; git -C " + a + " push -q; (cd " + b + " && git push -q)"
+		want := []Ref{
+			{Repo: "grafana/one", Branch: "a", SHA: headSHA},
+			{Repo: "grafana/two", Branch: "b", SHA: headSHA},
+		}
+		assertRefs(t, PushedRefs("", cmd), want)
+	})
+}
+
+// TestPushedRefsAfterRealPush checks the file reads against what git itself
+// leaves behind after `git push -q`, for a plain checkout and a worktree.
+func TestPushedRefsAfterRealPush(t *testing.T) {
+	requireGit(t)
+	remote := t.TempDir()
+	gitRun(t, remote, "init", "--bare", "--initial-branch=main")
+	dir := initRepo(t)
+	// insteadOf keeps a hosted URL in the config while pushing to the bare
+	// repository on disk.
+	gitRun(t, dir, "remote", "add", "origin", "https://github.com/fixture/repo.git")
+	gitRun(t, dir, "config", "url."+remote+".insteadOf", "https://github.com/fixture/repo.git")
+
+	gitRun(t, dir, "push", "-q", "-u", "origin", "main")
+	want := []Ref{{Repo: "fixture/repo", Branch: "main", SHA: gitOut(t, dir, "rev-parse", "HEAD")}}
+	assertRefs(t, PushedRefs(dir, "git push -q -u origin main"), want)
+
+	gitRun(t, dir, "commit", "-q", "--allow-empty", "-m", "unpushed")
+	assertRefs(t, PushedRefs(dir, "git push -q"), nil)
+
+	gitRun(t, dir, "pack-refs", "--all")
+	gitRun(t, dir, "push", "-q")
+	want = []Ref{{Repo: "fixture/repo", Branch: "main", SHA: gitOut(t, dir, "rev-parse", "HEAD")}}
+	assertRefs(t, PushedRefs(dir, "git push -q"), want)
+
+	wt := filepath.Join(t.TempDir(), "wt")
+	gitRun(t, dir, "worktree", "add", "-q", "-b", "feat", wt)
+	gitRun(t, wt, "commit", "-q", "--allow-empty", "-m", "feat")
+	gitRun(t, wt, "push", "-q", "origin", "HEAD")
+	want = []Ref{{Repo: "fixture/repo", Branch: "feat", SHA: gitOut(t, wt, "rev-parse", "HEAD")}}
+	assertRefs(t, PushedRefs(t.TempDir(), "cd "+wt+" && git push -q origin HEAD"), want)
+}
+
+func TestPushDirs(t *testing.T) {
+	setHome(t, "/home/agent")
+	cases := []struct {
+		name, cwd, command string
+		want               []string
+	}{
+		{"plain push", "/repo", "git push", []string{"/repo"}},
+		{"no push", "/repo", "git status; ls", nil},
+		{"relative cwd is unknown", "repo", "git push", nil},
+		{"absolute cd", "/repo", "cd /other && git push -q", []string{"/other"}},
+		{"relative cd", "/work/a", "cd ../b && git push", []string{"/work/b"}},
+		{"home cd", "/repo", "cd ~/src/x && git push", []string{"/home/agent/src/x"}},
+		{"bare cd goes home", "/repo", "cd; git push", []string{"/home/agent"}},
+		{"git -C absolute", "/repo", "git -C /other push", []string{"/other"}},
+		{"git -C relative and repeated", "/work", "git -C a -C b push", []string{"/work/a/b"}},
+		{"global options before push", "/repo", "git -c core.pager=cat --no-pager push", []string{"/repo"}},
+		{"push is a git subcommand", "/repo", "git log --grep push", nil},
+		{"not git", "/repo", "echo git push", nil},
+		{"wrappers", "/repo", "timeout 180 git push && env -u X FOO=1 git -C /b push", []string{"/repo", "/b"}},
+		{"env assignment in front", "/repo", "GIT_TERMINAL_PROMPT=0 git push", []string{"/repo"}},
+		{"nice without niceness", "/repo", "nice git push", []string{"/repo"}},
+		{"inside a loop", "/repo", "for b in a c; do git push -q -u origin x-$b; done", []string{"/repo"}},
+		{"inside a branch", "/repo", "if true; then git -C /b push; fi", []string{"/b"}},
+		{"variable", "/repo", "S=/tmp/work; cd \"$S/deploy\" && git push", []string{"/tmp/work/deploy"}},
+		{"braced variable", "/repo", "S=/tmp/x\ngit -C ${S} push", []string{"/tmp/x"}},
+		{"assignment in front does not persist", "/repo", "S=/tmp/x true; cd $S && git push", nil},
+		{"unknown variable", "/repo", "cd $UNSET && git push", nil},
+		{"command substitution", "/repo", "cd $(git rev-parse --show-toplevel) && git push", nil},
+		{"backticks", "/repo", "cd `pwd` && git push", nil},
+		{"cd dash", "/repo", "cd - && git push", nil},
+		{"absolute -C after unknown cd", "/repo", "cd $X; git -C /abs push", []string{"/abs"}},
+		{"subshell restores cwd", "/repo", "(cd /other && git push) && git push", []string{"/other", "/repo"}},
+		{"pushd", "/repo", "pushd /other >/dev/null && git push && popd", []string{"/other"}},
+		{"single quotes", "/repo", "cd '/with space' && git push", []string{"/with space"}},
+		{"escaped space", "/repo", `cd /with\ space && git push`, []string{"/with space"}},
+		{"line continuation", "/repo", "git \\\n  push", []string{"/repo"}},
+		{"comment", "/repo", "# git push\ngit status", nil},
+		{"duplicates", "/repo", "git push; git push", []string{"/repo"}},
+		{"redirect with ampersand", "/repo", "git push -q 2>&1 | grep -v remote", []string{"/repo"}},
+		{
+			"heredoc body with apostrophe",
+			"/repo",
+			"git commit -q -F - <<'EOF'\nfix: don't drop the ref\n\ncd /nowhere\nEOF\ncd /other && git push -q",
+			[]string{"/other"},
+		},
+		{
+			"indented heredoc",
+			"/repo",
+			"cat <<-EOF > msg\n\tit's here\n\tEOF\ngit push",
+			[]string{"/repo"},
+		},
+		{"here-string is not a heredoc", "/repo", "cat <<< 'x'\ngit push", []string{"/repo"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pushDirs(tc.cwd, tc.command)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("pushDirs(%q, %q) = %q, want %q", tc.cwd, tc.command, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParsePushOutput(t *testing.T) {
+	cases := []struct {
+		name, output string
+		want         []Ref
+	}{
+		{
+			name: "fast-forward from HEAD",
+			output: "To https://github.com/grafana/stack-state-service.git\n" +
+				"   55c2c04f..8f0063b6  HEAD -> ivana/agento11y-datasource-provisioning\n",
+			want: []Ref{{Repo: "grafana/stack-state-service", Branch: "ivana/agento11y-datasource-provisioning", SHA: "8f0063b6"}},
+		},
+		{
+			name: "new branch with remote chatter",
+			output: "remote: \nremote: Create a pull request for 'feat' on GitHub by visiting:\n" +
+				"remote:      https://github.com/grafana/agento11y/pull/new/feat\nremote: \n" +
+				"To https://github.com/grafana/agento11y.git\n * [new branch]          feat -> feat\n" +
+				"branch 'feat' set up to track 'origin/feat'.\n",
+			want: []Ref{{Repo: "grafana/agento11y", Branch: "feat"}},
+		},
+		{
+			name:   "forced update over ssh",
+			output: "To github.com:grafana/sigil.git\r\n + 1a2b3c4...5d6e7f8 feat -> feat (forced update)\r\n",
+			want:   []Ref{{Repo: "grafana/sigil", Branch: "feat", SHA: "5d6e7f8"}},
+		},
+		{
+			name: "rejected and deleted refs and tags",
+			output: "To https://github.com/grafana/sigil.git\n" +
+				" ! [rejected]        main -> main (fetch first)\n" +
+				" ! [remote rejected] x -> x (protected branch hook declined)\n" +
+				" - [deleted]         old\n" +
+				" * [new tag]         v1.0.0 -> v1.0.0\n" +
+				"   aaaa111..bbbb222  refs/heads/keep -> refs/heads/keep\n" +
+				"error: failed to push some refs to 'https://github.com/grafana/sigil.git'\n",
+			want: []Ref{{Repo: "grafana/sigil", Branch: "keep", SHA: "bbbb222"}},
+		},
+		{
+			name: "two remotes",
+			output: "To https://github.com/grafana/one.git\n   aaaa111..bbbb222  main -> main\n" +
+				"To https://github.com/grafana/two.git\n * [new branch]      x -> y\n",
+			want: []Ref{{Repo: "grafana/one", Branch: "main", SHA: "bbbb222"}, {Repo: "grafana/two", Branch: "y"}},
+		},
+		{
+			name: "porcelain",
+			output: "To https://github.com/grafana/sigil.git\n" +
+				"*\trefs/heads/feat:refs/heads/feat\t[new branch]\n" +
+				" \trefs/heads/main:refs/heads/main\taaaa111..bbbb222\n" +
+				"!\trefs/heads/x:refs/heads/x\t[rejected] (non-fast-forward)\nDone\n",
+			want: []Ref{{Repo: "grafana/sigil", Branch: "feat"}, {Repo: "grafana/sigil", Branch: "main", SHA: "bbbb222"}},
+		},
+		{
+			name:   "local remote",
+			output: "To /srv/git/sigil.git\n   aaaa111..bbbb222  main -> main\n",
+		},
+		{
+			name:   "ref line without a remote",
+			output: "   aaaa111..bbbb222  main -> main\n",
+		},
+		{
+			name:   "quiet push prints nothing",
+			output: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertRefs(t, ParsePushOutput(tc.output), tc.want)
+		})
+	}
+}
+
+func TestReadConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	writeFile(t, path, "# comment\n[Remote \"Origin\"]\n\tURL = \"git@github.com:org/repo.git\" ; note\n"+
+		"[remote]\n\tpushDefault = fork\n[branch.Feat]\n\tremote = origin\n[core]\n\tbare\n")
+	got := readConfig(path)
+	want := map[string]string{
+		"remote.Origin.url":  "git@github.com:org/repo.git",
+		"remote.pushdefault": "fork",
+		"branch.feat.remote": "origin",
+		"core.bare":          "true",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("readConfig = %v, want %v", got, want)
+	}
+}
+
+func TestRefString(t *testing.T) {
+	if got := (Ref{Repo: "o/n", Branch: "b/c", SHA: "abc"}).String(); got != "o/n:b/c@abc" {
+		t.Fatalf("String with SHA = %q", got)
+	}
+	if got := (Ref{Repo: "o/n", Branch: "b"}).String(); got != "o/n:b" {
+		t.Fatalf("String without SHA = %q", got)
+	}
+}
+
+func assertRefs(t *testing.T, got, want []Ref) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("refs = %+v, want %+v", got, want)
+	}
+}
+
+func setHome(t *testing.T, home string) {
+	t.Helper()
+	restore := userHomeDir
+	userHomeDir = func() (string, error) { return home, nil }
+	t.Cleanup(func() { userHomeDir = restore })
+}
+
+func gitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return strings.TrimSpace(string(out))
+}

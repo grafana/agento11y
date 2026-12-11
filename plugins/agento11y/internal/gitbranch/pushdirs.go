@@ -1,0 +1,506 @@
+package gitbranch
+
+import (
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// A word is one shell word split into parts: literal text, and `$NAME` or
+// `${NAME}` references that expand from assignments earlier in the same
+// command. dynamic marks a word with a command substitution or another
+// expansion that cannot be known without running the command.
+type word struct {
+	parts   []wordPart
+	dynamic bool
+}
+
+type wordPart struct {
+	text  string
+	isVar bool
+}
+
+// A segment is one simple command. open and close mark a subshell
+// boundary, where a `cd` inside the parentheses stops applying.
+type segment struct {
+	words       []word
+	open, close bool
+}
+
+var varNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
+
+// pushDirs returns the absolute directories command runs `git push` in, in
+// order and without duplicates. It follows `cd`, `pushd`, subshells,
+// `git -C` and plain variable assignments; a directory that depends on
+// anything else is skipped.
+func pushDirs(cwd, command string) []string {
+	if !strings.Contains(command, "push") {
+		return nil
+	}
+	cur := ""
+	if filepath.IsAbs(cwd) {
+		cur = filepath.Clean(cwd)
+	}
+	var (
+		dirs  []string
+		seen  = map[string]bool{}
+		stack []string
+		vars  = map[string]string{}
+	)
+	for _, seg := range splitCommand(command) {
+		switch {
+		case seg.open:
+			stack = append(stack, cur)
+			continue
+		case seg.close:
+			if n := len(stack); n > 0 {
+				cur, stack = stack[n-1], stack[:n-1]
+			}
+			continue
+		}
+		words := seg.words
+		i := 0
+		for i < len(words) && isAssignment(words[i]) {
+			i++
+		}
+		if i == len(words) {
+			// A line of bare assignments sets shell variables, left to
+			// right. Assignments in front of a command only reach that
+			// command, so they are skipped.
+			for _, w := range words {
+				name, value := assignment(w, vars)
+				if value == nil {
+					delete(vars, name)
+				} else {
+					vars[name] = *value
+				}
+			}
+			continue
+		}
+		args := commandArgs(words[i:], vars)
+		if len(args) == 0 {
+			continue
+		}
+		switch filepath.Base(args[0].text) {
+		case "cd", "pushd":
+			cur = changeDir(cur, args[1:])
+		case "git":
+			if dir, ok := gitPushDir(cur, args[1:]); ok && !seen[dir] {
+				seen[dir] = true
+				dirs = append(dirs, dir)
+			}
+		}
+	}
+	return dirs
+}
+
+// arg is an expanded word. known is false when the word could not be
+// expanded.
+type arg struct {
+	text  string
+	known bool
+}
+
+// commandArgs expands words and skips the wrappers agents put in front of
+// git, such as `timeout 180` or `env FOO=bar`.
+func commandArgs(words []word, vars map[string]string) []arg {
+	args := make([]arg, 0, len(words))
+	for _, w := range words {
+		text, ok := expand(w, vars)
+		args = append(args, arg{text: text, known: ok})
+	}
+	for len(args) > 0 && args[0].known {
+		switch args[0].text {
+		case "command", "exec", "nohup", "time",
+			// Shell keywords that start a command inside a loop or branch.
+			"do", "then", "else", "elif", "if", "while", "until", "!", "{":
+			args = args[1:]
+		case "env":
+			args = skipOptions(args[1:], "-u", "--unset", "-C", "--chdir", "-S", "--split-string")
+			for len(args) > 0 && strings.Contains(args[0].text, "=") {
+				args = args[1:]
+			}
+		case "nice":
+			args = skipOptions(args[1:], "-n", "--adjustment")
+		case "timeout":
+			args = skipOptions(args[1:], "-s", "--signal", "-k", "--kill-after")
+			if len(args) > 0 {
+				args = args[1:] // the duration
+			}
+		default:
+			return args
+		}
+	}
+	return args
+}
+
+// skipOptions drops leading options, and the value after any option in
+// withValue.
+func skipOptions(args []arg, withValue ...string) []arg {
+	for len(args) > 0 && strings.HasPrefix(args[0].text, "-") {
+		takesValue := false
+		for _, opt := range withValue {
+			takesValue = takesValue || args[0].text == opt
+		}
+		args = args[1:]
+		if takesValue && len(args) > 0 {
+			args = args[1:]
+		}
+	}
+	return args
+}
+
+// changeDir applies `cd` or `pushd` to cur. A target it cannot expand, or
+// `cd -`, leaves the directory unknown, so a later push without an absolute
+// `git -C` is skipped.
+func changeDir(cur string, args []arg) string {
+	for len(args) > 0 && args[0].known && (args[0].text == "-L" || args[0].text == "-P" || args[0].text == "--") {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		home, err := userHomeDir()
+		if err != nil {
+			return ""
+		}
+		return home
+	}
+	if !args[0].known || args[0].text == "-" {
+		return ""
+	}
+	return resolveDir(cur, args[0].text)
+}
+
+// gitPushDir reads git's global options and reports the directory a
+// `git ... push` runs in, after every `-C`.
+func gitPushDir(cur string, args []arg) (string, bool) {
+	dir := cur
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !a.known {
+			return "", false
+		}
+		switch {
+		case a.text == "-C":
+			if i+1 >= len(args) || !args[i+1].known {
+				return "", false
+			}
+			i++
+			dir = resolveDir(dir, args[i].text)
+		case a.text == "-c" || a.text == "--git-dir" || a.text == "--work-tree" || a.text == "--namespace":
+			i++
+		case strings.HasPrefix(a.text, "-"):
+		default:
+			return dir, a.text == "push" && dir != ""
+		}
+	}
+	return "", false
+}
+
+// resolveDir joins target onto cur, expanding a leading `~`. A relative
+// target against an unknown cur stays unknown.
+func resolveDir(cur, target string) string {
+	if target == "~" || strings.HasPrefix(target, "~/") {
+		home, err := userHomeDir()
+		if err != nil {
+			return ""
+		}
+		target = filepath.Join(home, strings.TrimPrefix(target, "~"))
+	}
+	if filepath.IsAbs(target) {
+		return filepath.Clean(target)
+	}
+	if cur == "" {
+		return ""
+	}
+	return filepath.Join(cur, target)
+}
+
+// isAssignment reports whether w is `NAME=value`.
+func isAssignment(w word) bool {
+	if len(w.parts) == 0 || w.parts[0].isVar {
+		return false
+	}
+	name, _, ok := strings.Cut(w.parts[0].text, "=")
+	return ok && name != "" && varNameRe.FindString(name) == name
+}
+
+// assignment splits an isAssignment word into its name and expanded value.
+// value is nil when it cannot be expanded, so the variable becomes unknown.
+func assignment(w word, vars map[string]string) (string, *string) {
+	name, rest, _ := strings.Cut(w.parts[0].text, "=")
+	value := word{parts: append([]wordPart{{text: rest}}, w.parts[1:]...), dynamic: w.dynamic}
+	text, known := expand(value, vars)
+	if !known {
+		return name, nil
+	}
+	return name, &text
+}
+
+func expand(w word, vars map[string]string) (string, bool) {
+	if w.dynamic {
+		return "", false
+	}
+	var b strings.Builder
+	for _, p := range w.parts {
+		if !p.isVar {
+			b.WriteString(p.text)
+			continue
+		}
+		v, ok := vars[p.text]
+		if !ok {
+			return "", false
+		}
+		b.WriteString(v)
+	}
+	return b.String(), true
+}
+
+// splitCommand splits a shell command into simple commands at `;`, `&`,
+// `|`, `&&`, `||`, newlines and parentheses. It understands quotes,
+// backslash escapes, comments and here-documents, which agents use for
+// commit messages: a here-document body is skipped, so an apostrophe in
+// it cannot swallow a later `git push`. It is not a full shell parser; it
+// only has to find the words around `cd` and `git`.
+func splitCommand(src string) []segment {
+	s := &splitter{src: src}
+	for s.i < len(src) {
+		s.step()
+	}
+	s.endSegment()
+	return s.segs
+}
+
+type splitter struct {
+	src   string
+	i     int
+	segs  []segment
+	words []word
+	cur   word
+	// inWord is set once the current word has any content, so an empty
+	// quoted string still counts as a word.
+	inWord bool
+	// heredocs lists the delimiters of here-documents whose bodies start
+	// after the current line; pendingHeredoc marks that the next word is one.
+	heredocs       []string
+	pendingHeredoc bool
+}
+
+// step consumes one token starting at s.i.
+func (s *splitter) step() {
+	src, c := s.src, s.src[s.i]
+	switch {
+	case c == '\\':
+		if s.i+1 < len(src) && src[s.i+1] != '\n' {
+			s.add(src[s.i+1:s.i+2], false)
+		}
+		s.i += 2
+	case c == '\'':
+		end := strings.IndexByte(src[s.i+1:], '\'')
+		if end < 0 {
+			s.add(src[s.i+1:], false)
+			s.i = len(src)
+			return
+		}
+		s.add(src[s.i+1:s.i+1+end], false)
+		s.i += end + 2
+	case c == '"':
+		s.doubleQuoted()
+	case c == '$':
+		s.dollar()
+	case c == '`':
+		s.backtick()
+	case c == '#' && !s.inWord:
+		for s.i < len(src) && src[s.i] != '\n' {
+			s.i++
+		}
+	case c == '\n':
+		s.endSegment()
+		s.i++
+		for _, delim := range s.heredocs {
+			s.i = skipHeredoc(src, s.i, delim)
+		}
+		s.heredocs = nil
+	case c == ' ' || c == '\t' || c == '\r':
+		s.endWord()
+		s.i++
+	case strings.HasPrefix(src[s.i:], "<<<"):
+		// A here-string feeds the next word as input; it has no body.
+		s.endWord()
+		s.i += 3
+	case strings.HasPrefix(src[s.i:], "<<"):
+		s.endWord()
+		s.i += 2
+		if s.i < len(src) && src[s.i] == '-' {
+			s.i++
+		}
+		s.pendingHeredoc = true
+	case c == ';' || c == '&' || c == '|':
+		s.endSegment()
+		s.i++
+	case c == '(' || c == ')':
+		s.endSegment()
+		s.segs = append(s.segs, segment{open: c == '(', close: c == ')'})
+		s.i++
+	default:
+		s.add(src[s.i:s.i+1], false)
+		s.i++
+	}
+}
+
+// doubleQuoted consumes a double-quoted string, where `$` and backticks
+// still expand.
+func (s *splitter) doubleQuoted() {
+	src := s.src
+	s.i++
+	s.inWord = true
+	for s.i < len(src) && src[s.i] != '"' {
+		switch {
+		case src[s.i] == '\\' && s.i+1 < len(src) && strings.IndexByte("\"\\$`\n", src[s.i+1]) >= 0:
+			if src[s.i+1] != '\n' {
+				s.add(src[s.i+1:s.i+2], false)
+			}
+			s.i += 2
+		case src[s.i] == '$':
+			s.dollar()
+		case src[s.i] == '`':
+			s.backtick()
+		default:
+			s.add(src[s.i:s.i+1], false)
+			s.i++
+		}
+	}
+	s.i++
+}
+
+// dollar consumes an expansion at s.src[s.i] == '$'. `$NAME` and `${NAME}`
+// become variable parts; anything else makes the word dynamic.
+func (s *splitter) dollar() {
+	src, i := s.src, s.i
+	if i+1 >= len(src) {
+		s.add("$", false)
+		s.i = i + 1
+		return
+	}
+	switch c := src[i+1]; {
+	case c == '{':
+		end := strings.IndexByte(src[i:], '}')
+		if end < 0 {
+			s.markDynamic()
+			s.i = len(src)
+			return
+		}
+		if name := src[i+2 : i+end]; name != "" && varNameRe.FindString(name) == name {
+			s.add(name, true)
+		} else {
+			s.markDynamic()
+		}
+		s.i = i + end + 1
+	case c == '(':
+		s.markDynamic()
+		s.i = skipBalanced(src, i+1)
+	default:
+		if name := varNameRe.FindString(src[i+1:]); name != "" {
+			s.add(name, true)
+			s.i = i + 1 + len(name)
+			return
+		}
+		// $1, $?, $$ and friends.
+		s.markDynamic()
+		s.i = i + 2
+	}
+}
+
+// backtick consumes a backtick command substitution.
+func (s *splitter) backtick() {
+	s.markDynamic()
+	end := strings.IndexByte(s.src[s.i+1:], '`')
+	if end < 0 {
+		s.i = len(s.src)
+		return
+	}
+	s.i += end + 2
+}
+
+func (s *splitter) add(text string, isVar bool) {
+	s.inWord = true
+	n := len(s.cur.parts)
+	if !isVar && n > 0 && !s.cur.parts[n-1].isVar {
+		s.cur.parts[n-1].text += text
+		return
+	}
+	s.cur.parts = append(s.cur.parts, wordPart{text: text, isVar: isVar})
+}
+
+func (s *splitter) markDynamic() {
+	s.cur.dynamic, s.inWord = true, true
+}
+
+func (s *splitter) endWord() {
+	if s.inWord {
+		if s.pendingHeredoc {
+			s.heredocs = append(s.heredocs, heredocDelimiter(s.cur))
+			s.pendingHeredoc = false
+		} else {
+			s.words = append(s.words, s.cur)
+		}
+	}
+	s.cur, s.inWord = word{}, false
+}
+
+func (s *splitter) endSegment() {
+	s.endWord()
+	if len(s.words) > 0 {
+		s.segs = append(s.segs, segment{words: s.words})
+	}
+	s.words = nil
+}
+
+// heredocDelimiter returns the delimiter word of `<<EOF`, `<<'EOF'` or
+// `<<"EOF"`, with its quotes already removed by the word splitter.
+func heredocDelimiter(w word) string {
+	var b strings.Builder
+	for _, p := range w.parts {
+		if p.isVar {
+			b.WriteString("$" + p.text)
+			continue
+		}
+		b.WriteString(p.text)
+	}
+	return b.String()
+}
+
+// skipHeredoc returns the index just past the line that closes a
+// here-document starting at i. Leading tabs are allowed, for `<<-`.
+func skipHeredoc(src string, i int, delim string) int {
+	for i < len(src) {
+		end := strings.IndexByte(src[i:], '\n')
+		line := src[i:]
+		next := len(src)
+		if end >= 0 {
+			line, next = src[i:i+end], i+end+1
+		}
+		if strings.TrimLeft(strings.TrimRight(line, "\r"), "\t") == delim {
+			return next
+		}
+		i = next
+	}
+	return i
+}
+
+// skipBalanced returns the index after the parenthesis that closes the one
+// at src[open].
+func skipBalanced(src string, open int) int {
+	depth := 0
+	for i := open; i < len(src); i++ {
+		switch src[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return len(src)
+}
