@@ -26,6 +26,9 @@ type wordPart struct {
 type segment struct {
 	words       []word
 	open, close bool
+	// background marks a command a single `&` sends to the background, so
+	// the shell moves on before it finishes.
+	background bool
 }
 
 var varNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
@@ -35,6 +38,9 @@ var varNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 type pushCmd struct {
 	dir  string
 	args []arg
+	// background marks a push the command sent to the background with `&`,
+	// so the command can return before the push finishes.
+	background bool
 }
 
 // pushCommands returns the `git push` commands in command, in order and
@@ -123,6 +129,7 @@ func pushCommands(cwd, command string) []pushCmd {
 			if !ok {
 				continue
 			}
+			pushArgs = resolveCurrentBranch(pushArgs, cur, dir)
 			var b strings.Builder
 			b.WriteString(dir)
 			for _, a := range pushArgs {
@@ -133,11 +140,41 @@ func pushCommands(cwd, command string) []pushCmd {
 			}
 			if key := b.String(); !seen[key] {
 				seen[key] = true
-				pushes = append(pushes, pushCmd{dir: dir, args: pushArgs})
+				pushes = append(pushes, pushCmd{dir: dir, args: pushArgs, background: seg.background})
 			}
 		}
 	}
 	return pushes
+}
+
+// resolveCurrentBranch replaces currentBranchMarker in push arguments. The
+// shell expands the substitution in its own directory, shell, which is not
+// the push's directory after `git -C` or `env -C`. In the same directory the
+// marker is HEAD; elsewhere it is the branch checked out in the shell's
+// directory, or unknown when that cannot be read.
+func resolveCurrentBranch(args []arg, shell, dir string) []arg {
+	out := make([]arg, len(args))
+	for i, a := range args {
+		out[i] = a
+		if !strings.Contains(a.text, currentBranchMarker) {
+			continue
+		}
+		branch := "HEAD"
+		if shell != dir {
+			branch = ""
+			if shell != "" {
+				if gitDir := findGitDir(shell); gitDir != "" {
+					branch = headSymbolicBranch(gitDir)
+				}
+			}
+		}
+		if branch == "" {
+			out[i] = arg{}
+			continue
+		}
+		out[i].text = strings.ReplaceAll(a.text, currentBranchMarker, branch)
+	}
+	return out
 }
 
 // subshell is the state a closing parenthesis restores.
@@ -244,7 +281,7 @@ func changeDir(cur string, args []arg) string {
 		if err != nil {
 			return ""
 		}
-		return home
+		return filepath.Clean(home)
 	}
 	if !args[0].known || args[0].text == "-" {
 		return ""
@@ -419,6 +456,17 @@ func (s *splitter) step() {
 			s.i++
 		}
 		s.pendingHeredoc = true
+	case c == '&' && s.i > 0 && (src[s.i-1] == '>' || src[s.i-1] == '<'),
+		c == '&' && s.i+1 < len(src) && src[s.i+1] == '>':
+		// `2>&1`, `<&3` and `&>file` redirect; they do not end the command.
+		s.add("&", false)
+		s.i++
+	case c == '&' && !strings.HasPrefix(src[s.i:], "&&") && (s.i == 0 || src[s.i-1] != '&'):
+		s.endSegment()
+		if n := len(s.segs); n > 0 && !s.segs[n-1].open && !s.segs[n-1].close {
+			s.segs[n-1].background = true
+		}
+		s.i++
 	case c == ';' || c == '&' || c == '|':
 		s.endSegment()
 		s.i++
@@ -512,12 +560,17 @@ func (s *splitter) backtick() {
 // checked out branch, as in `git push origin "$(git branch --show-current)"`.
 var currentBranchRe = regexp.MustCompile(`^\s*git\s+(branch\s+--show-current|rev-parse\s+--abbrev-ref\s+HEAD|symbolic-ref\s+--short\s+HEAD)\s*$`)
 
+// currentBranchMarker stands for a substitution that names the shell's
+// checked out branch. pushCommands replaces it once it knows both the
+// directory the shell expanded it in and the one the push runs in.
+const currentBranchMarker = "\x00current-branch\x00"
+
 // substitution adds a command substitution to the current word. One that
-// names the checked out branch stands for HEAD, which a push resolves the
-// same way; any other makes the word dynamic.
+// names the checked out branch becomes currentBranchMarker; any other makes
+// the word dynamic.
 func (s *splitter) substitution(inner string) {
 	if currentBranchRe.MatchString(inner) {
-		s.add("HEAD", false)
+		s.add(currentBranchMarker, false)
 		return
 	}
 	s.markDynamic()

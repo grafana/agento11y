@@ -190,12 +190,59 @@ func TestPushedRefsRefspecs(t *testing.T) {
 		{"git push origin `git symbolic-ref --short HEAD` 2> /dev/null", []Ref{main}},
 		{"git push origin $(git rev-parse --show-toplevel)", nil},
 		{"git push origin missing", nil},
+		{"git push --repo=origin main", []Ref{main}},
+		{"git push --repo fork main", []Ref{{Repo: "someone/sigil", Branch: "main", SHA: headSHA}}},
+		{"git push --prune origin main", []Ref{main}},
+		{"git push -q origin main &", []Ref{{Repo: "grafana/sigil", Branch: "main"}}},
+		{"git push -q origin main 2>&1 | tail -1", []Ref{main}},
+		{"git push -q origin main &>/dev/null", []Ref{main}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.command, func(t *testing.T) {
 			assertRefs(t, PushedRefs(dir, tc.command), tc.want)
 		})
 	}
+}
+
+// TestPushedRefsRefspecTargetsSameName checks that an explicit refspec
+// without :dst updates the remote branch of the same name, while a bare push
+// follows the upstream's name.
+func TestPushedRefsRefspecTargetsSameName(t *testing.T) {
+	dir := pushCheckout(t, "local", "git@github.com:grafana/sigil.git",
+		"[branch \"local\"]\n\tremote = origin\n\tmerge = refs/heads/upstream-name\n")
+	writeFile(t, filepath.Join(dir, ".git/refs/remotes/origin/upstream-name"), headSHA+"\n")
+	upstream := []Ref{{Repo: "grafana/sigil", Branch: "upstream-name", SHA: headSHA}}
+	same := []Ref{{Repo: "grafana/sigil", Branch: "local", SHA: headSHA}}
+	assertRefs(t, PushedRefs(dir, "git push"), upstream)
+	assertRefs(t, PushedRefs(dir, "git push origin HEAD"), same)
+	assertRefs(t, PushedRefs(dir, "git push -u origin local"), same)
+	assertRefs(t, PushedRefs(dir, "git push origin HEAD:upstream-name"), upstream)
+
+	// With only the upstream in sync, a same-name push is not confirmed.
+	if err := os.Remove(filepath.Join(dir, ".git/refs/remotes/origin/local")); err != nil {
+		t.Fatal(err)
+	}
+	assertRefs(t, PushedRefs(dir, "git push origin HEAD"), nil)
+}
+
+// TestPushedRefsBranchSubstitutionInShellDir checks that a current-branch
+// substitution names the branch of the shell's directory, where the shell
+// expands it, not of the directory `git -C` pushes from.
+func TestPushedRefsBranchSubstitutionInShellDir(t *testing.T) {
+	shell := pushCheckout(t, "shell-branch", "git@github.com:grafana/one.git", "")
+	other := pushCheckout(t, "other-branch", "git@github.com:grafana/two.git", "")
+	writeFile(t, filepath.Join(other, ".git/refs/heads/shell-branch"), headSHA+"\n")
+	writeFile(t, filepath.Join(other, ".git/refs/remotes/origin/shell-branch"), headSHA+"\n")
+	cmd := `git -C ` + sh(other) + ` push origin "$(git branch --show-current)"`
+	want := []Ref{{Repo: "grafana/two", Branch: "shell-branch", SHA: headSHA}}
+	assertRefs(t, PushedRefs(shell, cmd), want)
+
+	// In its own directory the substitution is the pushed branch.
+	want = []Ref{{Repo: "grafana/two", Branch: "other-branch", SHA: headSHA}}
+	assertRefs(t, PushedRefs(other, `git push origin "$(git branch --show-current)"`), want)
+
+	// An unknown shell directory leaves the branch unknown.
+	assertRefs(t, PushedRefs("", cmd), nil)
 }
 
 // TestPushedRefsAfterRealPush checks the file reads against what git itself
@@ -296,6 +343,7 @@ func TestPushDirs(t *testing.T) {
 		{"comment", "/repo", "# git push\ngit status", nil},
 		{"duplicates", "/repo", "git push; git push", []string{"/repo"}},
 		{"redirect with ampersand", "/repo", "git push -q 2>&1 | grep -v remote", []string{"/repo"}},
+		{"background push", "/repo", "git push -q & wait", []string{"/repo"}},
 		{
 			"heredoc body with apostrophe",
 			"/repo",

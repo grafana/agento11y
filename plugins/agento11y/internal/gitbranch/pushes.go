@@ -43,7 +43,8 @@ var userHomeDir = os.UserHomeDir
 // refspec names the branch instead: `HEAD`, `src` or `src:dst`. Pushes that
 // delete refs or send tags or every branch (`--delete`, `:dst`, `--tags`,
 // `--all`, `--mirror`) and dry runs report nothing, because a remote-tracking
-// ref that already matched would be reported as a push it was not.
+// ref that already matched would be reported as a push it was not. A push
+// sent to the background with `&` keeps its branch and drops its commit.
 //
 // Call it after the command ran. It never runs git, and it returns nil when
 // the command has no push, when a directory or argument depends on something
@@ -57,6 +58,11 @@ func PushedRefs(cwd, command string) []Ref {
 			continue
 		}
 		for _, ref := range pushedRefs(push.dir, spec) {
+			if push.background {
+				// The command could return before the push finished, so the
+				// read may predate the commit it pushes.
+				ref.SHA = ""
+			}
 			if !seen[ref] {
 				seen[ref] = true
 				refs = append(refs, ref)
@@ -103,6 +109,7 @@ func parsePush(args []arg) (pushSpec, bool) {
 		spec       pushSpec
 		positional []string
 		options    = true
+		repoOption bool
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -126,7 +133,7 @@ func parsePush(args []arg) (pushSpec, bool) {
 		case text == "--":
 			options = false
 		case name == "--delete" || name == "--tags" || name == "--all" || name == "--branches" ||
-			name == "--mirror" || name == "--prune" || name == "--dry-run":
+			name == "--mirror" || name == "--dry-run":
 			return pushSpec{}, false
 		case name == "--repo":
 			if !hasValue {
@@ -136,7 +143,7 @@ func parsePush(args []arg) (pushSpec, bool) {
 				i++
 				value = args[i].text
 			}
-			spec.remote = value
+			spec.remote, repoOption = value, true
 		case name == "-o" || name == "--push-option" || name == "--receive-pack" || name == "--exec":
 			if !hasValue {
 				i++
@@ -146,7 +153,11 @@ func parsePush(args []arg) (pushSpec, bool) {
 			return pushSpec{}, false
 		}
 	}
-	if len(positional) > 0 {
+	switch {
+	case repoOption:
+		// --repo names the remote, so every positional is a refspec.
+		spec.refspecs = positional
+	case len(positional) > 0:
 		spec.remote, spec.refspecs = positional[0], positional[1:]
 	}
 	return spec, true
@@ -218,6 +229,10 @@ func pushedRefs(dir string, spec pushSpec) []Ref {
 			if dst, ok = branchName(dst); !ok {
 				continue
 			}
+		} else {
+			// Without :dst git updates the remote branch of the same name;
+			// only a bare push follows the upstream's name.
+			dst = src
 		}
 		if ref, ok := c.confirm(spec.remote, src, dst); ok {
 			refs = append(refs, ref)
