@@ -276,12 +276,12 @@ func TestLocalCost_MissingCorruptAndZeroMatch(t *testing.T) {
 		t.Fatalf("corrupt conv exit=%v stderr=%q", got, stderr.String())
 	}
 
-	// Zero-match query -> exit 0 with empty notice.
+	// Zero-match query -> exit 0 with empty notice and scan-wide skipped count.
 	stdout.Reset()
 	stderr.Reset()
 	if got := withExit(t, func() {
 		run([]string{"local", "cost", "--query", "nomatchterm"}, strings.NewReader(""), &stdout, &stderr)
-	}); got != nil || !strings.Contains(stdout.String(), "No matching conversations.") {
+	}); got != nil || !strings.Contains(stdout.String(), "No matching conversations.") || !strings.Contains(stdout.String(), "1 unreadable record(s) skipped") {
 		t.Fatalf("zero-match query exit=%v stdout=%q stderr=%q", got, stdout.String(), stderr.String())
 	}
 

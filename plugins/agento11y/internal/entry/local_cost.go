@@ -215,7 +215,11 @@ func runLocalCostQuery(store *local.Storage, query string, opts *localCostOption
 
 	ew := &errWriter{w: stdout}
 	if len(rows) == 0 {
-		ew.println("No matching conversations.")
+		if scanSkipped > 0 {
+			ew.printf("No matching conversations.  (%d unreadable record(s) skipped)\n", scanSkipped)
+		} else {
+			ew.println("No matching conversations.")
+		}
 		if ew.err != nil {
 			_, _ = fmt.Fprintf(stderr, "agento11y: write cost output: %s\n", sanitizeSingleLine(ew.err.Error()))
 			exit(1)
