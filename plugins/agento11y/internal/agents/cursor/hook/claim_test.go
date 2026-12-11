@@ -254,3 +254,27 @@ func TestSweepWithoutCredentialsClearsADroppedPendingCompaction(t *testing.T) {
 	}
 	h.assertNoCycles()
 }
+
+// A preCompact with no timestamp and no counts, sent with the conversation
+// id as its generation_id, still gives each compaction its own id, so the
+// second is not taken for a repeated delivery of the first.
+func TestCompactionsWithoutTimestampOrCountsKeepApart(t *testing.T) {
+	h := newClaimHarness(t, "conv-birke")
+	h.submit("gen-1", "2026-11-18T09:00")
+	for range 2 {
+		PreCompact(Payload{HookEventName: "preCompact", ConversationID: h.conv, GenerationID: h.conv, Model: "gpt-5", Trigger: "auto"}, h.cfg(), h.logger())
+	}
+	h.stop("gen-1", "2026-11-18T09:00")
+
+	parents, _ := h.parents()
+	compactions := 0
+	for id := range parents {
+		if id != "gen-1" {
+			compactions++
+		}
+	}
+	if compactions != 2 {
+		t.Fatalf("stored %v, want two compactions\nhook log:\n%s", parents, h.logs.String())
+	}
+	h.assertNoCycles()
+}

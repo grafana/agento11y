@@ -40,8 +40,9 @@ type CompactionInputs struct {
 	// GenerationID is the payload's generation_id: the turn the compaction
 	// happened in, or the one it followed.
 	GenerationID string
-	// Timestamp is the payload's raw timestamp. It is part of the id key, so
-	// pass it unchanged, not the resolved wall clock.
+	// Timestamp is the payload's timestamp, part of the id key. preCompact
+	// puts its own clock here only when the payload has none, and the saved
+	// record keeps it, so a retry gets the same id.
 	Timestamp           string
 	Trigger             string
 	ContextTokens       *float64

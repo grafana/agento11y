@@ -35,6 +35,15 @@ func PreCompact(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 
+	// The timestamp keeps two compactions in one turn apart in the id. Without
+	// one, and without counts, two compactions would share an id and the
+	// second would be skipped as a repeated delivery, so the hook's own clock
+	// stands in. A repeated delivery without a timestamp then exports twice,
+	// which loses less than dropping a compaction.
+	if p.Timestamp == "" {
+		p.Timestamp = p.ResolvedTimestamp()
+	}
+
 	protocol, transportErr := envconfig.ResolveGenerationTransport()
 	if transportErr == nil && protocol == agento11y.GenerationExportProtocolHTTP && !config.HasCredentials() {
 		logger.Print("preCompact: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN — skipping emission")
