@@ -1753,6 +1753,10 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 			return
 		}
 		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y local receiver running at %s (pid %d)", status.Endpoint, status.PID)))
+	case "search":
+		runLocalSearch(args[1:], dir, stdout, stderr)
+	case "show":
+		runLocalShow(args[1:], dir, stdout, stderr)
 	case "serve":
 		// Internal: invoked by the daemon child. Blocks until SIGTERM.
 		logger, closeLog := cli.InitLogger("local")

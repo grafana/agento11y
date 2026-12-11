@@ -208,10 +208,13 @@ type summaryRecordWithoutTools struct {
 }
 
 func (r summaryRecord) generationID() string {
-	if id := strings.TrimSpace(r.GenerationID); id != "" {
-		return id
+	if strings.TrimSpace(r.GenerationID) != "" {
+		return r.GenerationID
 	}
-	return strings.TrimSpace(r.Generation.ID)
+	if strings.TrimSpace(r.Generation.ID) != "" {
+		return r.Generation.ID
+	}
+	return ""
 }
 
 // summaryGenerationCore excludes messages so malformed message data can
