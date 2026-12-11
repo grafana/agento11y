@@ -279,7 +279,9 @@ func endsExchange(line transcript.Line) bool {
 				return true
 			}
 		case "tool_result":
-			if strings.Contains(b.Content(), interruptMarker) {
+			// The marker is the whole result Claude Code writes for an
+			// interrupted tool call; a result that only quotes it is not one.
+			if strings.HasPrefix(strings.TrimSpace(b.Content()), interruptMarker) {
 				return true
 			}
 		}
