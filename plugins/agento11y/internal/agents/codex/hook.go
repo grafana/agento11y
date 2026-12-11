@@ -51,6 +51,8 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		hook.PreToolUse(ctx, stdout, payload, cfg, logger)
 	case "PostToolUse":
 		hook.PostToolUse(payload, cfg, logger)
+	case "PostCompact":
+		hook.PostCompact(payload, cfg, logger)
 	case "Stop":
 		hook.Stop(payload, cfg, logger)
 	default:
