@@ -83,165 +83,196 @@ func ReadCompactions(path string, opts ScanOptions) ([]Compaction, error) {
 	if path == "" {
 		return nil, nil
 	}
-	var (
-		out            []Compaction
-		seenTurn       bool
-		activeTurnID   string
-		lastActiveTurn string
-		activeTurns    = map[string]bool{}
-		turnModels     = map[string]string{}
-		// lastUsage is the token_usage_record on the line just before, which
-		// is where Codex writes the compaction call's record.
-		lastUsage     *tokenUsageRecord
-		lastUsageLine int
-		lastContext   int64
-		// pending are compactions still waiting for the next model activity,
-		// which tells the next turn and the context size after.
-		pending []int
-	)
-
-	activity := func() {
-		if activeTurnID == "" {
-			return
-		}
-		activeTurns[activeTurnID] = true
-		for _, i := range pending {
-			if activeTurnID != out[i].PreviousTurnID {
-				out[i].NextTurnID = activeTurnID
-			}
-		}
-		pending = pending[:0]
-		lastActiveTurn = activeTurnID
-	}
-	addCompaction := func(c Compaction, line int) {
-		if !seenTurn {
-			// A forked or subagent rollout opens with the parent's compacted
-			// history, before its own first turn. That compaction ran in the
-			// parent session, which exports it.
-			return
-		}
-		c.Line = line
-		if c.ResponseID == "" && lastUsage != nil && lastUsageLine == line-1 {
-			// A compacted line too long to decode loses the fields after its
-			// replacement history. The usage record right before it names
-			// the same response.
-			c.ResponseID = lastUsage.ResponseID
-		}
-		if c.TurnID == "" && lastUsage != nil && lastUsageLine == line-1 {
-			c.TurnID = lastUsage.TurnID
-		}
-		if c.TurnID == "" {
-			c.TurnID = activeTurnID
-		}
-		if c.Usage == nil && c.ResponseID != "" && lastUsage != nil && lastUsage.ResponseID == c.ResponseID && lastUsage.Usage != nil {
-			u := *lastUsage.Usage
-			c.Usage = &u
-		}
-		if c.TurnID == lastActiveTurn {
-			c.PreviousTurnID = c.TurnID
-		} else {
-			c.PreviousTurnID = lastActiveTurn
-		}
-		c.TokensBefore = lastContext
-		out = append(out, c)
-		pending = append(pending, len(out)-1)
-		// The compaction's turn continues on the compacted history.
-		activeTurnID = c.TurnID
-	}
-
-	visit := func(rec Record) (bool, error) {
-		switch rec.Type {
-		case "turn_context":
-			tc := ParseTurnContext(rec.Payload)
-			if tc.TurnID != "" {
-				seenTurn = true
-				activeTurnID = tc.TurnID
-				if tc.Model != "" {
-					turnModels[tc.TurnID] = tc.Model
-				}
-			}
-		case "event_msg":
-			if info, ok := ParseTokenUsageInfo(rec.Payload); ok {
-				size := info.LastTokenUsage.TotalTokens
-				if size > 0 {
-					for _, i := range pending {
-						if out[i].TokensAfter == 0 {
-							out[i].TokensAfter = size
-						}
-					}
-					lastContext = size
-				}
-				return false, nil
-			}
-			var ev struct {
-				Type   string `json:"type"`
-				TurnID string `json:"turn_id"`
-			}
-			if json.Unmarshal(rec.Payload, &ev) == nil && ev.Type == "task_started" && ev.TurnID != "" {
-				seenTurn = true
-				activeTurnID = ev.TurnID
-			}
-		case "response_item":
-			if item, ok := ParseResponseItem(rec.Payload); ok && IsModelActivity(item) {
-				activity()
-			}
-		case "token_usage_record":
-			var u tokenUsageRecord
-			if json.Unmarshal(rec.Payload, &u) == nil {
-				lastUsage = &u
-				lastUsageLine = rec.Line
-			}
-		case "compacted":
-			var p compactedPayload
-			if json.Unmarshal(rec.Payload, &p) != nil {
-				return false, nil
-			}
-			c := Compaction{Timestamp: rec.Timestamp, Summary: p.Message, WindowNumber: p.WindowNumber}
-			if p.CompactionResponseID != nil {
-				c.ResponseID = *p.CompactionResponseID
-			}
-			if ltur := p.LatestTokenUsageRecord; ltur != nil {
-				if c.ResponseID != "" && ltur.ResponseID == c.ResponseID && ltur.Usage != nil {
-					u := *ltur.Usage
-					c.Usage = &u
-				}
-				if c.ResponseID != "" && ltur.ResponseID == c.ResponseID {
-					c.TurnID = ltur.TurnID
-				}
-			}
-			addCompaction(c, rec.Line)
-		}
-		return false, nil
-	}
-	// A skipped line is read as far as its prefix shows. A compacted record
-	// can pass the live line cap: it holds the whole replacement history.
-	// Such a compaction is still exported, without its summary, keyed and
-	// paired through the usage record on the line before.
-	skipped := func(line int, prefix []byte) (bool, error) {
-		ts, recordType, payloadType := oversizedLineHead(prefix)
-		switch recordType {
-		case "compacted":
-			addCompaction(Compaction{Timestamp: ts}, line)
-		case "turn_context":
-			// The turn changed, but to a turn we cannot name.
-			seenTurn = true
-			activeTurnID = ""
-		case "response_item":
-			switch payloadType {
-			case "reasoning", "function_call", "custom_tool_call", "local_shell_call":
-				activity()
-			}
-		}
-		return false, nil
-	}
-	if err := scanRecords(path, opts, visit, skipped); err != nil {
+	r := &compactionReader{activeTurns: map[string]bool{}, turnModels: map[string]string{}}
+	if err := scanRecords(path, opts, r.visit, r.skipped); err != nil {
 		return nil, err
 	}
-	for i := range out {
-		out[i].Model = turnModels[out[i].TurnID]
-		out[i].Standalone = out[i].TurnID != "" && !activeTurns[out[i].TurnID]
+	for i := range r.out {
+		r.out[i].Model = r.turnModels[r.out[i].TurnID]
+		r.out[i].Standalone = r.out[i].TurnID != "" && !r.activeTurns[r.out[i].TurnID]
 	}
-	return out, nil
+	return r.out, nil
+}
+
+// compactionReader is the state of one ReadCompactions scan.
+type compactionReader struct {
+	out            []Compaction
+	seenTurn       bool
+	activeTurnID   string
+	lastActiveTurn string
+	activeTurns    map[string]bool
+	turnModels     map[string]string
+	// lastUsage is the token_usage_record on the line just before, which
+	// is where Codex writes the compaction call's record.
+	lastUsage     *tokenUsageRecord
+	lastUsageLine int
+	lastContext   int64
+	// pending are compactions still waiting for the next model activity,
+	// which tells the next turn and the context size after.
+	pending []int
+}
+
+func (r *compactionReader) visit(rec Record) (bool, error) {
+	switch rec.Type {
+	case "turn_context":
+		r.turnContext(ParseTurnContext(rec.Payload))
+	case "event_msg":
+		r.eventMsg(rec.Payload)
+	case "response_item":
+		if item, ok := ParseResponseItem(rec.Payload); ok && IsModelActivity(item) {
+			r.activity()
+		}
+	case "token_usage_record":
+		var u tokenUsageRecord
+		if json.Unmarshal(rec.Payload, &u) == nil {
+			r.lastUsage = &u
+			r.lastUsageLine = rec.Line
+		}
+	case "compacted":
+		if c, ok := parseCompacted(rec); ok {
+			r.addCompaction(c, rec.Line)
+		}
+	}
+	return false, nil
+}
+
+// skipped reads a line too long to decode as far as its prefix shows. A
+// compacted record can pass the live line cap: it holds the whole replacement
+// history. Such a compaction is still exported, without its summary, keyed and
+// paired through the usage record on the line before.
+func (r *compactionReader) skipped(line int, prefix []byte) (bool, error) {
+	ts, recordType, payloadType := oversizedLineHead(prefix)
+	switch recordType {
+	case "compacted":
+		r.addCompaction(Compaction{Timestamp: ts}, line)
+	case "turn_context":
+		// The turn changed, but to a turn we cannot name.
+		r.seenTurn = true
+		r.activeTurnID = ""
+	case "response_item":
+		switch payloadType {
+		case "reasoning", "function_call", "custom_tool_call", "local_shell_call":
+			r.activity()
+		}
+	}
+	return false, nil
+}
+
+func (r *compactionReader) turnContext(tc TurnContext) {
+	if tc.TurnID == "" {
+		return
+	}
+	r.seenTurn = true
+	r.activeTurnID = tc.TurnID
+	if tc.Model != "" {
+		r.turnModels[tc.TurnID] = tc.Model
+	}
+}
+
+// eventMsg tracks the context size from token_count and the turn from
+// task_started, which comes before the turn's turn_context.
+func (r *compactionReader) eventMsg(raw json.RawMessage) {
+	if info, ok := ParseTokenUsageInfo(raw); ok {
+		size := info.LastTokenUsage.TotalTokens
+		if size > 0 {
+			for _, i := range r.pending {
+				if r.out[i].TokensAfter == 0 {
+					r.out[i].TokensAfter = size
+				}
+			}
+			r.lastContext = size
+		}
+		return
+	}
+	var ev struct {
+		Type   string `json:"type"`
+		TurnID string `json:"turn_id"`
+	}
+	if json.Unmarshal(raw, &ev) == nil && ev.Type == "task_started" && ev.TurnID != "" {
+		r.seenTurn = true
+		r.activeTurnID = ev.TurnID
+	}
+}
+
+func (r *compactionReader) activity() {
+	if r.activeTurnID == "" {
+		return
+	}
+	r.activeTurns[r.activeTurnID] = true
+	for _, i := range r.pending {
+		if r.activeTurnID != r.out[i].PreviousTurnID {
+			r.out[i].NextTurnID = r.activeTurnID
+		}
+	}
+	r.pending = r.pending[:0]
+	r.lastActiveTurn = r.activeTurnID
+}
+
+func (r *compactionReader) addCompaction(c Compaction, line int) {
+	if !r.seenTurn {
+		// A forked or subagent rollout opens with the parent's compacted
+		// history, before its own first turn. That compaction ran in the
+		// parent session, which exports it.
+		return
+	}
+	c.Line = line
+	if prev := r.usageOnLine(line - 1); prev != nil {
+		// A compacted line too long to decode loses the fields after its
+		// replacement history. The usage record right before it names the
+		// same response.
+		if c.ResponseID == "" {
+			c.ResponseID = prev.ResponseID
+		}
+		if c.TurnID == "" {
+			c.TurnID = prev.TurnID
+		}
+	}
+	if c.TurnID == "" {
+		c.TurnID = r.activeTurnID
+	}
+	if u := r.lastUsage; c.Usage == nil && c.ResponseID != "" && u != nil && u.ResponseID == c.ResponseID && u.Usage != nil {
+		usage := *u.Usage
+		c.Usage = &usage
+	}
+	if c.TurnID == r.lastActiveTurn {
+		c.PreviousTurnID = c.TurnID
+	} else {
+		c.PreviousTurnID = r.lastActiveTurn
+	}
+	c.TokensBefore = r.lastContext
+	r.out = append(r.out, c)
+	r.pending = append(r.pending, len(r.out)-1)
+	// The compaction's turn continues on the compacted history.
+	r.activeTurnID = c.TurnID
+}
+
+// usageOnLine returns the last token_usage_record when it sits on line.
+func (r *compactionReader) usageOnLine(line int) *tokenUsageRecord {
+	if r.lastUsage == nil || r.lastUsageLine != line {
+		return nil
+	}
+	return r.lastUsage
+}
+
+// parseCompacted decodes a compacted record. Its embedded usage record counts
+// only when it names the compaction's own response.
+func parseCompacted(rec Record) (Compaction, bool) {
+	var p compactedPayload
+	if json.Unmarshal(rec.Payload, &p) != nil {
+		return Compaction{}, false
+	}
+	c := Compaction{Timestamp: rec.Timestamp, Summary: p.Message, WindowNumber: p.WindowNumber}
+	if p.CompactionResponseID != nil {
+		c.ResponseID = *p.CompactionResponseID
+	}
+	if ltur := p.LatestTokenUsageRecord; ltur != nil && c.ResponseID != "" && ltur.ResponseID == c.ResponseID {
+		c.TurnID = ltur.TurnID
+		if ltur.Usage != nil {
+			u := *ltur.Usage
+			c.Usage = &u
+		}
+	}
+	return c, true
 }
 
 // oversizedLineHead reads the timestamp, envelope type, and payload type from
