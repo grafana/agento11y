@@ -23,6 +23,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Print("stop: missing conversation_id or generation_id")
 		return
 	}
+	closeTurn(p.ConversationID, p.GenerationID, logger)
 
 	protocol, transportErr := envconfig.ResolveGenerationTransport()
 	if transportErr == nil && protocol == agento11y.GenerationExportProtocolHTTP && !config.HasCredentials() {

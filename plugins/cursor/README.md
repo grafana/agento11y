@@ -102,6 +102,14 @@ If nothing shows up, add `AGENTO11Y_DEBUG=true` to `~/.config/agento11y/config.e
 tail -f ~/.local/state/agento11y/logs/agento11y.log
 ```
 
+### Grok Build
+
+Cursor is now Grok Build, and its new agent runtime sends less in its hooks than Cursor did:
+
+- No token counts, so its turns show no token usage or cost.
+- No app version: it sends `headless` instead, which agento11y leaves out.
+- Tool hooks carry the conversation ID instead of the turn's, and `headless` as their model. agento11y files each tool call under the turn its prompt opened, and takes the turn's model from `afterAgentThought` and `stop`.
+
 ## Compactions
 
 When Grok Build compacts the context, on `/compact` or when the context fills up, its `preCompact` hook exports one extra generation tagged `cursor.call_kind=compaction`. Its metadata says whether it was `manual` or `auto` and how full the context was (`cursor.compaction.tokens_before`, `context_usage_percent`, `context_window_size`, `message_count`, `messages_to_compact`). The hook reports no summary and no token usage, so the generation has neither. It links to the last turn before it, and the next turn links to it.

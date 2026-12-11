@@ -1,0 +1,371 @@
+{
+  "agent": "cursor",
+  "transcripts": {},
+  "events": [
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "beforeSubmitPrompt",
+      "timestamp": "2026-12-10T10:35:00.100Z",
+      "generation_id": "55551a17-0000-4000-8000-000000000001",
+      "model": "grok-4.7",
+      "model_id": "grok-4.7",
+      "prompt": "read README.md and tell me its first line",
+      "composer_mode": "agent"
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "sessionStart",
+      "timestamp": "2026-12-10T10:35:00.200Z",
+      "generation_id": "",
+      "model": "grok-4.7",
+      "model_id": "grok-4.7",
+      "composer_mode": "agent",
+      "is_background_agent": false
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "afterAgentThought",
+      "timestamp": "2026-12-10T10:35:08.000Z",
+      "generation_id": "55551a17-0000-4000-8000-000000000001-0-2idv",
+      "model": "grok-4.7",
+      "text": "I should find the README.",
+      "duration_ms": 40
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "preToolUse",
+      "timestamp": "2026-12-10T10:35:08.100Z",
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Grep",
+      "tool_use_id": "call-1\nfc_1_0",
+      "tool_input": {
+        "pattern": "README"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "postToolUse",
+      "timestamp": "2026-12-10T10:35:08.100Z",
+      "duration": 5,
+      "tool_output": {
+        "matches": [
+          "README.md"
+        ]
+      },
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Grep",
+      "tool_use_id": "call-1\nfc_1_0",
+      "tool_input": {
+        "pattern": "README"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "preToolUse",
+      "timestamp": "2026-12-10T10:35:08.200Z",
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Shell",
+      "tool_use_id": "7025f6b5-0000-4000-8000-000000000003",
+      "tool_input": {
+        "command": "ls"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "postToolUse",
+      "timestamp": "2026-12-10T10:35:08.200Z",
+      "duration": 5,
+      "tool_output": {
+        "stdout": "README.md\n",
+        "exit_code": 0
+      },
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Shell",
+      "tool_use_id": "7025f6b5-0000-4000-8000-000000000003",
+      "tool_input": {
+        "command": "ls"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "afterAgentThought",
+      "timestamp": "2026-12-10T10:35:12.000Z",
+      "generation_id": "55551a17-0000-4000-8000-000000000001-1-s00q",
+      "model": "grok-4.7",
+      "text": "Now read it.",
+      "duration_ms": 30
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "preToolUse",
+      "timestamp": "2026-12-10T10:35:12.100Z",
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Read",
+      "tool_use_id": "call-2\nfc_2_0",
+      "tool_input": {
+        "path": "README.md"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "postToolUse",
+      "timestamp": "2026-12-10T10:35:12.100Z",
+      "duration": 5,
+      "tool_output": {
+        "content": "# Demo"
+      },
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Read",
+      "tool_use_id": "call-2\nfc_2_0",
+      "tool_input": {
+        "path": "README.md"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "afterAgentResponse",
+      "timestamp": "2026-12-10T10:35:14.000Z",
+      "generation_id": "55551a17-0000-4000-8000-000000000001",
+      "model": "grok-4.7",
+      "model_id": "grok-4.7",
+      "text": "The first line is \"# Demo\"."
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "stop",
+      "timestamp": "2026-12-10T10:35:14.100Z",
+      "generation_id": "55551a17-0000-4000-8000-000000000001",
+      "model": "grok-4.7",
+      "model_id": "grok-4.7",
+      "status": "completed",
+      "loop_count": 0
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "beforeSubmitPrompt",
+      "timestamp": "2026-12-10T10:35:16.000Z",
+      "generation_id": "8bf66c61-0000-4000-8000-000000000002",
+      "model": "grok-4.7",
+      "model_id": "grok-4.7",
+      "prompt": "and the second line?",
+      "composer_mode": "agent"
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "afterAgentThought",
+      "timestamp": "2026-12-10T10:35:17.000Z",
+      "generation_id": "8bf66c61-0000-4000-8000-000000000002-0-ix09",
+      "model": "grok-4.7",
+      "text": "Read again.",
+      "duration_ms": 20
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "preToolUse",
+      "timestamp": "2026-12-10T10:35:17.100Z",
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Read",
+      "tool_use_id": "call-3\nfc_3_0",
+      "tool_input": {
+        "path": "README.md"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "postToolUse",
+      "timestamp": "2026-12-10T10:35:17.100Z",
+      "duration": 5,
+      "tool_output": {
+        "content": "# Demo\nHello"
+      },
+      "generation_id": "f649b48d-0000-4000-8000-000000000001",
+      "model": "headless",
+      "model_id": "headless",
+      "tool_name": "Read",
+      "tool_use_id": "call-3\nfc_3_0",
+      "tool_input": {
+        "path": "README.md"
+      }
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "afterAgentResponse",
+      "timestamp": "2026-12-10T10:35:19.000Z",
+      "generation_id": "8bf66c61-0000-4000-8000-000000000002",
+      "model": "grok-4.7",
+      "model_id": "grok-4.7",
+      "text": "The second line is \"Hello\"."
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "stop",
+      "timestamp": "2026-12-10T10:35:19.100Z",
+      "generation_id": "8bf66c61-0000-4000-8000-000000000002",
+      "model": "grok-4.7",
+      "model_id": "grok-4.7",
+      "status": "completed",
+      "loop_count": 0
+    },
+    {
+      "conversation_id": "f649b48d-0000-4000-8000-000000000001",
+      "cursor_version": "headless",
+      "session_id": "f649b48d-0000-4000-8000-000000000001",
+      "user_email": null,
+      "workspace_roots": [
+        "/repo/app"
+      ],
+      "transcript_path": null,
+      "hook_event_name": "sessionEnd",
+      "timestamp": "2026-12-10T10:35:30.000Z",
+      "generation_id": "",
+      "reason": "window_close"
+    }
+  ],
+  "invariants": {
+    "export_count": 2,
+    "generations": 2,
+    "every_generation": [
+      "\"name\":\"grok-4.7\""
+    ]
+  }
+}

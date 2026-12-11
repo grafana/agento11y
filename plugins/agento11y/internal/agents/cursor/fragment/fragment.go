@@ -132,6 +132,10 @@ type Session struct {
 	// PendingCompactionParentID is the parent PendingCompactionID was given,
 	// so a preCompact Cursor delivers again gets the same parent.
 	PendingCompactionParentID string `json:"pendingCompactionParentId,omitempty"`
+	// OpenGenerationID is the turn beforeSubmitPrompt opened and stop has not
+	// closed yet. Grok Build sends tool hooks with the conversation ID as their
+	// generation_id; see hook.Normalize.
+	OpenGenerationID string `json:"openGenerationId,omitempty"`
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.
