@@ -845,3 +845,57 @@ func TestSessionEndWithoutPendingCompactionSendsNothing(t *testing.T) {
 	SessionEnd(Payload{HookEventName: "SessionEnd", SessionID: "lumen"}, cfg, logger)
 	assert.Empty(t, sink.take())
 }
+
+// A compaction sent at session end has no next turn yet. When the session is
+// resumed, the first turn continues from it, and a /compact before that turn
+// chains from it, without it being sent again.
+func TestSessionEndCompactionLinksTheSessionAfterResume(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		secondCompact bool
+	}{
+		{"next turn", false},
+		{"second compaction", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := newGenerationSink(t)
+			logger := log.New(io.Discard, "", 0)
+			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+			transcript := writeHookTranscript(t, turnLines("turn-1")...)
+			SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+			runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+			appendLines(t, transcript, manualCompactionLines("turn-2", "resp_exit", "2026-11-02T10:00:00Z")...)
+			SessionEnd(Payload{HookEventName: "SessionEnd", SessionID: "acme", TranscriptPath: transcript}, cfg, logger)
+			all := sink.take()
+			_, ended := byKind(t, all)
+			require.Len(t, ended, 1)
+			first := ended[0]
+
+			SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "resume", TranscriptPath: transcript, Timestamp: "2026-11-03T09:00:00Z"}, cfg, logger)
+			if tc.secondCompact {
+				appendLines(t, transcript, manualCompactionLines("turn-3", "resp_resume", "2026-11-03T09:05:00Z")...)
+			}
+			appendLines(t, transcript, turnLines("turn-4")...)
+			runTurn(t, "acme", "turn-4", transcript, cfg, logger)
+			gens := sink.take()
+			all = append(all, gens...)
+			turns, compactions := byKind(t, gens)
+			require.Len(t, turns, 1)
+			if tc.secondCompact {
+				require.Len(t, compactions, 1, "only the new compaction is sent")
+				assert.Equal(t, []string{first.ID}, compactions[0].Parents, "the new compaction chains from the one sent at session end")
+				assert.Equal(t, []string{compactions[0].ID}, turns[0].Parents)
+			} else {
+				assert.Empty(t, compactions, "the compaction sent at session end is not sent again")
+				assert.Equal(t, []string{first.ID}, turns[0].Parents, "the first turn after the resume continues from it")
+			}
+			assertLinkGraph(t, all)
+
+			appendLines(t, transcript, turnLines("turn-5")...)
+			runTurn(t, "acme", "turn-5", transcript, cfg, logger)
+			turns, _ = byKind(t, sink.take())
+			require.Len(t, turns, 1)
+			assert.Empty(t, turns[0].Parents, "only the first turn after it links back")
+		})
+	}
+}

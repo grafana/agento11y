@@ -111,6 +111,11 @@ type CompactionScan struct {
 	// which settles the next turn, the context size after, and whether the
 	// compaction's turn held anything else.
 	Pending []Compaction `json:"pending,omitempty"`
+	// Trailing is the last compaction SettleCompactions settled with no next
+	// turn, as at session end. If the session goes on, the next model activity
+	// settles it again with that turn as its next turn, or the next compaction
+	// chains from it.
+	Trailing *Compaction `json:"trailing,omitempty"`
 }
 
 // ReadCompactions returns every compaction in a rollout, in order. opts bounds
@@ -132,12 +137,16 @@ func ReadCompactions(path string, opts ScanOptions) ([]Compaction, error) {
 // SettleCompactions returns the compactions still pending in scan as settled
 // at the end of the rollout, with no next turn, and the state without them.
 // The live hook calls it when the session ends: no later model activity will
-// settle them.
+// settle them, unless the session is resumed, which Trailing is kept for.
 func SettleCompactions(scan CompactionScan) ([]Compaction, CompactionScan) {
 	settled := make([]Compaction, 0, len(scan.Pending))
 	for _, c := range scan.Pending {
 		c.Standalone = c.TurnID != "" && c.PreviousTurnID != c.TurnID
 		settled = append(settled, c)
+	}
+	if n := len(settled); n > 0 {
+		last := settled[n-1]
+		scan.Trailing = &last
 	}
 	scan.Pending = nil
 	return settled, scan
@@ -337,6 +346,15 @@ func (r *compactionReader) activity() {
 	if active == "" {
 		return
 	}
+	if t := st.Trailing; t != nil {
+		// Settled before, with no next turn: this is its next turn.
+		c := *t
+		if active != c.PreviousTurnID {
+			c.NextTurnID = active
+		}
+		r.ready = append(r.ready, c)
+		st.Trailing = nil
+	}
 	for _, c := range st.Pending {
 		if active != c.PreviousTurnID {
 			c.NextTurnID = active
@@ -386,6 +404,9 @@ func (r *compactionReader) addCompaction(c Compaction, line int) {
 	c.TokensBefore = st.LastContext
 	if n := len(st.Pending); n > 0 {
 		c.PreviousKey = st.Pending[n-1].Key()
+	} else if st.Trailing != nil {
+		c.PreviousKey = st.Trailing.Key()
+		st.Trailing = nil
 	}
 	st.Pending = append(st.Pending, c)
 	// The compaction's turn continues on the compacted history.
