@@ -12,6 +12,11 @@ type ToolState struct {
 	CompletedChildren  map[string]bool         `json:"completed_children,omitempty"`
 	Pending            map[string]*PendingTool `json:"pending,omitempty"`
 	Spawns             map[string]*ToolSpawn   `json:"spawns,omitempty"`
+	// Attributions holds the newest attributionSkill per session and scope,
+	// keyed by toolKey(session, scope, ""), so that a change in the value is
+	// still a change across separate hook reads of one transcript. A genuine
+	// new user prompt forgets the value: attribution belongs to a turn.
+	Attributions map[string]string `json:"attributions,omitempty"`
 }
 
 type ToolSource struct {
@@ -60,6 +65,24 @@ type PendingTool struct {
 	// SkillBody records that the expansion was a SKILL.md body, which proves
 	// a skill load without waiting for Claude Code's attribution.
 	SkillBody bool `json:"skill_body,omitempty"`
+	// AttributedSkill is the skill Claude Code attributes the lines after
+	// this call to. It is set when the call is a REPL script that loaded the
+	// skill from inside the script (tools.Skill) instead of through the
+	// Skill tool: no Skill tool_use exists, so the attribution change after
+	// the call's result is the only record of the load, and this call's own
+	// span carries the skill name.
+	AttributedSkill string `json:"attributed_skill,omitempty"`
+	// PreemptedBy links a REPL mark to the slash candidate it pre-empted:
+	// the pending-tool key of an unconfirmed slash candidate with the same
+	// skill name that existed when the mark was made. When that candidate
+	// is confirmed, the mark stands down; when it is dropped, the mark
+	// stands. A mark made with no such candidate has no link.
+	PreemptedBy string `json:"preempted_by,omitempty"`
+	// AttributedAt is the byte offset of the attribution line that made
+	// this mark. A slash candidate may only be linked to the mark when
+	// its command record precedes this offset: a command from a later
+	// prompt is a separate load.
+	AttributedAt int64 `json:"attributed_at,omitempty"`
 }
 
 // ToolSpawn survives a late acknowledgement until mapping and child association finish.

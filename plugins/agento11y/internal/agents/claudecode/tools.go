@@ -88,6 +88,9 @@ func initToolState(st *state.Session, parent string, children []string) {
 	if st.Tools.Pending == nil {
 		st.Tools.Pending = map[string]*state.PendingTool{}
 	}
+	if st.Tools.Attributions == nil {
+		st.Tools.Attributions = map[string]string{}
+	}
 	if st.Tools.Spawns == nil {
 		st.Tools.Spawns = map[string]*state.ToolSpawn{}
 	}
@@ -218,6 +221,7 @@ func observeTools(st *state.Session, path string, raw []transcript.Line, pos int
 					st.Tools.Spawns[toolKey(line.SessionID, scope, block.ID)] = &state.ToolSpawn{Path: path, Background: input.Background}
 				}
 			}
+			markREPLSkillLoad(st, path, scope, line)
 		case "user":
 			var msg transcript.UserMessage
 			if json.Unmarshal(line.Message, &msg) != nil {
@@ -227,6 +231,7 @@ func observeTools(st *state.Session, path string, raw []transcript.Line, pos int
 			if err != nil {
 				continue
 			}
+			forgetAttributionAtPrompt(st, scope, line, blocks)
 			if observeSlashSkill(st, path, scope, line, text, blocks, source) {
 				openSlash = true
 			}
@@ -277,6 +282,7 @@ func dropUnexpandedSlashSkills(st *state.Session, path, scope string, line trans
 			continue
 		}
 		delete(st.Tools.Pending, key)
+		relinkPreemptedMarks(st, key, p)
 	}
 }
 
@@ -311,6 +317,227 @@ func observeSlashSkill(st *state.Session, path, scope string, line transcript.Li
 		Name: "Skill", SkillName: skill, Call: &source, Slash: true,
 	}
 	return true
+}
+
+// forgetAttributionAtPrompt resets the stored attribution at a turn
+// boundary: a user line that is a genuine new prompt — not a tool_result
+// line and not a line Claude Code wrote itself (IsMeta) — starts a new
+// turn, and attribution belongs to a turn. Without the reset, the stored
+// value could never be cleared (a line with no attributionSkill must not
+// clear it; see markREPLSkillLoad), so a skill loaded in one turn would
+// suppress the report of the same skill loaded again in a later turn.
+// Claude Code's own API-error and interrupt notices are assistant lines,
+// never user lines, so they cannot trigger this reset.
+func forgetAttributionAtPrompt(st *state.Session, scope string, line transcript.Line, blocks []transcript.UserContentBlock) {
+	if line.IsMeta {
+		return
+	}
+	for _, block := range blocks {
+		if block.Type == "tool_result" {
+			return
+		}
+	}
+	delete(st.Tools.Attributions, toolKey(line.SessionID, scope, ""))
+}
+
+// relinkPreemptedMarks moves a REPL mark linked to a dropped slash
+// candidate onto the next candidate that could still account for the same
+// load, or clears the link when none remains. The mark itself stands
+// either way: the dropped candidate never accounted for the load. Without
+// the re-link, a second slash candidate confirmed later would report the
+// load a second time while the REPL span kept it too. The next candidate
+// follows the same rule as the original link: same session, scope, path
+// and skill name, with its expansion after the REPL call's result (or no
+// result yet), nearest first — and its command record must precede the
+// attribution line that made the mark, so a command from a later prompt
+// (a separate load) never takes the link. A candidate already confirmed
+// accounts for the load now, so the mark is withdrawn at once instead of
+// linked to it. Confirmed means ready: a candidate whose parent is set
+// but not ready can still be dropped, so the mark links to it instead
+// and only stands down once it confirms or drops.
+func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.PendingTool) {
+	for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+		other := st.Tools.Pending[k]
+		if other.Name != "REPL" || other.PreemptedBy != droppedKey || other.Result == nil {
+			continue
+		}
+		best := ""
+		var bestEnd int64
+		bestHasEnd := false
+		for _, ck := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+			cand := st.Tools.Pending[ck]
+			if ck == droppedKey || !cand.Slash || cand.SkillName != other.AttributedSkill ||
+				cand.SessionID != dropped.SessionID || cand.Scope != dropped.Scope || cand.Path != dropped.Path {
+				continue
+			}
+			if cand.Result != nil && cand.Result.End <= other.Result.End {
+				continue
+			}
+			// Only a candidate whose command record precedes the
+			// attribution line that made the mark can be the load the
+			// mark refers to: a command from a later prompt is a
+			// separate load.
+			if cand.Call == nil || other.AttributedAt != 0 && cand.Call.Start >= other.AttributedAt {
+				continue
+			}
+			if best == "" || cand.Result != nil && (!bestHasEnd || cand.Result.End < bestEnd) {
+				best = ck
+				bestEnd, bestHasEnd = 0, false
+				if cand.Result != nil {
+					bestEnd, bestHasEnd = cand.Result.End, true
+				}
+			}
+		}
+		// A candidate already confirmed accounts for the load now: the
+		// mark stands down at once instead of waiting for a
+		// confirmation that already ran. Parent.ID alone is not
+		// confirmation: it is set when the candidate is associated,
+		// before its span is ready, and an unready candidate can
+		// still be dropped. Only a ready candidate is past dropping,
+		// so only then does the mark stand down; otherwise the mark
+		// links to it and survives until it confirms or drops.
+		if best != "" {
+			if cand := st.Tools.Pending[best]; cand != nil && cand.Parent.ID != "" && cand.Parent.Ready {
+				other.AttributedSkill = ""
+				other.PreemptedBy = ""
+				continue
+			}
+		}
+		other.PreemptedBy = best
+	}
+}
+
+// markREPLSkillLoad records a skill load that happened inside a REPL script.
+// When Claude Code exposes the model's tools through the single REPL tool, a
+// load is a tools.Skill call inside a script, so the transcript holds no Skill
+// tool_use: the only record is attributionSkill appearing on the assistant
+// lines after the REPL result. When that attribution changes to a new valid
+// name, an unmarked REPL call whose result precedes the line is the load, and
+// its own span carries the skill name. A call whose own script loads the
+// skill beats a newer call that does not — parallel REPL calls in one turn
+// all finish before the attributed line, so recency alone can pick the wrong
+// one — and recency breaks the remaining ties. A name a native Skill call
+// already accounts for is left to that call, so one load is never reported
+// twice. A slash candidate does not defer the mark: it is unconfirmed until
+// associateSlashSkills parents it, and a candidate dropped there would
+// otherwise leave the load unreported with the stored attribution blocking
+// any later mark. The mark records the candidate it pre-empted, and when
+// that candidate's parent is Ready the linked mark is withdrawn by
+// withdrawReadyLinkedMarks before emission; when it is dropped the mark is
+// re-linked to the next candidate that could still account for the load.
+// The link goes only to a candidate whose expansion came after this REPL
+// call's result (or has no result yet): a candidate from an earlier turn
+// is a separate load and keeps the mark. The same after-the-REPL rule
+// applies to a native Skill call deferring the mark.
+func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Line) {
+	// A line with no attributionSkill carries no signal, and it must not
+	// clear the stored value: Claude Code writes assistant lines of its
+	// own, such as API-error and interrupt notices, and if one reset the
+	// value, the next line repeating the current skill would look like a
+	// fresh load and mark an unrelated REPL call. The transcript type
+	// cannot tell an absent field from an empty one, so empty is absent.
+	if line.AttributionSkill == "" {
+		return
+	}
+	if st.Tools.Attributions == nil {
+		st.Tools.Attributions = map[string]string{}
+	}
+	key := toolKey(line.SessionID, scope, "")
+	if line.AttributionSkill == st.Tools.Attributions[key] {
+		return
+	}
+	st.Tools.Attributions[key] = line.AttributionSkill
+	name, ok := skillidentity.Validate(line.AttributionSkill)
+	if !ok {
+		return
+	}
+	var candidate *state.PendingTool
+	candidateLoads := false
+	var native *state.PendingTool
+	var slashKeys []string
+	var slashCands []*state.PendingTool
+	// Sorted keys keep the pick deterministic: when two calls tie, the
+	// first key wins, never Go's map iteration order.
+	for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+		p := st.Tools.Pending[k]
+		if p.SessionID != line.SessionID || p.Scope != scope || p.Path != path || p.Call == nil {
+			continue
+		}
+		if p.Name == "Skill" && p.SkillName == name {
+			if p.Slash {
+				slashKeys = append(slashKeys, k)
+				slashCands = append(slashCands, p)
+			} else if native == nil || native.Result != nil && (p.Result == nil || p.Result.End > native.Result.End) {
+				native = p
+			}
+			continue
+		}
+		if p.Name != "REPL" || p.AttributedSkill != "" || p.Result == nil || p.Result.End > line.StartOffset {
+			continue
+		}
+		loads := replCallLoadsSkill(p, name)
+		if candidate == nil || loads && !candidateLoads ||
+			loads == candidateLoads && p.Call.Start > candidate.Call.Start {
+			candidate, candidateLoads = p, loads
+		}
+	}
+	if candidate == nil {
+		return
+	}
+	// A native Skill call accounts for this load only when it ran after
+	// the REPL call it would pre-empt: a call from an earlier turn is a
+	// separate load and must not block this one. A call still waiting for
+	// its result has no end yet, so it defers as before.
+	if native != nil && (native.Result == nil || native.Result.End > candidate.Result.End) {
+		return
+	}
+	candidate.AttributedSkill = name
+	candidate.AttributedAt = line.StartOffset
+	// Link the mark to the slash candidate it pre-empted, if any: only a
+	// candidate whose expansion came after this REPL call's result can be
+	// the load this attribution refers to. A candidate from an earlier
+	// turn is a separate load. A candidate with no result yet has its
+	// expansion still to come, so it counts too. The nearest such
+	// candidate wins; with none, the mark stands on its own.
+	best := -1
+	for i, p := range slashCands {
+		if p.Result != nil && p.Result.End <= candidate.Result.End {
+			continue
+		}
+		if best < 0 {
+			best = i
+			continue
+		}
+		b := slashCands[best]
+		if b.Result == nil && p.Result != nil {
+			best = i
+		} else if p.Result != nil && b.Result != nil && p.Result.End < b.Result.End {
+			best = i
+		}
+	}
+	if best >= 0 {
+		candidate.PreemptedBy = slashKeys[best]
+	}
+}
+
+// replCallLoadsSkill reports whether a REPL call's own script loads the
+// named skill, re-reading the call from the transcript the way toolContent
+// does: pending records keep source ranges, never payloads.
+func replCallLoadsSkill(p *state.PendingTool, name string) bool {
+	line, err := readToolSource(p.Path, *p.Call)
+	if err != nil || line.Type != "assistant" || !toolSourceMatches(p, line, p.Call.At) {
+		return false
+	}
+	var msg transcript.AssistantMessage
+	if json.Unmarshal(line.Message, &msg) != nil {
+		return false
+	}
+	for _, block := range msg.Content {
+		if block.Type == "tool_use" && block.ID == p.ID && block.Name == "REPL" {
+			return skilldetect.ScriptLoad(block.Input, name)
+		}
+	}
+	return false
 }
 
 // toolParentFor copies the generation fields a tool span inherits.
@@ -381,10 +608,38 @@ func associateSlashSkills(st *state.Session, path string, sources map[int]transc
 		attributed, ok := skillidentity.Validate(sources[first].AttributionSkill)
 		if !p.SkillBody && (!ok || attributed != p.SkillName) {
 			delete(st.Tools.Pending, key)
+			relinkPreemptedMarks(st, key, p)
 			continue
 		}
 		p.Parent = toolParentFor(gens[first])
 		out[first] = append(out[first], p)
+		// The slash call now accounts for this load, but the REPL mark
+		// linked to it stands down only later, in
+		// withdrawReadyLinkedMarks before emission, once the
+		// candidate's parent is Ready. Withdrawing here would lose the
+		// skill if the generation's record then fails and the
+		// candidate is dropped in a later run.
+	}
+}
+
+// withdrawReadyLinkedMarks stands down REPL marks whose linked slash
+// candidate is past dropping: its parent generation recorded, so the
+// slash span will report the load and the REPL span must not. A mark
+// linked to a candidate whose parent is only set, not ready, stays:
+// that candidate can still be dropped, and a failed record leaves the
+// mark linked so a later drop re-links it instead of losing the skill.
+// Call this right before emitting pending tools, after the record loop
+// has set Parent.Ready on the recorded generations.
+func withdrawReadyLinkedMarks(st *state.Session) {
+	for _, other := range st.Tools.Pending {
+		if other.PreemptedBy == "" {
+			continue
+		}
+		cand := st.Tools.Pending[other.PreemptedBy]
+		if cand != nil && cand.Parent.Ready {
+			other.AttributedSkill = ""
+			other.PreemptedBy = ""
+		}
 	}
 }
 
@@ -694,6 +949,11 @@ func emitPendingTools(ctx context.Context, clients *recordClients, st *state.Ses
 		if p.Name == "Skill" && p.SkillName != "" {
 			start.ExecutionKind = agento11y.ToolExecutionKindLoadSkill
 			start.SkillName = p.SkillName
+		} else if p.AttributedSkill != "" {
+			// A REPL script that loaded a skill: the load counts on the
+			// REPL call's own span, which keeps the REPL tool name.
+			start.ExecutionKind = agento11y.ToolExecutionKindLoadSkill
+			start.SkillName = p.AttributedSkill
 		}
 		end := agento11y.ToolExecutionEnd{CompletedAt: endAt}
 		if mode != agento11y.ContentCaptureModeMetadataOnly {
