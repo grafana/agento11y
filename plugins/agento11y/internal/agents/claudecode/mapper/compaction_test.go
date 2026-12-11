@@ -224,3 +224,19 @@ func TestRememberCompactionIsBounded(t *testing.T) {
 		t.Errorf("newest id dropped")
 	}
 }
+
+// Callers drop lines from a read (covered sidechains) and still move the
+// offset to its end, so a compaction past the last kept line goes out too.
+func TestProcess_CompactionsBeforeCoversDroppedLines(t *testing.T) {
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, manualBoundary, manualSummary, compactAssistant2)
+	end := lines[len(lines)-1].EndOffset
+	kept := lines[:1]
+	gens, _ := Process(kept, &state.Session{}, Options{SessionID: "sess-c", Titles: titles}, nil)
+	if len(gens) != 1 {
+		t.Fatalf("without the read's end: %d generations", len(gens))
+	}
+	gens, _ = Process(kept, &state.Session{}, Options{SessionID: "sess-c", Titles: titles, CompactionsBefore: end}, nil)
+	if len(gens) != 2 || !IsCompaction(gens[1]) {
+		t.Fatalf("with the read's end: %d generations", len(gens))
+	}
+}

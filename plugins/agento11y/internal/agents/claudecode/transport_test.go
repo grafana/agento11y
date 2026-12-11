@@ -205,6 +205,7 @@ func TestHookRecordFailureTransport(t *testing.T) {
 					// The saved state also remembers the newest turn, as the mapper left it.
 					wantState.LastGenerationID = mappedState.LastGenerationID
 					wantState.LastModel = mappedState.LastModel
+					wantState.LastAgentName = mappedState.LastAgentName
 					wantHTTP = []string{gens[0].ID, gens[2].ID}
 				}
 				if got := withoutRecordedMetrics(state.Load(sessionID)); !reflect.DeepEqual(got, wantState) {

@@ -146,6 +146,7 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		subSt.Offset = st.SubagentOffsets[key]
 		subSt.LastGenerationID = st.SubagentLastGenerations[key]
 		subSt.LastModel = st.SubagentLastModels[key]
+		subSt.LastAgentName = st.SubagentLastAgents[key]
 		subSt.ExportedCompactions = slices.Clone(st.ExportedCompactions)
 		subOpts := opts
 		subOpts.Titles = transcript.Titles{Compactions: item.compactions}
@@ -153,12 +154,20 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		// When the whole file is consumed the offset moves to its end, so a
 		// compaction after its last turn has no later read either.
 		subOpts.TrailingCompactions = wholeFile
+		subOpts.CompactionsBefore = next
 		subOpts.GenerationSources = map[int]transcript.Line{}
 		subOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(files))
 		gens, _ := mapper.Process(lines, &subSt, subOpts, r)
 		st.ExportedCompactions = subSt.ExportedCompactions
-		rememberSubagentTurn(st, key, subSt.LastGenerationID, subSt.LastModel)
+		// Remember the last turn under the ID it is exported with: Unique may
+		// rename it, and a compaction in the next hook links to that ID.
+		last := slices.IndexFunc(gens, func(g agento11y.Generation) bool { return g.ID == subSt.LastGenerationID })
 		ids.Unique(gens)
+		lastID := subSt.LastGenerationID
+		if last >= 0 {
+			lastID = gens[last].ID
+		}
+		rememberSubagentTurn(st, key, lastID, subSt.LastModel, subSt.LastAgentName)
 		mapped = append(mapped, subagent.Transcript{Path: item.path, Lines: lines, Gens: gens})
 		sources = append(sources, subOpts.GenerationSources)
 		st.SubagentOffsets[key] = next
@@ -194,7 +203,7 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 
 // rememberSubagentTurn keeps a subagent transcript's newest turn and model for
 // the next hook, when one of its compactions may open the read.
-func rememberSubagentTurn(st *state.Session, key, genID, model string) {
+func rememberSubagentTurn(st *state.Session, key, genID, model, agent string) {
 	if genID == "" {
 		return
 	}
@@ -204,8 +213,14 @@ func rememberSubagentTurn(st *state.Session, key, genID, model string) {
 	if st.SubagentLastModels == nil {
 		st.SubagentLastModels = map[string]string{}
 	}
+	if st.SubagentLastAgents == nil {
+		st.SubagentLastAgents = map[string]string{}
+	}
 	st.SubagentLastGenerations[key] = genID
 	if model != "" {
 		st.SubagentLastModels[key] = model
+	}
+	if agent != "" {
+		st.SubagentLastAgents[key] = agent
 	}
 }

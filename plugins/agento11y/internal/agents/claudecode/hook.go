@@ -271,6 +271,9 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		// SessionEnd is the last read: a /compact right before /exit or /clear
 		// has no later turn to carry it out.
 		TrailingCompactions: sessionEnd,
+		// Covered sidechain lines are dropped below, yet the offset moves to
+		// safeOffset, so compactions up to it go out now.
+		CompactionsBefore: safeOffset,
 	}
 
 	var parentGens []agento11y.Generation
@@ -378,6 +381,11 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		st.Tools.Pending = nil
 		st.Tools.Spawns = nil
 		st.Tools.CompletedChildren = nil
+		// Every subagent file was read to its end above, so their last turns
+		// are no longer needed.
+		st.SubagentLastGenerations = nil
+		st.SubagentLastModels = nil
+		st.SubagentLastAgents = nil
 	}
 	if err := state.Save(input.SessionID, st); err != nil {
 		logger.Printf("save state: %v", err)

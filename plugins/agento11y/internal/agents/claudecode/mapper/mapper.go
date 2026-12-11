@@ -78,6 +78,12 @@ type Options struct {
 	// thread's, and the /clear mark stays off: it belongs on the session's
 	// own first turn.
 	Subagent bool
+	// CompactionsBefore is the end of the read this call covers. A
+	// compaction before it goes out even when it lies past the last line
+	// passed in, because callers drop lines (covered sidechains, uncovered
+	// tool lines) from that read and still move the offset to its end. Zero
+	// means the end of the last line.
+	CompactionsBefore int64
 }
 
 // agent is the base agent name for every generation this run produces: the
@@ -498,6 +504,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		compactions   = newCompactionQueue(opts.Titles.Compactions, st)
 		lastMain      = st.LastGenerationID
 		lastModel     = st.LastModel
+		lastAgent     = st.LastAgentName
 		pendingParent string
 	)
 	noteTitles(st, opts.Titles)
@@ -509,6 +516,12 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 				model = st.Model
 			}
 			gen := compactionGeneration(c, opts, r, lastMain, model)
+			// A subagent's boundary line names no subagent type, so it takes
+			// the name of the subagent's turns rather than whatever the
+			// spawn call said.
+			if opts.Subagent && lastAgent != "" {
+				gen.AgentName = lastAgent
+			}
 			gens = append(gens, gen)
 			if c.Boundary.UUID != "" {
 				st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, c.Boundary.UUID)
@@ -555,6 +568,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 					pendingParent = ""
 					lastMain = gen.ID
 					lastModel = gen.Model.Name
+					lastAgent = gen.AgentName
 				}
 				if opts.GenerationSources != nil {
 					opts.GenerationSources[len(gens)] = line
@@ -572,11 +586,14 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 
 	if opts.TrailingCompactions {
 		emitCompactions(compactions.rest())
+	} else if opts.CompactionsBefore > 0 {
+		emitCompactions(compactions.before(opts.CompactionsBefore))
 	} else if len(lines) > 0 {
 		emitCompactions(compactions.before(lines[len(lines)-1].EndOffset))
 	}
 	st.LastGenerationID = lastMain
 	st.LastModel = lastModel
+	st.LastAgentName = lastAgent
 	if len(gens) > 0 && !opts.Subagent {
 		noteStartSource(&gens[0], st)
 	}
