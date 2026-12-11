@@ -939,3 +939,27 @@ func TestSessionEndStaysInsideItsDeadline(t *testing.T) {
 	require.NotNil(t, sess)
 	assert.Equal(t, []string{"compaction:resp_exit"}, sess.ExportedCompactions)
 }
+
+// /compact then exit under metadata_only: SessionEnd keeps the compaction for
+// the next turn after a resume, but never its summary, which this mode does
+// not keep on disk.
+func TestSessionEndKeepsNoSummaryUnderMetadataOnly(t *testing.T) {
+	newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, turnLines("turn-1")...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	lines := manualCompactionLines("turn-2", "resp_exit", "2026-11-02T10:00:00Z")
+	for i, l := range lines {
+		lines[i] = strings.Replace(l, `"message":""`, `"message":"Summary of the Nordwind rollout work"`, 1)
+	}
+	appendLines(t, transcript, lines...)
+	SessionEnd(Payload{HookEventName: "SessionEnd", SessionID: "acme", TranscriptPath: transcript}, cfg, logger)
+
+	sess := fragment.LoadSessionTolerant("acme", logger)
+	require.NotNil(t, sess)
+	require.NotNil(t, sess.CompactionScan)
+	require.NotNil(t, sess.CompactionScan.Trailing, "SessionEnd keeps the compaction for the next turn")
+	assert.Empty(t, sess.CompactionScan.Trailing.Summary, "metadata_only must not keep the summary on disk")
+}
