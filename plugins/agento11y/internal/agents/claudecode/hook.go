@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -82,6 +83,10 @@ type hookInput struct {
 	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
 	ToolUseID      string          `json:"tool_use_id,omitempty"`
 	Prompt         string          `json:"prompt,omitempty"`
+	// Source is how SessionStart says the session began (startup, resume,
+	// clear, compact), and Reason why SessionEnd ended it (clear, logout, ...).
+	Source string `json:"source,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // Hook reads a single Claude Code hook payload from stdin, processes it, and
@@ -101,6 +106,15 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 
 	st := state.Load(input.SessionID)
 
+	// /clear ends this session and starts a new one with a new ID. Note it
+	// first, before the export below takes its time, so the new session's
+	// SessionStart can find the session it replaces.
+	if strings.TrimSpace(input.HookEventName) == "SessionEnd" && input.Reason == "clear" {
+		if err := state.NoteCleared(filepath.Dir(input.TranscriptPath), input.SessionID, time.Now()); err != nil {
+			logger.Printf("note clear: %v", err)
+		}
+	}
+
 	// One name for both branches below: the guard request and the exported
 	// generations have to agree, otherwise a rule scoped to a per-run name
 	// never matches the generations that run produces. The binary runs once per
@@ -117,6 +131,10 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	switch strings.TrimSpace(input.HookEventName) {
 	case "SessionStart":
 		st.Model = strings.TrimSpace(input.Model)
+		if input.Source == "clear" && st.StartSource == "" {
+			st.StartSource = input.Source
+			st.PreviousSessionID = state.TakeCleared(filepath.Dir(input.TranscriptPath), input.SessionID, time.Now())
+		}
 		if err := state.Save(input.SessionID, st); err != nil {
 			logger.Printf("save state: %v", err)
 		}
@@ -199,6 +217,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	}
 	initToolState(&st, input.TranscriptPath, subFiles)
 	stop := strings.TrimSpace(input.HookEventName) == "Stop"
+	sessionEnd := strings.TrimSpace(input.HookEventName) == "SessionEnd"
 	readFrom := toolReadOffset(&st, input.TranscriptPath, st.Offset)
 	raw, readPos, titles, err := readLiveSettled(hookCtx, input.TranscriptPath, readFrom, st.Offset, stop, logger)
 	if err != nil {
@@ -249,10 +268,16 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		TitleDropped:        contentMode == agento11y.ContentCaptureModeMetadataOnly,
 		ContentCapture:      contentMode,
 		GenerationSources:   map[int]transcript.Line{},
+		// SessionEnd is the last read: a /compact right before /exit or /clear
+		// has no later turn to carry it out.
+		TrailingCompactions: sessionEnd,
+		// Covered sidechain lines are dropped below, yet the offset moves to
+		// safeOffset, so compactions up to it go out now.
+		CompactionsBefore: safeOffset,
 	}
 
 	var parentGens []agento11y.Generation
-	if parentReady {
+	if parentReady || (sessionEnd && len(titles.Compactions) > 0) {
 		lines = subagent.DropCoveredSidechain(lines, subFiles, input.TranscriptPath)
 		opts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(subFiles))
 		parentGens, _ = mapper.Process(lines, &st, opts, r)
@@ -356,6 +381,9 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		st.Tools.Pending = nil
 		st.Tools.Spawns = nil
 		st.Tools.CompletedChildren = nil
+		// SubagentLastGenerations, SubagentLastModels and SubagentLastAgents
+		// stay, like SubagentOffsets: a resumed session can read on in a
+		// subagent transcript, and a compaction there links to its last turn.
 	}
 	if err := state.Save(input.SessionID, st); err != nil {
 		logger.Printf("save state: %v", err)
@@ -538,7 +566,7 @@ func tailNeedsSettle(last transcript.Line, safeOffset int64) bool {
 		// an assistant turn that is mid-flush behind it.
 		return true
 	}
-	_, blocks, err := transcript.ParseUserContent(msg.Content)
+	text, blocks, err := transcript.ParseUserContent(msg.Content)
 	if err == nil {
 		for _, b := range blocks {
 			if b.Type == "tool_result" {
@@ -546,7 +574,25 @@ func tailNeedsSettle(last transcript.Line, safeOffset int64) bool {
 			}
 		}
 	}
+	// A local command (/compact, /exit, /model) and the compact summary get no
+	// answer from the model, so there is nothing to wait for. Waiting here
+	// would spend SessionEnd's short hook budget after /compact then /exit,
+	// and the compaction it is about to export would be cut off.
+	if last.IsCompactSummary || localCommandRecord(text) {
+		return false
+	}
 	return safeOffset == 0
+}
+
+// localCommandRecord reports whether a user line is the output or caveat
+// Claude Code writes around a local command.
+func localCommandRecord(text string) bool {
+	for _, prefix := range []string{"<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>"} {
+		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseHookInput(r io.Reader) (*hookInput, error) {

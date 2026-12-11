@@ -141,6 +141,7 @@ The coding-agent plugins (claude-code, codex, copilot, grok-build, opencode, pi,
 | `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, grok-build, opencode |
 | `pi.call_kind` | The host made this model call outside a user turn: `compaction` for context compaction, `branch_summary` for a tree-navigation summary. Absent on ordinary turns. | pi |
 | `opencode.call_kind` | `compaction` for a separate OpenCode 2 compaction generation. Absent on ordinary turns. | opencode v2 |
+| `claude_code.call_kind` | `compaction` for a context compaction, from `/compact` or automatic. Absent on ordinary turns. | claude-code |
 
 Launchers also set a few keys specific to one host, so this table is not the full list of what arrives on a generation.
 
@@ -247,6 +248,13 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | Key | Value | Emitted by |
 | --- | --- | --- |
 | `cost_usd` | Cost the coding agent itself reported, in US dollars. | pi, opencode, vibe |
+| `claude_code.compaction.reason` | `manual` (`/compact`) or `auto` (context nearly full). Compaction generations only. | claude-code |
+| `claude_code.compaction.tokens_before`, `claude_code.compaction.tokens_after` | Claude Code's count of the context before and after the compaction, in tokens. Not the compaction call's usage, which the transcript does not record. | claude-code |
+| `claude_code.compaction.duration_ms` | How long the compaction took, as Claude Code recorded it. | claude-code |
+| `claude_code.compaction.precomputed` | `true` when Claude Code prepared the summary in the background before the context filled up. | claude-code |
+| `claude_code.compaction.model_source` | `session`: the model is the one of the turn before, since the transcript names none for the compaction. | claude-code |
+| `claude_code.session_start_source` | `clear` on the first generation of a session the user started with `/clear`. | claude-code |
+| `claude_code.previous_session_id` | Session the user cleared to start this one. On that first generation only, and only when the old session's end and the new session's start were seen in the same project within ten seconds. | claude-code |
 | `pi.tokens_before` | Pi's estimate of the context size before a compaction, in tokens. Compaction generations only. The estimate covers the whole conversation, not this call's input tokens. | pi |
 | `pi.compaction.reason` | What triggered the compaction: `manual` (`/compact` or `ctx.compact()`), `threshold` (context limit), or `overflow` (context-overflow recovery). | pi |
 | `pi.compaction.will_retry` | `true` when pi retries the turn it aborted to run this compaction. Only overflow recovery retries. | pi |
