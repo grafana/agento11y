@@ -71,7 +71,7 @@ func SessionStart(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 }
 
-func SessionEnd(p Payload, logger *log.Logger) {
+func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	sessionID := p.SessionID()
 	if sessionID == "" {
 		return
@@ -81,10 +81,24 @@ func SessionEnd(p Payload, logger *log.Logger) {
 		logger.Printf("sessionEnd: active turn %s still present; deferring cleanup", session.ActiveTurnID)
 		return
 	}
+	var carry *fragment.Session
+	if session != nil {
+		scan, sent := exportSessionEndCompactions(sessionID, session, cfg, logger)
+		carry = carriedSession(session, scan, sent)
+	}
 	for _, turnID := range fragment.ListTurnIDs(sessionID, logger) {
 		if err := fragment.Delete(sessionID, turnID); err != nil {
 			logger.Printf("sessionEnd: delete turn %s: %v", turnID, err)
 		}
+	}
+	if carry != nil {
+		if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+			*s = *carry
+			return true
+		}); err != nil {
+			logger.Printf("sessionEnd: save compaction scan: %v", err)
+		}
+		return
 	}
 	if err := fragment.DeleteSession(sessionID); err != nil {
 		logger.Printf("sessionEnd: delete session: %v", err)
@@ -509,6 +523,14 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 	enrichFromTranscript(frag, logger)
+	turnGenerationID := mapper.GenerationID(sessionID, turnID)
+	turnMark := fragment.TurnMark{GenerationID: turnGenerationID, StartedAt: frag.StartedAt}
+	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		rememberFinishedTurn(s, turnMark, frag)
+		return true
+	}); err != nil {
+		logger.Printf("stop: save finished turn: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
 	defer cancel()
@@ -532,13 +554,20 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		defer cleanupCancel()
 		_ = client.Shutdown(cleanupCtx)
 	}()
+	compactions := planCompactions(frag.TranscriptPath, sessionID, session, &turnMark, cfg.ContentCapture, stopScanPieces, logger)
+	var turnParents []string
+	if compactions.turnParentID != "" {
+		turnParents = []string{compactions.turnParentID}
+	}
+	userID := envconfig.Getenv("USER_ID")
 	mapped := mapper.Map(mapper.Inputs{
 		Fragment:            frag,
 		Session:             session,
 		ContentCapture:      cfg.ContentCapture,
 		SkipPromptRedaction: cfg.SkipPromptRedaction,
-		UserIDOverride:      envconfig.Getenv("USER_ID"),
+		UserIDOverride:      userID,
 		AgentName:           cfg.Agent(),
+		ParentGenerationIDs: turnParents,
 	})
 	logger.Printf(
 		"stop: mapped model=%s provider=%s response_id=%s output_tokens=%d assistant_text=%t tool_count=%d",
@@ -554,6 +583,11 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Printf("stop: emit: %v", err)
 		return
 	}
+	sent, allSent := emitCompactions(ctx, client, compactions.items, frag, session, cfg, userID, logger)
+	nextScan := compactions.scan
+	if !allSent {
+		nextScan = nil
+	}
 	if err := client.Flush(ctx); err != nil {
 		logger.Printf("stop: agento11y flush: %v", err)
 		return
@@ -562,6 +596,12 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		if err := providers.ForceFlush(); err != nil {
 			logger.Printf("stop: otel flush: %v", err)
 		}
+	}
+	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		recordExport(s, sent, nextScan)
+		return true
+	}); err != nil {
+		logger.Printf("stop: save session export state: %v", err)
 	}
 	clearActiveTurn = true
 	if err := deleteFragment(sessionID, turnID); err != nil {

@@ -139,6 +139,7 @@ The coding-agent plugins (claude-code, codex, copilot, grok-build, opencode, pi,
 | `cwd` | Working directory of the session. For pi, the directory pi was launched from, which can be a subdirectory of the repo. Left out under `metadata_only`, because the absolute path usually contains the OS account name. In local mode the viewer keeps it, and the daemon drops it from the reduced copy it forwards in every mode but `full`. | all launchers |
 | `git.branch` | Branch checked out in that directory, or a short commit SHA when HEAD is detached. Omitted outside a git checkout. | all launchers |
 | `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, grok-build, opencode |
+| `copilot.call_kind` | `compaction` for a compaction Copilot CLI recorded in its session events. Absent on ordinary turns. | copilot |
 | `pi.call_kind` | The host made this model call outside a user turn: `compaction` for context compaction, `branch_summary` for a tree-navigation summary. Absent on ordinary turns. | pi |
 | `opencode.call_kind` | `compaction` for a separate OpenCode 2 compaction generation. Absent on ordinary turns. | opencode v2 |
 
@@ -259,6 +260,12 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | `opencode.settlement` | Terminal event or lifecycle outcome that ended the generation. Compactions use only `compaction.ended` or `compaction.failed`. | opencode v2 |
 | `opencode.start_time_approximate` | `true` on compactions without an observed start, whose start time equals completion time. `false` when the start was observed. | opencode v2 |
 | `opencode.completion_time_approximate` | `true` on compactions, which use terminal-event time. For turns, `false` when stream-completion time was observed, otherwise `true`. | opencode v2 |
+| `copilot.compaction.reason` | `manual` for the `manual` trigger, `auto` for every other (`threshold` included); `copilot.compaction.trigger` keeps the raw value. | copilot |
+| `copilot.compaction.tokens_before`, `copilot.compaction.tokens_after`, `copilot.compaction.tokens_removed`, `copilot.compaction.messages_removed`, `copilot.compaction.token_limit` | Context size and what the compaction removed, as Copilot CLI reports it. | copilot |
+| `copilot.compaction.checkpoint_number`, `copilot.compaction.request_count` | Copilot's checkpoint number for the compaction, and how many model requests it took. | copilot |
+| `copilot.compaction.model_source` | `event` when Copilot named the compaction model, `session` when the turn's model was used, `unavailable` otherwise. | copilot |
+| `copilot.compaction.provider_id` | Provider id as Copilot reports it, usually `copilot`. The generation's provider is inferred from the model name, as for turns. | copilot |
+| `copilot.compaction.start_time_approximate` | `true` when no duration or start event was found and the start equals the completion. | copilot |
 | `opencode.parent_session_id` | Session id of the run that spawned this subagent session. On every subagent generation, including one whose parent turn could not be named. | opencode |
 | `opencode.child_session_id` | Subagent's own session id. Present when its turns were reparented onto the spawning conversation, where `conversation_id` names the root session of the subagent chain instead. | opencode |
 
