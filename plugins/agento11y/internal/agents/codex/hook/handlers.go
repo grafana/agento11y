@@ -283,11 +283,14 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Print("stop: no fragment")
 		return
 	}
+	// The deadline starts before the rollout reads, so a long compaction scan
+	// comes out of the export's time and the Stop stays inside Codex's
+	// 30 second hook timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
+	defer cancel()
 	subagentLink := resolveSubagentLinkForStop(p, frag, logger)
 	tokenSnapshot := tokenSnapshotForStop(p, frag, logger)
 	compactions := compactionsForStop(p, frag, cfg, logger)
-	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
-	defer cancel()
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
 	if providers != nil {
 		defer func() {
