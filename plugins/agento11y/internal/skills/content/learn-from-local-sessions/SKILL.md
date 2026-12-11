@@ -73,10 +73,25 @@ agento11y local show --json -- "$conv_id" \
   | jq '{id, cwd: .resume.cwd, turns: (.generations | length)}'
 ```
 
-Once a conversation is verified to belong to the target workspace, inspect only
-the needed turn. `generation_id` identifies only the first matching fragment.
-When `generation_id` is empty, project turn metadata first and select a turn by
-array index rather than dumping the entire conversation:
+Once a conversation is verified to belong to the target workspace, project
+per-turn metadata first rather than assuming `generation_id` is the friction
+turn or dumping the full conversation (`generation_id` marks only the first
+matching fragment, which may be an earlier mention, and may be empty):
+
+```sh
+agento11y local show --json -- "$conv_id" | jq '[
+  .generations | to_entries[] | {
+    index: .key,
+    generation_id: .value.generation_id,
+    started_at: .value.started_at,
+    calls: [.value.output[]?.parts[]? | select(.kind=="tool_call") | {id: .tool_call.id, name: .tool_call.name}],
+    error_results: [.value.input[]?.parts[]? | select(.kind=="tool_result" and .tool_result.is_error) | .tool_result.tool_call_id]
+  }
+]'
+```
+
+Select the relevant turn from that metadata projection (by `generation_id` or
+0-based `$idx`) and inspect only the needed turn(s):
 
 ```sh
 agento11y local show --generation="$gen_id" -- "$conv_id"
