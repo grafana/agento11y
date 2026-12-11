@@ -44,12 +44,6 @@ allowBuilds:
   esbuild: true
   koffi: true
   msgpackr-extract: false
-  cross-spawn: 7.1.1
-  minimatch: 11.0.10
-  glob: 14.0.6
-  undici: 8.12.2
-  mariadb: 3.5.4
-  zod: 4.6.6
   protobufjs: true
   sqlite3: true
   tree-sitter: true
