@@ -176,7 +176,28 @@ func compactionGenerationID(line transcript.Line) string {
 	if key == "" {
 		key = line.Timestamp
 	}
-	return uuid.NewSHA1(uuid.NameSpaceDNS, []byte(line.SessionID+":compaction:"+key)).String()
+	return compactionIDFor(line.SessionID, key)
+}
+
+func compactionIDFor(sessionID, key string) string {
+	return uuid.NewSHA1(uuid.NameSpaceDNS, []byte(sessionID+":compaction:"+key)).String()
+}
+
+// pendingCompactionParent returns the compaction the next turn descends from
+// when the last generation an earlier run exported was a compaction: /compact
+// right before quitting goes out at SessionEnd, and the turn after it only in
+// the run after a resume. The state keeps no flag for it; LastGenerationID
+// names a compaction exactly when it is the id of one of ExportedCompactions.
+func pendingCompactionParent(st *state.Session, sessionID string) string {
+	if st.LastGenerationID == "" {
+		return ""
+	}
+	for _, key := range st.ExportedCompactions {
+		if compactionIDFor(sessionID, key) == st.LastGenerationID {
+			return st.LastGenerationID
+		}
+	}
+	return ""
 }
 
 // noteStartSource puts the way the session started on its first generation,

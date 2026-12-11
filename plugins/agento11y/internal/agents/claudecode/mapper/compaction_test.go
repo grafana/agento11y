@@ -240,3 +240,46 @@ func TestProcess_CompactionsBeforeCoversDroppedLines(t *testing.T) {
 		t.Fatalf("with the read's end: %d generations", len(gens))
 	}
 }
+
+// /compact then quitting exports the compaction at SessionEnd, after the last
+// turn. The next turn comes in a later hook run, after a resume, and must
+// still name the compaction as its parent.
+func TestProcess_TurnAfterCompactionFromEarlierRun(t *testing.T) {
+	const (
+		nextPrompt    = `{"type":"user","uuid":"u4","sessionId":"sess-c","timestamp":"2026-06-01T10:03:00Z","message":{"role":"user","content":"Go on with the Birke chapter"}}`
+		nextAssistant = `{"type":"assistant","uuid":"a3","sessionId":"sess-c","timestamp":"2026-06-01T10:03:10Z","version":"2.1.0","requestId":"req-3","message":{"model":"claude-sonnet-5-5","id":"msg-3","content":[{"type":"text","text":"Written."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}}`
+	)
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, manualBoundary, manualSummary, manualCommand, nextPrompt, nextAssistant)
+	split := -1
+	for i, l := range lines {
+		if l.UUID == "u4" {
+			split = i
+		}
+	}
+	if split < 0 {
+		t.Fatal("next prompt not found")
+	}
+
+	st := &state.Session{}
+	first, _ := Process(lines[:split], st, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
+	if len(first) != 2 || !IsCompaction(first[1]) {
+		t.Fatalf("first run: got %d generations", len(first))
+	}
+	compactionID := first[1].ID
+
+	second, _ := Process(lines[split:], st, Options{SessionID: "sess-c", Titles: titles}, nil)
+	if len(second) != 1 || IsCompaction(second[0]) {
+		t.Fatalf("second run: got %d generations", len(second))
+	}
+	if got := second[0].ParentGenerationIDs; len(got) != 1 || got[0] != compactionID {
+		t.Errorf("turn after the compaction has parents %v, want [%s]", got, compactionID)
+	}
+
+	// A turn that follows an ordinary turn keeps no parent.
+	third, _ := Process(lines[split:], st, Options{SessionID: "sess-c", Titles: titles}, nil)
+	for _, g := range third {
+		if len(g.ParentGenerationIDs) != 0 {
+			t.Errorf("turn after a turn has parents %v", g.ParentGenerationIDs)
+		}
+	}
+}

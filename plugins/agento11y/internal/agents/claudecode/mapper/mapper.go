@@ -500,12 +500,12 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		// compactions are placed between the turns by file offset. lastMain
 		// and lastModel follow the main thread, so a compaction names the
 		// turn it summarised after and the first turn after it names the
-		// compaction.
+		// compaction, also when an earlier run exported the compaction.
 		compactions   = newCompactionQueue(opts.Titles.Compactions, st)
 		lastMain      = st.LastGenerationID
 		lastModel     = st.LastModel
 		lastAgent     = st.LastAgentName
-		pendingParent string
+		pendingParent = pendingCompactionParent(st, opts.SessionID)
 	)
 	noteTitles(st, opts.Titles)
 
