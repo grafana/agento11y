@@ -211,12 +211,16 @@ func TestMapCompactionUnknownTriggerAndModel(t *testing.T) {
 		Fragment:   frag,
 	})
 	gen := got.Generation
-	assert.NotContains(t, gen.Metadata, "copilot.compaction.reason")
+	assert.Equal(t, "auto", gen.Metadata["copilot.compaction.reason"], "a trigger the user did not ask for is automatic")
 	assert.Equal(t, "something_new", gen.Metadata["copilot.compaction.trigger"])
 	assert.Equal(t, agento11y.ModelRef{Provider: "copilot", Name: "unknown"}, gen.Model)
 	assert.Equal(t, "unavailable", gen.Metadata["copilot.compaction.model_source"])
 	assert.Equal(t, true, gen.Metadata["copilot.compaction.start_time_approximate"])
 	assert.True(t, gen.StartedAt.Equal(gen.CompletedAt))
+	// Copilot turns carry no conversation title (TestMapDoesNotSetConversationTitle),
+	// so the compaction carries none either.
+	assert.Empty(t, gen.ConversationTitle)
+	assert.Empty(t, got.Start.ConversationTitle)
 }
 
 func TestMapTurnParent(t *testing.T) {

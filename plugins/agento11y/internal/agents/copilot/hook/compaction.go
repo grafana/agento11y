@@ -47,6 +47,14 @@ func planCompactions(frag *fragment.Fragment, session *fragment.Session, turnGen
 	for _, key := range session.ExportedCompactions {
 		exported[key] = true
 	}
+	// The session state is deleted at sessionEnd, but a resumed session
+	// writes to the same events.jsonl, and a first install finds a transcript
+	// full of old compactions. Only compactions that completed after the
+	// plugin started tracking this session are new; the older ones were
+	// exported in an earlier life or predate the plugin. Remembering keys
+	// across sessionEnd would not be enough: the stale-state cleanup removes
+	// any session file after a day idle, and a first install has no keys.
+	since := timeutil.ParseTimestamp(session.StartedAt, time.Time{})
 	marks := append(append([]fragment.TurnMark(nil), session.TurnMarks...), fragment.TurnMark{GenerationID: turnGenerationID, StartedAt: frag.StartedAt})
 	turnStart := timeutil.ParseTimestamp(frag.StartedAt, time.Time{})
 	var latestBeforeTurn time.Time
@@ -57,6 +65,9 @@ func planCompactions(frag *fragment.Fragment, session *fragment.Session, turnGen
 		}
 		exported[key] = true
 		completed := timeutil.ParseTimestamp(c.CompletedAt, time.Time{})
+		if !since.IsZero() && !completed.IsZero() && completed.Before(since) {
+			continue
+		}
 		parent := parentTurnAt(marks, mapper.CompactionStartedAt(c, completed))
 		plan.items = append(plan.items, plannedCompaction{compaction: c, parentID: parent})
 		// A compaction with no known parent predates this session's state
