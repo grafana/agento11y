@@ -22,6 +22,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/timeutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/useragent"
 )
 
@@ -48,6 +49,9 @@ func SessionStart(p Payload, _ config.Config, logger *log.Logger) {
 		}
 		if p.Source != "" {
 			s.Source = p.Source
+		}
+		if p.Source == "clear" {
+			s.PendingStartSource = p.Source
 		}
 		if p.TranscriptPath != "" {
 			s.TranscriptPath = p.TranscriptPath
@@ -105,12 +109,54 @@ func capturePrompt(p Payload, cfg config.Config, logger *log.Logger) {
 	if strings.TrimSpace(p.Prompt) != "" {
 		setConversationTitle(p.SessionID, p.Prompt, logger)
 	}
+	startSource := claimStartSource(p.SessionID, logger)
 	if err := updateCommon(p, logger, func(f *fragment.Fragment) {
 		if cfg.ContentCapture != agento11y.ContentCaptureModeMetadataOnly {
 			f.Prompt = p.Prompt
 		}
+		if startSource != "" {
+			f.SessionStartSource = startSource
+		}
 	}); err != nil {
 		logger.Printf("userPromptSubmit: %v", err)
+	}
+}
+
+// claimStartSource hands the session's pending start source to the turn being
+// prompted, once, so only the session's first turn carries it.
+func claimStartSource(sessionID string, logger *log.Logger) string {
+	var src string
+	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		src = s.PendingStartSource
+		s.PendingStartSource = ""
+		return src != ""
+	}); err != nil {
+		logger.Printf("userPromptSubmit: claim start source: %v", err)
+		return ""
+	}
+	return src
+}
+
+// PostCompact records the trigger and model Codex reports for a compaction,
+// by turn id. The compaction itself is read from the rollout and exported on
+// the next Stop: a manual /compact runs as a turn of its own that never gets
+// a Stop. The hook writes nothing to stdout, so it never stops the compaction.
+func PostCompact(p Payload, _ config.Config, logger *log.Logger) {
+	if p.SessionID == "" || p.TurnID == "" {
+		logger.Print("postCompact: missing session_id or turn_id")
+		return
+	}
+	if err := fragment.UpdateSession(p.SessionID, logger, func(s *fragment.Session) bool {
+		if s.Compactions == nil {
+			s.Compactions = map[string]fragment.CompactionHook{}
+		}
+		s.Compactions[p.TurnID] = fragment.CompactionHook{Trigger: p.Trigger, Model: p.Model}
+		if p.TranscriptPath != "" && s.TranscriptPath == "" {
+			s.TranscriptPath = p.TranscriptPath
+		}
+		return true
+	}); err != nil {
+		logger.Printf("postCompact: save session: %v", err)
 	}
 }
 
@@ -231,6 +277,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	subagentLink := resolveSubagentLinkForStop(p, frag, logger)
 	tokenSnapshot := tokenSnapshotForStop(p, frag, logger)
+	compactions := compactionsForStop(p, frag, cfg, logger)
 	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
 	defer cancel()
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
@@ -259,6 +306,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		}
 	}()
 
+	originator := originatorForStop(p, frag, logger)
 	mapped := mapper.Map(mapper.Inputs{
 		Fragment:            frag,
 		SubagentLink:        subagentLink,
@@ -267,8 +315,9 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		ContentCapture:      cfg.ContentCapture,
 		AgentName:           cfg.Agent(),
 		SkipPromptRedaction: cfg.SkipPromptRedaction,
-		Originator:          originatorForStop(p, frag, logger),
+		Originator:          originator,
 		UserID:              userID,
+		CompactionParentID:  mapper.FollowingCompaction(p.SessionID, p.TurnID, compactions),
 	})
 	logger.Printf("stop: export id=%s conversation=%s agent=%s model=%s", mapped.Generation.ID, mapped.Generation.ConversationID, mapped.Generation.AgentName, mapped.Generation.Model.Name)
 	if err := emitGeneration(ctx, client, frag, mapped, cfg.ContentCapture, logger); err != nil {
@@ -276,12 +325,13 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		markPendingRetry(p.SessionID, p.TurnID, logger)
 		return
 	}
+	sentCompactions := emitCompactions(ctx, client, frag, subagentLink, compactions, cfg, userID, originator, logger)
 
 	// Retry any prior turns flagged for retry on a previous Stop failure.
 	// We enqueue them before flushing the clients. Their on-disk fragments
 	// are deleted only after their client's Flush succeeds; failed retries
 	// stay on disk with PendingRetry set, ready for the next Stop to try again.
-	sweptPaths := sweepPendingRetries(ctx, clients, providers, cfg, p.SessionID, p.TurnID, userID, logger)
+	sweptPaths := sweepPendingRetries(ctx, clients, providers, cfg, p.SessionID, p.TurnID, userID, compactions, logger)
 
 	currentFlushed := false
 	for cwd, client := range clients {
@@ -309,6 +359,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if !currentFlushed {
 		return
 	}
+	markCompactionsExported(p.SessionID, sentCompactions, logger)
 	if err := fragment.Delete(p.SessionID, p.TurnID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 		return
@@ -345,7 +396,7 @@ func markPendingRetry(sessionID, turnID string, logger *log.Logger) {
 // transcript path and turn id, which is enough for both helpers. Without
 // this, retried subagent turns would silently re-export as plain `codex`
 // turns with empty token usage.
-func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Client, providers *otel.Providers, cfg config.Config, sessionID, currentTurnID, userID string, logger *log.Logger) map[string][]string {
+func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Client, providers *otel.Providers, cfg config.Config, sessionID, currentTurnID, userID string, compactions []codexlog.Compaction, logger *log.Logger) map[string][]string {
 	currentPath := fragment.FragmentFilePath(sessionID, currentTurnID)
 	paths := fragment.ListTurnFiles(sessionID, logger)
 	enqueued := make(map[string][]string)
@@ -384,9 +435,10 @@ func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Clie
 			// The name comes from this invocation, not from the turn the
 			// fragment was written in. A name changed between turns
 			// re-stamps a retried turn with the current one.
-			AgentName:  cfg.Agent(),
-			UserID:     userID,
-			Originator: originatorForStop(retryPayload, f, logger),
+			AgentName:          cfg.Agent(),
+			UserID:             userID,
+			Originator:         originatorForStop(retryPayload, f, logger),
+			CompactionParentID: mapper.FollowingCompaction(f.SessionID, f.TurnID, compactions),
 		})
 		logger.Printf("stop: retry id=%s session=%s turn=%s", mapped.Generation.ID, f.SessionID, f.TurnID)
 		if err := emitGeneration(ctx, client, f, mapped, cfg.ContentCapture, logger); err != nil {
@@ -413,6 +465,152 @@ func tokenSnapshotForStop(p Payload, frag *fragment.Fragment, logger *log.Logger
 		return nil
 	}
 	return &snapshot
+}
+
+// compactionsForStop returns the session's compactions that are settled but
+// not exported yet. It reads only the rollout lines written since the last
+// Stop, from the scan state kept in the session, and saves the new state
+// before anything is exported: a Stop that fails later keeps the compactions
+// it found in ReadyCompactions for the next one. Stop exports them and links
+// the turn to the compaction it follows.
+func compactionsForStop(p Payload, frag *fragment.Fragment, cfg config.Config, logger *log.Logger) []codexlog.Compaction {
+	path := firstNonEmpty(frag.TranscriptPath, p.TranscriptPath)
+	if path == "" {
+		return nil
+	}
+	var scan codexlog.CompactionScan
+	var ready []codexlog.Compaction
+	if sess := fragment.LoadSessionTolerant(p.SessionID, logger); sess != nil {
+		if sess.CompactionScan != nil {
+			scan = *sess.CompactionScan
+		}
+		ready = sess.ReadyCompactions
+	}
+	found, next, err := codexlog.ScanCompactions(path, scan, codexlog.LiveScanOptions())
+	if err != nil {
+		logger.Printf("compaction: read %s: %v", path, err)
+		return ready
+	}
+	ready = append(ready, found...)
+	if mapperutil.NormalizePayloadContentMode(cfg.ContentCapture) == agento11y.ContentCaptureModeMetadataOnly {
+		// The summary is never exported in this mode, so it is not kept on
+		// disk either.
+		for i := range ready {
+			ready[i].Summary = ""
+		}
+		for i := range next.Pending {
+			next.Pending[i].Summary = ""
+		}
+	}
+	if err := fragment.UpdateSession(p.SessionID, logger, func(s *fragment.Session) bool {
+		s.CompactionScan = &next
+		s.ReadyCompactions = ready
+		return true
+	}); err != nil {
+		logger.Printf("compaction: save scan state: %v", err)
+	}
+	return ready
+}
+
+// handledCompaction is a ready compaction this Stop dealt with: enqueued on the
+// client (sent), or dropped as already exported or older than the session
+// state. Both leave ReadyCompactions once the client flushed.
+type handledCompaction struct {
+	key    string
+	turnID string
+	sent   bool
+}
+
+// emitCompactions records one generation per compaction this session has not
+// exported yet. A compaction older than the session state is skipped: the
+// state is dropped after a day idle, and a resumed rollout still holds the
+// compactions of its first life, which were exported then or predate this
+// plugin. A failed compaction is logged and retried on the next Stop; it
+// never costs the turn its export.
+func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) []handledCompaction {
+	if len(compactions) == 0 {
+		return nil
+	}
+	sess := fragment.LoadSessionTolerant(frag.SessionID, logger)
+	exported := map[string]bool{}
+	var hooks map[string]fragment.CompactionHook
+	var since time.Time
+	if sess != nil {
+		for _, key := range sess.ExportedCompactions {
+			exported[key] = true
+		}
+		hooks = sess.Compactions
+		since = timeutil.ParseTimestamp(sess.StartedAt, time.Time{})
+	}
+	var handled []handledCompaction
+	for _, c := range compactions {
+		key := c.Key()
+		if exported[key] || olderThan(c, since) {
+			handled = append(handled, handledCompaction{key: key, turnID: c.TurnID})
+			continue
+		}
+		h := hooks[c.TurnID]
+		mapped := mapper.MapCompaction(mapper.CompactionInputs{
+			Session:        frag,
+			SubagentLink:   link,
+			ParentTitle:    parentTitleForLink(link, logger),
+			Compaction:     c,
+			ContentCapture: cfg.ContentCapture,
+			AgentName:      cfg.Agent(),
+			UserID:         userID,
+			Originator:     originator,
+			Trigger:        h.Trigger,
+			HookModel:      h.Model,
+		})
+		logger.Printf("stop: export compaction id=%s turn=%s", mapped.Generation.ID, c.TurnID)
+		if err := emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, nil); err != nil {
+			logger.Printf("stop: emit compaction: %v", err)
+			continue
+		}
+		exported[key] = true
+		handled = append(handled, handledCompaction{key: key, turnID: c.TurnID, sent: true})
+	}
+	return handled
+}
+
+func olderThan(c codexlog.Compaction, since time.Time) bool {
+	if since.IsZero() {
+		return false
+	}
+	at := timeutil.ParseTimestamp(c.Timestamp, time.Time{})
+	return !at.IsZero() && at.Before(since)
+}
+
+// markCompactionsExported records the compactions a flushed Stop sent, drops
+// their hook entries, which nothing reads after the export, and takes every
+// handled compaction out of ReadyCompactions.
+func markCompactionsExported(sessionID string, handled []handledCompaction, logger *log.Logger) {
+	if len(handled) == 0 {
+		return
+	}
+	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		done := map[string]bool{}
+		for _, c := range handled {
+			done[c.key] = true
+			if c.sent {
+				s.ExportedCompactions = append(s.ExportedCompactions, c.key)
+				delete(s.Compactions, c.turnID)
+			}
+		}
+		ready := s.ReadyCompactions[:0]
+		for _, c := range s.ReadyCompactions {
+			if !done[c.Key()] {
+				ready = append(ready, c)
+			}
+		}
+		s.ReadyCompactions = ready
+		if n := len(s.ExportedCompactions) - fragment.MaxExportedCompactions; n > 0 {
+			s.ExportedCompactions = append([]string(nil), s.ExportedCompactions[n:]...)
+		}
+		return true
+	}); err != nil {
+		logger.Printf("stop: mark compactions exported: %v", err)
+	}
 }
 
 // originatorForStop names the client that wrote the rollout, such as

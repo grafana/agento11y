@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
@@ -37,6 +38,32 @@ type Session struct {
 	ConversationTitle string `json:"conversationTitle,omitempty"`
 	StartedAt         string `json:"startedAt,omitempty"`
 	LastEventAt       string `json:"lastEventAt,omitempty"`
+	// PendingStartSource is the SessionStart source still to be stamped on
+	// the session's first turn. Only "clear" is kept: Codex starts a new
+	// session for /clear, and nothing else in the new session says so.
+	PendingStartSource string `json:"pendingStartSource,omitempty"`
+	// Compactions holds what the PostCompact hook reported, by turn id. The
+	// Stop that exports a turn's compactions drops its entry.
+	Compactions map[string]CompactionHook `json:"compactions,omitempty"`
+	// ExportedCompactions are the keys of the compactions already exported,
+	// so a later Stop does not send them again, newest last and at most
+	// MaxExportedCompactions. The scan offset already keeps a Stop from
+	// rereading old compactions; the keys only guard a rescan from the start.
+	ExportedCompactions []string `json:"exportedCompactions,omitempty"`
+	// CompactionScan is how far Stop has read the rollout for compactions,
+	// so the next Stop reads only what was written since.
+	CompactionScan *codexlog.CompactionScan `json:"compactionScan,omitempty"`
+	// ReadyCompactions were found by a Stop and wait for a flushed export.
+	ReadyCompactions []codexlog.Compaction `json:"readyCompactions,omitempty"`
+}
+
+// MaxExportedCompactions caps Session.ExportedCompactions, as Copilot does.
+const MaxExportedCompactions = 256
+
+// CompactionHook is what one PostCompact hook reported for a turn.
+type CompactionHook struct {
+	Trigger string `json:"trigger,omitempty"`
+	Model   string `json:"model,omitempty"`
 }
 
 // MaxTitleLen caps a conversation title in bytes, matching the history importer.
@@ -85,9 +112,12 @@ type Fragment struct {
 	LastAssistantMessage string       `json:"lastAssistantMessage,omitempty"`
 	Tools                []ToolRecord `json:"tools,omitempty"`
 	StopHookActive       bool         `json:"stopHookActive,omitempty"`
-	StartedAt            string       `json:"startedAt,omitempty"`
-	CompletedAt          string       `json:"completedAt,omitempty"`
-	LastEventAt          string       `json:"lastEventAt,omitempty"`
+	// SessionStartSource is set on the first turn of a session started by
+	// /clear; see Session.PendingStartSource.
+	SessionStartSource string `json:"sessionStartSource,omitempty"`
+	StartedAt          string `json:"startedAt,omitempty"`
+	CompletedAt        string `json:"completedAt,omitempty"`
+	LastEventAt        string `json:"lastEventAt,omitempty"`
 	// PendingRetry is set when a Stop attempt completed the read-side work
 	// (mapping, etc.) but failed to export via agento11y. The next Stop event for
 	// the same session sweeps these and tries again so a transient ingest

@@ -47,6 +47,9 @@ type SessionMeta struct {
 	// "Codex Desktop" for the chatgpt desktop app. hook payloads do not carry
 	// it, so the transcript is the only way to tell the app from the cli.
 	Originator string
+	// ForkedFromID names the thread a forked or subagent rollout copied its
+	// history from.
+	ForkedFromID string
 }
 
 type SpawnLink struct {
@@ -88,6 +91,10 @@ type Record struct {
 	Timestamp string          `json:"timestamp"`
 	Type      string          `json:"type"`
 	Payload   json.RawMessage `json:"payload"`
+	// Line is the record's 1-based line in the rollout. A rollout is only
+	// ever appended to, so it stays the same across rereads and can key a
+	// record that carries no id of its own.
+	Line int `json:"-"`
 }
 
 // ScanOptions bounds one rollout scan.
@@ -141,65 +148,92 @@ func ScanRecords(path string, opts ScanOptions, visit func(Record) (bool, error)
 }
 
 // scanRecords is ScanRecords with a hook for skipped lines: when
-// SkipOversizedLines drops a line, skipped gets its first
+// SkipOversizedLines drops a line, skipped gets its line number and first
 // oversizedPrefixBytes and can stop the scan like visit.
-func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error), skipped func(prefix []byte) (bool, error)) error {
+func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error), skipped func(line int, prefix []byte) (bool, error)) error {
+	_, err := scanRecordsFrom(path, ScanPosition{}, opts, false, visit, skipped)
+	return err
+}
+
+// ScanPosition is a point in a rollout: the bytes and lines before it.
+type ScanPosition struct {
+	Offset int64 `json:"offset,omitempty"`
+	Line   int   `json:"line,omitempty"`
+}
+
+// scanRecordsFrom is scanRecords starting at from, returning where it
+// stopped. resumable is for a caller that reads a growing rollout a piece at
+// a time: the scan stops before an unterminated last line, which the writer
+// is still appending, and stops after MaxBytes instead of failing, so the next
+// call carries on from the returned position.
+func scanRecordsFrom(path string, from ScanPosition, opts ScanOptions, resumable bool, visit func(Record) (bool, error), skipped func(line int, prefix []byte) (bool, error)) (ScanPosition, error) {
 	maxLine := opts.MaxLineBytes
 	if maxLine <= 0 {
 		maxLine = DefaultMaxLineBytes
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return from, err
 	}
 	defer func() { _ = f.Close() }()
+	if from.Offset > 0 {
+		if _, err := f.Seek(from.Offset, io.SeekStart); err != nil {
+			return from, fmt.Errorf("codexlog: seek: %w", err)
+		}
+	}
 
 	r := bufio.NewReaderSize(f, 64*1024)
+	pos := from
 	var read int64
-	lineNo := 0
 	for {
-		line, consumed, tooLong, err := readLine(r, maxLine)
-		if errors.Is(err, io.EOF) {
+		line, consumed, tooLong, terminated, err := readLine(r, maxLine)
+		if errors.Is(err, io.EOF) || (err == nil && resumable && !terminated) {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("codexlog: scan: %w", err)
+			return pos, fmt.Errorf("codexlog: scan: %w", err)
 		}
-		lineNo++
 		read += consumed
-		if opts.MaxBytes > 0 && read > opts.MaxBytes {
-			return fmt.Errorf("codexlog: transcript byte budget exceeded")
+		if !resumable && opts.MaxBytes > 0 && read > opts.MaxBytes {
+			return pos, fmt.Errorf("codexlog: transcript byte budget exceeded")
 		}
-		if tooLong {
-			if opts.SkipOversizedLines {
-				if skipped != nil {
-					if done, err := skipped(line); err != nil || done {
-						return err
-					}
-				}
-				continue
-			}
-			return fmt.Errorf("codexlog: line %d: exceeds %d bytes", lineNo, maxLine)
+		pos.Offset += consumed
+		pos.Line++
+		done, err := scanLine(pos.Line, line, tooLong, maxLine, opts, visit, skipped)
+		if err != nil || done {
+			return pos, err
 		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var rec Record
-		if err := json.Unmarshal(line, &rec); err != nil {
-			if opts.SkipMalformedLines {
-				continue
-			}
-			return fmt.Errorf("codexlog: line %d: %w", lineNo, err)
-		}
-		done, err := visit(rec)
-		if err != nil {
-			return err
-		}
-		if done {
-			return nil
+		if resumable && opts.MaxBytes > 0 && read >= opts.MaxBytes {
+			break
 		}
 	}
-	return nil
+	return pos, nil
+}
+
+// scanLine decodes one line and hands it to visit, or its prefix to skipped
+// when it is too long.
+func scanLine(lineNo int, line []byte, tooLong bool, maxLine int, opts ScanOptions, visit func(Record) (bool, error), skipped func(line int, prefix []byte) (bool, error)) (bool, error) {
+	if tooLong {
+		if !opts.SkipOversizedLines {
+			return false, fmt.Errorf("codexlog: line %d: exceeds %d bytes", lineNo, maxLine)
+		}
+		if skipped == nil {
+			return false, nil
+		}
+		return skipped(lineNo, line)
+	}
+	if len(bytes.TrimSpace(line)) == 0 {
+		return false, nil
+	}
+	var rec Record
+	if err := json.Unmarshal(line, &rec); err != nil {
+		if opts.SkipMalformedLines {
+			return false, nil
+		}
+		return false, fmt.Errorf("codexlog: line %d: %w", lineNo, err)
+	}
+	rec.Line = lineNo
+	return visit(rec)
 }
 
 // readLine returns the next line without its trailing newline, and the bytes
@@ -208,8 +242,9 @@ func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error)
 // reported through tooLong with that prefix as line, so one oversized line
 // costs itself and nothing after it. This is the behavior bufio.Scanner
 // cannot give: its ErrTooLong is terminal and abandons the rest of the file.
-// io.EOF is returned only when nothing remains.
-func readLine(r *bufio.Reader, max int) (line []byte, consumed int64, tooLong bool, err error) {
+// terminated reports whether the line ended in a newline. io.EOF is returned
+// only when nothing remains.
+func readLine(r *bufio.Reader, max int) (line []byte, consumed int64, tooLong, terminated bool, err error) {
 	var buf []byte
 	for {
 		chunk, rerr := r.ReadSlice('\n')
@@ -226,6 +261,7 @@ func readLine(r *bufio.Reader, max int) (line []byte, consumed int64, tooLong bo
 			}
 		}
 		if rerr == nil {
+			terminated = true
 			break
 		}
 		if errors.Is(rerr, bufio.ErrBufferFull) {
@@ -233,15 +269,15 @@ func readLine(r *bufio.Reader, max int) (line []byte, consumed int64, tooLong bo
 		}
 		if errors.Is(rerr, io.EOF) {
 			if consumed == 0 {
-				return nil, 0, false, io.EOF
+				return nil, 0, false, false, io.EOF
 			}
 			break
 		}
-		return nil, consumed, tooLong, rerr
+		return nil, consumed, tooLong, false, rerr
 	}
 	line = bytes.TrimSuffix(buf, []byte("\n"))
 	line = bytes.TrimSuffix(line, []byte("\r"))
-	return line, consumed, tooLong, nil
+	return line, consumed, tooLong, terminated, nil
 }
 
 // ReadSessionMeta returns the session_meta record of a rollout. opts bounds the
@@ -405,7 +441,7 @@ func ReadTokenUsageForTurn(path, turnID string, opts ScanOptions) (TokenSnapshot
 	// final count and is ignored. Before that, a skipped token_count, or a
 	// line of unknown type, may have been either, so the turn gets no usage
 	// rather than a wrong one.
-	skipped := func(prefix []byte) (bool, error) {
+	skipped := func(_ int, prefix []byte) (bool, error) {
 		recordType, payloadType := oversizedLineTypes(prefix)
 		switch {
 		case recordType == "turn_context":
@@ -508,6 +544,7 @@ func ParseSessionMeta(raw json.RawMessage) (SessionMeta, bool) {
 		AgentDepth      int             `json:"agent_depth"`
 		Depth           int             `json:"depth"`
 		Originator      string          `json:"originator"`
+		ForkedFromID    string          `json:"forked_from_id"`
 		Source          json.RawMessage `json:"source"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -522,6 +559,7 @@ func ParseSessionMeta(raw json.RawMessage) (SessionMeta, bool) {
 		AgentNickname:   p.AgentNickname,
 		AgentDepth:      firstNonZero(p.AgentDepth, p.Depth),
 		Originator:      p.Originator,
+		ForkedFromID:    p.ForkedFromID,
 	}
 	var source struct {
 		Subagent struct {
