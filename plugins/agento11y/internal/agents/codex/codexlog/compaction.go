@@ -3,6 +3,7 @@ package codexlog
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"strconv"
 )
 
@@ -62,18 +63,41 @@ func (c Compaction) Key() string {
 	return "compaction:line:" + strconv.Itoa(c.Line)
 }
 
-// tokenUsageRecord is the payload of a token_usage_record line.
-type tokenUsageRecord struct {
+// UsageRecord is the payload of a token_usage_record line.
+type UsageRecord struct {
 	ResponseID string      `json:"response_id"`
 	TurnID     string      `json:"turn_id"`
 	Usage      *TokenUsage `json:"usage"`
 }
 
 type compactedPayload struct {
-	Message                string            `json:"message"`
-	CompactionResponseID   *string           `json:"compaction_response_id"`
-	WindowNumber           *int64            `json:"window_number"`
-	LatestTokenUsageRecord *tokenUsageRecord `json:"latest_token_usage_record"`
+	Message                string       `json:"message"`
+	CompactionResponseID   *string      `json:"compaction_response_id"`
+	WindowNumber           *int64       `json:"window_number"`
+	LatestTokenUsageRecord *UsageRecord `json:"latest_token_usage_record"`
+}
+
+// CompactionScan is how far [ScanCompactions] has read a rollout and what it
+// needs to carry on from there. The live hook saves it between Stops, so each
+// Stop reads only the lines written since the last one: a long session, which
+// is the kind that compacts, would otherwise pass the live byte budget and
+// lose every compaction from then on.
+type CompactionScan struct {
+	Path string `json:"path,omitempty"`
+	ScanPosition
+	SeenTurn        bool   `json:"seenTurn,omitempty"`
+	ActiveTurnID    string `json:"activeTurnId,omitempty"`
+	ActiveTurnModel string `json:"activeTurnModel,omitempty"`
+	LastActiveTurn  string `json:"lastActiveTurn,omitempty"`
+	// LastUsage is the latest token_usage_record. Codex writes the
+	// compaction call's record on the line just before the compacted one.
+	LastUsage     *UsageRecord `json:"lastUsage,omitempty"`
+	LastUsageLine int          `json:"lastUsageLine,omitempty"`
+	LastContext   int64        `json:"lastContext,omitempty"`
+	// Pending are compactions still waiting for the next model activity,
+	// which settles the next turn, the context size after, and whether the
+	// compaction's turn held anything else.
+	Pending []Compaction `json:"pending,omitempty"`
 }
 
 // ReadCompactions returns every compaction in a rollout, in order. opts bounds
@@ -83,33 +107,53 @@ func ReadCompactions(path string, opts ScanOptions) ([]Compaction, error) {
 	if path == "" {
 		return nil, nil
 	}
-	r := &compactionReader{activeTurns: map[string]bool{}, turnModels: map[string]string{}}
-	if err := scanRecords(path, opts, r.visit, r.skipped); err != nil {
+	r := &compactionReader{state: CompactionScan{Path: path}}
+	if _, err := scanRecordsFrom(path, ScanPosition{}, opts, false, r.visit, r.skipped); err != nil {
 		return nil, err
 	}
-	for i := range r.out {
-		r.out[i].Model = r.turnModels[r.out[i].TurnID]
-		r.out[i].Standalone = r.out[i].TurnID != "" && !r.activeTurns[r.out[i].TurnID]
+	// The rollout ends here, so nothing will settle the pending ones.
+	for _, c := range r.state.Pending {
+		c.Standalone = c.TurnID != "" && c.PreviousTurnID != c.TurnID
+		r.ready = append(r.ready, c)
 	}
-	return r.out, nil
+	return r.ready, nil
 }
 
-// compactionReader is the state of one ReadCompactions scan.
+// ScanCompactions reads the rollout from where scan stopped and returns the
+// compactions settled on the way, with the state to pass to the next call.
+// opts.MaxBytes bounds one call: past it the scan stops and the next call goes
+// on, so a rollout of any size is read in pieces. An unterminated last line is
+// left for the next call. A scan of another path, or of a rollout shorter than
+// the saved offset, starts over from the beginning.
+func ScanCompactions(path string, scan CompactionScan, opts ScanOptions) ([]Compaction, CompactionScan, error) {
+	if path == "" {
+		return nil, scan, nil
+	}
+	if scan.Path != path || scan.Offset > fileSize(path) {
+		scan = CompactionScan{Path: path}
+	}
+	r := &compactionReader{state: scan}
+	pos, err := scanRecordsFrom(path, scan.ScanPosition, opts, true, r.visit, r.skipped)
+	if err != nil {
+		return nil, scan, err
+	}
+	r.state.ScanPosition = pos
+	return r.ready, r.state, nil
+}
+
+func fileSize(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// compactionReader is the state of one scan.
 type compactionReader struct {
-	out            []Compaction
-	seenTurn       bool
-	activeTurnID   string
-	lastActiveTurn string
-	activeTurns    map[string]bool
-	turnModels     map[string]string
-	// lastUsage is the token_usage_record on the line just before, which
-	// is where Codex writes the compaction call's record.
-	lastUsage     *tokenUsageRecord
-	lastUsageLine int
-	lastContext   int64
-	// pending are compactions still waiting for the next model activity,
-	// which tells the next turn and the context size after.
-	pending []int
+	state CompactionScan
+	// ready are the compactions settled during this scan.
+	ready []Compaction
 }
 
 func (r *compactionReader) visit(rec Record) (bool, error) {
@@ -123,10 +167,10 @@ func (r *compactionReader) visit(rec Record) (bool, error) {
 			r.activity()
 		}
 	case "token_usage_record":
-		var u tokenUsageRecord
+		var u UsageRecord
 		if json.Unmarshal(rec.Payload, &u) == nil {
-			r.lastUsage = &u
-			r.lastUsageLine = rec.Line
+			r.state.LastUsage = &u
+			r.state.LastUsageLine = rec.Line
 		}
 	case "compacted":
 		if c, ok := parseCompacted(rec); ok {
@@ -147,8 +191,9 @@ func (r *compactionReader) skipped(line int, prefix []byte) (bool, error) {
 		r.addCompaction(Compaction{Timestamp: ts}, line)
 	case "turn_context":
 		// The turn changed, but to a turn we cannot name.
-		r.seenTurn = true
-		r.activeTurnID = ""
+		r.state.SeenTurn = true
+		r.state.ActiveTurnID = ""
+		r.state.ActiveTurnModel = ""
 	case "response_item":
 		switch payloadType {
 		case "reasoning", "function_call", "custom_tool_call", "local_shell_call":
@@ -162,25 +207,38 @@ func (r *compactionReader) turnContext(tc TurnContext) {
 	if tc.TurnID == "" {
 		return
 	}
-	r.seenTurn = true
-	r.activeTurnID = tc.TurnID
-	if tc.Model != "" {
-		r.turnModels[tc.TurnID] = tc.Model
+	st := &r.state
+	st.SeenTurn = true
+	if st.ActiveTurnID != tc.TurnID {
+		st.ActiveTurnModel = ""
+	}
+	st.ActiveTurnID = tc.TurnID
+	if tc.Model == "" {
+		return
+	}
+	st.ActiveTurnModel = tc.Model
+	// A manual /compact writes its turn's turn_context after the compacted
+	// record.
+	for i := range st.Pending {
+		if st.Pending[i].TurnID == tc.TurnID {
+			st.Pending[i].Model = tc.Model
+		}
 	}
 }
 
 // eventMsg tracks the context size from token_count and the turn from
 // task_started, which comes before the turn's turn_context.
 func (r *compactionReader) eventMsg(raw json.RawMessage) {
+	st := &r.state
 	if info, ok := ParseTokenUsageInfo(raw); ok {
 		size := info.LastTokenUsage.TotalTokens
 		if size > 0 {
-			for _, i := range r.pending {
-				if r.out[i].TokensAfter == 0 {
-					r.out[i].TokensAfter = size
+			for i := range st.Pending {
+				if st.Pending[i].TokensAfter == 0 {
+					st.Pending[i].TokensAfter = size
 				}
 			}
-			r.lastContext = size
+			st.LastContext = size
 		}
 		return
 	}
@@ -189,27 +247,38 @@ func (r *compactionReader) eventMsg(raw json.RawMessage) {
 		TurnID string `json:"turn_id"`
 	}
 	if json.Unmarshal(raw, &ev) == nil && ev.Type == "task_started" && ev.TurnID != "" {
-		r.seenTurn = true
-		r.activeTurnID = ev.TurnID
+		st.SeenTurn = true
+		if st.ActiveTurnID != ev.TurnID {
+			st.ActiveTurnModel = ""
+		}
+		st.ActiveTurnID = ev.TurnID
 	}
 }
 
+// activity is model activity in the active turn. It settles every pending
+// compaction: the turn it runs in is the next turn, unless the compaction ran
+// in the middle of that same turn, and a compaction whose turn had no activity
+// before it and none now is a standalone /compact.
 func (r *compactionReader) activity() {
-	if r.activeTurnID == "" {
+	st := &r.state
+	active := st.ActiveTurnID
+	if active == "" {
 		return
 	}
-	r.activeTurns[r.activeTurnID] = true
-	for _, i := range r.pending {
-		if r.activeTurnID != r.out[i].PreviousTurnID {
-			r.out[i].NextTurnID = r.activeTurnID
+	for _, c := range st.Pending {
+		if active != c.PreviousTurnID {
+			c.NextTurnID = active
 		}
+		c.Standalone = c.TurnID != "" && c.PreviousTurnID != c.TurnID && active != c.TurnID
+		r.ready = append(r.ready, c)
 	}
-	r.pending = r.pending[:0]
-	r.lastActiveTurn = r.activeTurnID
+	st.Pending = nil
+	st.LastActiveTurn = active
 }
 
 func (r *compactionReader) addCompaction(c Compaction, line int) {
-	if !r.seenTurn {
+	st := &r.state
+	if !st.SeenTurn {
 		// A forked or subagent rollout opens with the parent's compacted
 		// history, before its own first turn. That compaction ran in the
 		// parent session, which exports it.
@@ -228,30 +297,35 @@ func (r *compactionReader) addCompaction(c Compaction, line int) {
 		}
 	}
 	if c.TurnID == "" {
-		c.TurnID = r.activeTurnID
+		c.TurnID = st.ActiveTurnID
 	}
-	if u := r.lastUsage; c.Usage == nil && c.ResponseID != "" && u != nil && u.ResponseID == c.ResponseID && u.Usage != nil {
+	if u := st.LastUsage; c.Usage == nil && c.ResponseID != "" && u != nil && u.ResponseID == c.ResponseID && u.Usage != nil {
 		usage := *u.Usage
 		c.Usage = &usage
 	}
-	if c.TurnID == r.lastActiveTurn {
+	if c.TurnID == st.ActiveTurnID {
+		c.Model = st.ActiveTurnModel
+	}
+	if c.TurnID == st.LastActiveTurn {
 		c.PreviousTurnID = c.TurnID
 	} else {
-		c.PreviousTurnID = r.lastActiveTurn
+		c.PreviousTurnID = st.LastActiveTurn
 	}
-	c.TokensBefore = r.lastContext
-	r.out = append(r.out, c)
-	r.pending = append(r.pending, len(r.out)-1)
+	c.TokensBefore = st.LastContext
+	st.Pending = append(st.Pending, c)
 	// The compaction's turn continues on the compacted history.
-	r.activeTurnID = c.TurnID
+	if st.ActiveTurnID != c.TurnID {
+		st.ActiveTurnModel = ""
+	}
+	st.ActiveTurnID = c.TurnID
 }
 
 // usageOnLine returns the last token_usage_record when it sits on line.
-func (r *compactionReader) usageOnLine(line int) *tokenUsageRecord {
-	if r.lastUsage == nil || r.lastUsageLine != line {
+func (r *compactionReader) usageOnLine(line int) *UsageRecord {
+	if r.state.LastUsage == nil || r.state.LastUsageLine != line {
 		return nil
 	}
-	return r.lastUsage
+	return r.state.LastUsage
 }
 
 // parseCompacted decodes a compacted record. Its embedded usage record counts
