@@ -10,6 +10,7 @@ type Payload struct {
 	CWD                  string          `json:"cwd,omitempty"`
 	Model                string          `json:"model,omitempty"`
 	Source               string          `json:"source,omitempty"`
+	Trigger              string          `json:"trigger,omitempty"`
 	Prompt               string          `json:"prompt,omitempty"`
 	ToolName             string          `json:"tool_name,omitempty"`
 	ToolUseID            string          `json:"tool_use_id,omitempty"`
