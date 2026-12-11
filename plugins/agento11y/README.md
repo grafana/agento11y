@@ -162,6 +162,18 @@ For help choosing and testing local guard packs, paste this into your coding age
 Run `agento11y skills show setup-local-guards` and follow it to help me choose, configure, and test local guard packs.
 ```
 
+To mine candidate guard rules from risky actions in past local sessions:
+
+```text
+Run `agento11y skills show setup-local-guards` and follow its rule-mining section to audit my recent local sessions and propose narrow guard rules.
+```
+
+To review past local sessions across harnesses for repeated discoveries or friction and propose a repo instruction or script:
+
+```text
+Run `agento11y skills show learn-from-local-sessions` and follow it to find what coding agents keep rediscovering in this repo.
+```
+
 The skills for instrumenting your own application code are separate and ship with [`gcx`](https://github.com/grafana/gcx) instead: `gcx agent skills install agento11y-instrument`.
 
 Live skill-load recognition covers native tools in [Claude Code](../claude-code/README.md#3-verify) and [OpenCode](../opencode/README.md#3-verify), and catalog-matched instruction reads in [Pi](../pi/README.md#3-verify). Recognized attempts add `gen_ai.skill.name` to existing tool-execution spans, including failures. They do not prove successful instruction loading or explain later actions. Validated names remain in reduced modes; secret-like names are omitted. Recognition adds no descriptions, paths, or URIs and changes no payload policy. Recognized attempts also add `gen_ai.skill.name` and `agento11y.tool.execution.kind="load_skill"` to the existing `gen_ai.client.operation.duration` histogram, including failures. Names remain under metric retention even in reduced modes; use stable, nonsensitive names.
@@ -179,6 +191,15 @@ See [Local skill analytics](#local-skill-analytics) for retained calls on this m
 The daemon always stores full session content locally. It forwards full generation content only when `AGENTO11Y_CONTENT_CAPTURE_MODE=full`. Every other selected capture mode is reduced to `metadata_only` for the forwarded copy. Local mode is available on every supported platform.
 
 Manage the app with `agento11y local start|open|status|stop|restart`. `agento11y local open` starts the receiver if needed, prints its address, and tries to open the app.
+
+Query stored local sessions directly from the CLI (even when the receiver is stopped):
+
+```sh
+agento11y local search "rate limit" --limit 10
+agento11y local show <conversation-id> --generation <generation-id>
+agento11y local cost <conversation-id> --by-model
+agento11y local cost --query "rate limit" --limit 10
+```
 
 A Go program can host the receiver in its own process with the `github.com/grafana/agento11y/plugins/agento11y/localreceiver` package. Then `agento11y local status` reports the PID of the program that hosts the receiver, and `agento11y local stop` asks that program to stop it.
 

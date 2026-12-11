@@ -22,7 +22,7 @@ func TestNamesAreSortedAndComplete(t *testing.T) {
 	if !slices.IsSorted(names) {
 		t.Errorf("Names() = %v, want lexicographically sorted", names)
 	}
-	for _, name := range []string{SetupCodingAgentSkill, "setup-local-guards"} {
+	for _, name := range []string{SetupCodingAgentSkill, "learn-from-local-sessions", "setup-local-guards"} {
 		if !slices.Contains(names, name) {
 			t.Errorf("Names() = %v, want it to contain %q", names, name)
 		}
