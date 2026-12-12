@@ -2,7 +2,7 @@ module github.com/grafana/agento11y/go/otelgenai/conformance
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/grafana/agento11y/go v0.0.0-00010101000000-000000000000
