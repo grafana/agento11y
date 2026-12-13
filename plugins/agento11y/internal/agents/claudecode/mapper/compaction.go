@@ -30,7 +30,6 @@ const (
 	metaCompactionPrecomputed = "claude_code.compaction.precomputed"
 	metaCompactionModelSource = "claude_code.compaction.model_source"
 	metaSessionStartSource    = "claude_code.session_start_source"
-	metaPreviousSessionID     = "claude_code.previous_session_id"
 )
 
 // IsCompaction reports whether gen is a compaction generation from this
@@ -254,9 +253,6 @@ func noteStartSource(gen *agento11y.Generation, st *state.Session) {
 		gen.Metadata = map[string]any{}
 	}
 	gen.Metadata[metaSessionStartSource] = st.StartSource
-	if st.PreviousSessionID != "" {
-		gen.Metadata[metaPreviousSessionID] = st.PreviousSessionID
-	}
 	st.StartSourceExported = true
 }
 

@@ -13,7 +13,6 @@ import (
 	"log"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -110,15 +109,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 
 	st := state.Load(input.SessionID)
 
-	// /clear ends this session and starts a new one with a new ID. Note it
-	// first, before the export below takes its time, so the new session's
-	// SessionStart can find the session it replaces.
-	if strings.TrimSpace(input.HookEventName) == "SessionEnd" && input.Reason == "clear" {
-		if err := state.NoteCleared(filepath.Dir(input.TranscriptPath), input.SessionID, time.Now()); err != nil {
-			logger.Printf("note clear: %v", err)
-		}
-	}
-
 	// One name for both branches below: the guard request and the exported
 	// generations have to agree, otherwise a rule scoped to a per-run name
 	// never matches the generations that run produces. The binary runs once per
@@ -137,7 +127,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		st.Model = strings.TrimSpace(input.Model)
 		if input.Source == "clear" && st.StartSource == "" {
 			st.StartSource = input.Source
-			st.PreviousSessionID = state.TakeCleared(filepath.Dir(input.TranscriptPath), input.SessionID, time.Now())
 		}
 		if err := state.Save(input.SessionID, st); err != nil {
 			logger.Printf("save state: %v", err)

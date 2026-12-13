@@ -178,12 +178,12 @@ func TestProcess_CompactionOpeningARead(t *testing.T) {
 
 func TestProcess_ClearedSessionMarksFirstGeneration(t *testing.T) {
 	lines, _, titles := readCompactionFixture(t, compactAssistant1, compactAssistant2)
-	st := &state.Session{StartSource: "clear", PreviousSessionID: "sess-old"}
+	st := &state.Session{StartSource: "clear"}
 	gens, _ := Process(lines, st, Options{SessionID: "sess-c", Titles: titles}, nil)
 	if len(gens) != 2 {
 		t.Fatalf("got %d generations", len(gens))
 	}
-	if gens[0].Metadata["claude_code.session_start_source"] != "clear" || gens[0].Metadata["claude_code.previous_session_id"] != "sess-old" {
+	if gens[0].Metadata["claude_code.session_start_source"] != "clear" {
 		t.Errorf("first generation metadata = %v", gens[0].Metadata)
 	}
 	if gens[1].Metadata != nil {

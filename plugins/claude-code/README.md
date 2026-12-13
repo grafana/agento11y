@@ -105,7 +105,7 @@ When Claude Code compacts the context, on `/compact` or when the context fills u
 
 A compaction after the last turn goes out with the next turn, or when the session ends. Subagents compact their own context too; those compactions go out under the subagent, between its turns. Imported history includes compactions too.
 
-`/clear` starts a new session with a new ID. Its first generation carries `claude_code.session_start_source=clear` and, when the plugin saw the old session end with `/clear` in the same project a moment before, `claude_code.previous_session_id`.
+`/clear` starts a new session with a new ID. Its first generation carries `claude_code.session_start_source=clear`. The session is otherwise separate. The plugin does not link it to the cleared session because Claude Code does not say which session was cleared.
 
 ## Export plugin evals to Experiments
 
