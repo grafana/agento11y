@@ -9,6 +9,7 @@ package codexlog
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,7 +152,7 @@ func ScanRecords(path string, opts ScanOptions, visit func(Record) (bool, error)
 // SkipOversizedLines drops a line, skipped gets its line number and first
 // oversizedPrefixBytes and can stop the scan like visit.
 func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error), skipped func(line int, prefix []byte) (bool, error)) error {
-	_, err := scanRecordsFrom(path, ScanPosition{}, opts, false, visit, skipped)
+	_, err := scanRecordsFrom(context.Background(), path, ScanPosition{}, opts, false, visit, skipped)
 	return err
 }
 
@@ -159,6 +160,9 @@ func scanRecords(path string, opts ScanOptions, visit func(Record) (bool, error)
 type ScanPosition struct {
 	Offset int64 `json:"offset,omitempty"`
 	Line   int   `json:"line,omitempty"`
+	// AtEnd means the scan reached the last complete line without
+	// exhausting its budget, even if another line is being written.
+	AtEnd bool `json:"-"`
 }
 
 // scanRecordsFrom is scanRecords starting at from, returning where it
@@ -166,7 +170,7 @@ type ScanPosition struct {
 // a time: the scan stops before an unterminated last line, which the writer
 // is still appending, and stops after MaxBytes instead of failing, so the next
 // call carries on from the returned position.
-func scanRecordsFrom(path string, from ScanPosition, opts ScanOptions, resumable bool, visit func(Record) (bool, error), skipped func(line int, prefix []byte) (bool, error)) (ScanPosition, error) {
+func scanRecordsFrom(ctx context.Context, path string, from ScanPosition, opts ScanOptions, resumable bool, visit func(Record) (bool, error), skipped func(line int, prefix []byte) (bool, error)) (ScanPosition, error) {
 	maxLine := opts.MaxLineBytes
 	if maxLine <= 0 {
 		maxLine = DefaultMaxLineBytes
@@ -184,10 +188,12 @@ func scanRecordsFrom(path string, from ScanPosition, opts ScanOptions, resumable
 
 	r := bufio.NewReaderSize(f, 64*1024)
 	pos := from
+	pos.AtEnd = false
 	var read int64
 	for {
-		line, consumed, tooLong, terminated, err := readLine(r, maxLine)
+		line, consumed, tooLong, terminated, err := readLine(ctx, r, maxLine)
 		if errors.Is(err, io.EOF) || (err == nil && resumable && !terminated) {
+			pos.AtEnd = ctx.Err() == nil
 			break
 		}
 		if err != nil {
@@ -243,10 +249,15 @@ func scanLine(lineNo int, line []byte, tooLong bool, maxLine int, opts ScanOptio
 // costs itself and nothing after it. This is the behavior bufio.Scanner
 // cannot give: its ErrTooLong is terminal and abandons the rest of the file.
 // terminated reports whether the line ended in a newline. io.EOF is returned
-// only when nothing remains.
-func readLine(r *bufio.Reader, max int) (line []byte, consumed int64, tooLong, terminated bool, err error) {
+// when nothing remains or the scan deadline has expired.
+func readLine(ctx context.Context, r *bufio.Reader, max int) (line []byte, consumed int64, tooLong, terminated bool, err error) {
 	var buf []byte
 	for {
+		// A single replacement history can span many buffers. On timeout
+		// leave the whole unfinished line for the next resumable scan.
+		if ctx.Err() != nil {
+			return nil, 0, false, false, io.EOF
+		}
 		chunk, rerr := r.ReadSlice('\n')
 		consumed += int64(len(chunk))
 		if !tooLong {

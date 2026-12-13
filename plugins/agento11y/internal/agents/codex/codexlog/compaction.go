@@ -2,6 +2,7 @@ package codexlog
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"strconv"
@@ -51,6 +52,7 @@ type Compaction struct {
 	// compaction: its own turn when the compaction ran between model calls,
 	// otherwise the turn before.
 	PreviousTurnID string
+	PreviousTurnAt string // Last activity, for excluding pre-instrumentation turns.
 	// NextTurnID is the first turn with model activity after the compaction,
 	// when that is a different turn from PreviousTurnID. It is empty when the
 	// compaction ran in the middle of a turn, which then continues on the
@@ -102,6 +104,10 @@ type CompactionScan struct {
 	ActiveTurnID    string `json:"activeTurnId,omitempty"`
 	ActiveTurnModel string `json:"activeTurnModel,omitempty"`
 	LastActiveTurn  string `json:"lastActiveTurn,omitempty"`
+	LastActiveAt    string `json:"lastActiveAt,omitempty"`
+	// ParentTurns have already preceded a compaction. Replaying one of
+	// these turns cannot make it a child of a later compaction as well.
+	ParentTurns map[string]bool `json:"parentTurns,omitempty"`
 	// LastUsage is the latest token_usage_record. Codex writes the
 	// compaction call's record on the line just before the compacted one.
 	LastUsage     *UsageRecord `json:"lastUsage,omitempty"`
@@ -126,7 +132,7 @@ func ReadCompactions(path string, opts ScanOptions) ([]Compaction, error) {
 		return nil, nil
 	}
 	r := &compactionReader{state: CompactionScan{Path: path}}
-	if _, err := scanRecordsFrom(path, ScanPosition{}, opts, false, r.visit, r.skipped); err != nil {
+	if _, err := scanRecordsFrom(context.Background(), path, ScanPosition{}, opts, false, r.visit, r.skipped); err != nil {
 		return nil, err
 	}
 	// The rollout ends here, so nothing will settle the pending ones.
@@ -152,6 +158,20 @@ func SettleCompactions(scan CompactionScan) ([]Compaction, CompactionScan) {
 	return settled, scan
 }
 
+// StopTurn settles the first activity of a finished turn when Stop beat
+// the rollout writer. A compaction after activity in this turn still waits
+// for the next turn, just as it does when all response items are visible.
+func (scan *CompactionScan) StopTurn(turnID string) []Compaction {
+	if turnID == "" || scan.LastActiveTurn == turnID || scan.Inherited {
+		return nil
+	}
+	r := compactionReader{state: *scan}
+	r.turnContext(TurnContext{TurnID: turnID})
+	r.activity("")
+	*scan = r.state
+	return r.ready
+}
+
 // ScanCompactions reads the rollout from where scan stopped and returns the
 // compactions settled on the way, with the state to pass to the next call.
 // opts.MaxBytes bounds one call: past it the scan stops and the next call goes
@@ -159,6 +179,11 @@ func SettleCompactions(scan CompactionScan) ([]Compaction, CompactionScan) {
 // left for the next call. A scan of another path, or of a rollout shorter than
 // the saved offset, starts over from the beginning.
 func ScanCompactions(path string, scan CompactionScan, opts ScanOptions) ([]Compaction, CompactionScan, error) {
+	return ScanCompactionsContext(context.Background(), path, scan, opts)
+}
+
+// ScanCompactionsContext stops at the last complete line if ctx expires.
+func ScanCompactionsContext(ctx context.Context, path string, scan CompactionScan, opts ScanOptions) ([]Compaction, CompactionScan, error) {
 	if path == "" {
 		return nil, scan, nil
 	}
@@ -166,7 +191,7 @@ func ScanCompactions(path string, scan CompactionScan, opts ScanOptions) ([]Comp
 		scan = CompactionScan{Path: path}
 	}
 	r := &compactionReader{state: scan}
-	pos, err := scanRecordsFrom(path, scan.ScanPosition, opts, true, r.visit, r.skipped)
+	pos, err := scanRecordsFrom(ctx, path, scan.ScanPosition, opts, true, r.visit, r.skipped)
 	if err != nil {
 		return nil, scan, err
 	}
@@ -233,7 +258,7 @@ func (r *compactionReader) visit(rec Record) (bool, error) {
 		r.eventMsg(rec.Payload)
 	case "response_item":
 		if item, ok := ParseResponseItem(rec.Payload); ok && IsModelActivity(item) {
-			r.activity()
+			r.activity(rec.Timestamp)
 		}
 	case "token_usage_record":
 		var u UsageRecord
@@ -254,32 +279,22 @@ func (r *compactionReader) visit(rec Record) (bool, error) {
 // history. Such a compaction is still exported, without its summary, keyed and
 // paired through the usage record on the line before.
 func (r *compactionReader) skipped(line int, prefix []byte) (bool, error) {
-	ts, recordType, payloadType := oversizedLineHead(prefix)
-	if r.state.Inherited {
-		return false, nil
+	rec := oversizedRecord(prefix)
+	rec.Line = line
+	if rec.Type != "compacted" {
+		// Preserve any complete fields before the large value, including
+		// fork boundaries, turn IDs and the role of a message.
+		return r.visit(rec)
 	}
-	if !r.state.SeenMeta && recordType == "session_meta" {
-		// Too large to read whether it is a fork. The first-turn guard in
-		// addCompaction still holds.
-		r.state.SeenMeta = true
-	}
-	switch recordType {
-	case "compacted":
-		c := Compaction{Timestamp: ts}
-		if !oversizedMessageEmpty(prefix) {
+	if !r.state.Inherited {
+		c := Compaction{Timestamp: rec.Timestamp}
+		var p struct {
+			Message *string `json:"message"`
+		}
+		if json.Unmarshal(rec.Payload, &p) != nil || p.Message == nil || *p.Message != "" {
 			c.SummaryOmitted = "too_large"
 		}
 		r.addCompaction(c, line)
-	case "turn_context":
-		// The turn changed, but to a turn we cannot name.
-		r.state.SeenTurn = true
-		r.state.ActiveTurnID = ""
-		r.state.ActiveTurnModel = ""
-	case "response_item":
-		switch payloadType {
-		case "reasoning", "function_call", "custom_tool_call", "local_shell_call":
-			r.activity()
-		}
 	}
 	return false, nil
 }
@@ -327,7 +342,20 @@ func (r *compactionReader) eventMsg(raw json.RawMessage) {
 		Type   string `json:"type"`
 		TurnID string `json:"turn_id"`
 	}
-	if json.Unmarshal(raw, &ev) == nil && ev.Type == "task_started" && ev.TurnID != "" {
+	if json.Unmarshal(raw, &ev) != nil || ev.TurnID == "" {
+		return
+	}
+	switch ev.Type {
+	case "turn_aborted":
+		// An interrupted turn never gets a Stop. If its activity settled
+		// the last compaction, keep that edge for the next finished turn.
+		if n := len(r.ready); n > 0 && len(st.Pending) == 0 && r.ready[n-1].NextTurnID == ev.TurnID {
+			c := r.ready[n-1]
+			r.ready = r.ready[:n-1]
+			c.NextTurnID = ""
+			st.Pending = append(st.Pending, c)
+		}
+	case "task_started":
 		st.SeenTurn = true
 		if st.ActiveTurnID != ev.TurnID {
 			st.ActiveTurnModel = ""
@@ -340,7 +368,7 @@ func (r *compactionReader) eventMsg(raw json.RawMessage) {
 // compaction: the turn it runs in is the next turn, unless the compaction ran
 // in the middle of that same turn, and a compaction whose turn had no activity
 // before it and none now is a standalone /compact.
-func (r *compactionReader) activity() {
+func (r *compactionReader) activity(timestamp string) {
 	st := &r.state
 	active := st.ActiveTurnID
 	if active == "" {
@@ -349,14 +377,14 @@ func (r *compactionReader) activity() {
 	if t := st.Trailing; t != nil {
 		// Settled before, with no next turn: this is its next turn.
 		c := *t
-		if active != c.PreviousTurnID {
+		if active != c.PreviousTurnID && !st.ParentTurns[active] {
 			c.NextTurnID = active
 		}
 		r.ready = append(r.ready, c)
 		st.Trailing = nil
 	}
 	for _, c := range st.Pending {
-		if active != c.PreviousTurnID {
+		if active != c.PreviousTurnID && !st.ParentTurns[active] {
 			c.NextTurnID = active
 		}
 		c.Standalone = c.TurnID != "" && c.PreviousTurnID != c.TurnID && active != c.TurnID
@@ -364,6 +392,7 @@ func (r *compactionReader) activity() {
 	}
 	st.Pending = nil
 	st.LastActiveTurn = active
+	st.LastActiveAt = timestamp
 }
 
 func (r *compactionReader) addCompaction(c Compaction, line int) {
@@ -396,10 +425,13 @@ func (r *compactionReader) addCompaction(c Compaction, line int) {
 	if c.TurnID == st.ActiveTurnID {
 		c.Model = st.ActiveTurnModel
 	}
-	if c.TurnID == st.LastActiveTurn {
-		c.PreviousTurnID = c.TurnID
-	} else {
-		c.PreviousTurnID = st.LastActiveTurn
+	c.PreviousTurnID = st.LastActiveTurn
+	c.PreviousTurnAt = st.LastActiveAt
+	if c.PreviousTurnID != "" {
+		if st.ParentTurns == nil {
+			st.ParentTurns = make(map[string]bool)
+		}
+		st.ParentTurns[c.PreviousTurnID] = true
 	}
 	c.TokensBefore = st.LastContext
 	if n := len(st.Pending); n > 0 {
@@ -445,68 +477,44 @@ func parseCompacted(rec Record) (Compaction, bool) {
 	return c, true
 }
 
-// oversizedLineHead reads the timestamp, envelope type, and payload type from
-// the start of a line too long to decode. Each is empty when the prefix does
-// not reach it.
-func oversizedLineHead(prefix []byte) (timestamp, recordType, payloadType string) {
-	recordType, payloadType = oversizedLineTypes(prefix)
+// oversizedRecord decodes only the complete top-level fields in a truncated
+// payload. Stop at the first incomplete value, even inside a nested object.
+func oversizedRecord(prefix []byte) Record {
+	var rec Record
 	dec := json.NewDecoder(bytes.NewReader(prefix))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return "", recordType, payloadType
-	}
-	for dec.More() {
-		key, err := dec.Token()
-		if err != nil || key == "payload" {
-			break
-		}
-		if key == "timestamp" {
-			_ = dec.Decode(&timestamp)
-			break
-		}
-		if err := dec.Decode(new(json.RawMessage)); err != nil {
-			break
-		}
-	}
-	return timestamp, recordType, payloadType
-}
-
-// oversizedMessageEmpty reports whether the prefix of a compacted line shows
-// an empty summary message. Codex writes message first in the payload, so the
-// prefix usually reaches it. Remote compaction leaves it empty, and then
-// nothing was dropped.
-func oversizedMessageEmpty(prefix []byte) bool {
-	dec := json.NewDecoder(bytes.NewReader(prefix))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return false
+		return rec
 	}
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
-			return false
+			break
 		}
-		if key != "payload" {
-			if err := dec.Decode(new(json.RawMessage)); err != nil {
-				return false
+		switch key {
+		case "type":
+			err = dec.Decode(&rec.Type)
+		case "timestamp":
+			err = dec.Decode(&rec.Timestamp)
+		case "payload":
+			if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+				return rec
 			}
-			continue
+			start := dec.InputOffset() - 1
+			end := start + 1
+			for dec.More() {
+				if _, err := dec.Token(); err != nil || dec.Decode(new(json.RawMessage)) != nil {
+					break
+				}
+				end = dec.InputOffset()
+			}
+			rec.Payload = append(prefix[start:end:end], '}')
+			return rec
+		default:
+			err = dec.Decode(new(json.RawMessage))
 		}
-		if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-			return false
+		if err != nil {
+			break
 		}
-		for dec.More() {
-			key, err := dec.Token()
-			if err != nil {
-				return false
-			}
-			if key == "message" {
-				var msg string
-				return dec.Decode(&msg) == nil && msg == ""
-			}
-			if err := dec.Decode(new(json.RawMessage)); err != nil {
-				return false
-			}
-		}
-		return false
 	}
-	return false
+	return rec
 }

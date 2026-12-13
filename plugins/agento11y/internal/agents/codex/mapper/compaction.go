@@ -142,9 +142,9 @@ func MapCompaction(in CompactionInputs) Mapped {
 
 	var parentIDs []string
 	switch {
-	case c.PreviousKey != "":
+	case c.PreviousKey != "" && c.PreviousKey != c.Key():
 		parentIDs = []string{CompactionKeyID(sess.SessionID, c.PreviousKey)}
-	case c.PreviousTurnID != "":
+	case c.PreviousTurnID != "" && !strings.HasPrefix(c.PreviousTurnID, "compaction:"):
 		parentIDs = []string{GenerationID(sess.SessionID, c.PreviousTurnID)}
 	}
 
@@ -252,6 +252,11 @@ func compactionReason(in CompactionInputs) (reason, source string) {
 // row it is the last, which chains to the ones before. A compaction in the
 // middle of a turn gets no such edge: that turn is already its parent.
 func FollowingCompaction(sessionID, turnID string, compactions []codexlog.Compaction) string {
+	// Turn IDs and compaction keys share the existing generation ID hash.
+	// Never link a malformed turn in the reserved compaction namespace.
+	if strings.HasPrefix(turnID, "compaction:") {
+		return ""
+	}
 	id := ""
 	for _, c := range compactions {
 		if c.NextTurnID != "" && c.NextTurnID == turnID {

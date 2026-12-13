@@ -1042,3 +1042,287 @@ func TestClearMarkerSurvivesAnInterruptedFirstTurn(t *testing.T) {
 	require.Len(t, second, 1)
 	assert.NotContains(t, second[0].Metadata, mapper.MetaSessionStartSource)
 }
+
+func TestMetadataOnlyKeepsPromptAndSummaryOutOfState(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t, turnLines("birke")...)
+	p := Payload{SessionID: "acme", TurnID: "birke", Prompt: "Nordwind plan", TranscriptPath: path}
+	UserPromptSubmit(t.Context(), io.Discard, p, cfg, logger)
+	for _, name := range []string{fragment.SessionFilePath("acme"), fragment.FragmentFilePath("acme", "birke")} {
+		raw, err := os.ReadFile(name)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), p.Prompt)
+	}
+	Stop(p, cfg, logger)
+	session := Payload{SessionID: "acme", TranscriptPath: path, Source: "resume"}
+	full := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+	lines := manualCompactionLines("lumen", "resp_lumen", "")
+	lines[2] = strings.Replace(lines[2], `"message":""`, `"message":"Birke notes"`, 1)
+	appendLines(t, path, lines...)
+	SessionEnd(session, full, logger)
+	gens := sink.take()
+	require.Len(t, gens, 2)
+	for _, g := range gens {
+		assert.NotContains(t, string(g.Raw), p.Prompt)
+	}
+	SessionStart(session, cfg, logger)
+	raw, err := os.ReadFile(fragment.SessionFilePath("acme"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "Birke notes")
+}
+
+func TestRepeatedStopExportsTurnOnceAndKeepsNewCompaction(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+	path := writeHookTranscript(t, turnLines("birke")...)
+	SessionStart(Payload{SessionID: "acme", Source: "clear", TranscriptPath: path}, cfg, logger)
+	appendLines(t, path, manualCompactionLines("lumen", "resp_lumen", "")...)
+	appendLines(t, path, turnLines("nordwind")...)
+	runTurn(t, "acme", "nordwind", path, cfg, logger)
+	first, compact := byKind(t, sink.take())
+	require.Len(t, compact, 1)
+	require.Len(t, first, 1)
+	assert.Equal(t, []string{compact[0].ID}, first[0].Parents)
+	appendLines(t, path, compactionLines("resp_again", "nordwind", "")...)
+	continued := "Nordwind continued"
+	Stop(Payload{SessionID: "acme", TurnID: "nordwind", StopHookActive: true, LastAssistantMessage: &continued}, cfg, logger)
+	again, later := byKind(t, sink.take())
+	assert.Empty(t, again, "a continuation must not replace the original turn or its parents")
+	require.Len(t, later, 1)
+	assert.Equal(t, []string{first[0].ID}, later[0].Parents)
+	assert.Nil(t, fragment.LoadTolerant("acme", "nordwind", logger))
+}
+
+func TestClearFirstStopWithoutPrompt(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	SessionStart(Payload{SessionID: "acme", Source: "clear"}, cfg, logger)
+	Stop(Payload{SessionID: "acme", TurnID: "birke"}, cfg, logger)
+	runTurn(t, "acme", "lumen", "", cfg, logger)
+	gens := sink.take()
+	require.Len(t, gens, 2)
+	assert.Equal(t, "clear", gens[0].Metadata[mapper.MetaSessionStartSource])
+	assert.NotContains(t, gens[1].Metadata, mapper.MetaSessionStartSource)
+}
+
+func TestResumeDoesNotParentToUninstrumentedTurn(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t,
+		`{"type":"turn_context","payload":{"turn_id":"birke"}}`,
+		`{"timestamp":"2026-11-01T08:00:00Z","type":"response_item","payload":{"type":"reasoning"}}`)
+	SessionStart(Payload{SessionID: "acme", Source: "resume", TranscriptPath: path, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	appendLines(t, path, manualCompactionLines("lumen", "resp_lumen", "2026-11-02T09:01:00Z")...)
+	appendLines(t, path, turnLines("nordwind")...)
+	runTurn(t, "acme", "nordwind", path, cfg, logger)
+	gens := sink.take()
+	turns, compact := byKind(t, gens)
+	require.Len(t, compact, 1)
+	require.Len(t, turns, 1)
+	assert.Equal(t, []string{compact[0].ID}, turns[0].Parents)
+	assertLinkGraph(t, gens)
+}
+
+func TestCompactionCyclesFromReplayedIDs(t *testing.T) {
+	for _, key := range []string{"resp_lumen", "resp_birke"} {
+		t.Run(key, func(t *testing.T) {
+			sink := newGenerationSink(t)
+			logger := log.New(io.Discard, "", 0)
+			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+			path := writeHookTranscript(t, turnLines("birke")...)
+			SessionStart(Payload{SessionID: "acme", TranscriptPath: path}, cfg, logger)
+			appendLines(t, path, manualCompactionLines("lumen", "resp_lumen", "")...)
+			appendLines(t, path, turnLines("acme")...)
+			runTurn(t, "acme", "acme", path, cfg, logger)
+			appendLines(t, path, manualCompactionLines("nordwind", key, "")...)
+			appendLines(t, path, turnLines("birke")...)
+			runTurn(t, "acme", "birke", path, cfg, logger)
+			gens := sink.take()
+			assertLinkGraph(t, gens)
+		})
+	}
+}
+
+func TestCompactionKeyCannotParentItself(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t, turnLines("compaction:resp_lumen")...)
+	SessionStart(Payload{SessionID: "acme", TranscriptPath: path}, cfg, logger)
+	appendLines(t, path, manualCompactionLines("lumen", "resp_lumen", "")...)
+	appendLines(t, path, turnLines("birke")...)
+	runTurn(t, "acme", "birke", path, cfg, logger)
+	gens := sink.take()
+	require.Len(t, gens, 2)
+	assertLinkGraph(t, gens)
+}
+
+func TestSessionEndFindsCompactionBeyondLiveBudget(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t, `{"type":"session_meta","payload":{"id":"acme"}}`)
+	appendLines(t, path, turnLines("birke")...)
+	appendLines(t, path, fillerLines(65)...)
+	p := Payload{SessionID: "acme", Source: "resume", Timestamp: "2026-11-02T09:00:00Z", TranscriptPath: path}
+	SessionStart(p, cfg, logger)
+	appendLines(t, path, manualCompactionLines("lumen", "resp_lumen", "2026-11-02T09:01:00Z")...)
+	SessionEnd(p, cfg, logger)
+	assert.Len(t, compactionIDs(t, sink.take()), 1)
+	assert.Equal(t, fileSize(t, path), scanOffset(t, "acme", logger))
+}
+
+func TestSessionEndOutOfTimeLeavesScanResumable(t *testing.T) {
+	newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t, turnLines("birke")...)
+	p := Payload{SessionID: "acme", TranscriptPath: path}
+	SessionStart(p, cfg, logger)
+	runTurn(t, "acme", "birke", path, cfg, logger)
+	offset := scanOffset(t, "acme", logger)
+	appendLines(t, path, fillerLines(4)...)
+	saved := sessionEndTimeout
+	sessionEndTimeout = time.Nanosecond
+	t.Cleanup(func() { sessionEndTimeout = saved })
+	SessionEnd(p, cfg, logger)
+	assert.Equal(t, offset, scanOffset(t, "acme", logger))
+}
+
+func TestStopSettlesCompactionBeforeFinalResponseIsVisible(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t, turnLines("birke")...)
+	SessionStart(Payload{SessionID: "acme", TranscriptPath: path}, cfg, logger)
+	runTurn(t, "acme", "birke", path, cfg, logger)
+	all := sink.take()
+	appendLines(t, path, manualCompactionLines("lumen", "resp_lumen", "")...)
+	appendLines(t, path, turnLines("nordwind")[:2]...)
+	// The final response has started but its line is still incomplete.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	require.NoError(t, err)
+	_, err = f.WriteString(`{"type":"response_item",`)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	runTurn(t, "acme", "nordwind", path, cfg, logger)
+	gens := sink.take()
+	turns, compact := byKind(t, gens)
+	require.Len(t, compact, 1)
+	require.Len(t, turns, 1)
+	assert.Equal(t, []string{compact[0].ID}, turns[0].Parents)
+	assertLinkGraph(t, append(all, gens...))
+	appendLines(t, path, `"payload":{"type":"reasoning"}}`)
+	appendLines(t, path, turnLines("acme")...)
+	runTurn(t, "acme", "acme", path, cfg, logger)
+	next := sink.take()
+	require.Len(t, next, 1)
+	assert.Empty(t, next[0].Parents)
+}
+
+func TestStopRescanAfterRolloutMoveDoesNotReplayEvictedKeys(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t, turnLines("birke")...)
+	SessionStart(Payload{SessionID: "acme", TranscriptPath: path}, cfg, logger)
+	for i := range fragment.MaxExportedCompactions + 1 {
+		appendLines(t, path, compactionLines("resp_"+strconv.Itoa(i), "birke", "")...)
+	}
+	runTurn(t, "acme", "birke", path, cfg, logger)
+	require.Len(t, compactionIDs(t, sink.take()), fragment.MaxExportedCompactions+1)
+	moved := path + ".lumen"
+	require.NoError(t, os.Rename(path, moved))
+	SessionStart(Payload{SessionID: "acme", Source: "resume", TranscriptPath: moved}, cfg, logger)
+	appendLines(t, moved, manualCompactionLines("lumen", "resp_lumen", "")...)
+	appendLines(t, moved, turnLines("nordwind")...)
+	runTurn(t, "acme", "nordwind", moved, cfg, logger)
+	turns, compact := byKind(t, sink.take())
+	require.Len(t, compact, 1)
+	require.Len(t, turns, 1)
+	assert.Equal(t, []string{compact[0].ID}, turns[0].Parents)
+}
+
+func TestCompactionSurvivesInterruptedFollowingTurn(t *testing.T) {
+	for _, exit := range []bool{false, true} {
+		t.Run("exit="+strconv.FormatBool(exit), func(t *testing.T) {
+			sink := newGenerationSink(t)
+			logger := log.New(io.Discard, "", 0)
+			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+			path := writeHookTranscript(t, turnLines("birke")...)
+			session := Payload{SessionID: "acme", TranscriptPath: path}
+			SessionStart(session, cfg, logger)
+			runTurn(t, "acme", "birke", path, cfg, logger)
+			appendLines(t, path, manualCompactionLines("lumen", "resp_lumen", "")...)
+			appendLines(t, path, turnLines("acme")...)
+			UserPromptSubmit(t.Context(), io.Discard, Payload{SessionID: "acme", TurnID: "acme"}, cfg, logger)
+			appendLines(t, path, `{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"acme","reason":"interrupted"}}`)
+			if exit {
+				SessionEnd(session, cfg, logger)
+				session.Source = "resume"
+				SessionStart(session, cfg, logger)
+			}
+			appendLines(t, path, turnLines("nordwind")...)
+			runTurn(t, "acme", "nordwind", path, cfg, logger)
+			gens := sink.take()
+			turns, compact := byKind(t, gens)
+			require.Len(t, turns, 2)
+			require.Len(t, compact, 1)
+			assert.Equal(t, []string{compact[0].ID}, turns[1].Parents)
+			assertLinkGraph(t, gens)
+		})
+	}
+}
+
+func TestMetadataOnlyPostCompactCannotExportSummaryAfterModeChange(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := writeHookTranscript(t, turnLines("birke")...)
+	session := Payload{SessionID: "acme", TranscriptPath: path}
+	SessionStart(session, cfg, logger)
+	runTurn(t, "acme", "birke", path, cfg, logger)
+	lines := manualCompactionLines("lumen", "resp_lumen", "")
+	lines[2] = strings.Replace(lines[2], `"message":""`, `"message":"Nordwind notes"`, 1)
+	appendLines(t, path, lines...)
+	PostCompact(Payload{SessionID: "acme", TurnID: "lumen", Trigger: "manual"}, cfg, logger)
+	cfg.ContentCapture = agento11y.ContentCaptureModeFull
+	SessionEnd(session, cfg, logger)
+	_, compact := byKind(t, sink.take())
+	require.Len(t, compact, 1)
+	assert.NotContains(t, string(compact[0].Raw), "Nordwind notes")
+	raw, err := os.ReadFile(fragment.SessionFilePath("acme"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "Nordwind notes")
+}
+
+func TestSessionEndUsesLatestRolloutPath(t *testing.T) {
+	for _, source := range []string{"Stop", "PostCompact"} {
+		t.Run(source, func(t *testing.T) {
+			sink := newGenerationSink(t)
+			logger := log.New(io.Discard, "", 0)
+			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+			path := writeHookTranscript(t, turnLines("birke")...)
+			SessionStart(Payload{SessionID: "acme", TranscriptPath: path}, cfg, logger)
+			moved := path + ".nordwind"
+			if source == "Stop" {
+				require.NoError(t, os.Rename(path, moved))
+				runTurn(t, "acme", "birke", moved, cfg, logger)
+			} else {
+				runTurn(t, "acme", "birke", path, cfg, logger)
+				require.NoError(t, os.Rename(path, moved))
+			}
+			appendLines(t, moved, manualCompactionLines("lumen", "resp_lumen", "")...)
+			if source == "PostCompact" {
+				PostCompact(Payload{SessionID: "acme", TurnID: "lumen", TranscriptPath: moved, Trigger: "manual"}, cfg, logger)
+			}
+			SessionEnd(Payload{SessionID: "acme"}, cfg, logger)
+			assert.Len(t, compactionIDs(t, sink.take()), 1)
+		})
+	}
+}

@@ -172,6 +172,7 @@ func TestHookRoutesUserPromptSubmit(t *testing.T) {
 // PostCompact only records the trigger. Codex stops the compaction when a
 // compact hook asks it to, so the hook must write nothing to stdout.
 func TestHookRoutesPostCompact(t *testing.T) {
+	t.Setenv("AGENTO11Y_CONTENT_CAPTURE_MODE", "metadata_only")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	logger := log.New(io.Discard, "", 0)
 	stdin := strings.NewReader(`{"hook_event_name":"PostCompact","session_id":"acme","turn_id":"turn-2","cwd":"/work/acme","model":"gpt-5.5","transcript_path":null,"trigger":"manual"}`)
@@ -183,7 +184,7 @@ func TestHookRoutesPostCompact(t *testing.T) {
 		t.Fatalf("stdout = %q, want empty", stdout.String())
 	}
 	sess := fragment.LoadSessionTolerant("acme", logger)
-	if sess == nil || sess.Compactions["turn-2"] != (fragment.CompactionHook{Trigger: "manual", Model: "gpt-5.5"}) {
+	if sess == nil || sess.Compactions["turn-2"] != (fragment.CompactionHook{Trigger: "manual", Model: "gpt-5.5", OmitSummary: true}) {
 		t.Fatalf("session = %+v", sess)
 	}
 }

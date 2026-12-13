@@ -53,7 +53,7 @@ codex_hooks = true
 
 Older Codex builds use `hooks = true` and `plugin_hooks = true` instead of `codex_hooks`. Run `codex features list` to see which flag names your build accepts.
 
-Restart Codex, open `/hooks`, and trust the six `agento11y-codex@agento11y` hooks (first-run review is expected).
+Restart Codex, open `/hooks`, and trust the seven `agento11y-codex@agento11y` hooks (first-run review is expected).
 
 </details>
 
@@ -66,7 +66,7 @@ agento11y login               # once, if you have not chosen where sessions go
 agento11y chatgpt install
 ```
 
-This runs the same marketplace and plugin registration as `agento11y codex`, through the Codex CLI bundled at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`. Then, in ChatGPT, open **Settings > Hooks** (or **Review hooks** in the composer), trust the six `agento11y-codex@agento11y` hooks, and start a new Codex thread. `agento11y doctor` lists the app as `chatgpt`.
+This runs the same marketplace and plugin registration as `agento11y codex`, through the Codex CLI bundled at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`. Then, in ChatGPT, open **Settings > Hooks** (or **Review hooks** in the composer), trust the seven `agento11y-codex@agento11y` hooks, and start a new Codex thread. `agento11y doctor` lists the app as `chatgpt`.
 
 What is captured:
 

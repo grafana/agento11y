@@ -42,6 +42,9 @@ type Session struct {
 	// StartedAt is only set by SessionStart, which a thread whose state was
 	// cleaned up or unreadable does not get again before its next turn.
 	CreatedAt string `json:"createdAt,omitempty"`
+	// LastExportedTurn prevents a Stop hook continuation from replacing the
+	// generation already sent for this turn.
+	LastExportedTurn string `json:"lastExportedTurn,omitempty"`
 	// PendingStartSource is the SessionStart source still to be stamped on
 	// the session's first exported turn. Only "clear" is kept: Codex starts a
 	// new session for /clear, and nothing else in the new session says so.
@@ -54,6 +57,9 @@ type Session struct {
 	// MaxExportedCompactions. The scan offset already keeps a Stop from
 	// rereading old compactions; the keys only guard a rescan from the start.
 	ExportedCompactions []string `json:"exportedCompactions,omitempty"`
+	// LastCompactionLine covers older keys evicted from ExportedCompactions
+	// when a moved rollout is scanned from the beginning.
+	LastCompactionLine int `json:"lastCompactionLine,omitempty"`
 	// CompactionScan is how far Stop has read the rollout for compactions,
 	// so the next Stop reads only what was written since.
 	CompactionScan *codexlog.CompactionScan `json:"compactionScan,omitempty"`
@@ -66,8 +72,10 @@ const MaxExportedCompactions = 256
 
 // CompactionHook is what one PostCompact hook reported for a turn.
 type CompactionHook struct {
-	Trigger string `json:"trigger,omitempty"`
-	Model   string `json:"model,omitempty"`
+	// A later Stop can run under a different capture mode.
+	OmitSummary bool   `json:"omitSummary,omitempty"`
+	Trigger     string `json:"trigger,omitempty"`
+	Model       string `json:"model,omitempty"`
 }
 
 // MaxTitleLen caps a conversation title in bytes, matching the history importer.

@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
-	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,11 +45,11 @@ const (
 // can lower it.
 var compactionScanMaxBytes int64 = 512 * 1024 * 1024
 
-func SessionStart(p Payload, _ config.Config, logger *log.Logger) {
+func SessionStart(p Payload, cfg config.Config, logger *log.Logger) {
 	if p.SessionID == "" {
 		return
 	}
-	if err := fragment.UpdateSession(p.SessionID, logger, func(s *fragment.Session) bool {
+	if err := updateSession(p.SessionID, cfg, logger, func(s *fragment.Session) {
 		if p.CWD != "" {
 			s.Cwd = p.CWD
 		}
@@ -66,7 +66,6 @@ func SessionStart(p Payload, _ config.Config, logger *log.Logger) {
 			s.TranscriptPath = p.TranscriptPath
 		}
 		fragment.TouchSession(s, eventTime(p))
-		return true
 	}); err != nil {
 		logger.Printf("sessionStart: save session: %v", err)
 	}
@@ -75,7 +74,7 @@ func SessionStart(p Payload, _ config.Config, logger *log.Logger) {
 		return
 	}
 	recordSubagentLink(p.SessionID, p.TranscriptPath, logger)
-	if err := updateCommon(p, logger, nil); err != nil {
+	if err := updateCommon(p, cfg, logger, nil); err != nil {
 		logger.Printf("sessionStart: update turn: %v", err)
 	}
 }
@@ -115,44 +114,22 @@ func capturePrompt(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Print("userPromptSubmit: missing session_id or turn_id")
 		return
 	}
-	if strings.TrimSpace(p.Prompt) != "" {
-		setConversationTitle(p.SessionID, p.Prompt, logger)
-	}
-	startSource := pendingStartSource(p.SessionID, logger)
-	if err := updateCommon(p, logger, func(f *fragment.Fragment) {
-		if cfg.ContentCapture != agento11y.ContentCaptureModeMetadataOnly {
-			f.Prompt = p.Prompt
+	if err := updateSession(p.SessionID, cfg, logger, func(s *fragment.Session) {
+		if p.TranscriptPath != "" {
+			s.TranscriptPath = p.TranscriptPath
 		}
-		if startSource != "" {
-			f.SessionStartSource = startSource
+		if !metadataOnly(cfg) && s.ConversationTitle == "" {
+			s.ConversationTitle = fragment.SessionTitle(p.Prompt)
+		}
+	}); err != nil {
+		logger.Printf("userPromptSubmit: save session: %v", err)
+	}
+	if err := updateCommon(p, cfg, logger, func(f *fragment.Fragment) {
+		if !metadataOnly(cfg) {
+			f.Prompt = p.Prompt
 		}
 	}); err != nil {
 		logger.Printf("userPromptSubmit: %v", err)
-	}
-}
-
-// pendingStartSource is the session's start source still waiting for its
-// first exported turn. The turn being prompted carries it, and the Stop that
-// exports such a turn clears it (clearStartSource), so a first prompt that is
-// interrupted, and never exported, leaves it for the next turn.
-func pendingStartSource(sessionID string, logger *log.Logger) string {
-	if sess := fragment.LoadSessionTolerant(sessionID, logger); sess != nil {
-		return sess.PendingStartSource
-	}
-	return ""
-}
-
-// clearStartSource clears the pending start source once a turn carrying it
-// was exported, so later turns do not.
-func clearStartSource(sessionID string, logger *log.Logger) {
-	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
-		if s.PendingStartSource == "" {
-			return false
-		}
-		s.PendingStartSource = ""
-		return true
-	}); err != nil {
-		logger.Printf("stop: clear start source: %v", err)
 	}
 }
 
@@ -160,20 +137,22 @@ func clearStartSource(sessionID string, logger *log.Logger) {
 // by turn id. The compaction itself is read from the rollout and exported on
 // the next Stop: a manual /compact runs as a turn of its own that never gets
 // a Stop. The hook writes nothing to stdout, so it never stops the compaction.
-func PostCompact(p Payload, _ config.Config, logger *log.Logger) {
+func PostCompact(p Payload, cfg config.Config, logger *log.Logger) {
 	if p.SessionID == "" || p.TurnID == "" {
 		logger.Print("postCompact: missing session_id or turn_id")
 		return
 	}
-	if err := fragment.UpdateSession(p.SessionID, logger, func(s *fragment.Session) bool {
+	if err := updateSession(p.SessionID, cfg, logger, func(s *fragment.Session) {
 		if s.Compactions == nil {
 			s.Compactions = map[string]fragment.CompactionHook{}
 		}
-		s.Compactions[p.TurnID] = fragment.CompactionHook{Trigger: p.Trigger, Model: p.Model}
-		if p.TranscriptPath != "" && s.TranscriptPath == "" {
+		s.Compactions[p.TurnID] = fragment.CompactionHook{
+			Trigger: p.Trigger, Model: p.Model,
+			OmitSummary: metadataOnly(cfg) || s.Compactions[p.TurnID].OmitSummary,
+		}
+		if p.TranscriptPath != "" {
 			s.TranscriptPath = p.TranscriptPath
 		}
-		return true
 	}); err != nil {
 		logger.Printf("postCompact: save session: %v", err)
 	}
@@ -232,7 +211,7 @@ func PostToolUse(p Payload, cfg config.Config, logger *log.Logger) {
 		resp = p.ToolOutput
 	}
 	pushes := pushedRefs(p, resp, logger)
-	if err := updateCommon(p, logger, func(f *fragment.Fragment) {
+	if err := updateCommon(p, cfg, logger, func(f *fragment.Fragment) {
 		f.Pushes = autotag.AppendPushes(f.Pushes, pushes)
 		status := normalizeStatus(p, resp)
 		errMsg := errorMessageForMode(p.Error, cfg.ContentCapture)
@@ -300,10 +279,10 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Print("stop: missing session_id or turn_id")
 		return
 	}
-	if err := updateCommon(p, logger, func(f *fragment.Fragment) {
+	if err := updateCommon(p, cfg, logger, func(f *fragment.Fragment) {
 		f.CompletedAt = eventTime(p)
 		f.StopHookActive = p.StopHookActive
-		if p.LastAssistantMessage != nil && cfg.ContentCapture != agento11y.ContentCaptureModeMetadataOnly {
+		if p.LastAssistantMessage != nil && !metadataOnly(cfg) {
 			f.LastAssistantMessage = *p.LastAssistantMessage
 		}
 	}); err != nil {
@@ -338,7 +317,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	defer cancel()
 	subagentLink := resolveSubagentLinkForStop(p, frag, logger)
 	tokenSnapshot := tokenSnapshotForStop(p, frag, logger)
-	compactions := compactionsForStop(p, frag, cfg, logger)
+	compactions := compactionsForStop(ctx, p, frag, cfg, logger)
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
 	if providers != nil {
 		defer func() {
@@ -369,23 +348,31 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	// The compactions go first, so the turn links only to one that was sent
 	// now or before, never to one that is skipped or failed.
 	handledCompactions, linkable := emitCompactions(ctx, client, frag, subagentLink, compactions, cfg, userID, originator, logger)
-	mapped := mapper.Map(mapper.Inputs{
-		Fragment:            frag,
-		SubagentLink:        subagentLink,
-		ParentTitle:         parentTitleForLink(subagentLink, logger),
-		TokenSnapshot:       tokenSnapshot,
-		ContentCapture:      cfg.ContentCapture,
-		AgentName:           cfg.Agent(),
-		SkipPromptRedaction: cfg.SkipPromptRedaction,
-		Originator:          originator,
-		UserID:              userID,
-		CompactionParentID:  mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable),
-	})
-	logger.Printf("stop: export id=%s conversation=%s agent=%s model=%s", mapped.Generation.ID, mapped.Generation.ConversationID, mapped.Generation.AgentName, mapped.Generation.Model.Name)
-	if err := emitGeneration(ctx, client, frag, mapped, cfg.ContentCapture, logger); err != nil {
-		logger.Printf("stop: emit: %v", err)
-		markPendingRetry(p.SessionID, p.TurnID, logger)
-		return
+	// Another Stop hook may continue the same turn. Its new compactions
+	// still need exporting, but the turn's generation is already complete.
+	sess := fragment.LoadSessionTolerant(p.SessionID, logger)
+	if sess == nil || sess.LastExportedTurn != p.TurnID {
+		if sess != nil {
+			frag.SessionStartSource = sess.PendingStartSource
+		}
+		mapped := mapper.Map(mapper.Inputs{
+			Fragment:            frag,
+			SubagentLink:        subagentLink,
+			ParentTitle:         parentTitleForLink(subagentLink, logger),
+			TokenSnapshot:       tokenSnapshot,
+			ContentCapture:      cfg.ContentCapture,
+			AgentName:           cfg.Agent(),
+			SkipPromptRedaction: cfg.SkipPromptRedaction,
+			Originator:          originator,
+			UserID:              userID,
+			CompactionParentID:  mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable),
+		})
+		logger.Printf("stop: export id=%s conversation=%s agent=%s model=%s", mapped.Generation.ID, mapped.Generation.ConversationID, mapped.Generation.AgentName, mapped.Generation.Model.Name)
+		if err := emitGeneration(ctx, client, frag, mapped, cfg.ContentCapture, logger); err != nil {
+			logger.Printf("stop: emit: %v", err)
+			markPendingRetry(p.SessionID, p.TurnID, logger)
+			return
+		}
 	}
 
 	// Retry any prior turns flagged for retry on a previous Stop failure.
@@ -420,10 +407,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if !currentFlushed {
 		return
 	}
-	markCompactionsExported(p.SessionID, handledCompactions, logger)
-	if frag.SessionStartSource != "" {
-		clearStartSource(p.SessionID, logger)
-	}
+	markExported(p.SessionID, p.TurnID, handledCompactions, cfg, logger)
 	if err := fragment.Delete(p.SessionID, p.TurnID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 		return
@@ -545,22 +529,21 @@ func tokenSnapshotForStop(p Payload, frag *fragment.Fragment, logger *log.Logger
 // lost or on the first Stop of a plugin upgrade, has much to read. Past the
 // cap the scan stops, the turn is exported without that edge, and the saved
 // position lets the next Stop carry on from there.
-func compactionsForStop(p Payload, frag *fragment.Fragment, cfg config.Config, logger *log.Logger) []codexlog.Compaction {
-	return scanSessionCompactions(p.SessionID, firstNonEmpty(frag.TranscriptPath, p.TranscriptPath), cfg, compactionScanMaxBytes, false, logger)
+func compactionsForStop(ctx context.Context, p Payload, frag *fragment.Fragment, cfg config.Config, logger *log.Logger) []codexlog.Compaction {
+	return scanSessionCompactions(ctx, p.SessionID, firstNonEmpty(frag.TranscriptPath, p.TranscriptPath), cfg, compactionScanMaxBytes, p.TurnID, logger)
 }
 
-// scanSessionCompactions reads the rollout from the saved scan state, saves
-// the new state, and returns every compaction ready to export. settle is for
-// the end of the session: when the scan reached the end of the rollout, the
-// compactions still pending are settled too, since no model activity will
-// follow them.
-func scanSessionCompactions(sessionID, path string, cfg config.Config, maxBytes int64, settle bool, logger *log.Logger) []codexlog.Compaction {
+// scanSessionCompactions saves progress and returns compactions ready to
+// export. An empty turnID indicates SessionEnd, which also settles pending
+// compactions once the scanner catches up with the writer.
+func scanSessionCompactions(ctx context.Context, sessionID, path string, cfg config.Config, maxBytes int64, turnID string, logger *log.Logger) []codexlog.Compaction {
 	if path == "" {
 		return nil
 	}
 	var scan codexlog.CompactionScan
 	var ready []codexlog.Compaction
-	if sess := fragment.LoadSessionTolerant(sessionID, logger); sess != nil {
+	sess := fragment.LoadSessionTolerant(sessionID, logger)
+	if sess != nil {
 		if sess.CompactionScan != nil {
 			scan = *sess.CompactionScan
 		}
@@ -568,38 +551,30 @@ func scanSessionCompactions(sessionID, path string, cfg config.Config, maxBytes 
 	}
 	opts := codexlog.LiveScanOptions()
 	opts.MaxBytes = maxBytes
-	found, next, err := codexlog.ScanCompactions(path, scan, opts)
+	found, next, err := codexlog.ScanCompactionsContext(ctx, path, scan, opts)
 	if err != nil {
 		logger.Printf("compaction: read %s: %v", path, err)
 		return ready
 	}
-	if settle {
-		if info, err := os.Stat(path); err == nil && next.Offset >= info.Size() {
-			var settled []codexlog.Compaction
-			settled, next = codexlog.SettleCompactions(next)
-			found = append(found, settled...)
-		}
+	if turnID != "" && next.AtEnd {
+		found = append(found, next.StopTurn(turnID)...)
+	} else if turnID == "" && next.AtEnd {
+		var settled []codexlog.Compaction
+		settled, next = codexlog.SettleCompactions(next)
+		found = append(found, settled...)
 	}
-	ready = append(ready, found...)
-	if mapperutil.NormalizePayloadContentMode(cfg.ContentCapture) == agento11y.ContentCaptureModeMetadataOnly {
-		// The summary is never exported in this mode, so it is not kept on
-		// disk either.
-		for i := range ready {
-			ready[i].Summary = ""
+	for _, c := range found {
+		// A path change can replay more history than the key cache holds.
+		// Only filter rescanned lines, never the pending retry queue.
+		if sess != nil && c.Line <= sess.LastCompactionLine && !slices.Contains(sess.ExportedCompactions, c.Key()) {
+			continue
 		}
-		for i := range next.Pending {
-			next.Pending[i].Summary = ""
-		}
-		if next.Trailing != nil {
-			trailing := *next.Trailing
-			trailing.Summary = ""
-			next.Trailing = &trailing
-		}
+		ready = append(ready, c)
 	}
-	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+	if err := updateSession(sessionID, cfg, logger, func(s *fragment.Session) {
+		s.TranscriptPath = path
 		s.CompactionScan = &next
 		s.ReadyCompactions = ready
-		return true
 	}); err != nil {
 		logger.Printf("compaction: save scan state: %v", err)
 	}
@@ -614,9 +589,8 @@ var sessionEndTimeout = 2 * time.Second
 
 // SessionEnd exports the compactions no later turn will settle, such as a
 // /compact right before exit. Codex runs it when a root thread shuts down,
-// after flushing the rollout. It reads at most the live byte budget, which a
-// session whose Stops kept up never comes near, and settles the pending
-// compactions only when it reached the end of the rollout. A compaction it
+// after flushing the rollout. Read as far as the deadline allows, settling
+// pending compactions only at the end of the rollout. A compaction it
 // cannot send stays ready for the next Stop of a resumed session.
 func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	if p.SessionID == "" {
@@ -630,7 +604,12 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	frag := &fragment.Fragment{SessionID: p.SessionID, Cwd: p.CWD, TranscriptPath: p.TranscriptPath}
 	applySessionDefaults(frag, sess)
-	compactions := scanSessionCompactions(p.SessionID, frag.TranscriptPath, cfg, codexlog.LiveScanOptions().MaxBytes, true, logger)
+	// A resumed session can have more than 32 MiB before its first Stop.
+	// Reserve half the hook budget for export, flush and shutdown.
+	deadline, _ := ctx.Deadline()
+	scanCtx, stopScan := context.WithDeadline(ctx, deadline.Add(-sessionEndTimeout/2))
+	defer stopScan()
+	compactions := scanSessionCompactions(scanCtx, p.SessionID, frag.TranscriptPath, cfg, 0, "", logger)
 	if len(compactions) == 0 {
 		return
 	}
@@ -668,7 +647,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	// Marked before the OTel flush, which carries only spans and metrics, so
 	// a slow collector cannot cost the mark.
-	markCompactionsExported(p.SessionID, handled, logger)
+	markExported(p.SessionID, "", handled, cfg, logger)
 	if err := providers.ForceFlushContext(ctx); err != nil {
 		logger.Printf("sessionEnd: otel flush: %v", err)
 	}
@@ -678,6 +657,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 // client (sent), or dropped as already exported or older than the session
 // state. Both leave ReadyCompactions once the client flushed.
 type handledCompaction struct {
+	line   int
 	key    string
 	turnID string
 	sent   bool
@@ -719,23 +699,29 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		// A PostCompact entry means the hook saw the compaction live, even
 		// when it recreated a lost state a moment after the record.
 		_, hooked := hooks[c.TurnID]
-		if olderThan(c, since) && !hooked {
+		if olderThan(c.Timestamp, since) && !hooked {
 			handled = append(handled, handledCompaction{key: key, turnID: c.TurnID})
 			continue
 		}
 		if c.PreviousKey != "" && !exported[c.PreviousKey] {
 			c.PreviousKey = ""
 		}
-		if c.PreviousKey == "" && c.PreviousTurnID != "" && !turnExported(frag.SessionID, c.PreviousTurnID, frag.TurnID, logger) {
+		// An old turn in a newly instrumented thread has no fragment either.
+		if c.PreviousKey == "" && c.PreviousTurnID != "" && c.PreviousTurnID != frag.TurnID &&
+			(olderThan(c.PreviousTurnAt, since) || !turnExported(frag.SessionID, c.PreviousTurnID, logger)) {
 			c.PreviousTurnID = ""
 		}
 		h := hooks[c.TurnID]
+		mode := cfg.ContentCapture
+		if h.OmitSummary {
+			mode = agento11y.ContentCaptureModeMetadataOnly
+		}
 		mapped := mapper.MapCompaction(mapper.CompactionInputs{
 			Session:        frag,
 			SubagentLink:   link,
 			ParentTitle:    parentTitleForLink(link, logger),
 			Compaction:     c,
-			ContentCapture: cfg.ContentCapture,
+			ContentCapture: mode,
 			AgentName:      cfg.Agent(),
 			UserID:         userID,
 			Originator:     originator,
@@ -748,21 +734,15 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 			continue
 		}
 		exported[key] = true
-		handled = append(handled, handledCompaction{key: key, turnID: c.TurnID, sent: true})
+		handled = append(handled, handledCompaction{line: c.Line, key: key, turnID: c.TurnID, sent: true})
 		linkable = append(linkable, c)
 	}
 	return handled, linkable
 }
 
-// turnExported reports whether a turn is or will be exported, so a compaction
-// may take it as its parent: the turn being stopped, a turn waiting for a
-// retry, or one whose fragment is gone after its export. A fragment left
-// without a retry got no Stop, as an interrupted turn does, and is never
-// exported.
-func turnExported(sessionID, turnID, currentTurnID string, logger *log.Logger) bool {
-	if turnID == currentTurnID {
-		return true
-	}
+// A previous turn whose fragment is still present without a pending
+// retry got no Stop, as happens when the user interrupts the turn.
+func turnExported(sessionID, turnID string, logger *log.Logger) bool {
 	f := fragment.LoadTolerant(sessionID, turnID, logger)
 	return f == nil || f.PendingRetry
 }
@@ -780,28 +760,33 @@ func stateSince(sess *fragment.Session) time.Time {
 	return started
 }
 
-func olderThan(c codexlog.Compaction, since time.Time) bool {
+func olderThan(timestamp string, since time.Time) bool {
 	if since.IsZero() {
 		return false
 	}
-	at := timeutil.ParseTimestamp(c.Timestamp, time.Time{})
+	at := timeutil.ParseTimestamp(timestamp, time.Time{})
 	return !at.IsZero() && at.Before(since)
 }
 
-// markCompactionsExported records the compactions a flushed Stop sent, takes
+// markExported records the turn and compactions a flushed Stop sent, takes
 // every handled compaction out of ReadyCompactions, and drops the hook entry
 // of a handled compaction's turn once no compaction of that turn is ready or
 // pending: a turn can compact more than once, and nothing else reads the
 // entry.
-func markCompactionsExported(sessionID string, handled []handledCompaction, logger *log.Logger) {
-	if len(handled) == 0 {
+func markExported(sessionID, turnID string, handled []handledCompaction, cfg config.Config, logger *log.Logger) {
+	if turnID == "" && len(handled) == 0 {
 		return
 	}
-	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+	if err := updateSession(sessionID, cfg, logger, func(s *fragment.Session) {
+		if turnID != "" {
+			s.LastExportedTurn = turnID
+			s.PendingStartSource = ""
+		}
 		done := map[string]bool{}
 		for _, c := range handled {
 			done[c.key] = true
 			if c.sent {
+				s.LastCompactionLine = max(s.LastCompactionLine, c.line)
 				s.ExportedCompactions = append(s.ExportedCompactions, c.key)
 			}
 		}
@@ -827,7 +812,6 @@ func markCompactionsExported(sessionID string, handled []handledCompaction, logg
 		if n := len(s.ExportedCompactions) - fragment.MaxExportedCompactions; n > 0 {
 			s.ExportedCompactions = append([]string(nil), s.ExportedCompactions[n:]...)
 		}
-		return true
 	}); err != nil {
 		logger.Printf("stop: mark compactions exported: %v", err)
 	}
@@ -943,9 +927,15 @@ func parentTitleForLink(link *fragment.SubagentLink, logger *log.Logger) string 
 	return parent.ConversationTitle
 }
 
-func updateCommon(p Payload, logger *log.Logger, mutate func(f *fragment.Fragment)) error {
+func updateCommon(p Payload, cfg config.Config, logger *log.Logger, mutate func(f *fragment.Fragment)) error {
 	return fragment.Update(p.SessionID, p.TurnID, logger, func(f *fragment.Fragment) bool {
 		applySessionDefaults(f, fragment.LoadSessionTolerant(p.SessionID, logger))
+		if metadataOnly(cfg) {
+			f.ConversationTitle, f.Prompt, f.LastAssistantMessage = "", "", ""
+			for i := range f.Tools {
+				f.Tools[i].ToolInput, f.Tools[i].ToolResponse, f.Tools[i].ErrorMessage = nil, nil, ""
+			}
+		}
 		if p.CWD != "" {
 			f.Cwd = p.CWD
 		}
@@ -966,17 +956,37 @@ func updateCommon(p Payload, logger *log.Logger, mutate func(f *fragment.Fragmen
 	})
 }
 
-func setConversationTitle(sessionID, prompt string, logger *log.Logger) {
-	err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
-		if s.ConversationTitle != "" {
-			return false
+func metadataOnly(cfg config.Config) bool {
+	return mapperutil.NormalizePayloadContentMode(cfg.ContentCapture) == agento11y.ContentCaptureModeMetadataOnly
+}
+
+// A resumed thread can switch from full capture to metadata only. Strip
+// content before saving any new state, including on hooks that don't scan.
+func updateSession(id string, cfg config.Config, logger *log.Logger, mutate func(*fragment.Session)) error {
+	return fragment.UpdateSession(id, logger, func(s *fragment.Session) bool {
+		mutate(s)
+		omit := metadataOnly(cfg)
+		if omit {
+			s.ConversationTitle = ""
 		}
-		s.ConversationTitle = fragment.SessionTitle(prompt)
-		return s.ConversationTitle != ""
+		clearSummaries := func(cs []codexlog.Compaction) {
+			for i := range cs {
+				if omit || s.Compactions[cs[i].TurnID].OmitSummary {
+					cs[i].Summary = ""
+				}
+			}
+		}
+		clearSummaries(s.ReadyCompactions)
+		if scan := s.CompactionScan; scan != nil {
+			clearSummaries(scan.Pending)
+			// Trailing is only used for linking after a resume. A retry
+			// already has its own copy in ReadyCompactions.
+			if scan.Trailing != nil {
+				scan.Trailing.Summary = ""
+			}
+		}
+		return true
 	})
-	if err != nil {
-		logger.Printf("userPromptSubmit: save session title: %v", err)
-	}
 }
 
 func applySessionDefaults(f *fragment.Fragment, s *fragment.Session) {

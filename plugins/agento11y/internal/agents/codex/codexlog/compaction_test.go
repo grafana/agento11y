@@ -457,3 +457,43 @@ func TestScanCompactionsStartsOverOnAnotherRollout(t *testing.T) {
 		t.Fatalf("other path: %+v, %v", ready, err)
 	}
 }
+
+func TestOversizedRecordsPreserveCompactionLinks(t *testing.T) {
+	padding := strings.Repeat("x", 8192)
+	for _, tc := range []struct{ name, context, activity string }{
+		{"turn context", `{"type":"turn_context","payload":{"turn_id":"birke","instructions":"` + padding + `"}}`, `{"type":"response_item","payload":{"type":"reasoning"}}`},
+		{"assistant message", `{"type":"turn_context","payload":{"turn_id":"birke"}}`, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":"` + padding + `"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeTranscript(t,
+				`{"type":"turn_context","payload":{"turn_id":"acme"}}`,
+				`{"type":"response_item","payload":{"type":"reasoning"}}`,
+				`{"type":"compacted","payload":{"message":"Lumen notes"}}`,
+				`{"type":"event_msg","payload":{"type":"task_started","turn_id":"birke"}}`,
+				tc.context,
+				`{"type":"response_item","payload":{"type":"message","role":"user","content":"`+padding+`"}}`,
+				tc.activity,
+				`{"type":"turn_context","payload":{"turn_id":"nordwind"}}`,
+				`{"type":"response_item","payload":{"type":"reasoning"}}`)
+			opts := LiveScanOptions()
+			opts.MaxLineBytes = 1024
+			got, err := ReadCompactions(path, opts)
+			if err != nil || len(got) != 1 || got[0].NextTurnID != "birke" {
+				t.Fatalf("compaction should link to Birke: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestOversizedForkMetadataSkipsParentCompactions(t *testing.T) {
+	for _, index := range []int{0, 8} {
+		lines := forkRollout()
+		lines[index] = strings.TrimSuffix(lines[index], "}}") + `,"instructions":"` + strings.Repeat("x", 8192) + `"}}`
+		opts := LiveScanOptions()
+		opts.MaxLineBytes = 1024
+		got, err := ReadCompactions(writeTranscript(t, lines...), opts)
+		if err != nil || len(got) != 1 || got[0].Key() != "compaction:resp_child" {
+			t.Errorf("oversized line %d: %+v, %v", index+1, got, err)
+		}
+	}
+}
