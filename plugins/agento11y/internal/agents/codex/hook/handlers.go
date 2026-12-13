@@ -348,31 +348,32 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	// The compactions go first, so the turn links only to one that was sent
 	// now or before, never to one that is skipped or failed.
 	handledCompactions, linkable := emitCompactions(ctx, client, frag, subagentLink, compactions, cfg, userID, originator, logger)
-	// Another Stop hook may continue the same turn. Its new compactions
-	// still need exporting, but the turn's generation is already complete.
-	sess := fragment.LoadSessionTolerant(p.SessionID, logger)
-	if sess == nil || sess.LastExportedTurn != p.TurnID {
-		if sess != nil {
-			frag.SessionStartSource = sess.PendingStartSource
+	parentID := mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable)
+	if sess := fragment.LoadSessionTolerant(p.SessionID, logger); sess != nil {
+		frag.SessionStartSource = sess.PendingStartSource
+		if sess.LastExportedTurn == p.TurnID {
+			// Re-export the continued turn with its new answer and tools.
+			// A new compaction can be its child, never its new parent.
+			parentID = sess.LastTurnCompactionParentID
 		}
-		mapped := mapper.Map(mapper.Inputs{
-			Fragment:            frag,
-			SubagentLink:        subagentLink,
-			ParentTitle:         parentTitleForLink(subagentLink, logger),
-			TokenSnapshot:       tokenSnapshot,
-			ContentCapture:      cfg.ContentCapture,
-			AgentName:           cfg.Agent(),
-			SkipPromptRedaction: cfg.SkipPromptRedaction,
-			Originator:          originator,
-			UserID:              userID,
-			CompactionParentID:  mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable),
-		})
-		logger.Printf("stop: export id=%s conversation=%s agent=%s model=%s", mapped.Generation.ID, mapped.Generation.ConversationID, mapped.Generation.AgentName, mapped.Generation.Model.Name)
-		if err := emitGeneration(ctx, client, frag, mapped, cfg.ContentCapture, logger); err != nil {
-			logger.Printf("stop: emit: %v", err)
-			markPendingRetry(p.SessionID, p.TurnID, logger)
-			return
-		}
+	}
+	mapped := mapper.Map(mapper.Inputs{
+		Fragment:            frag,
+		SubagentLink:        subagentLink,
+		ParentTitle:         parentTitleForLink(subagentLink, logger),
+		TokenSnapshot:       tokenSnapshot,
+		ContentCapture:      cfg.ContentCapture,
+		AgentName:           cfg.Agent(),
+		SkipPromptRedaction: cfg.SkipPromptRedaction,
+		Originator:          originator,
+		UserID:              userID,
+		CompactionParentID:  parentID,
+	})
+	logger.Printf("stop: export id=%s conversation=%s agent=%s model=%s", mapped.Generation.ID, mapped.Generation.ConversationID, mapped.Generation.AgentName, mapped.Generation.Model.Name)
+	if err := emitGeneration(ctx, client, frag, mapped, cfg.ContentCapture, logger); err != nil {
+		logger.Printf("stop: emit: %v", err)
+		markPendingRetry(p.SessionID, p.TurnID, logger)
+		return
 	}
 
 	// Retry any prior turns flagged for retry on a previous Stop failure.
@@ -407,7 +408,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	if !currentFlushed {
 		return
 	}
-	markExported(p.SessionID, p.TurnID, handledCompactions, cfg, logger)
+	markExported(p.SessionID, p.TurnID, parentID, handledCompactions, cfg, logger)
 	if err := fragment.Delete(p.SessionID, p.TurnID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 		return
@@ -647,7 +648,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	// Marked before the OTel flush, which carries only spans and metrics, so
 	// a slow collector cannot cost the mark.
-	markExported(p.SessionID, "", handled, cfg, logger)
+	markExported(p.SessionID, "", "", handled, cfg, logger)
 	if err := providers.ForceFlushContext(ctx); err != nil {
 		logger.Printf("sessionEnd: otel flush: %v", err)
 	}
@@ -773,13 +774,14 @@ func olderThan(timestamp string, since time.Time) bool {
 // of a handled compaction's turn once no compaction of that turn is ready or
 // pending: a turn can compact more than once, and nothing else reads the
 // entry.
-func markExported(sessionID, turnID string, handled []handledCompaction, cfg config.Config, logger *log.Logger) {
+func markExported(sessionID, turnID, parentID string, handled []handledCompaction, cfg config.Config, logger *log.Logger) {
 	if turnID == "" && len(handled) == 0 {
 		return
 	}
 	if err := updateSession(sessionID, cfg, logger, func(s *fragment.Session) {
 		if turnID != "" {
 			s.LastExportedTurn = turnID
+			s.LastTurnCompactionParentID = parentID
 			s.PendingStartSource = ""
 		}
 		done := map[string]bool{}

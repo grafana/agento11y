@@ -42,9 +42,10 @@ type Session struct {
 	// StartedAt is only set by SessionStart, which a thread whose state was
 	// cleaned up or unreadable does not get again before its next turn.
 	CreatedAt string `json:"createdAt,omitempty"`
-	// LastExportedTurn prevents a Stop hook continuation from replacing the
-	// generation already sent for this turn.
-	LastExportedTurn string `json:"lastExportedTurn,omitempty"`
+	// A Stop hook can continue the same turn. Preserve its original parent,
+	// including an empty one, even if the continuation compacts again.
+	LastExportedTurn           string `json:"lastExportedTurn,omitempty"`
+	LastTurnCompactionParentID string `json:"lastTurnCompactionParentId,omitempty"`
 	// PendingStartSource is the SessionStart source still to be stamped on
 	// the session's first exported turn. Only "clear" is kept: Codex starts a
 	// new session for /clear, and nothing else in the new session says so.

@@ -17,6 +17,9 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
@@ -34,7 +37,7 @@ type exportedGeneration struct {
 }
 
 // generationSink collects every generation the hooks export, one slice per
-// Stop, through a local test server.
+// Stop.
 type generationSink struct {
 	mu   sync.Mutex
 	gens []exportedGeneration
@@ -50,6 +53,35 @@ func (s *generationSink) take() []exportedGeneration {
 
 func newGenerationSink(t *testing.T) *generationSink {
 	t.Helper()
+	sink, handler := setupGenerationSink(t)
+	server := newTestServer(t, handler)
+	t.Cleanup(server.Close)
+	t.Setenv("AGENTO11Y_ENDPOINT", server.URL)
+	return sink
+}
+
+// Run the Stop continuation tests through the SDK without a listening socket.
+type generationTransport struct{ http.Handler }
+
+func (tr generationTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer r.Body.Close()
+	w := httptest.NewRecorder()
+	tr.ServeHTTP(w, r)
+	return w.Result(), nil
+}
+
+func newContinuationSink(t *testing.T) *generationSink {
+	t.Helper()
+	sink, handler := setupGenerationSink(t)
+	previous := http.DefaultTransport
+	http.DefaultTransport = generationTransport{handler}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	t.Setenv("AGENTO11Y_ENDPOINT", "https://acme.invalid")
+	return sink
+}
+
+func setupGenerationSink(t *testing.T) (*generationSink, http.Handler) {
+	t.Helper()
 	// Both spellings of every branded variable, and the standard OTel
 	// endpoint, are pinned first, so nothing from the shell reaches a real
 	// service.
@@ -58,7 +90,7 @@ func newGenerationSink(t *testing.T) *generationSink {
 	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	sink := &generationSink{}
-	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "read body", http.StatusBadRequest)
@@ -81,12 +113,10 @@ func newGenerationSink(t *testing.T) *generationSink {
 		}
 		sink.mu.Unlock()
 		writeAcceptedGenerationResponse(t, w, body)
-	}))
-	t.Cleanup(server.Close)
-	t.Setenv("AGENTO11Y_ENDPOINT", server.URL)
+	})
 	t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "tenant")
 	t.Setenv("AGENTO11Y_AUTH_TOKEN", "token")
-	return sink
+	return sink, handler
 }
 
 func byKind(t *testing.T, gens []exportedGeneration) (turns, compactions []exportedGeneration) {
@@ -1073,8 +1103,58 @@ func TestMetadataOnlyKeepsPromptAndSummaryOutOfState(t *testing.T) {
 	assert.NotContains(t, string(raw), "Birke notes")
 }
 
-func TestRepeatedStopExportsTurnOnceAndKeepsNewCompaction(t *testing.T) {
-	sink := newGenerationSink(t)
+func TestStopHookContinuationWithoutCompactions(t *testing.T) {
+	sink := newContinuationSink(t)
+	spans := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+	path := writeHookTranscript(t, turnLines("birke")...)
+	SessionStart(Payload{SessionID: "acme", TranscriptPath: path}, cfg, logger)
+	p := Payload{SessionID: "acme", TurnID: "birke", TranscriptPath: path, Prompt: "Check Nordwind"}
+	UserPromptSubmit(t.Context(), io.Discard, p, cfg, logger)
+	initial := "Checking Nordwind"
+	p.LastAssistantMessage = &initial
+	Stop(p, cfg, logger)
+	first := sink.take()
+	require.Len(t, first, 1)
+	assert.Equal(t, mapper.GenerationID("acme", "birke"), first[0].ID)
+	assert.Contains(t, string(first[0].Raw), initial)
+	assert.Equal(t, "false", first[0].Tags["codex.stop_hook_active"])
+
+	spans.Reset()
+	PostToolUse(Payload{SessionID: "acme", TurnID: "birke", ToolName: "lumen", ToolUseID: "lumen-1"}, cfg, logger)
+	appendLines(t, path, `{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":17,"output_tokens":5,"total_tokens":22}}}}`)
+	final := "Nordwind checks passed"
+	p.LastAssistantMessage, p.StopHookActive = &final, true
+	Stop(p, cfg, logger)
+	second := sink.take()
+	require.Len(t, second, 1)
+	assert.Equal(t, first[0].ID, second[0].ID)
+	assert.Empty(t, second[0].Parents)
+	assert.Contains(t, string(second[0].Raw), final)
+	assert.NotContains(t, string(second[0].Raw), initial)
+	assert.Contains(t, string(second[0].Raw), "lumen-1")
+	assert.EqualValues(t, 22, jsonInt64(t, second[0].Usage["total_tokens"]))
+	assert.Equal(t, "true", second[0].Tags["codex.stop_hook_active"])
+	var tools []string
+	for _, span := range spans.Ended() {
+		if strings.HasPrefix(span.Name(), "execute_tool ") {
+			tools = append(tools, span.Name())
+		}
+	}
+	assert.Equal(t, []string{"execute_tool lumen"}, tools)
+}
+
+func TestRepeatedStopKeepsTurnParentAndExportsNewCompactionOnce(t *testing.T) {
+	sink := newContinuationSink(t)
 	logger := log.New(io.Discard, "", 0)
 	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
 	path := writeHookTranscript(t, turnLines("birke")...)
@@ -1090,10 +1170,19 @@ func TestRepeatedStopExportsTurnOnceAndKeepsNewCompaction(t *testing.T) {
 	continued := "Nordwind continued"
 	Stop(Payload{SessionID: "acme", TurnID: "nordwind", StopHookActive: true, LastAssistantMessage: &continued}, cfg, logger)
 	again, later := byKind(t, sink.take())
-	assert.Empty(t, again, "a continuation must not replace the original turn or its parents")
+	require.Len(t, again, 1)
+	assert.Equal(t, first[0].ID, again[0].ID)
+	assert.Equal(t, first[0].Parents, again[0].Parents)
+	assert.Contains(t, string(again[0].Raw), continued)
 	require.Len(t, later, 1)
+	assert.NotEqual(t, compact[0].ID, later[0].ID)
 	assert.Equal(t, []string{first[0].ID}, later[0].Parents)
 	assert.Nil(t, fragment.LoadTolerant("acme", "nordwind", logger))
+	runTurn(t, "acme", "birke-next", path, cfg, logger)
+	next, repeated := byKind(t, sink.take())
+	require.Len(t, next, 1)
+	assert.Empty(t, next[0].Parents)
+	assert.Empty(t, repeated)
 }
 
 func TestClearFirstStopWithoutPrompt(t *testing.T) {
