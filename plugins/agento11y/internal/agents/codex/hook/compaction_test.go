@@ -987,3 +987,36 @@ func TestGenerationSinkOverridesShellEndpoints(t *testing.T) {
 	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
 	assert.Len(t, sink.take(), 1, "the export reaches the test server")
 }
+
+// Codex runs no Stop for an interrupted turn, so it is never exported. A
+// /compact after it must not take it as its parent; with no exported turn in
+// between, the compaction has none.
+func TestStopDoesNotParentACompactionToAnInterruptedTurn(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, turnLines("turn-1")...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	all := sink.take()
+
+	appendLines(t, transcript,
+		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-5.5"}}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"exec","call_id":"c-nordwind"}}`,
+		`{"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"turn-2","reason":"interrupted"}}`,
+	)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "acme", TurnID: "turn-2", TranscriptPath: transcript, Model: "gpt-5.5"}, cfg, logger)
+	appendLines(t, transcript, manualCompactionLines("turn-3", "resp_after_interrupt", "2026-11-02T10:00:00Z")...)
+	appendLines(t, transcript, turnLines("turn-4")...)
+	runTurn(t, "acme", "turn-4", transcript, cfg, logger)
+	gens := sink.take()
+	all = append(all, gens...)
+
+	turns, compactions := byKind(t, gens)
+	require.Len(t, turns, 1)
+	require.Len(t, compactions, 1)
+	assert.NotContains(t, compactions[0].Parents, mapper.GenerationID("acme", "turn-2"))
+	assert.Equal(t, []string{compactions[0].ID}, turns[0].Parents)
+	assertLinkGraph(t, all)
+}

@@ -679,7 +679,8 @@ type handledCompaction struct {
 //
 // It returns the compactions it handled and, in order, the ones a parent edge
 // may point to: sent now or exported before. A compaction whose predecessor in
-// a chain is not one of them continues from the turn before instead.
+// a chain is not one of them continues from the turn before instead, and one
+// whose turn before is never exported has no parent.
 func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) (handled []handledCompaction, linkable []codexlog.Compaction) {
 	if len(compactions) == 0 {
 		return nil, nil
@@ -712,6 +713,9 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		if c.PreviousKey != "" && !exported[c.PreviousKey] {
 			c.PreviousKey = ""
 		}
+		if c.PreviousKey == "" && c.PreviousTurnID != "" && !turnExported(frag.SessionID, c.PreviousTurnID, frag.TurnID, logger) {
+			c.PreviousTurnID = ""
+		}
 		h := hooks[c.TurnID]
 		mapped := mapper.MapCompaction(mapper.CompactionInputs{
 			Session:        frag,
@@ -735,6 +739,19 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		linkable = append(linkable, c)
 	}
 	return handled, linkable
+}
+
+// turnExported reports whether a turn is or will be exported, so a compaction
+// may take it as its parent: the turn being stopped, a turn waiting for a
+// retry, or one whose fragment is gone after its export. A fragment left
+// without a retry got no Stop, as an interrupted turn does, and is never
+// exported.
+func turnExported(sessionID, turnID, currentTurnID string, logger *log.Logger) bool {
+	if turnID == currentTurnID {
+		return true
+	}
+	f := fragment.LoadTolerant(sessionID, turnID, logger)
+	return f == nil || f.PendingRetry
 }
 
 // stateSince is when the session state began: the earlier of SessionStart's
