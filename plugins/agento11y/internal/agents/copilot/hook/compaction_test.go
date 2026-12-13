@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -739,4 +742,36 @@ func TestResumeWithoutTranscriptKeepsTurnNumbering(t *testing.T) {
 	require.Len(t, gens, 2)
 	assert.NotEqual(t, gens[0].ID, gens[1].ID)
 	assert.Equal(t, turnGenID(2), gens[1].ID)
+}
+
+// Copilot gives the sessionEnd hook 10 seconds (launch.go, hooks.json). A
+// backend that does not answer must not keep the compaction export past
+// that, or the hook is killed before it saves anything.
+func TestSessionEndCompactionExportStaysWithinHookTimeout(t *testing.T) {
+	_, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, transcriptPath, compactionTurn1[:3])
+	runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	appendTranscript(t, transcriptPath, compactionLines("ev-a", "2026-05-18T12:00:40Z", "2026-05-18T12:00:50Z", "cmp-slow-backend"))
+
+	release := make(chan struct{})
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		hanging.Close()
+	})
+	t.Setenv("SIGIL_ENDPOINT", hanging.URL)
+
+	began := time.Now()
+	endSession(cfg, logger, "2026-05-18T12:01:00Z")
+	assert.Less(t, time.Since(began), 9*time.Second, "sessionEnd ends inside the hook timeout")
+	carried := fragment.LoadSessionTolerant("sess", logger)
+	require.NotNil(t, carried)
+	assert.NotContains(t, carried.ExportedCompactions, "compaction:cmp-slow-backend", "an unconfirmed export is not counted as done")
 }

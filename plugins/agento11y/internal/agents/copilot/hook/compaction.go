@@ -357,6 +357,16 @@ func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, sent [
 	}
 }
 
+// Copilot kills the sessionEnd hook after 10 seconds (launch.go,
+// plugins/copilot/hooks.json). The compaction export at sessionEnd, from the
+// scan to the last shutdown, ends within sessionEndBudget, and the export and
+// flushes leave sessionEndCleanupReserve of it for the shutdowns. The rest of
+// the 10 seconds is for saving the state.
+const (
+	sessionEndBudget         = 7 * time.Second
+	sessionEndCleanupReserve = 2 * time.Second
+)
+
 // exportSessionEndCompactions exports the compactions written after the last
 // Stop. Copilot compacts in the background, so one can complete after the
 // session's last turn, when no Stop follows. It returns how far the
@@ -364,7 +374,10 @@ func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, sent [
 // carriedSession. The scan is nil when an export failed: the compaction is
 // not done then, and the resumed session reads it again from the old cursor.
 // It completed after the carried StartedAt, so the resume does not skip it.
+// What went out is saved as soon as the flush confirms it, so a hook killed
+// during the shutdowns does not send it again after a resume.
 func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []plannedCompaction) {
+	deadline := time.Now().Add(sessionEndBudget)
 	if session.CompactionScan == nil || session.CompactionScan.Path == "" {
 		return nil, nil
 	}
@@ -394,13 +407,13 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 		Model:          session.LastModel,
 		AgentVersion:   session.AgentVersion,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), stopExportTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(-sessionEndCleanupReserve))
 	defer cancel()
+	cleanupCtx, cleanupCancel := context.WithDeadline(context.Background(), deadline)
+	defer cleanupCancel()
 	providers := emit.SetupOTel(ctx, sessionID, logger)
 	if providers != nil {
 		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cleanupCancel()
 			if err := providers.Shutdown(cleanupCtx); err != nil {
 				logger.Printf("otel: shutdown: %v", err)
 			}
@@ -411,24 +424,25 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 		logger.Printf("sessionEnd: build client: %v", err)
 		return nil, nil
 	}
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		_ = client.Shutdown(cleanupCtx)
-	}()
+	defer func() { _ = client.Shutdown(cleanupCtx) }()
 	sent, allSent := emitCompactions(ctx, client, plan.items, frag, session, cfg, envconfig.Getenv("USER_ID"), logger)
 	if err := client.Flush(ctx); err != nil {
 		logger.Printf("sessionEnd: agento11y flush: %v", err)
 		return nil, nil
 	}
-	if providers != nil {
-		if err := providers.ForceFlush(); err != nil {
-			logger.Printf("sessionEnd: otel flush: %v", err)
-		}
-	}
+	scan := plan.scan
 	if !allSent {
 		// As in Stop: the keys keep the ones that went out from going twice.
-		return nil, sent
+		scan = nil
 	}
-	return plan.scan, sent
+	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		recordExport(s, sent, scan)
+		return true
+	}); err != nil {
+		logger.Printf("sessionEnd: save export state: %v", err)
+	}
+	if err := providers.ForceFlushContext(ctx); err != nil {
+		logger.Printf("sessionEnd: otel flush: %v", err)
+	}
+	return scan, sent
 }
