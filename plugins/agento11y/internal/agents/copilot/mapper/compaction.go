@@ -72,8 +72,12 @@ func MapCompaction(in CompactionInputs) Mapped {
 	modelName := c.Model
 	if modelName == "" {
 		// The SDK rejects an empty model name. The session's model is the best
-		// guess for which model summarized, and the metadata says so.
+		// guess for which model summarized, and the metadata says so: the
+		// turn's model, else the last one the session saw, as at sessionEnd.
 		modelName = strings.TrimSpace(frag.Model)
+		if modelName == "" && in.Session != nil {
+			modelName = strings.TrimSpace(in.Session.LastModel)
+		}
 		metadata["copilot.compaction.model_source"] = "session"
 	}
 	if modelName == "" {

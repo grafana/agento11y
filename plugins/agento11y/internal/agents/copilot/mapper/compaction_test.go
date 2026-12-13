@@ -237,3 +237,18 @@ func TestMapTurnParent(t *testing.T) {
 	plain := Map(Inputs{Fragment: basicFragment(), Now: fixedTime})
 	assert.Nil(t, plain.Generation.ParentGenerationIDs)
 }
+
+// A turn without a model of its own (its assistant message was not in the
+// transcript yet) still has the session's last known model, which sessionEnd
+// uses too.
+func TestMapCompactionFallsBackToSessionModel(t *testing.T) {
+	frag := compactionFragment()
+	frag.Model = ""
+	got := MapCompaction(CompactionInputs{
+		Compaction: transcript.Compaction{RequestID: "cmp-req-4", Trigger: "threshold", CompletedAt: "2026-05-18T12:00:00Z"},
+		Fragment:   frag,
+		Session:    &fragment.Session{SessionID: "sess-1", LastModel: "claude-sonnet-4.6"},
+	})
+	assert.Equal(t, agento11y.ModelRef{Provider: "anthropic", Name: "claude-sonnet-4.6"}, got.Generation.Model)
+	assert.Equal(t, "session", got.Generation.Metadata["copilot.compaction.model_source"])
+}
