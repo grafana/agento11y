@@ -118,7 +118,7 @@ func capturePrompt(p Payload, cfg config.Config, logger *log.Logger) {
 	if strings.TrimSpace(p.Prompt) != "" {
 		setConversationTitle(p.SessionID, p.Prompt, logger)
 	}
-	startSource := claimStartSource(p.SessionID, logger)
+	startSource := pendingStartSource(p.SessionID, logger)
 	if err := updateCommon(p, logger, func(f *fragment.Fragment) {
 		if cfg.ContentCapture != agento11y.ContentCaptureModeMetadataOnly {
 			f.Prompt = p.Prompt
@@ -131,19 +131,29 @@ func capturePrompt(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 }
 
-// claimStartSource hands the session's pending start source to the turn being
-// prompted, once, so only the session's first turn carries it.
-func claimStartSource(sessionID string, logger *log.Logger) string {
-	var src string
-	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
-		src = s.PendingStartSource
-		s.PendingStartSource = ""
-		return src != ""
-	}); err != nil {
-		logger.Printf("userPromptSubmit: claim start source: %v", err)
-		return ""
+// pendingStartSource is the session's start source still waiting for its
+// first exported turn. The turn being prompted carries it, and the Stop that
+// exports such a turn clears it (clearStartSource), so a first prompt that is
+// interrupted, and never exported, leaves it for the next turn.
+func pendingStartSource(sessionID string, logger *log.Logger) string {
+	if sess := fragment.LoadSessionTolerant(sessionID, logger); sess != nil {
+		return sess.PendingStartSource
 	}
-	return src
+	return ""
+}
+
+// clearStartSource clears the pending start source once a turn carrying it
+// was exported, so later turns do not.
+func clearStartSource(sessionID string, logger *log.Logger) {
+	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		if s.PendingStartSource == "" {
+			return false
+		}
+		s.PendingStartSource = ""
+		return true
+	}); err != nil {
+		logger.Printf("stop: clear start source: %v", err)
+	}
 }
 
 // PostCompact records the trigger and model Codex reports for a compaction,
@@ -411,6 +421,9 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 	markCompactionsExported(p.SessionID, handledCompactions, logger)
+	if frag.SessionStartSource != "" {
+		clearStartSource(p.SessionID, logger)
+	}
 	if err := fragment.Delete(p.SessionID, p.TurnID); err != nil {
 		logger.Printf("stop: delete fragment: %v", err)
 		return

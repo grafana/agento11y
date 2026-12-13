@@ -43,8 +43,8 @@ type Session struct {
 	// cleaned up or unreadable does not get again before its next turn.
 	CreatedAt string `json:"createdAt,omitempty"`
 	// PendingStartSource is the SessionStart source still to be stamped on
-	// the session's first turn. Only "clear" is kept: Codex starts a new
-	// session for /clear, and nothing else in the new session says so.
+	// the session's first exported turn. Only "clear" is kept: Codex starts a
+	// new session for /clear, and nothing else in the new session says so.
 	PendingStartSource string `json:"pendingStartSource,omitempty"`
 	// Compactions holds what the PostCompact hook reported, by turn id. An
 	// entry is dropped once the turn has no compaction left to export.

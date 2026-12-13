@@ -1020,3 +1020,25 @@ func TestStopDoesNotParentACompactionToAnInterruptedTurn(t *testing.T) {
 	assert.Equal(t, []string{compactions[0].ID}, turns[0].Parents)
 	assertLinkGraph(t, all)
 }
+
+// The /clear marker belongs to the first turn that is exported. An interrupted
+// first prompt gets no Stop, so the next turn carries the marker instead.
+func TestClearMarkerSurvivesAnInterruptedFirstTurn(t *testing.T) {
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "nordwind", Source: "clear", Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "nordwind", TurnID: "turn-1", Model: "gpt-5.5"}, cfg, logger)
+
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "nordwind", TurnID: "turn-2", Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "nordwind", TurnID: "turn-2"}, cfg, logger)
+	first := sink.take()
+	require.Len(t, first, 1)
+	assert.Equal(t, "clear", first[0].Metadata[mapper.MetaSessionStartSource])
+
+	UserPromptSubmit(context.Background(), io.Discard, Payload{HookEventName: "UserPromptSubmit", SessionID: "nordwind", TurnID: "turn-3", Model: "gpt-5.5"}, cfg, logger)
+	Stop(Payload{HookEventName: "Stop", SessionID: "nordwind", TurnID: "turn-3"}, cfg, logger)
+	second := sink.take()
+	require.Len(t, second, 1)
+	assert.NotContains(t, second[0].Metadata, mapper.MetaSessionStartSource)
+}
