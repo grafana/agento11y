@@ -95,7 +95,8 @@ func compactionGeneration(c transcript.Compaction, opts Options, r *redact.Redac
 		startedAt = completedAt.Add(-time.Duration(meta.DurationMs) * time.Millisecond)
 	}
 
-	tags := buildTags(line, line.IsSidechain, opts.ExtraTags, opts.ContentCapture)
+	// A subagent's boundary line need not say isSidechain; the read does.
+	tags := buildTags(line, line.IsSidechain || opts.Subagent, opts.ExtraTags, opts.ContentCapture)
 	if tags == nil {
 		tags = map[string]string{}
 	}

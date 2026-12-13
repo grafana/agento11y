@@ -588,3 +588,22 @@ func TestFirstHeldTurnToolResultsAndInterrupts(t *testing.T) {
 		t.Errorf("tool result quoting the marker: firstHeldTurn = %d, want it still held at 10", got)
 	}
 }
+
+// /compact, /clear and /exit run locally and get no answer from the model,
+// so a transcript that ends at their command line has nothing to wait for. A
+// slash command that goes to the model, such as a skill, still waits.
+func TestTailNeedsSettleOnCommandLines(t *testing.T) {
+	line := func(content string) transcript.Line {
+		msg, _ := json.Marshal(map[string]any{"role": "user", "content": content})
+		return transcript.Line{Type: "user", Message: msg, StartOffset: 100, EndOffset: 200}
+	}
+	for _, local := range []string{"/compact", "/clear", "/exit"} {
+		l := line("<command-name>" + local + "</command-name>\n<command-message>" + strings.TrimPrefix(local, "/") + "</command-message>\n<command-args></command-args>")
+		if tailNeedsSettle(l, 0) {
+			t.Errorf("%s: waits for an answer that never comes", local)
+		}
+	}
+	if !tailNeedsSettle(line("<command-name>/acme-review</command-name>\n<command-message>acme-review</command-message>\n<command-args></command-args>"), 0) {
+		t.Error("a slash command the model answers must still wait for the answer")
+	}
+}

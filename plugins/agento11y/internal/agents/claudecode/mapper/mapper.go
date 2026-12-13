@@ -537,7 +537,14 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 			if model == "" {
 				model = st.Model
 			}
-			gen := compactionGeneration(c, opts, r, lastMain, model)
+			parent := lastMain
+			if parent == compactionGenerationID(c.Boundary) {
+				// The state can still name this compaction as the last
+				// generation after its id left the capped exported list; it
+				// is never its own parent.
+				parent = ""
+			}
+			gen := compactionGeneration(c, opts, r, parent, model)
 			// A subagent's boundary line names no subagent type, so it takes
 			// the name of the subagent's turns rather than whatever the
 			// spawn call said.

@@ -325,3 +325,31 @@ func TestProcess_TurnAfterCompactionWhenLinesCarryAnotherSessionID(t *testing.T)
 		t.Fatalf("turn after the compaction has parents %v, want [%s]", second[0].ParentGenerationIDs, first[1].ID)
 	}
 }
+
+// A subagent's boundary line need not carry isSidechain; its compaction is
+// still tagged as a subagent's, like the subagent's turns.
+func TestProcess_SubagentCompactionIsTaggedSubagent(t *testing.T) {
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, manualBoundary, manualSummary)
+	gens, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true, Subagent: true}, nil)
+	c := gens[slices.IndexFunc(gens, IsCompaction)]
+	if c.Tags["subagent"] != "true" {
+		t.Errorf("subagent compaction tags = %v, want subagent=true", c.Tags)
+	}
+}
+
+// If the exported list no longer holds a compaction that the state still
+// names as the last generation, reading it again must not make it its own
+// parent.
+func TestProcess_CompactionIsNeverItsOwnParent(t *testing.T) {
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, manualBoundary, manualSummary)
+	st := &state.Session{}
+	first, _ := Process(lines, st, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
+	c := first[slices.IndexFunc(first, IsCompaction)]
+	replay := &state.Session{LastGenerationID: c.ID}
+	again, _ := Process(nil, replay, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
+	for _, g := range again {
+		if slices.Contains(g.ParentGenerationIDs, g.ID) {
+			t.Fatalf("generation %s is its own parent", g.ID)
+		}
+	}
+}

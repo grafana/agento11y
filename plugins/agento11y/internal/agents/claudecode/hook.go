@@ -596,10 +596,18 @@ func tailNeedsSettle(last transcript.Line, safeOffset int64) bool {
 }
 
 // localCommandRecord reports whether a user line is the output or caveat
-// Claude Code writes around a local command.
+// Claude Code writes around a local command, or the command line of one of
+// the local commands that end or reset a session's context: /compact, /clear
+// and /exit run in Claude Code and get no answer from the model. Other slash
+// commands, skills among them, go to the model and are not local.
 func localCommandRecord(text string) bool {
 	for _, prefix := range []string{"<local-command-stdout>", "<local-command-stderr>", "<local-command-caveat>"} {
 		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	for _, cmd := range []string{"/compact", "/clear", "/exit"} {
+		if strings.HasPrefix(text, "<command-name>"+cmd+"</command-name>") {
 			return true
 		}
 	}
