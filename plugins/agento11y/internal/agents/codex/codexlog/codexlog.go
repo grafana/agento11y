@@ -326,6 +326,10 @@ func ResolveSpawnLink(parentTranscriptPath, childSessionID string, opts ScanOpti
 	err := ScanRecords(parentTranscriptPath, opts, func(rec Record) (bool, error) {
 		switch rec.Type {
 		case "session_meta":
+			// A fork writes its own session_meta before the copied source history.
+			if parentSessionID != "" {
+				return false, nil
+			}
 			if meta, metaOK := ParseSessionMeta(rec.Payload); metaOK && meta.SessionID != "" {
 				parentSessionID = meta.SessionID
 			}

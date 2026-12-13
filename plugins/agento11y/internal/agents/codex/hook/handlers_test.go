@@ -642,6 +642,37 @@ func TestStopResolvesSubagentParentGeneration(t *testing.T) {
 	}
 }
 
+func TestStopLinksSubagentToForkTurn(t *testing.T) {
+	sink := newContinuationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	forkTranscript := writeHookTranscript(t,
+		`{"type":"session_meta","payload":{"id":"birke","forked_from_id":"acme"}}`,
+		`{"type":"session_meta","payload":{"id":"acme"}}`,
+		`{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"birke"}}`,
+		`{"type":"turn_context","payload":{"turn_id":"fork-turn"}}`,
+		`{"type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call-1"}}`,
+		`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"{\"agent_id\":\"lumen\"}"}}`,
+	)
+	childTranscript := writeHookTranscript(t,
+		`{"type":"session_meta","payload":{"id":"lumen","thread_source":"subagent","source":{"subagent":{"thread_spawn":{"parent_thread_id":"birke","depth":1}}}}}`,
+	)
+
+	SessionStart(Payload{SessionID: "birke", Source: "fork", TranscriptPath: forkTranscript}, cfg, logger)
+	forkTurn := Payload{SessionID: "birke", TurnID: "fork-turn"}
+	UserPromptSubmit(t.Context(), io.Discard, forkTurn, cfg, logger)
+	SessionStart(Payload{SessionID: "lumen", Source: "startup", TranscriptPath: childTranscript}, cfg, logger)
+	runTurn(t, "lumen", "child-turn", childTranscript, cfg, logger)
+	child := sink.take()
+	require.Len(t, child, 1)
+
+	Stop(forkTurn, cfg, logger)
+	fork := sink.take()
+	require.Len(t, fork, 1)
+	require.Equal(t, mapper.GenerationID("birke", "fork-turn"), fork[0].ID)
+	require.Equal(t, []string{fork[0].ID}, child[0].Parents)
+}
+
 func TestStopTagsDesktopOriginator(t *testing.T) {
 	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
