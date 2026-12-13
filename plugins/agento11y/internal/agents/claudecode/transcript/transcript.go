@@ -277,12 +277,13 @@ func (t *Titles) noteSummary(line Line) {
 		return
 	}
 	if text == "" {
+		var parts []string
 		for _, b := range blocks {
 			if b.Type == "text" && b.Text != "" {
-				text = b.Text
-				break
+				parts = append(parts, b.Text)
 			}
 		}
+		text = strings.Join(parts, "\n")
 	}
 	last.Summary = text
 }

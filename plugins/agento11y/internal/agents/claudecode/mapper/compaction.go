@@ -1,6 +1,7 @@
 package mapper
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -38,6 +39,37 @@ func IsCompaction(gen agento11y.Generation) bool {
 	return gen.Tags[CallKindTag] == CallKindCompaction
 }
 
+// RestoreLastTurn handles checkpoints from before the hook saved turn IDs.
+// Look back only on the first compaction after an upgrade. Usually the last
+// line before the offset is the answer, but a child can end in user records.
+func RestoreLastTurn(path string, st *state.Session, opts Options) {
+	if st.Offset == 0 || st.LastGenerationID != "" || len(opts.Titles.Compactions) == 0 {
+		return
+	}
+	for size := int64(64 << 10); ; size *= 2 {
+		start := max(0, st.Offset-size)
+		lines, _, err := transcript.ReadComplete(path, start)
+		if err != nil {
+			return
+		}
+		for _, line := range slices.Backward(lines) {
+			if line.EndOffset > st.Offset || line.Type != "assistant" || line.IsSidechain && !opts.Subagent {
+				continue
+			}
+			var msg transcript.AssistantMessage
+			if json.Unmarshal(line.Message, &msg) == nil && msg.Usage.OutputTokens > 0 {
+				st.LastGenerationID = generationID(line)
+				st.LastModel = msg.Model
+				st.LastAgentName = lineAgentName(line, opts.agent())
+				return
+			}
+		}
+		if start == 0 {
+			return
+		}
+	}
+}
+
 // compactionQueue hands out the compactions of one Process call in file
 // order, so each lands between the turns it sat between in the transcript.
 type compactionQueue struct {
@@ -50,7 +82,7 @@ type compactionQueue struct {
 func newCompactionQueue(all []transcript.Compaction, st *state.Session) compactionQueue {
 	var q compactionQueue
 	for _, c := range all {
-		if c.Boundary.StartOffset < st.Offset {
+		if c.Boundary.StartOffset < max(st.Offset, st.Compaction.End) {
 			continue
 		}
 		if slices.Contains(st.ExportedCompactions, compactionGenerationID(c.Boundary)) {
@@ -192,12 +224,10 @@ func compactionIDFor(sessionID, key string) string {
 // pendingCompactionParent returns the compaction the next turn descends from
 // when the last generation an earlier run exported was a compaction: /compact
 // right before quitting goes out at SessionEnd, and the turn after it only in
-// the run after a resume. The state keeps no flag for it; LastGenerationID
-// names a compaction exactly when it is one of ExportedCompactions, which
-// holds generation ids so the check does not depend on which session id the
-// hook or the transcript lines carry.
+// the run after a resume. The recent list also covers state
+// written before there was a separate compaction checkpoint.
 func pendingCompactionParent(st *state.Session) string {
-	if st.LastGenerationID != "" && slices.Contains(st.ExportedCompactions, st.LastGenerationID) {
+	if st.Compaction.Pending || slices.Contains(st.ExportedCompactions, st.LastGenerationID) {
 		return st.LastGenerationID
 	}
 	return ""
@@ -219,10 +249,9 @@ func noteStartSource(gen *agento11y.Generation, st *state.Session) {
 	st.StartSourceExported = true
 }
 
-// maxExportedCompactions bounds the remembered compaction ids. Only a
-// compaction after the last turn of a transcript is ever read twice, so the
-// newest ones suffice; the list is shared by the session transcript and its
-// subagents, and the cap keeps a very long session's state small.
+// maxExportedCompactions bounds the remembered compaction ids. The list is
+// shared across transcripts. Each transcript also keeps its own checkpoint
+// so eviction cannot cause a replay or lose the next turn's parent.
 const maxExportedCompactions = 256
 
 func rememberCompaction(ids []string, id string) []string {

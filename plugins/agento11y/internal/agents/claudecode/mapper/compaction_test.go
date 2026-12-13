@@ -1,6 +1,7 @@
 package mapper
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -351,5 +352,38 @@ func TestProcess_CompactionIsNeverItsOwnParent(t *testing.T) {
 		if slices.Contains(g.ParentGenerationIDs, g.ID) {
 			t.Fatalf("generation %s is its own parent", g.ID)
 		}
+	}
+}
+
+func TestProcessCompactionReplayAfterCacheEviction(t *testing.T) {
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, compactBoundary, compactSummary, manualBoundary, manualSummary, compactAssistant2)
+	st := &state.Session{}
+	opts := Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}
+	first, _ := Process(lines[:1], st, opts, nil)
+	if len(first) != 3 {
+		t.Fatalf("want turn and two compactions, got %d generations", len(first))
+	}
+	// A busy child can fill the recent list before the parent resumes.
+	child := state.Session{ExportedCompactions: st.ExportedCompactions}
+	for i := range maxExportedCompactions + 1 {
+		c := titles.Compactions[0]
+		c.Boundary.StartOffset = int64(i)
+		c.Boundary.EndOffset = int64(i + 1)
+		c.Boundary.UUID = fmt.Sprintf("birke-%d", i)
+		Process(nil, &child, Options{SessionID: "sess-c", Subagent: true, TrailingCompactions: true, Titles: transcript.Titles{Compactions: []transcript.Compaction{c}}}, nil)
+	}
+	st.ExportedCompactions = child.ExportedCompactions
+	next, _ := Process(lines[1:], st, opts, nil)
+	if len(next) != 1 || !slices.Equal(next[0].ParentGenerationIDs, []string{first[2].ID}) {
+		t.Fatalf("want one answer parented to the last compaction, got %+v", next)
+	}
+}
+
+func TestProcessCompactionSummaryTextBlocks(t *testing.T) {
+	summary := `{"type":"user","isCompactSummary":true,"message":{"content":[{"type":"text","text":"Acme"},{"type":"text","text":"Nordwind"}]}}`
+	lines, _, titles := readCompactionFixture(t, compactBoundary, summary, compactAssistant2)
+	gens, _ := Process(lines, &state.Session{}, Options{SessionID: "acme", Titles: titles}, nil)
+	if got := gens[0].Output[0].Parts[0].Text; got != "Acme\nNordwind" {
+		t.Fatalf("incomplete summary %q", got)
 	}
 }

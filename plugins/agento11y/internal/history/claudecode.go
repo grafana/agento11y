@@ -137,11 +137,10 @@ func (c *claudeImporter) Preview(ctx context.Context, path string) (SessionPrevi
 	return p, true, nil
 }
 
-// claudeAssistantTypeMarker and claudeRequestIDMarker are what a preview counts
-// to estimate turns. Claude Code writes compact JSON with no spaces, so a byte
-// scan finds both fields without decoding the line. That is what holds
-// discovery over 14,507 transcripts to a few seconds.
+// A preview counts requests and compactions. Claude Code writes compact
+// JSON with no spaces, so a byte scan finds both without decoding each line.
 var (
+	claudeCompactionMarker    = []byte(`"subtype":"compact_boundary"`)
 	claudeAssistantTypeMarker = []byte(`"type":"assistant"`)
 	claudeRequestIDMarker     = []byte(`"requestId":"`)
 )
@@ -158,6 +157,9 @@ func countClaudeTurns(lines [][]byte) int {
 	seen := map[string]bool{}
 	for _, raw := range lines {
 		if !bytes.Contains(raw, claudeAssistantTypeMarker) {
+			if bytes.Contains(raw, claudeCompactionMarker) && bytes.Contains(raw, []byte(`"type":"system"`)) {
+				n++
+			}
 			continue
 		}
 		id := claudeRequestIDValue(raw)
@@ -288,7 +290,8 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 			// own (sidechain) prompts.
 			sub := *st
 			// A subagent's compactions link to its own turns, never the parent's.
-			sub.LastGenerationID, sub.LastModel = "", ""
+			sub.LastGenerationID, sub.LastModel, sub.LastAgentName = "", "", ""
+			sub.Compaction = state.CompactionProgress{}
 			// Only the subagent's compactions: its title lines are not the
 			// session's title.
 			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{Compactions: subTitles.Compactions}))
@@ -414,6 +417,7 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 	// CoalesceSession, not Coalesce: an imported transcript is complete, so the
 	// trailing assistant turn is kept instead of being held back for a next
 	// read that never comes.
+	titles.Compactions = subagent.DropCoveredCompactions(titles.Compactions, files, sourcePath)
 	coalesced := subagent.DropCoveredSidechain(mapper.CoalesceSession(lines), files, sourcePath)
 	// The discarded map holds each tool result's arrival time, which the live
 	// hook uses to time separate tool spans. An import emits none: tool activity

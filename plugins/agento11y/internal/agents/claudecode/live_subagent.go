@@ -151,12 +151,13 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 		// The subagent's compactions are filtered and linked against its own
 		// transcript: its exported offset, its last turn and model.
 		subSt.Offset = st.SubagentOffsets[key]
+		subSt.Compaction = st.SubagentCompactions[key]
 		subSt.LastGenerationID = st.SubagentLastGenerations[key]
 		subSt.LastModel = st.SubagentLastModels[key]
 		subSt.LastAgentName = st.SubagentLastAgents[key]
 		subSt.ExportedCompactions = slices.Clone(st.ExportedCompactions)
 		subOpts := opts
-		subOpts.Titles = transcript.Titles{Compactions: item.compactions}
+		subOpts.Titles = transcript.Titles{Compactions: subagent.DropCoveredCompactions(item.compactions, files, item.path)}
 		subOpts.Subagent = true
 		// When the whole file is consumed the offset moves to its end, so a
 		// compaction after its last turn has no later read either.
@@ -169,11 +170,21 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 			// turn waits with it, so the two keep their order on a resumed
 			// read. ExportedCompactions keeps that read from sending one twice.
 			subOpts.CompactionsBefore = firstHeldTurn(raw, next)
+			if finished, end := interruptedPrefix(raw, next, subOpts.CompactionsBefore, subOpts.Titles.Compactions); end > next {
+				lines, next = uncoveredToolLines(finished, files, item.path), end
+			}
 		}
 		subOpts.GenerationSources = map[int]transcript.Line{}
 		subOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(files))
+		mapper.RestoreLastTurn(item.path, &subSt, subOpts)
 		gens, _ := mapper.Process(lines, &subSt, subOpts, r)
 		st.ExportedCompactions = subSt.ExportedCompactions
+		if subSt.Compaction.End > 0 {
+			if st.SubagentCompactions == nil {
+				st.SubagentCompactions = map[string]state.CompactionProgress{}
+			}
+			st.SubagentCompactions[key] = subSt.Compaction
+		}
 		// Remember the last turn under the ID it is exported with: Unique may
 		// rename it, and a compaction in the next hook links to that ID.
 		last := lastGenerationIndex(gens, subSt.LastGenerationID)
@@ -201,19 +212,38 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 	var out []agento11y.Generation
 	var associated [][]*state.PendingTool
 	for i, p := range mapped[1:] {
-		// Directory-only results for non-agent filenames are remembered by
-		// FileKey. Keep that scoped link; ParentMap's agent-ID lookup misses it.
-		if len(p.Gens) > 0 && subagent.AgentIDFromPath(p.Path) == "" {
-			if parent := st.SubagentParents[subagent.FileKey(p.Path)]; parent != "" && len(p.Gens[0].ParentGenerationIDs) == 0 {
-				p.Gens[0].ParentGenerationIDs = []string{parent}
-			}
-		}
 		subagent.Finalize(p.Path, p.Gens, parents, input.SessionID, base)
 		associated = append(associated, associateTools(st, p.Path, sources[i+1], p.Gens)...)
 		out = append(out, p.Gens...)
 	}
 	rememberToolChildren(st, base)
 	return out, associated
+}
+
+// A later whole-file read would export an interrupted assistant without
+// a stop reason. Finish it before its compaction now, leaving any following
+// prompt or result for the resume. Include results when inferring tool_use.
+func interruptedPrefix(raw []transcript.Line, next, held int64, cs []transcript.Compaction) ([]transcript.Line, int64) {
+	for _, c := range slices.Backward(cs) {
+		if c.Boundary.StartOffset >= held {
+			continue
+		}
+		if c.Boundary.StartOffset <= next {
+			break
+		}
+		end := 0
+		for end < len(raw) && raw[end].StartOffset < c.Boundary.StartOffset {
+			end++
+		}
+		finished := mapper.CoalesceSession(raw[:end])
+		for i, l := range slices.Backward(finished) {
+			if l.Type == "assistant" && l.EndOffset > next {
+				return finished[:i+1], l.EndOffset
+			}
+		}
+		break
+	}
+	return nil, next
 }
 
 // firstHeldTurn returns the offset of the first assistant line at or after
@@ -253,12 +283,20 @@ func firstHeldTurn(raw []transcript.Line, next int64) int64 {
 	return held
 }
 
+func isInterruptMarker(text string) bool {
+	switch strings.TrimSpace(text) {
+	case "[Request interrupted by user]", "[Request interrupted by user for tool use]":
+		return true
+	}
+	return false
+}
+
 // endsExchange reports whether a user line ends the assistant turn before it:
 // a prompt, or the marker Claude Code writes when the user interrupts, also
 // inside a tool result. A plain tool result and compaction or local-command
 // bookkeeping do not.
 func endsExchange(line transcript.Line) bool {
-	if compactionBookkeeping(line) {
+	if line.IsCompactSummary || line.IsMeta {
 		return false
 	}
 	var msg transcript.UserMessage
@@ -268,6 +306,9 @@ func endsExchange(line transcript.Line) bool {
 	text, blocks, err := transcript.ParseUserContent(msg.Content)
 	if err != nil {
 		return true
+	}
+	if localCommandRecord(text, blocks) || strings.HasPrefix(text, "<command-name>") {
+		return false
 	}
 	if strings.TrimSpace(text) != "" {
 		return true
@@ -281,33 +322,12 @@ func endsExchange(line transcript.Line) bool {
 		case "tool_result":
 			// The marker is the whole result Claude Code writes for an
 			// interrupted tool call; a result that only quotes it is not one.
-			if strings.HasPrefix(strings.TrimSpace(b.Content()), interruptMarker) {
+			if isInterruptMarker(b.Content()) {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-// interruptMarker starts the text Claude Code writes when the user
-// interrupts a turn or a tool call.
-const interruptMarker = "[Request interrupted by user"
-
-// compactionBookkeeping reports whether a user line is one Claude Code writes
-// around a compaction or a local command rather than a new exchange.
-func compactionBookkeeping(line transcript.Line) bool {
-	if line.IsCompactSummary || line.IsMeta {
-		return true
-	}
-	var msg transcript.UserMessage
-	if json.Unmarshal(line.Message, &msg) != nil {
-		return false
-	}
-	text, _, err := transcript.ParseUserContent(msg.Content)
-	if err != nil {
-		return false
-	}
-	return localCommandRecord(text) || strings.HasPrefix(text, "<command-name>")
 }
 
 // lastGenerationIndex returns the index of the last generation with id, or -1.

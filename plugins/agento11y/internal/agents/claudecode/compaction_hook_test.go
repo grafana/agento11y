@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
 func TestHookClearLinksTheNewSession(t *testing.T) {
@@ -605,5 +607,169 @@ func TestTailNeedsSettleOnCommandLines(t *testing.T) {
 	}
 	if !tailNeedsSettle(line("<command-name>/acme-review</command-name>\n<command-message>acme-review</command-message>\n<command-args></command-args>"), 0) {
 		t.Error("a slash command the model answers must still wait for the answer")
+	}
+}
+
+const acmeBoundary = `{"type":"system","subtype":"compact_boundary","sessionId":"` + liveReviewSession + `","uuid":"acme","timestamp":"2025-06-01T12:00:10Z"}` + "\n"
+const acmeSummary = `{"type":"user","sessionId":"` + liveReviewSession + `","parentUuid":"acme","isCompactSummary":true,"message":{"content":"Acme summary"}}` + "\n"
+
+// Capture the SDK wire payload in memory, including across hook invocations.
+type compactionExports struct {
+	gens []exportedGeneration
+	body bytes.Buffer
+}
+
+func (e *compactionExports) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer r.Body.Close()
+	w := httptest.NewRecorder()
+	var batch struct {
+		Generations []exportedGeneration `json:"generations"`
+	}
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &batch); err != nil {
+		return nil, err
+	}
+	e.body.Write(data)
+	e.gens = append(e.gens, batch.Generations...)
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	acceptGenerationExport(w, r)
+	return w.Result(), nil
+}
+
+func compactionEnv(t *testing.T) (string, *compactionExports) {
+	t.Helper()
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	old := http.DefaultTransport
+	exports := &compactionExports{}
+	http.DefaultTransport = exports
+	t.Cleanup(func() { http.DefaultTransport = old })
+	setHookExportEnv(t, "https://acme.invalid")
+	return filepath.Join(t.TempDir(), liveReviewSession+".jsonl"), exports
+}
+
+func TestCompactionCommandVariants(t *testing.T) {
+	for _, content := range []any{
+		slashRecord("/compact"), slashRecord("/clear"), slashRecord("/exit"),
+		[]any{map[string]any{"type": "text", "text": slashRecord("/compact")}},
+		[]any{map[string]any{"type": "text", "text": "<local-command-stdout>Acme</local-command-stdout>"}},
+	} {
+		var line transcript.Line
+		if err := json.Unmarshal([]byte(slashUserLine(liveReviewSession, "acme", "", hookFixtureTimestamp, false, content)), &line); err != nil {
+			t.Fatal(err)
+		}
+		line.StartOffset, line.EndOffset = 20, 30
+		held := transcript.Line{Type: "assistant", StartOffset: 10, EndOffset: 20}
+		if tailNeedsSettle(line, 0) {
+			t.Errorf("local command waits for an answer: %v", content)
+		}
+		if firstHeldTurn([]transcript.Line{held, line}, 0) != 10 {
+			t.Errorf("local command released a held turn: %v", content)
+		}
+	}
+}
+
+func TestHookInterruptedChildBeforeCompaction(t *testing.T) {
+	const marker = "[Request interrupted by user for tool use]"
+	for _, result := range []string{marker, marker + "\nAcme output"} {
+		t.Run(result, func(t *testing.T) {
+			path, exports := compactionEnv(t)
+			liveReviewPut(t, path, "")
+			child := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "agent-birke.jsonl")
+			call := strings.Replace(buildHookAssistantToolUseJSONLAt(liveReviewSession, "birke", "lumen", "Read", hookFixtureTimestamp), `"stop_reason":"tool_use"`, `"stop_reason":null`, 1)
+			prefix := call + "\n" + buildHookToolResultJSONL(liveReviewSession, "lumen", result) + "\n" + acmeBoundary + acmeSummary
+			next := buildHookAssistantJSONL(liveReviewSession, "nordwind", "end_turn", "Acme", 8)
+			liveReviewPut(t, child, prefix+next[:10])
+			liveReviewHook(t, path, "SessionEnd")
+			if result != marker && len(exports.gens) != 0 {
+				t.Error("tool output starting with the marker released a held call")
+			}
+			if result == marker && len(exports.gens) != 2 {
+				t.Errorf("want interrupted call and compaction together, got %d generations", len(exports.gens))
+			}
+			liveReviewPut(t, child, prefix+next+"\n")
+			liveReviewHook(t, path, "Stop")
+			liveReviewHook(t, path, "SessionEnd")
+			gens := exports.gens
+			if len(gens) != 3 || !slices.Equal(gens[1].ParentGenerationIDs, []string{gens[0].ID}) ||
+				!slices.Equal(gens[2].ParentGenerationIDs, []string{gens[1].ID}) {
+				t.Fatalf("wrong chain on resume: %+v", gens)
+			}
+			if _, out := gens[0].usageTokens(); out != 7 {
+				t.Error("first generation was not the tool call")
+			}
+		})
+	}
+}
+
+func TestHookSummaryCannotEmitSkillMetadata(t *testing.T) {
+	path, exports := compactionEnv(t)
+	t.Setenv("AGENTO11Y_CONTENT_CAPTURE_MODE", "metadata_only")
+	rec := installGlobalSpanRecorder(t)
+	summary := strings.Replace(acmeSummary, `"parentUuid"`, `"timestamp":"2025-06-01T12:00:00Z","uuid":"birke","parentUuid"`, 1)
+	summary = strings.Replace(summary, "Acme summary", "<command-name>/nordwind</command-name>", 1)
+	liveReviewPut(t, path, acmeBoundary+summary+slashUserLine(liveReviewSession, "lumen", "birke", hookFixtureTimestamp, true, "Base directory for this skill: Acme")+"\n"+buildHookAssistantJSONL(liveReviewSession, "acme-2", "end_turn", "Acme reply", 8)+"\n")
+	liveReviewHook(t, path, "Stop")
+	if len(exports.gens) != 2 || strings.Contains(exports.body.String(), "nordwind") || strings.Contains(exports.body.String(), "Acme reply") {
+		t.Error("unexpected metadata_only generation payload")
+	}
+	for _, span := range rec.Ended() {
+		if spanAttr(span, "gen_ai.skill.name") == "nordwind" {
+			t.Error("compact summary leaked as a skill name")
+		}
+	}
+}
+
+func TestHookCompactionAfterOffsetOnlyCheckpoint(t *testing.T) {
+	path, exports := compactionEnv(t)
+	child := filepath.Join(strings.TrimSuffix(path, ".jsonl"), "subagents", "agent-birke.jsonl")
+	mainTurn := buildHookAssistantJSONL(liveReviewSession, "acme", "end_turn", "Acme", 5) + "\n"
+	childTurn := buildHookSidechainAssistantLine(liveReviewSession, "birke", "birke", "lumen", "end_turn", []any{map[string]any{"type": "text", "text": "Nordwind"}}, 7) + "\n"
+	liveReviewPut(t, path, mainTurn)
+	liveReviewPut(t, child, childTurn)
+	liveReviewHook(t, path, "Stop")
+	// Earlier releases checkpointed offsets without storing turn IDs.
+	st := state.Load(liveReviewSession)
+	if err := state.Save(liveReviewSession, state.Session{Offset: st.Offset, SubagentOffsets: st.SubagentOffsets, Tools: st.Tools}); err != nil {
+		t.Fatal(err)
+	}
+	liveReviewPut(t, path, mainTurn+acmeBoundary+acmeSummary)
+	liveReviewPut(t, child, childTurn+strings.Replace(acmeBoundary, "acme", "birke", 1))
+	liveReviewHook(t, path, "SessionEnd")
+	gens := exports.gens
+	if len(gens) != 4 || !slices.Equal(gens[2].ParentGenerationIDs, []string{gens[0].ID}) ||
+		!slices.Equal(gens[3].ParentGenerationIDs, []string{gens[1].ID}) || gens[3].AgentName != gens[1].AgentName {
+		t.Fatalf("compactions lost their pre-upgrade parents: %+v", gens)
+	}
+}
+
+func TestSessionEndLocalCommandWaitsForHeldTurn(t *testing.T) {
+	path, exports := compactionEnv(t)
+	original, window := readLiveComplete, transcriptSettleWindow
+	t.Cleanup(func() { readLiveComplete, transcriptSettleWindow = original, window })
+	transcriptSettleWindow = time.Second
+	command := "<command-message>compact</command-message>\n<command-name>/compact</command-name>"
+	tail := "\n" + acmeBoundary + acmeSummary + slashUserLine(liveReviewSession, "birke", "", hookFixtureTimestamp, false, command) + "\n"
+	prefix := buildHookAssistantJSONL(liveReviewSession, "lumen", "", "Acme", 5) + tail
+	liveReviewPut(t, path, prefix)
+	// The next poll sees the interrupt. Only that marker can release the compaction.
+	reads := 0
+	readLiveComplete = func(path string, offset int64) ([]transcript.Line, int64, transcript.Titles, error) {
+		lines, pos, titles, err := original(path, offset)
+		reads++
+		if reads == 1 {
+			liveReviewPut(t, path, prefix+buildHookUserJSONL(liveReviewSession, "[Request interrupted by user]")+"\n")
+		}
+		return lines, pos, titles, err
+	}
+	liveReviewHook(t, path, "SessionEnd")
+	if reads != 2 {
+		t.Errorf("SessionEnd took %d reads, want it to settle on the interrupt", reads)
+	}
+	if len(exports.gens) != 1 {
+		t.Fatalf("SessionEnd missed the interrupt after a local command, got %d generations", len(exports.gens))
 	}
 }

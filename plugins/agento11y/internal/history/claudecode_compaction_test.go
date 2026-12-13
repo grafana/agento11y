@@ -156,3 +156,69 @@ func TestClaudeImportSubagentCompaction(t *testing.T) {
 		t.Errorf("subagent's next turn parents = %v, want the compaction", p)
 	}
 }
+
+func TestClaudeImportMirroredCompaction(t *testing.T) {
+	root, sid := t.TempDir(), "acme"
+	parent := filepath.Join(root, sid+".jsonl")
+	child := filepath.Join(root, sid, "subagents", "agent-birke.jsonl")
+	turn := func(id string) string {
+		return claudeAssistantLine(sid, "acme", "2026-01-10T12:00:10Z", id, "Nordwind", nil)
+	}
+	side := strings.ReplaceAll(turn("birke-1")+claudeCompactionLine(sid, "2026-01-10T12:00:20Z", "lumen", "auto")+turn("birke-2"), `"sessionId"`, `"isSidechain":true,"agentId":"birke","sessionId"`)
+	writeFile(t, parent, turn("acme-1")+side+turn("acme-2"))
+	writeFile(t, child, side)
+	imp := claudeImporterAt(root)
+	preview, _, err := imp.Preview(context.Background(), parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gens := collectTurns(t, imp, preview)
+	if len(gens) != 5 || gens[3].Source.SourcePath != child || !claudemapper.IsCompaction(gens[3].Gen) ||
+		len(gens[3].Gen.ParentGenerationIDs) != 1 || gens[3].Gen.ParentGenerationIDs[0] != gens[2].Gen.ID ||
+		len(gens[1].Gen.ParentGenerationIDs) != 0 {
+		t.Fatal("expected two independent main turns and a child turn, compaction and answer")
+	}
+}
+
+func TestClaudeImportChildCannotParentItsOwnCompaction(t *testing.T) {
+	root, sid := t.TempDir(), "acme"
+	parent := filepath.Join(root, sid+".jsonl")
+	child := filepath.Join(root, sid, "subagents", "agent-birke.jsonl")
+	writeFile(t, parent, claudeAssistantLine(sid, "acme", "2026-01-10T12:00:10Z", "acme-1", "Nordwind", nil))
+	call := claudeLine(map[string]any{
+		"type": "assistant", "sessionId": sid, "requestId": "birke-1", "timestamp": "2026-01-10T12:00:30Z",
+		"message": map[string]any{
+			"model": "lumen", "stop_reason": "tool_use", "usage": map[string]any{"output_tokens": 5},
+			"content": []map[string]any{{"type": "tool_use", "name": "Agent", "id": "lumen", "input": map[string]any{}}},
+		},
+	})
+	// A nested agent reports the directory it shares with its caller.
+	writeFile(t, child, claudeCompactionLine(sid, "2026-01-10T12:00:20Z", "birke", "auto")+call+
+		claudeToolResultLine(sid, "lumen", "Transcript dir: "+filepath.Dir(child)))
+	imp := claudeImporterAt(root)
+	preview, _, err := imp.Preview(context.Background(), parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gens := collectTurns(t, imp, preview)
+	if len(gens) != 3 || len(gens[1].Gen.ParentGenerationIDs) != 0 || len(gens[2].Gen.ParentGenerationIDs) != 1 || gens[2].Gen.ParentGenerationIDs[0] != gens[1].Gen.ID {
+		t.Fatal("a child compaction cannot point forward to the turn that follows it")
+	}
+}
+
+func TestClaudePreviewCountsCompactions(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "acme.jsonl")
+	writeFile(t, path, claudeAssistantLine("acme", "birke", "2026-01-10T12:00:00Z", "lumen", "Acme", nil)+
+		claudeCompactionLine("acme", "2026-01-10T12:00:10Z", "birke", "manual"))
+	writeFile(t, filepath.Join(root, "acme", "subagents", "agent-birke.jsonl"),
+		claudeCompactionLine("acme", "2026-01-10T12:00:20Z", "nordwind", "auto"))
+	imp := claudeImporterAt(root)
+	preview, _, err := imp.Preview(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(collectTurns(t, imp, preview)); preview.TurnCount != n || n != 3 {
+		t.Fatalf("preview counted %d turns, import produced %d, want 3", preview.TurnCount, n)
+	}
+}

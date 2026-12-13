@@ -267,3 +267,22 @@ func toolResultLine(t *testing.T, toolUseID, content string) transcript.Line {
 	}
 	return transcript.Line{Type: "user", Message: raw}
 }
+
+func TestFinalizeRejectsCircularSpawnLinks(t *testing.T) {
+	parents := ParentMap(nil, Refs{}).WithFallback(map[string]string{"acme": "birke-turn", "birke": "acme-turn"}, nil)
+	first := []agento11y.Generation{{ID: "acme-compact"}, {ID: "acme-turn", ParentGenerationIDs: []string{"acme-compact"}}}
+	next := []agento11y.Generation{{ID: "birke-compact"}, {ID: "birke-turn", ParentGenerationIDs: []string{"birke-compact"}}}
+	Finalize("agent-acme.jsonl", first, parents, "lumen", "nordwind")
+	Finalize("agent-birke.jsonl", next, parents, "lumen", "nordwind")
+	if len(first[0].ParentGenerationIDs) > 0 && len(next[0].ParentGenerationIDs) > 0 {
+		t.Fatal("inferred spawn links closed a cycle through both compactions")
+	}
+}
+
+func TestCompactSummaryCannotCompleteChild(t *testing.T) {
+	line := toolResultLine(t, "acme", "agentId: birke")
+	line.IsCompactSummary = true
+	if CompletedKeys([]transcript.Line{line}, []string{"agent-birke.jsonl"})["birke"] {
+		t.Fatal("summary marked a running child complete")
+	}
+}

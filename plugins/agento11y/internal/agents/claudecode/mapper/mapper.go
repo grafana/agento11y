@@ -459,7 +459,7 @@ func groupAnswered(group []transcript.Line, answered map[string]bool) bool {
 func toolResultIDs(lines []transcript.Line) map[string]bool {
 	ids := map[string]bool{}
 	for _, line := range lines {
-		if line.Type != "user" {
+		if line.Type != "user" || line.IsCompactSummary {
 			continue
 		}
 		var msg transcript.UserMessage
@@ -552,6 +552,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 				gen.AgentName = lastAgent
 			}
 			gens = append(gens, gen)
+			st.Compaction.End = c.Boundary.EndOffset
 			st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, gen.ID)
 			lastMain = gen.ID
 			pendingParent = gen.ID
@@ -625,6 +626,7 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 	st.LastGenerationID = lastMain
 	st.LastModel = lastModel
 	st.LastAgentName = lastAgent
+	st.Compaction.Pending = pendingParent != ""
 	if len(gens) > 0 && !opts.Subagent {
 		noteStartSource(&gens[0], st)
 	}

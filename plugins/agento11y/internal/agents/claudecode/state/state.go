@@ -48,6 +48,9 @@ type Session struct {
 	LastGenerationID string `json:"last_generation_id,omitempty"`
 	LastModel        string `json:"last_model,omitempty"`
 	LastAgentName    string `json:"last_agent_name,omitempty"`
+	// Compaction progress can run ahead of Offset on SessionEnd.
+	Compaction          CompactionProgress            `json:"compaction,omitzero"`
+	SubagentCompactions map[string]CompactionProgress `json:"subagent_compactions,omitempty"`
 	// ExportedCompactions lists the generation ids of compactions already
 	// exported, from the session transcript and its subagents. A
 	// compaction after the last turn is exported at SessionEnd without moving
@@ -66,6 +69,12 @@ type Session struct {
 	StartSource         string `json:"start_source,omitempty"`
 	PreviousSessionID   string `json:"previous_session_id,omitempty"`
 	StartSourceExported bool   `json:"start_source_exported,omitempty"`
+}
+
+// CompactionProgress survives eviction from the shared recent-ID list.
+type CompactionProgress struct {
+	End     int64 `json:"end"`
+	Pending bool  `json:"pending,omitempty"`
 }
 
 func dir() string {
