@@ -92,7 +92,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	session := fragment.LoadSessionTolerant(sessionID, logger)
 	var carry *fragment.Session
 	if session != nil {
-		scan, sent := exportSessionEndCompactions(sessionID, session, p.TranscriptPath(), cfg, logger)
+		scan, sent := exportSessionEndCompactions(p, session, cfg, logger)
 		if session.ActiveTurnID != "" {
 			logger.Printf("sessionEnd: active turn %s still present; deferring cleanup", session.ActiveTurnID)
 			return

@@ -211,6 +211,8 @@ Copilot CLI compacts the conversation in the background and no hook fires for it
 
 Each `agentStop` resumes from the saved position in `events.jsonl` and exports compactions from the next 32 MiB. If more data remains, it can look ahead for the turn's parent without capturing summaries or advancing the saved position. At `sessionEnd`, the plugin scans for any remaining compactions, including ones that finished after the last turn. Both hooks allow two seconds for scanning and skip lines over 1 MiB. If time runs out, a later hook can continue the scan, but a turn already exported may lack its parent.
 
+When `sessionEnd` reports `abort`, `timeout`, `error` or `user_exit`, the plugin omits links to the unfinished turn because it may never be exported.
+
 The plugin skips compactions that predate session tracking. It keeps the turn counter, scan position and one key per exported compaction across resumes until stale state is cleaned up. The generation ID uses the session ID and the compaction's request ID, falling back to the event ID or checkpoint number when necessary.
 
 Exported generations are tagged with:

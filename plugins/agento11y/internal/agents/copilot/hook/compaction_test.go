@@ -990,3 +990,57 @@ func TestOpenCompactionKeepsParentPastTurnHistoryLimit(t *testing.T) {
 	require.Len(t, plan.items, 1)
 	assert.Equal(t, turnGenID(1), plan.items[0].parentID)
 }
+
+func TestStopPathIsOnlyCarriedForCompactions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	appendTranscript(t, path, []string{
+		`{"type":"user.message","data":{"content":"Acme"}}`,
+		`{"type":"assistant.message","data":{"content":"Nordwind"}}`,
+	})
+	session := &fragment.Session{SessionID: "sess", StartedAt: "2026-05-18T12:00:00Z"}
+	first := fragment.TurnMark{GenerationID: turnGenID(1), StartedAt: "2026-05-18T12:00:01Z"}
+	plan := planCompactions(path, "sess", session, &first, agento11y.ContentCaptureModeFull, stopScanPieces, log.Default())
+	rememberFinishedTurn(session, first, &fragment.Fragment{TranscriptPath: path})
+	recordExport(session, plan.items, plan.scan)
+
+	next := &fragment.Fragment{SessionID: "sess", TurnID: "turn-000002", Prompt: "Acme"}
+	applySessionDefaults(next, session)
+	enrichFromTranscript(next, log.Default())
+	got := mapper.Map(mapper.Inputs{Fragment: next, Session: session, ContentCapture: agento11y.ContentCaptureModeFull})
+	assert.Empty(t, got.Generation.Output)
+	assert.Equal(t, false, got.Generation.Metadata["copilot.transcript_path_present"])
+	assert.NotContains(t, got.Generation.Metadata, "copilot.session_transcript_path_present")
+
+	appendTranscript(t, path, compactionLines("Birke", "2026-05-18T12:00:02Z", "2026-05-18T12:00:03Z", "Lumen"))
+	late := planCompactions("", "sess", session, nil, agento11y.ContentCaptureModeFull, sessionEndScanPieces, log.Default())
+	require.Len(t, late.items, 1)
+	assert.Equal(t, first.GenerationID, late.items[0].parentID)
+}
+
+func TestInterruptedSessionDoesNotParentCompactionToDiscardedTurn(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
+	t.Setenv("AGENTO11Y_ENDPOINT", "https://acme.invalid")
+	t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "Birke")
+	t.Setenv("AGENTO11Y_AUTH_TOKEN", "Lumen")
+	var sent []agento11y.Generation
+	orig := recordCompaction
+	recordCompaction = func(_ context.Context, _ *agento11y.Client, _ agento11y.GenerationStart, gen agento11y.Generation, _ error, _ func(context.Context)) error {
+		sent = append(sent, gen)
+		return nil
+	}
+	t.Cleanup(func() { recordCompaction = orig })
+
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	SessionStart(Payload{SessionIDJSON: "sess", TranscriptPathJSON: path, Timestamp: []byte(`"2026-05-18T12:00:00Z"`)}, cfg, logger)
+	UserPromptSubmit(Payload{SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:01Z"`)}, cfg, logger)
+	appendTranscript(t, path, compactionLines("Acme", "2026-05-18T12:00:02Z", "2026-05-18T12:00:03Z", "Birke"))
+	SessionEnd(Payload{SessionIDJSON: "sess", ReasonValue: "abort"}, cfg, logger)
+	startSession(cfg, logger, "resume", "2026-05-18T12:01:00Z")
+
+	require.Len(t, sent, 1)
+	assert.Equal(t, compactionID("Birke"), sent[0].ID)
+	assert.Empty(t, sent[0].ParentGenerationIDs)
+}

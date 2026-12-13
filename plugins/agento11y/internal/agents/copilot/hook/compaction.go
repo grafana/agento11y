@@ -285,9 +285,6 @@ func rememberFinishedTurn(s *fragment.Session, turn fragment.TurnMark, frag *fra
 		}
 	}
 	if frag != nil {
-		if frag.TranscriptPath != "" {
-			s.TranscriptPath = frag.TranscriptPath
-		}
 		if frag.Model != "" {
 			s.LastModel = frag.Model
 		}
@@ -413,8 +410,9 @@ const (
 // A session no Stop has scanned yet (a /compact before the first prompt) is
 // read from the start of transcriptPath, the path sessionStart or sessionEnd
 // reported; StartedAt keeps out what predates the session.
-func exportSessionEndCompactions(sessionID string, session *fragment.Session, transcriptPath string, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []plannedCompaction) {
+func exportSessionEndCompactions(p Payload, session *fragment.Session, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []plannedCompaction) {
 	deadline := time.Now().Add(sessionEndBudget)
+	sessionID, transcriptPath := p.SessionID(), p.TranscriptPath()
 	var current *fragment.TurnMark
 	if session.ActiveTurnID != "" {
 		if active := loadFragment(sessionID, session.ActiveTurnID, logger); active != nil {
@@ -425,6 +423,18 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, tr
 	plan := planCompactions(transcriptPath, sessionID, session, current, cfg.ContentCapture, sessionEndScanPieces, logger)
 	if len(plan.items) == 0 {
 		return plan.scan, nil
+	}
+	// An interrupted turn can be discarded on resume without an agentStop.
+	// Keep its place in the timeline, but omit links to the missing generation.
+	if current != nil {
+		switch p.Reason() {
+		case "abort", "timeout", "error", "user_exit":
+			for i := range plan.items {
+				if plan.items[i].parentID == current.GenerationID {
+					plan.items[i].parentID = ""
+				}
+			}
+		}
 	}
 	protocol, err := envconfig.ResolveGenerationTransport()
 	if err != nil {
