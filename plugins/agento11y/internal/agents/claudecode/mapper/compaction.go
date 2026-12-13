@@ -52,6 +52,17 @@ func RestoreLastTurn(path string, st *state.Session, opts Options) {
 		if err != nil {
 			return
 		}
+		if !opts.Subagent {
+			// Replay the main hook's completion rules so an interrupted
+			// answer skipped before the checkpoint cannot become a parent.
+			// Keep trailing tool results, but exclude later responses.
+			if i := slices.IndexFunc(lines, func(l transcript.Line) bool {
+				return l.Type == "assistant" && l.EndOffset > st.Offset
+			}); i >= 0 {
+				lines = lines[:i]
+			}
+			lines, _ = Coalesce(lines)
+		}
 		for _, line := range slices.Backward(lines) {
 			if line.EndOffset > st.Offset || line.Type != "assistant" || line.IsSidechain && !opts.Subagent {
 				continue

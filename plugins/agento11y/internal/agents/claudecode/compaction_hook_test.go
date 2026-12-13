@@ -773,3 +773,23 @@ func TestSessionEndLocalCommandWaitsForHeldTurn(t *testing.T) {
 		t.Fatalf("SessionEnd missed the interrupt after a local command, got %d generations", len(exports.gens))
 	}
 }
+
+func TestHookCompactionDoesNotRestoreSkippedAnswer(t *testing.T) {
+	path, exports := compactionEnv(t)
+	before := strings.Join([]string{
+		buildHookAssistantJSONL(liveReviewSession, "birke", "", "Lumen", 5),
+		buildHookUserJSONL(liveReviewSession, "[Request interrupted by user]"),
+		buildHookUserJSONL(liveReviewSession, "Nordwind"),
+		`{"type":"assistant","sessionId":"` + liveReviewSession + `","message":{"model":"<synthetic>","stop_reason":"stop_sequence","usage":{"output_tokens":0},"content":[{"type":"text","text":"API Error: Acme"}]}}`,
+	}, "\n") + "\n"
+	liveReviewPut(t, path, before)
+	liveReviewHook(t, path, "Stop")
+	if len(exports.gens) != 0 || state.Load(liveReviewSession).Offset != int64(len(before)) {
+		t.Fatal("expected both records to be skipped before the checkpoint")
+	}
+	liveReviewPut(t, path, before+acmeBoundary+acmeSummary)
+	liveReviewHook(t, path, "SessionEnd")
+	if len(exports.gens) != 1 || len(exports.gens[0].ParentGenerationIDs) != 0 {
+		t.Fatalf("compaction refers to an unexported answer: %+v", exports.gens)
+	}
+}
