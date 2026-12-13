@@ -466,3 +466,32 @@ func TestHookLateStopDoesNotClaimTheNextTurnsCompaction(t *testing.T) {
 	}
 	h.assertNoCycles()
 }
+
+// Cursor does not always give beforeSubmitPrompt a generation_id, so the
+// session names no open turn. The turn's first hook with an id creates its
+// fragment, and a compaction later in that turn still belongs to it: the
+// turn claims it, not the next one.
+func TestHookMidTurnCompactionLinksWithoutAPromptGenerationID(t *testing.T) {
+	h := newLinkHarness(t, "conv-birke")
+
+	h.turn("gen-1", "2026-11-21T09:00")
+	h.send(map[string]any{"hook_event_name": "beforeSubmitPrompt", "prompt": "next step for Acme", "timestamp": "2026-11-21T09:10:01Z"})
+	h.send(map[string]any{"hook_event_name": "afterAgentThought", "generation_id": "gen-2", "text": "thinking", "timestamp": "2026-11-21T09:10:02Z"})
+	h.compact("gen-2", "2026-11-21T09:10:30Z", 150000)
+	h.send(map[string]any{"hook_event_name": "afterAgentResponse", "generation_id": "gen-2", "text": "done", "model": "gpt-5", "timestamp": "2026-11-21T09:10:40Z"})
+	h.stop("gen-2", "2026-11-21T09:10")
+	h.turn("gen-3", "2026-11-21T09:20")
+
+	order, byID, _ := h.exported()
+	if len(order) != 4 {
+		t.Fatalf("exported %v, want gen-1, compaction, gen-2, gen-3\nhook log:\n%s", order, h.logs.String())
+	}
+	compaction := order[1]
+	if got := parentIDs(byID["gen-2"]); !reflect.DeepEqual(got, []string{compaction}) {
+		t.Errorf("gen-2 parents = %v, want its compaction %s", got, compaction)
+	}
+	if got := parentIDs(byID["gen-3"]); len(got) != 0 {
+		t.Errorf("gen-3 parents = %v, want none", got)
+	}
+	h.assertNoCycles()
+}

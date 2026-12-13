@@ -151,7 +151,7 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 // the turn its chain follows, which that turn must never claim, and the turn
 // in progress when it happened.
 func pendingCompactionFor(in mapper.CompactionInputs, at string) fragment.PendingCompaction {
-	pc := fragment.PendingCompaction{ID: mapper.CompactionID(in), At: at}
+	pc := fragment.PendingCompaction{ID: mapper.CompactionID(in), At: at, OpenTurnID: openTurnAtCompaction(in)}
 	s := in.Session
 	if s == nil {
 		return pc
@@ -161,8 +161,26 @@ func pendingCompactionFor(in mapper.CompactionInputs, at string) fragment.Pendin
 	} else {
 		pc.RootTurnID = s.LastGenerationID
 	}
-	pc.OpenTurnID = s.OpenGenerationID
 	return pc
+}
+
+// openTurnAtCompaction is the turn in progress when the compaction happened:
+// the one beforeSubmitPrompt opened. Cursor does not always give that prompt
+// a generation_id, and then no turn is open in the session although one is
+// running. The payload's generation_id names it when that turn has a
+// fragment stop has not finished, as the turn's first hook with an id
+// created it.
+func openTurnAtCompaction(in mapper.CompactionInputs) string {
+	if in.Session != nil && in.Session.OpenGenerationID != "" {
+		return in.Session.OpenGenerationID
+	}
+	if in.GenerationID == "" {
+		return ""
+	}
+	if frag := fragment.LoadTolerant(in.ConversationID, in.GenerationID, nil); frag != nil && frag.PendingStop == nil {
+		return in.GenerationID
+	}
+	return ""
 }
 
 // markPendingCompaction makes the compaction the parent the next turn, or
