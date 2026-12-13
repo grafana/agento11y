@@ -109,16 +109,16 @@ func (p *Providers) Meter(name string) metric.Meter {
 	return p.mp.Meter(name)
 }
 
-// ForceFlush exports pending tool traces and metrics concurrently. Generation
-// records have a separate context-aware GenerationFlusher.
+// ForceFlush exports pending tool traces and metrics concurrently, within 5
+// seconds. Generation records have a separate context-aware GenerationFlusher.
 func (p *Providers) ForceFlush() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return p.ForceFlushContext(ctx)
 }
 
-// ForceFlushContext is ForceFlush bounded by ctx instead of its own five
-// seconds, for a hook whose remaining time is shorter.
+// ForceFlushContext is ForceFlush bounded by ctx instead, for a hook whose
+// whole run has a deadline shorter than 5 seconds.
 func (p *Providers) ForceFlushContext(ctx context.Context) error {
 	if p == nil {
 		return nil
