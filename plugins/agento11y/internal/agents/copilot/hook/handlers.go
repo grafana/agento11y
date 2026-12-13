@@ -46,7 +46,14 @@ func SessionStart(p Payload, cfg config.Config, logger *log.Logger) {
 	if sessionID == "" {
 		return
 	}
+	var interrupted string
 	if err := fragment.UpdateSession(sessionID, logger, func(s *fragment.Session) bool {
+		// A late Stop can still follow sessionEnd, but an explicit resume
+		// starts a new run. Its tools must not reopen the interrupted turn.
+		if p.Source() == "resume" {
+			interrupted, s.ActiveTurnID = s.ActiveTurnID, ""
+		}
+		s.InitialPrompt = ""
 		if p.CWD != "" {
 			s.Cwd = p.CWD
 		}
@@ -68,6 +75,12 @@ func SessionStart(p Payload, cfg config.Config, logger *log.Logger) {
 		return true
 	}); err != nil {
 		logger.Printf("sessionStart: save session: %v", err)
+		return
+	}
+	if interrupted != "" {
+		if err := fragment.Delete(sessionID, interrupted); err != nil {
+			logger.Printf("sessionStart: delete interrupted turn: %v", err)
+		}
 	}
 }
 
@@ -77,13 +90,13 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 	session := fragment.LoadSessionTolerant(sessionID, logger)
-	if session != nil && session.ActiveTurnID != "" {
-		logger.Printf("sessionEnd: active turn %s still present; deferring cleanup", session.ActiveTurnID)
-		return
-	}
 	var carry *fragment.Session
 	if session != nil {
-		scan, sent := exportSessionEndCompactions(sessionID, session, firstNonEmpty(session.TranscriptPath, p.TranscriptPath()), cfg, logger)
+		scan, sent := exportSessionEndCompactions(sessionID, session, p.TranscriptPath(), cfg, logger)
+		if session.ActiveTurnID != "" {
+			logger.Printf("sessionEnd: active turn %s still present; deferring cleanup", session.ActiveTurnID)
+			return
+		}
 		carry = carriedSession(session, scan, sent)
 	}
 	for _, turnID := range fragment.ListTurnIDs(sessionID, logger) {
@@ -522,6 +535,11 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		clearActiveTurn = true
 		return
 	}
+	// Tool-only turns may need the session prompt as a fallback. Keep it
+	// out of persisted fragments when the capture mode changes between hooks.
+	if cfg.ContentCapture != agento11y.ContentCaptureModeMetadataOnly && frag.InitialPrompt == "" {
+		frag.InitialPrompt = session.InitialPrompt
+	}
 	enrichFromTranscript(frag, logger)
 	turnGenerationID := mapper.GenerationID(sessionID, turnID)
 	turnMark := fragment.TurnMark{GenerationID: turnGenerationID, StartedAt: frag.StartedAt}
@@ -556,8 +574,8 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	}()
 	compactions := planCompactions(frag.TranscriptPath, sessionID, session, &turnMark, cfg.ContentCapture, stopScanPieces, logger)
 	var turnParents []string
-	if compactions.turnParentID != "" {
-		turnParents = []string{compactions.turnParentID}
+	if parent := firstNonEmpty(compactions.turnParentID, frag.CompactionParentID); parent != "" {
+		turnParents = []string{parent}
 	}
 	userID := envconfig.Getenv("USER_ID")
 	mapped := mapper.Map(mapper.Inputs{
@@ -656,9 +674,6 @@ func applySessionDefaults(f *fragment.Fragment, session *fragment.Session) {
 	}
 	if f.TranscriptPath == "" {
 		f.TranscriptPath = session.TranscriptPath
-	}
-	if f.InitialPrompt == "" {
-		f.InitialPrompt = session.InitialPrompt
 	}
 }
 

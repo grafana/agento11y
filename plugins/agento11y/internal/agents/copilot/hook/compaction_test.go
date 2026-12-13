@@ -827,3 +827,166 @@ func TestBackgroundCompactionParentUsesRecordedStart(t *testing.T) {
 	assert.Empty(t, parents[turnGenID(2)])
 	assert.Equal(t, []string{compactionID("cmp-background")}, parents[turnGenID(3)])
 }
+
+func TestCompactionClockRollbackCannotCreateParentCycle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	appendTranscript(t, path, compactionLines("Acme", "2026-05-18T12:00:30Z", "2026-05-18T12:00:10Z", "Birke"))
+	session := &fragment.Session{SessionID: "sess", StartedAt: "2026-05-18T12:00:00Z"}
+	turn := fragment.TurnMark{GenerationID: turnGenID(1), StartedAt: "2026-05-18T12:00:20Z"}
+	plan := planCompactions(path, session.SessionID, session, &turn, agento11y.ContentCaptureModeMetadataOnly, stopScanPieces, log.Default())
+	require.Len(t, plan.items, 1)
+	assert.Equal(t, compactionID("Birke"), plan.turnParentID)
+	assert.Empty(t, plan.items[0].parentID, "the compaction cannot also follow the turn")
+	gen := mapper.MapCompaction(mapper.CompactionInputs{Compaction: plan.items[0].compaction, Session: session}).Generation
+	assert.Equal(t, gen.CompletedAt, gen.StartedAt)
+	assert.Equal(t, true, gen.Metadata["copilot.compaction.start_time_approximate"])
+}
+
+func TestSessionEndUsesLatestTranscriptPath(t *testing.T) {
+	for _, changedAt := range []string{"sessionStart", "sessionEnd"} {
+		t.Run(changedAt, func(t *testing.T) {
+			rec, oldPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+			logger := log.New(io.Discard, "", 0)
+			appendTranscript(t, oldPath, compactionTurn1[:3])
+			startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+			runTurn(cfg, logger, oldPath, "", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+			endSession(cfg, logger, "2026-05-18T12:01:00Z")
+
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			start := Payload{SessionIDJSON: "sess", SourceValue: "resume", TranscriptPathJSON: oldPath, Timestamp: []byte(`"2026-05-18T12:02:00Z"`)}
+			end := Payload{SessionIDJSON: "sess"}
+			if changedAt == "sessionStart" {
+				start.TranscriptPathJSON = path
+			} else {
+				end.TranscriptPathJSON = path
+			}
+			SessionStart(start, cfg, logger)
+			appendTranscript(t, path, compactionLines("Acme", "2026-05-18T12:02:10Z", "2026-05-18T12:02:30Z", "Birke"))
+			SessionEnd(end, cfg, logger)
+			gens, _ := rec.take()
+			_, compactions := splitByKind(gens)
+			require.Len(t, compactions, 1)
+			assert.Equal(t, compactionID("Birke"), compactions[0].ID)
+		})
+	}
+}
+
+func TestStopReusesTranscriptOnResume(t *testing.T) {
+	rec, path, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, path, compactionTurn1)
+	runTurn(cfg, logger, path, "", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	endSession(cfg, logger, "2026-05-18T12:01:00Z")
+	startSession(cfg, logger, "resume", "2026-05-18T12:02:00Z")
+	appendTranscript(t, path, compactionTurn2[:1])
+	runTurn(cfg, logger, "", "", "2026-05-18T12:03:00Z", "2026-05-18T12:03:30Z")
+	gens, _ := rec.take()
+	require.Len(t, gens, 3)
+	assert.Equal(t, []string{compactionID("cmp-req-1")}, parentsByID(gens)[turnGenID(2)])
+}
+
+func TestSessionEndScansWhileStopIsPending(t *testing.T) {
+	rec, path, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, path, compactionTurn1)
+	runTurn(cfg, logger, path, "", "2026-05-18T12:00:01Z", "2026-05-18T12:00:30Z")
+	_, _ = rec.take()
+
+	appendTranscript(t, path, compactionTurn2)
+	UserPromptSubmit(Payload{SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:02:00Z"`)}, cfg, logger)
+	endSession(cfg, logger, "2026-05-18T12:02:45Z")
+	gens, body := rec.take()
+	turns, compactions := splitByKind(gens)
+	require.Len(t, compactions, 2)
+	assert.Empty(t, turns)
+	assert.NotContains(t, body, "Nordwind summary")
+	parents := parentsByID(gens)
+	assert.Equal(t, []string{turnGenID(1)}, parents[compactionID("cmp-req-1")])
+	assert.Equal(t, []string{turnGenID(2)}, parents[compactionID("cmp-req-2")])
+
+	Stop(Payload{SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:02:46Z"`)}, cfg, logger)
+	later, _ := rec.take()
+	require.Len(t, later, 1)
+	assert.Equal(t, turnGenID(2), later[0].ID)
+	assert.Equal(t, []string{compactionID("cmp-req-1")}, later[0].ParentGenerationIDs)
+	assertNoParentCycle(t, append(gens, later...))
+}
+
+func TestTranscriptReplayAfterManyCompactions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	session := &fragment.Session{SessionID: "sess", StartedAt: "2026-05-18T12:00:00Z"}
+	var lines []string
+	for i := range 257 {
+		id := fmt.Sprintf("Birke-%d", i)
+		at := time.Date(2026, 5, 18, 12, i, 1, 0, time.UTC)
+		lines = append(lines, compactionLines(id, at.Format(time.RFC3339), at.Add(time.Second).Format(time.RFC3339), id)...)
+	}
+	appendTranscript(t, path, lines)
+	first := planCompactions(path, session.SessionID, session, nil, agento11y.ContentCaptureModeMetadataOnly, stopScanPieces, log.Default())
+	require.Len(t, first.items, 257)
+	recordExport(session, first.items, first.scan)
+	resumed := carriedSession(session, nil, nil)
+	other := filepath.Join(t.TempDir(), "events.jsonl")
+	appendTranscript(t, other, lines)
+	replay := planCompactions(other, session.SessionID, resumed, nil, agento11y.ContentCaptureModeFull, stopScanPieces, log.Default())
+	assert.Empty(t, replay.items, "a new path or capture mode must not re-export old generations")
+}
+
+func TestResumeDropsInterruptedTurnContent(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.New(io.Discard, "", 0)
+	full := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+	SessionStart(Payload{SessionIDJSON: "sess", InitialPromptJSON: "Nordwind invoices", Timestamp: []byte(`"2026-05-18T12:00:00Z"`)}, full, logger)
+	UserPromptSubmit(Payload{SessionIDJSON: "sess", Prompt: "Acme", Timestamp: []byte(`"2026-05-18T12:00:01Z"`)}, full, logger)
+	endSession(full, logger, "2026-05-18T12:01:00Z")
+
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	startSession(cfg, logger, "resume", "2026-05-18T12:02:00Z")
+	s := fragment.LoadSessionTolerant("sess", logger)
+	require.NotNil(t, s)
+	assert.Empty(t, s.ActiveTurnID)
+	assert.Empty(t, s.InitialPrompt)
+	UserPromptSubmit(Payload{SessionIDJSON: "sess", Prompt: "Birke"}, cfg, logger)
+	f := fragment.LoadTolerant("sess", "turn-000002", logger)
+	require.NotNil(t, f)
+	assert.Empty(t, f.InitialPrompt)
+	assert.Empty(t, f.Prompt)
+}
+
+func TestBacklogKeepsNextTurnParentAndExportsTailAtSessionEnd(t *testing.T) {
+	rec, path, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	for range 5 {
+		appendFiller(t, path)
+	}
+	appendTranscript(t, path, compactionLines("Acme", "2026-05-18T12:00:03Z", "2026-05-18T12:00:10Z", "Birke"))
+	runTurn(cfg, logger, path, "", "2026-05-18T12:00:20Z", "2026-05-18T12:00:30Z")
+	before, _ := rec.take()
+	require.Len(t, before, 1, "Stop still only exports one piece")
+	assert.Equal(t, []string{compactionID("Birke")}, before[0].ParentGenerationIDs)
+	endSession(cfg, logger, "2026-05-18T12:01:00Z")
+	after, _ := rec.take()
+	require.Len(t, after, 1)
+	assert.Equal(t, compactionID("Birke"), after[0].ID)
+	assert.Empty(t, after[0].ParentGenerationIDs)
+}
+
+func TestOpenCompactionKeepsParentPastTurnHistoryLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	session := &fragment.Session{SessionID: "sess", StartedAt: "2026-05-18T12:00:00Z"}
+	lines := compactionLines("Acme", "2026-05-18T12:00:01Z", "2026-05-18T12:01:00Z", "Birke")
+	appendTranscript(t, path, lines[:1])
+	for i := 1; i <= fragment.MaxTurnMarks+2; i++ {
+		turn := fragment.TurnMark{GenerationID: turnGenID(i), StartedAt: fmt.Sprintf("2026-05-18T12:00:%02dZ", i)}
+		plan := planCompactions(path, session.SessionID, session, &turn, agento11y.ContentCaptureModeMetadataOnly, stopScanPieces, log.Default())
+		rememberFinishedTurn(session, turn, nil)
+		recordExport(session, plan.items, plan.scan)
+	}
+	appendTranscript(t, path, lines[1:])
+	plan := planCompactions(path, session.SessionID, session, nil, agento11y.ContentCaptureModeMetadataOnly, sessionEndScanPieces, log.Default())
+	require.Len(t, plan.items, 1)
+	assert.Equal(t, turnGenID(1), plan.items[0].parentID)
+}

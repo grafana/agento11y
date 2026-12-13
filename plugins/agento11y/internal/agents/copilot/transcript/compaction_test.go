@@ -221,3 +221,19 @@ func TestScanCompactionsStartsOverOnShorterOrOtherFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, got, 1)
 }
+
+func TestScanCompactionsResumesOnAlternatePathSpelling(t *testing.T) {
+	path := writeTranscript(t, []string{compactionLine("Acme", "2026-05-18T12:00:00Z", "Birke")})
+	dir, name := filepath.Split(path)
+	alias := dir + "." + string(filepath.Separator) + name
+	if filepath.Separator == '\\' {
+		alias = filepath.ToSlash(path)
+	}
+	_, scan, err := ScanCompactions(path, CompactionScan{}, CompactionScanOptions{})
+	require.NoError(t, err)
+	got, next, err := ScanCompactions(alias, scan, CompactionScanOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, got, "another spelling of the same file must not restart the scan")
+	assert.Equal(t, alias, next.Path)
+	assert.Equal(t, scan.Offset, next.Offset)
+}

@@ -118,7 +118,7 @@ func MapCompaction(in CompactionInputs) Mapped {
 	if c.RequestID != "" {
 		metadata["copilot.request_id"] = c.RequestID
 	}
-	if c.StartedAt == "" && c.DurationMs == nil {
+	if startedAt.Equal(completedAt) && !timeutil.ParseTimestamp(c.StartedAt, time.Time{}).Equal(completedAt) {
 		metadata["copilot.compaction.start_time_approximate"] = true
 	}
 	if frag.AgentVersion != "" {
@@ -225,10 +225,17 @@ func MapCompaction(in CompactionInputs) Mapped {
 // (it also counts the CLI's work around the call); otherwise the start equals
 // the completion.
 func CompactionStartedAt(c transcript.Compaction, completedAt time.Time) time.Time {
-	if c.DurationMs != nil && *c.DurationMs > 0 && !completedAt.IsZero() {
-		return completedAt.Add(-time.Duration(*c.DurationMs * float64(time.Millisecond)))
+	if c.DurationMs != nil && !completedAt.IsZero() {
+		if d := time.Duration(*c.DurationMs * float64(time.Millisecond)); d > 0 {
+			return completedAt.Add(-d)
+		}
 	}
-	return timeutil.ParseTimestamp(c.StartedAt, completedAt)
+	// A clock adjustment can put the recorded start after completion.
+	// Using it for placement could make a turn and compaction parent each other.
+	if start := timeutil.ParseTimestamp(c.StartedAt, completedAt); !start.After(completedAt) {
+		return start
+	}
+	return completedAt
 }
 
 // compactionReason maps the CLI's trigger to the shared manual/auto value.

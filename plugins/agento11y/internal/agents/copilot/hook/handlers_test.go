@@ -1124,3 +1124,16 @@ func TestSkillCompletionIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestMetadataOnlyTurnDoesNotCopyEarlierInitialPrompt(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.New(io.Discard, "", 0)
+	SessionStart(Payload{SessionIDJSON: "sess", InitialPromptJSON: "Nordwind invoices"}, config.Config{ContentCapture: agento11y.ContentCaptureModeFull}, logger)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	UserPromptSubmit(Payload{SessionIDJSON: "sess", Prompt: "Acme"}, cfg, logger)
+	PreToolUse(context.Background(), io.Discard, Payload{SessionIDJSON: "sess", ToolNameJSON: "Birke"}, cfg, logger)
+	f := fragment.LoadTolerant("sess", "turn-000001", logger)
+	require.NotNil(t, f)
+	require.Empty(t, f.InitialPrompt)
+	require.Empty(t, f.Prompt)
+}

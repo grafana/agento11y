@@ -118,9 +118,9 @@ The shared hooks file wires these GitHub Copilot hook triggers:
 - `subagentStop`
 - `agentStop`
 
-`agentStop` is the completed-turn export boundary. `sessionEnd` performs cleanup
-only. The handler accepts both the lower-camel and PascalCase event payload
-shapes.
+`agentStop` exports completed turns. `sessionEnd` checks for late compactions
+and cleans up turn state. If a turn is still active, it leaves that turn for
+`agentStop`. The handler accepts both lower-camel and PascalCase event names.
 
 ## Content Capture (HTTP)
 
@@ -209,7 +209,9 @@ Copilot CLI compacts the conversation in the background and no hook fires for it
 - a failed compaction is exported with stop reason `error`
 - the parent is the turn that was running when the compaction started, and the first turn that starts after the compaction completes gets the compaction as its parent
 
-Each `agentStop` reads only what was added to `events.jsonl` since the last one, up to 32 MiB at a time, so a long session keeps exporting its compactions; a line over 1 MiB is skipped. A compaction that completes after the last turn is exported at `sessionEnd`. Only compactions that completed after the plugin started tracking the session are exported: a resumed session or a first install finds older compactions in `events.jsonl`, and those are skipped. The generation id is derived from the compaction's request id, so a reread does not create duplicates.
+Each `agentStop` resumes from the saved position in `events.jsonl` and exports compactions from the next 32 MiB. If more data remains, it can look ahead for the turn's parent without capturing summaries or advancing the saved position. At `sessionEnd`, the plugin scans for any remaining compactions, including ones that finished after the last turn. Both hooks allow two seconds for scanning and skip lines over 1 MiB. If time runs out, a later hook can continue the scan, but a turn already exported may lack its parent.
+
+The plugin skips compactions that predate session tracking. It keeps the turn counter, scan position and one key per exported compaction across resumes until stale state is cleaned up. The generation ID uses the session ID and the compaction's request ID, falling back to the event ID or checkpoint number when necessary.
 
 Exported generations are tagged with:
 

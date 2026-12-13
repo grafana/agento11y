@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Compaction is one context compaction the Copilot CLI recorded in
@@ -120,6 +121,8 @@ type CompactionScan struct {
 
 // CompactionScanOptions bounds one [ScanCompactions] call.
 type CompactionScanOptions struct {
+	// Deadline leaves any unfinished line for the next scan. Zero disables it.
+	Deadline time.Time
 	// MaxBytes caps the bytes one call reads; the next call goes on from
 	// there. Zero means no cap.
 	MaxBytes int64
@@ -150,6 +153,15 @@ func ScanCompactions(path string, scan CompactionScan, opts CompactionScanOption
 	if strings.TrimSpace(path) == "" {
 		return nil, scan, nil
 	}
+	// Windows hooks may alternate slash styles or drive-letter case. Compare
+	// file identity before discarding progress on a differently spelled path.
+	if scan.Path != "" && scan.Path != path {
+		previous, errOld := os.Stat(scan.Path)
+		current, errNew := os.Stat(path)
+		if errOld == nil && errNew == nil && os.SameFile(previous, current) {
+			scan.Path = path
+		}
+	}
 	if scan.Path != path || scan.Offset > fileSize(path) {
 		scan = CompactionScan{Path: path}
 	}
@@ -175,7 +187,7 @@ func ScanCompactions(path string, scan CompactionScan, opts CompactionScanOption
 	next := scan
 	r := bufio.NewReaderSize(f, 64*1024)
 	for {
-		raw, consumed, tooLong, terminated, err := readLine(r, maxLine)
+		raw, consumed, tooLong, terminated, err := readLine(r, maxLine, opts.Deadline)
 		if errors.Is(err, io.EOF) || (err == nil && !terminated) {
 			break
 		}
@@ -268,9 +280,12 @@ func fileSize(path string) int64 {
 // after it; bufio.Scanner's ErrTooLong would end the scan there. terminated
 // reports whether the line ended in a newline. io.EOF is returned only when
 // nothing remains. It follows the Codex reader (codexlog.readLine).
-func readLine(r *bufio.Reader, max int) (line []byte, consumed int64, tooLong, terminated bool, err error) {
+func readLine(r *bufio.Reader, max int, deadline time.Time) (line []byte, consumed int64, tooLong, terminated bool, err error) {
 	var buf []byte
 	for {
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return nil, consumed, tooLong, false, nil
+		}
 		chunk, rerr := r.ReadSlice('\n')
 		consumed += int64(len(chunk))
 		if !tooLong {

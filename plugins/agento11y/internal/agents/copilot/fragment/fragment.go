@@ -69,10 +69,8 @@ type Session struct {
 	NextTurnIndex  int    `json:"nextTurnIndex,omitempty"`
 	ActiveTurnID   string `json:"activeTurnId,omitempty"`
 
-	// ExportedCompactions holds the keys of compactions already exported.
-	// Every Stop rereads the whole transcript, and a compaction can complete
-	// after the turn that started it, so without this each later Stop would
-	// send the same compactions again.
+	// Keep one key per compaction for the lifetime of the session. A replay
+	// after a path change can reach any of them, even under a new capture mode.
 	ExportedCompactions []string `json:"exportedCompactions,omitempty"`
 	// TurnMarks are the start times of recently exported turns. A compaction
 	// starts inside a turn but is often read only at a later Stop, so its
@@ -106,15 +104,14 @@ type CompactionMark struct {
 	CompletedAt  string `json:"completedAt"`
 }
 
-// Bounds for the per-session lists above, so a long session's state file stays
-// small. Only recent turns can be compaction parents, and a compaction key
-// older than the cap is still deduplicated by its deterministic id.
-const (
-	MaxTurnMarks           = 32
-	MaxExportedCompactions = 256
-)
+// MaxTurnMarks bounds the recent turn history used to find parents.
+const MaxTurnMarks = 32
 
 type Fragment struct {
+	// A sessionEnd before Stop may already have exported this turn's parent
+	// and another compaction that completed during the turn.
+	CompactionParentID string `json:"compactionParentId,omitempty"`
+
 	SessionID       string           `json:"sessionId"`
 	TurnID          string           `json:"turnId"`
 	Cwd             string           `json:"cwd,omitempty"`
