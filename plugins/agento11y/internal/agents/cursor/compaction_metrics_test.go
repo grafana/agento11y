@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,10 +27,7 @@ import (
 func TestHookRetriedCompactionCountsMetricsOnce(t *testing.T) {
 	for _, metrics := range []string{"delivered", "rejected", "sweep failed after delivery"} {
 		t.Run(metrics, func(t *testing.T) {
-			state := t.TempDir()
-			t.Setenv("XDG_STATE_HOME", state)
-			t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
-			t.Setenv("HOME", state)
+			isolateCompactionHooks(t)
 
 			var (
 				mu                sync.Mutex
@@ -210,10 +206,7 @@ func readFile(path string) (string, error) {
 // A saved compaction another hook still holds, as preCompact does while it
 // exports, is left alone by the sweep: not exported, not removed.
 func TestHookSweepLeavesCompactionHeldByAnotherHook(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
-	t.Setenv("HOME", state)
+	isolateCompactionHooks(t)
 
 	var (
 		mu       sync.Mutex

@@ -170,7 +170,9 @@ var saveFragment = fragment.Save
 // the fragment, so the export stop makes and a later sessionEnd retry carry
 // the same edge.
 func claimCompactionParent(frag *fragment.Fragment, takePending bool, logger *log.Logger) string {
-	if len(frag.ParentGenerationIDs) > 0 {
+	// Conversation-scoped tools reuse their ID across sweeps. Linking
+	// that ID as a turn on both sides of compactions can close a cycle.
+	if frag.GenerationID == frag.ConversationID || len(frag.ParentGenerationIDs) > 0 {
 		return ""
 	}
 	claimed := ""
@@ -225,6 +227,9 @@ func mayClaimCompaction(frag *fragment.Fragment, pc *fragment.PendingCompaction)
 // turn waiting for a retry still counts. A turn the sweep exports late is
 // older than one stop already finished and is skipped.
 func rememberFinishedTurn(frag *fragment.Fragment, logger *log.Logger) {
+	if frag.GenerationID == frag.ConversationID {
+		return
+	}
 	at := timeutil.ParseTimestamp(frag.LastEventAt, time.Time{})
 	err := fragment.UpdateSession(frag.ConversationID, logger, func(s *fragment.Session) bool {
 		if last := timeutil.ParseTimestamp(s.LastTurnAt, time.Time{}); !last.IsZero() && at.Before(last) {

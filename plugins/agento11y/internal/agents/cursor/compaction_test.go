@@ -8,7 +8,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -25,10 +24,7 @@ import (
 func TestHookPreCompactExportsCompactionGenerations(t *testing.T) {
 	for _, mode := range []string{"full", "metadata_only"} {
 		t.Run(mode, func(t *testing.T) {
-			state := t.TempDir()
-			t.Setenv("XDG_STATE_HOME", state)
-			t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
-			t.Setenv("HOME", state)
+			isolateCompactionHooks(t)
 			workspace := t.TempDir()
 
 			var (
@@ -226,10 +222,7 @@ func parentIDs(gen map[string]any) []string {
 // It must keep the compaction it follows as its parent, and count as the
 // latest turn for the next compaction.
 func TestHookCompactionEdgesSurviveFailedStopExport(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
-	t.Setenv("HOME", state)
+	isolateCompactionHooks(t)
 
 	var (
 		mu          sync.Mutex
@@ -338,10 +331,7 @@ func TestHookCompactionEdgesSurviveFailedStopExport(t *testing.T) {
 // disk for the sessionEnd sweep, which exports it once with the id and parent
 // preCompact gave it. A confirmed export leaves nothing behind.
 func TestHookFailedPreCompactExportIsRetriedAtSessionEnd(t *testing.T) {
-	state := t.TempDir()
-	t.Setenv("XDG_STATE_HOME", state)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
-	t.Setenv("HOME", state)
+	isolateCompactionHooks(t)
 
 	var (
 		mu          sync.Mutex

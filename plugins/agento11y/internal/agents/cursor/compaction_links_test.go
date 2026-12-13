@@ -29,12 +29,18 @@ type linkHarness struct {
 	generations []map[string]any
 }
 
-func newLinkHarness(t *testing.T, conv string) *linkHarness {
+func isolateCompactionHooks(t *testing.T) {
 	t.Helper()
 	state := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", state)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(state, "config"))
+	t.Setenv("APPDATA", filepath.Join(state, "config"))
 	t.Setenv("HOME", state)
+}
+
+func newLinkHarness(t *testing.T, conv string) *linkHarness {
+	t.Helper()
+	isolateCompactionHooks(t)
 
 	h := &linkHarness{t: t, conv: conv}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -494,4 +500,36 @@ func TestHookMidTurnCompactionLinksWithoutAPromptGenerationID(t *testing.T) {
 		t.Errorf("gen-3 parents = %v, want none", got)
 	}
 	h.assertNoCycles()
+}
+
+func TestCompactionHooksIsolateWindowsAccount(t *testing.T) {
+	// os.UserConfigDir uses APPDATA on Windows even with HOME and XDG set.
+	t.Setenv("APPDATA", t.TempDir())
+	newLinkHarness(t, "Acme")
+	if os.Getenv("APPDATA") != os.Getenv("XDG_CONFIG_HOME") {
+		t.Fatal("Windows account lookup still uses the inherited config directory")
+	}
+}
+
+// A late tool keeps the conversation ID across sweeps. If that ID both
+// parents a compaction and claims a later one, the chain becomes a cycle.
+func TestHookLateToolCannotConsumeCompaction(t *testing.T) {
+	h := newLinkHarness(t, "Acme")
+	h.turn("Birke", "2026-11-21T09:00")
+	h.send(map[string]any{"hook_event_name": "postToolUse", "generation_id": "Acme", "tool_name": "Lumen", "timestamp": "2026-11-21T09:01:00Z"})
+	h.sessionEnd("2026-11-21T09:02:00Z")
+	h.compact("Birke", "2026-11-21T09:03:00Z", 140000)
+	h.turn("Nordwind", "2026-11-21T09:04")
+	h.compact("Nordwind", "2026-11-21T09:05:00Z", 150000)
+	h.send(map[string]any{"hook_event_name": "postToolUse", "generation_id": "Acme", "tool_name": "Birke", "timestamp": "2026-11-21T09:06:00Z"})
+	h.sessionEnd("2026-11-21T09:07:00Z")
+	h.turn("Lumen", "2026-11-21T09:08")
+
+	h.assertNoCycles()
+	order, gens, count := h.exported()
+	if len(order) != 6 || count["Acme"] != 2 || len(parentIDs(gens["Acme"])) != 0 ||
+		!reflect.DeepEqual(parentIDs(gens[order[2]]), []string{"Birke"}) ||
+		!reflect.DeepEqual(parentIDs(gens["Lumen"]), []string{order[4]}) {
+		t.Errorf("exports %v, counts %v, resumed turn parents %v", order, count, parentIDs(gens["Lumen"]))
+	}
 }
