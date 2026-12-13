@@ -376,12 +376,20 @@ const (
 // It completed after the carried StartedAt, so the resume does not skip it.
 // What went out is saved as soon as the flush confirms it, so a hook killed
 // during the shutdowns does not send it again after a resume.
-func exportSessionEndCompactions(sessionID string, session *fragment.Session, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []plannedCompaction) {
+//
+// A session no Stop has scanned yet (a /compact before the first prompt) is
+// read from the start of transcriptPath, the path sessionStart or sessionEnd
+// reported; StartedAt keeps out what predates the session.
+func exportSessionEndCompactions(sessionID string, session *fragment.Session, transcriptPath string, cfg config.Config, logger *log.Logger) (*transcript.CompactionScan, []plannedCompaction) {
 	deadline := time.Now().Add(sessionEndBudget)
-	if session.CompactionScan == nil || session.CompactionScan.Path == "" {
+	path := transcriptPath
+	if session.CompactionScan != nil && session.CompactionScan.Path != "" {
+		path = session.CompactionScan.Path
+	}
+	if path == "" {
 		return nil, nil
 	}
-	plan := planCompactions(session.CompactionScan.Path, sessionID, session, nil, cfg.ContentCapture, sessionEndScanPieces, logger)
+	plan := planCompactions(path, sessionID, session, nil, cfg.ContentCapture, sessionEndScanPieces, logger)
 	if len(plan.items) == 0 {
 		return plan.scan, nil
 	}
@@ -403,7 +411,7 @@ func exportSessionEndCompactions(sessionID string, session *fragment.Session, cf
 		Cwd:            session.Cwd,
 		Source:         session.Source,
 		Surface:        session.Surface,
-		TranscriptPath: session.CompactionScan.Path,
+		TranscriptPath: path,
 		Model:          session.LastModel,
 		AgentVersion:   session.AgentVersion,
 	}

@@ -83,7 +83,7 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 	var carry *fragment.Session
 	if session != nil {
-		scan, sent := exportSessionEndCompactions(sessionID, session, cfg, logger)
+		scan, sent := exportSessionEndCompactions(sessionID, session, firstNonEmpty(session.TranscriptPath, p.TranscriptPath()), cfg, logger)
 		carry = carriedSession(session, scan, sent)
 	}
 	for _, turnID := range fragment.ListTurnIDs(sessionID, logger) {

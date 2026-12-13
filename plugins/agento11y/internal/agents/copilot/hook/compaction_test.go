@@ -775,3 +775,31 @@ func TestSessionEndCompactionExportStaysWithinHookTimeout(t *testing.T) {
 	require.NotNil(t, carried)
 	assert.NotContains(t, carried.ExportedCompactions, "compaction:cmp-slow-backend", "an unconfirmed export is not counted as done")
 }
+
+// A fresh session can run /compact and exit without a prompt, so no Stop
+// ever scanned the transcript. sessionEnd reads it from the start then,
+// skipping what predates the session, and the resumed first turn follows the
+// compaction.
+func TestSessionEndExportsCompactionBeforeTheFirstTurn(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	appendTranscript(t, transcriptPath, compactionLines("ev-old", "2026-05-18T11:00:00Z", "2026-05-18T11:00:10Z", "cmp-before-session"))
+	SessionStart(Payload{HookEventNameJSON: "SessionStart", SessionIDJSON: "sess", Timestamp: []byte(`"2026-05-18T12:00:00Z"`), SourceValue: "new", TranscriptPathJSON: transcriptPath}, cfg, logger)
+	appendTranscript(t, transcriptPath, compactionLines("ev-a", "2026-05-18T12:00:05Z", "2026-05-18T12:00:15Z", "cmp-no-prompt"))
+	endSession(cfg, logger, "2026-05-18T12:01:00Z")
+	gens, _ := rec.take()
+	_, compactions := splitByKind(gens)
+	require.Len(t, compactions, 1, "only the compaction of this session goes out")
+	assert.Equal(t, compactionID("cmp-no-prompt"), compactions[0].ID)
+	assert.Empty(t, compactions[0].ParentGenerationIDs)
+
+	startSession(cfg, logger, "resume", "2026-05-18T12:10:00Z")
+	runTurn(cfg, logger, transcriptPath, "summarise the Nordwind invoices", "2026-05-18T12:10:01Z", "2026-05-18T12:10:30Z")
+	later, _ := rec.take()
+	all := append(gens, later...)
+	assertNoParentCycle(t, all)
+	turns, again := splitByKind(later)
+	assert.Empty(t, again, "it is not sent twice")
+	require.Len(t, turns, 1)
+	assert.Equal(t, []string{compactionID("cmp-no-prompt")}, turns[0].ParentGenerationIDs)
+}
