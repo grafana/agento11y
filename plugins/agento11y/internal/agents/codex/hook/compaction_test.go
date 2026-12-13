@@ -21,6 +21,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/mapper"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
 type exportedGeneration struct {
@@ -49,9 +50,13 @@ func (s *generationSink) take() []exportedGeneration {
 
 func newGenerationSink(t *testing.T) *generationSink {
 	t.Helper()
+	// Both spellings of every branded variable, and the standard OTel
+	// endpoint, are pinned first, so nothing from the shell reaches a real
+	// service.
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	sink := &generationSink{}
 	server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -78,9 +83,9 @@ func newGenerationSink(t *testing.T) *generationSink {
 		writeAcceptedGenerationResponse(t, w, body)
 	}))
 	t.Cleanup(server.Close)
-	t.Setenv("SIGIL_ENDPOINT", server.URL)
-	t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
-	t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	t.Setenv("AGENTO11Y_ENDPOINT", server.URL)
+	t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "tenant")
+	t.Setenv("AGENTO11Y_AUTH_TOKEN", "token")
 	return sink
 }
 
@@ -923,7 +928,7 @@ func TestSessionEndStaysInsideItsDeadline(t *testing.T) {
 	}))
 	t.Cleanup(stalled.Close)
 	t.Cleanup(func() { close(release) })
-	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", stalled.URL)
+	t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", stalled.URL)
 	saved := sessionEndTimeout
 	sessionEndTimeout = 500 * time.Millisecond
 	t.Cleanup(func() { sessionEndTimeout = saved })
@@ -962,4 +967,23 @@ func TestSessionEndKeepsNoSummaryUnderMetadataOnly(t *testing.T) {
 	require.NotNil(t, sess.CompactionScan)
 	require.NotNil(t, sess.CompactionScan.Trailing, "SessionEnd keeps the compaction for the next turn")
 	assert.Empty(t, sess.CompactionScan.Trailing.Summary, "metadata_only must not keep the summary on disk")
+}
+
+// The generation sink must win over endpoints set in the shell, under the
+// preferred AGENTO11Y_ names, the legacy SIGIL_ names, and the standard OTel
+// name, so a test never sends telemetry to a real service.
+func TestGenerationSinkOverridesShellEndpoints(t *testing.T) {
+	const bogus = "http://127.0.0.1:9"
+	for _, k := range []string{"AGENTO11Y_ENDPOINT", "SIGIL_ENDPOINT", "AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT"} {
+		t.Setenv(k, bogus)
+	}
+	t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "acme-tenant")
+	t.Setenv("AGENTO11Y_PROTOCOL", "otel")
+	sink := newGenerationSink(t)
+	logger := log.New(io.Discard, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
+	transcript := writeHookTranscript(t, turnLines("turn-1")...)
+	SessionStart(Payload{HookEventName: "SessionStart", SessionID: "acme", Source: "startup", TranscriptPath: transcript, Timestamp: "2026-11-02T09:00:00Z"}, cfg, logger)
+	runTurn(t, "acme", "turn-1", transcript, cfg, logger)
+	assert.Len(t, sink.take(), 1, "the export reaches the test server")
 }
