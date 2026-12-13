@@ -143,7 +143,11 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 	var emittedCompactions []pendingCompaction
 	recordedCompactions := map[string]recordedCompaction{}
 	for _, c := range compactions {
-		mapped := mapper.MapCompaction(c.rec.CompactionInputs)
+		in := c.rec.CompactionInputs
+		// The record keeps the mode preCompact saw. A retry never exports
+		// more than the mode in force now allows.
+		in.ContentCapture = stricterCapture(in.ContentCapture, cfg.ContentCapture)
+		mapped := mapper.MapCompaction(in)
 		target := client
 		if c.rec.MetricsRecorded {
 			q, err := quietClient()
@@ -230,6 +234,35 @@ func sweepConversation(p Payload, cfg config.Config, protocol agento11y.Generati
 		logger.Printf("sessionEnd: preserving conv=%s for retry (emitted=%v flushed=%v)",
 			p.ConversationID, allEmitted, flushOK)
 	}
+}
+
+// stricterCapture returns the capture mode of a and b that exports less.
+// metadata_only, and a mode that is not set, win over everything; between the
+// others, full_with_metadata_spans keeps content off spans and no_tool_content
+// keeps tool content out, both of which full exports.
+func stricterCapture(a, b agento11y.ContentCaptureMode) agento11y.ContentCaptureMode {
+	rank := func(m agento11y.ContentCaptureMode) int {
+		switch m {
+		case agento11y.ContentCaptureModeFull:
+			return 0
+		case agento11y.ContentCaptureModeNoToolContent:
+			return 1
+		case agento11y.ContentCaptureModeFullWithMetadataSpans:
+			return 2
+		default:
+			return 3
+		}
+	}
+	if rank(a) >= rank(b) {
+		if rank(a) == 3 {
+			return agento11y.ContentCaptureModeMetadataOnly
+		}
+		return a
+	}
+	if rank(b) == 3 {
+		return agento11y.ContentCaptureModeMetadataOnly
+	}
+	return b
 }
 
 // forgetPendingCompaction clears the pending compaction when it is one of

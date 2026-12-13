@@ -295,3 +295,37 @@ func TestLateRedeliveryAfterManyCompactionsIsSkipped(t *testing.T) {
 	}
 	h.assertNoCycles()
 }
+
+// A compaction whose export failed under full capture is retried by the
+// sweep. When the user has switched to metadata_only in between, the retry
+// must not export more than metadata_only allows: no conversation title from
+// the prompt, no workspace path.
+func TestRetriedCompactionHonorsTheCurrentCaptureMode(t *testing.T) {
+	h := newClaimHarness(t, "conv-acme")
+	full := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+	BeforeSubmit(context.Background(), io.Discard, Payload{HookEventName: "beforeSubmitPrompt", ConversationID: h.conv, GenerationID: "gen-1", Prompt: "plan the Nordwind invoice export", WorkspaceRoots: []string{"/work/nordwind-billing"}, Timestamp: "2026-11-20T09:00:01Z"}, full, h.logger())
+	h.setReject(func(id string) bool { return id != "gen-1" })
+	tokens := float64(150000)
+	PreCompact(Payload{HookEventName: "preCompact", ConversationID: h.conv, GenerationID: "gen-1", Model: "gpt-5", Trigger: "auto", ContextTokens: &tokens, WorkspaceRoots: []string{"/work/nordwind-billing"}, Timestamp: "2026-11-20T09:00:30Z"}, full, h.logger())
+	h.setReject(nil)
+	// metadata_only from here on.
+	h.sessionEnd("2026-11-20T09:10:00Z")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var compaction map[string]any
+	for _, g := range h.stored {
+		if tags, _ := g["tags"].(map[string]any); tags["cursor.call_kind"] == "compaction" {
+			compaction = g
+		}
+	}
+	if compaction == nil {
+		t.Fatalf("no compaction stored\nhook log:\n%s", h.logs.String())
+	}
+	raw, _ := json.Marshal(compaction)
+	for _, leak := range []string{"Nordwind invoice", "/work/nordwind-billing"} {
+		if bytes.Contains(raw, []byte(leak)) {
+			t.Errorf("retried compaction carries %q under metadata_only: %s", leak, raw)
+		}
+	}
+}
