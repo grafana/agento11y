@@ -85,7 +85,7 @@ func planCompactions(path, sessionID string, session *fragment.Session, current 
 	if path != "" {
 		plan.scan = scanCompactions(path, session, mode, pieces, since, logger, func(c transcript.Compaction) {
 			completed := timeutil.ParseTimestamp(c.CompletedAt, time.Time{})
-			started := mapper.CompactionStartedAt(c, completed)
+			started := compactionOpenedAt(c, completed)
 			id := mapper.CompactionGenerationID(sessionID, c)
 			parent, parentStarted := parentTurnAt(marks, started)
 			// Compactions in a row between the same two turns form a chain:
@@ -215,6 +215,19 @@ func laterCompaction(saved *fragment.CompactionMark, sent []plannedCompaction) *
 		}
 	}
 	return out
+}
+
+// compactionOpenedAt is when the compaction began, for finding the turn it
+// interrupted: the recorded compaction_start when the transcript has one.
+// A background compaction can outlast its turn, and completion minus the
+// summarizing call's duration can then fall in a later turn, so that
+// estimate is only the fallback. A start after the completion is not
+// trusted: the edges must keep pointing back in time.
+func compactionOpenedAt(c transcript.Compaction, completed time.Time) time.Time {
+	if opened := timeutil.ParseTimestamp(c.StartedAt, time.Time{}); !opened.IsZero() && (completed.IsZero() || !opened.After(completed)) {
+		return opened
+	}
+	return mapper.CompactionStartedAt(c, completed)
 }
 
 // parentTurnAt returns the turn that had started most recently at t, and

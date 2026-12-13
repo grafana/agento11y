@@ -803,3 +803,27 @@ func TestSessionEndExportsCompactionBeforeTheFirstTurn(t *testing.T) {
 	require.Len(t, turns, 1)
 	assert.Equal(t, []string{compactionID("cmp-no-prompt")}, turns[0].ParentGenerationIDs)
 }
+
+// A background compaction can outlast the turn that started it. Its parent
+// is the turn running at its recorded compaction_start, not at the start
+// inferred from the summarizing call's duration, which falls in a later turn.
+func TestBackgroundCompactionParentUsesRecordedStart(t *testing.T) {
+	rec, transcriptPath, cfg := setupCompactionExport(t, agento11y.ContentCaptureModeMetadataOnly)
+	logger := log.New(io.Discard, "", 0)
+	startSession(cfg, logger, "new", "2026-05-18T12:00:00Z")
+	appendTranscript(t, transcriptPath, []string{
+		`{"type":"session.compaction_start","id":"ev-a-s","timestamp":"2026-05-18T12:00:10Z","data":{"trigger":"threshold"}}`,
+	})
+	runTurn(cfg, logger, transcriptPath, "refactor the Acme billing module", "2026-05-18T12:00:01Z", "2026-05-18T12:00:15Z")
+	runTurn(cfg, logger, transcriptPath, "now add tests", "2026-05-18T12:00:20Z", "2026-05-18T12:00:40Z")
+	appendTranscript(t, transcriptPath, []string{
+		`{"type":"session.compaction_complete","id":"ev-a-c","timestamp":"2026-05-18T12:01:10Z","data":{"success":true,"trigger":"threshold","requestId":"cmp-background","compactionTokensUsed":{"model":"claude-sonnet-4.6","inputTokens":1000,"outputTokens":100,"duration":45000}}}`,
+	})
+	runTurn(cfg, logger, transcriptPath, "ship it", "2026-05-18T12:02:00Z", "2026-05-18T12:02:30Z")
+	gens, _ := rec.take()
+	assertNoParentCycle(t, gens)
+	parents := parentsByID(gens)
+	assert.Equal(t, []string{turnGenID(1)}, parents[compactionID("cmp-background")])
+	assert.Empty(t, parents[turnGenID(2)])
+	assert.Equal(t, []string{compactionID("cmp-background")}, parents[turnGenID(3)])
+}
