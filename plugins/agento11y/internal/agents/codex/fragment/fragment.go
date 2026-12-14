@@ -49,6 +49,8 @@ type Session struct {
 	// PendingStartSource is the SessionStart source still to be stamped on
 	// the session's first exported turn. Only "clear" is kept: Codex starts a
 	// new session for /clear, and nothing else in the new session says so.
+	// It stays until a second turn is exported, so a Stop hook continuing
+	// the first turn exports it with the source again.
 	PendingStartSource string `json:"pendingStartSource,omitempty"`
 	// Compactions holds what the PostCompact hook reported, by turn id. An
 	// entry is dropped once the turn has no compaction left to export.

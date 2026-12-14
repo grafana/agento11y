@@ -354,7 +354,10 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	handledCompactions, linkable := emitCompactions(ctx, client, frag, subagentLink, compactions, cfg, userID, originator, logger)
 	parentID := mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable)
 	if sess := fragment.LoadSessionTolerant(p.SessionID, logger); sess != nil {
-		frag.SessionStartSource = sess.PendingStartSource
+		if sess.LastExportedTurn == "" || sess.LastExportedTurn == p.TurnID {
+			// The first turn, also when a Stop hook continues it.
+			frag.SessionStartSource = sess.PendingStartSource
+		}
 		if sess.LastExportedTurn == p.TurnID {
 			// Re-export the continued turn with its new answer and tools.
 			// A new compaction can be its child, never its new parent.
@@ -784,9 +787,12 @@ func markExported(sessionID, turnID, parentID string, handled []handledCompactio
 	}
 	if err := updateSession(sessionID, cfg, logger, func(s *fragment.Session) {
 		if turnID != "" {
+			if s.LastExportedTurn != "" && s.LastExportedTurn != turnID {
+				// A later turn: the first one's continuations are over.
+				s.PendingStartSource = ""
+			}
 			s.LastExportedTurn = turnID
 			s.LastTurnCompactionParentID = parentID
-			s.PendingStartSource = ""
 		}
 		done := map[string]bool{}
 		for _, c := range handled {

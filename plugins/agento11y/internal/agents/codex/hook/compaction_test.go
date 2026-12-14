@@ -147,6 +147,12 @@ func (s *testSession) stop(turnID string) {
 	Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: turnID, TranscriptPath: s.path}, s.cfg, s.logger)
 }
 
+// continueTurn is the Stop that follows a Stop hook continuing the turn.
+func (s *testSession) continueTurn(turnID string) {
+	continued := "continued"
+	Stop(Payload{HookEventName: "Stop", SessionID: "acme", TurnID: turnID, TranscriptPath: s.path, StopHookActive: true, LastAssistantMessage: &continued}, s.cfg, s.logger)
+}
+
 // turn runs a whole turn: its prompt and its Stop.
 func (s *testSession) turn(turnID string) {
 	s.t.Helper()
@@ -318,8 +324,9 @@ func TestStopExportsManualCompactionOnce(t *testing.T) {
 
 // Codex starts a new session for /clear with SessionStart source clear. The
 // first turn that is exported says so, also when the first prompt was
-// interrupted and got no Stop, or a Stop came without a prompt hook. Later
-// turns do not, and nothing links back to the cleared session. A plain new
+// interrupted and got no Stop, or a Stop came without a prompt hook, and
+// again when a Stop hook continues that turn and it is exported once more.
+// Later turns do not, and nothing links back to the cleared session. A plain new
 // session (startup, which /new also uses) carries no start source.
 func TestClearMarksTheFirstExportedTurn(t *testing.T) {
 	for _, tc := range []struct {
@@ -331,6 +338,8 @@ func TestClearMarksTheFirstExportedTurn(t *testing.T) {
 		{"startup", "startup", func(s *testSession) { s.turn("turn-1") }, []any{nil}},
 		{"interrupted first turn", "clear", func(s *testSession) { s.prompt("turn-1"); s.turn("turn-2"); s.turn("turn-3") }, []any{"clear", nil}},
 		{"first Stop without a prompt", "clear", func(s *testSession) { s.stop("turn-1"); s.turn("turn-2") }, []any{"clear", nil}},
+		{"continued first turn", "clear", func(s *testSession) { s.turn("turn-1"); s.continueTurn("turn-1"); s.turn("turn-2") }, []any{"clear", "clear", nil}},
+		{"continued later turn", "clear", func(s *testSession) { s.turn("turn-1"); s.turn("turn-2"); s.continueTurn("turn-2") }, []any{"clear", nil, nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSession(t, tc.source)
