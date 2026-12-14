@@ -9,8 +9,8 @@ import (
 )
 
 // KeyPushes is the per-generation tag that lists the branches a generation's
-// tool calls pushed, as space-separated `owner/name:branch@sha` values (see
-// gitbranch.Ref). Agent Observability pairs each repository with its branch
+// tool calls pushed, as space-separated `owner/name:branch@sha` values, with
+// nothing after the `@` when the commit is unknown (see gitbranch.Ref). Agent Observability pairs each repository with its branch
 // to find the session's pull requests, whichever checkout the push ran in.
 //
 // It is never a client tag. Client tags become metric labels, and a commit
@@ -58,12 +58,11 @@ func AppendPushes(value string, refs []gitbranch.Ref) string {
 }
 
 // packable reports whether ref's value splits back into its parts: the repo
-// before the first `:`, then the branch, then the commit after the `@`. Git
-// allows `@` in a branch name, and such a branch on a value without a commit
-// would read as a branch and a short commit.
+// before the first `:`, the branch up to the last `@`, and the commit after
+// it. A branch cannot contain `:` and a commit cannot contain `@`, so only a
+// repo with a `:` or a value with whitespace fails.
 func packable(ref gitbranch.Ref) bool {
-	return !strings.ContainsFunc(ref.String(), isSpace) &&
-		!strings.ContainsAny(ref.Repo, ":@") && !strings.Contains(ref.Branch, "@")
+	return !strings.ContainsFunc(ref.String(), isSpace) && !strings.Contains(ref.Repo, ":")
 }
 
 func isSpace(r rune) bool {

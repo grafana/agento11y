@@ -2311,7 +2311,7 @@ func TestProcess_PushedRefs(t *testing.T) {
 		return []gitbranch.Ref{{Repo: "o/b", Branch: "feat"}}
 	}
 	gens, _ := Process([]transcript.Line{assistant, results}, &state.Session{}, opts, nil)
-	if got, want := gens[0].Tags[autotag.KeyPushes], "o/a:main@abc o/b:feat"; got != want {
+	if got, want := gens[0].Tags[autotag.KeyPushes], "o/a:main@abc o/b:feat@"; got != want {
 		t.Fatalf("%s = %q, want %q", autotag.KeyPushes, got, want)
 	}
 	want := []call{
@@ -2373,7 +2373,7 @@ func TestProcess_PushedRefsUnansweredInCallOrder(t *testing.T) {
 	}}
 	for range 20 {
 		gens, _ := Process([]transcript.Line{assistant}, &state.Session{}, opts, nil)
-		if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:c o/n:a o/n:d o/n:b" {
+		if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:c@ o/n:a@ o/n:d@ o/n:b@" {
 			t.Fatalf("%s = %q, want the calls in order", autotag.KeyPushes, got)
 		}
 	}
@@ -2408,7 +2408,7 @@ func TestProcess_PushedRefsResolvesUnsettledCalls(t *testing.T) {
 		t.Fatalf("PushedRefs calls = %+v, want %+v", calls, want)
 	}
 	got := []string{gens[0].Tags[autotag.KeyPushes], gens[1].Tags[autotag.KeyPushes], gens[2].Tags[autotag.KeyPushes]}
-	if !slices.Equal(got, []string{"o/n:bg", "o/n:sub", "o/n:fg@abc"}) {
+	if !slices.Equal(got, []string{"o/n:bg@", "o/n:sub@", "o/n:fg@abc"}) {
 		t.Fatalf("%s values = %q", autotag.KeyPushes, got)
 	}
 }
@@ -2426,7 +2426,7 @@ func TestProcess_PushedRefsMovedToBackground(t *testing.T) {
 		return []gitbranch.Ref{{Repo: "o/n", Branch: "main", SHA: "abc"}}
 	}}
 	gens, _ := Process([]transcript.Line{assistant, result}, &state.Session{}, opts, nil)
-	if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:main" {
+	if got := gens[0].Tags[autotag.KeyPushes]; got != "o/n:main@" {
 		t.Fatalf("%s = %q, want the branch without its commit", autotag.KeyPushes, got)
 	}
 }

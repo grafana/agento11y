@@ -41,25 +41,28 @@ func TestAppendPushes(t *testing.T) {
 		t.Fatalf("empty = %q", got)
 	}
 	got := AppendPushes("", []gitbranch.Ref{a, b, a})
-	if want := "grafana/sigil:feat@abc123 grafana/deployment_tools:main"; got != want {
+	if want := "grafana/sigil:feat@abc123 grafana/deployment_tools:main@"; got != want {
 		t.Fatalf("first append = %q, want %q", got, want)
 	}
 	got = AppendPushes(got, []gitbranch.Ref{b, {Repo: "grafana/sigil", Branch: "feat", SHA: "def456"}})
-	if want := "grafana/sigil:feat@abc123 grafana/deployment_tools:main grafana/sigil:feat@def456"; got != want {
+	if want := "grafana/sigil:feat@abc123 grafana/deployment_tools:main@ grafana/sigil:feat@def456"; got != want {
 		t.Fatalf("second append = %q, want %q", got, want)
 	}
 	if got := AppendPushes("", []gitbranch.Ref{{Repo: "o/has space", Branch: "b"}}); got != "" {
 		t.Fatalf("whitespace ref kept: %q", got)
 	}
-	for _, ref := range []gitbranch.Ref{
+	if got := AppendPushes("", []gitbranch.Ref{{Repo: "o:n/x", Branch: "b"}}); got != "" {
+		t.Fatalf("repo with a colon kept: %q", got)
+	}
+	// A value always carries its `@`, so a branch with one still splits at
+	// the last `@`.
+	got = AppendPushes("", []gitbranch.Ref{
+		{Repo: "o/n", Branch: "dependabot/npm_and_yarn/@types/node-20"},
 		{Repo: "o/n", Branch: "fix@abc1234"},
 		{Repo: "o/n", Branch: "user@feature", SHA: "abc123"},
-		{Repo: "o:n/x", Branch: "b"},
-		{Repo: "o@n/x", Branch: "b"},
-	} {
-		if got := AppendPushes("", []gitbranch.Ref{ref}); got != "" {
-			t.Fatalf("ambiguous ref %+v kept: %q", ref, got)
-		}
+	})
+	if want := "o/n:dependabot/npm_and_yarn/@types/node-20@ o/n:fix@abc1234@ o/n:user@feature@abc123"; got != want {
+		t.Fatalf("branches with @ = %q, want %q", got, want)
 	}
 
 	var refs []gitbranch.Ref
@@ -67,7 +70,7 @@ func TestAppendPushes(t *testing.T) {
 		refs = append(refs, gitbranch.Ref{Repo: "o/n", Branch: fmt.Sprintf("b%d", i)})
 	}
 	values := strings.Fields(AppendPushes("", refs))
-	if len(values) != MaxPushes || values[0] != "o/n:b5" || values[MaxPushes-1] != fmt.Sprintf("o/n:b%d", MaxPushes+4) {
+	if len(values) != MaxPushes || values[0] != "o/n:b5@" || values[MaxPushes-1] != fmt.Sprintf("o/n:b%d@", MaxPushes+4) {
 		t.Fatalf("cap kept %d values from %q to %q, want the newest %d", len(values), values[0], values[len(values)-1], MaxPushes)
 	}
 }

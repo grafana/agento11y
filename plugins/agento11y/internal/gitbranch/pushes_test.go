@@ -553,7 +553,7 @@ func TestRefString(t *testing.T) {
 	if got := (Ref{Repo: "o/n", Branch: "b/c", SHA: "abc"}).String(); got != "o/n:b/c@abc" {
 		t.Fatalf("String with SHA = %q", got)
 	}
-	if got := (Ref{Repo: "o/n", Branch: "b"}).String(); got != "o/n:b" {
+	if got := (Ref{Repo: "o/n", Branch: "b"}).String(); got != "o/n:b@" {
 		t.Fatalf("String without SHA = %q", got)
 	}
 }

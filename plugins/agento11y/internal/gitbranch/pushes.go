@@ -17,14 +17,11 @@ type Ref struct {
 	SHA    string
 }
 
-// String renders the ref as `owner/name:branch@sha`, or `owner/name:branch`
-// without a commit. A branch name cannot contain `:` or whitespace, but it
-// can contain `@`, so a value only splits back into its parts when the
-// branch has no `@`; autotag.AppendPushes leaves out the refs that do.
+// String renders the ref as `owner/name:branch@sha`, with nothing after the
+// `@` when there is no commit. A branch name cannot contain `:` or
+// whitespace but can contain `@`, so the `@` is always written: a value
+// splits at its first `:` and its last `@`, whatever the branch is called.
 func (r Ref) String() string {
-	if r.SHA == "" {
-		return r.Repo + ":" + r.Branch
-	}
 	return r.Repo + ":" + r.Branch + "@" + r.SHA
 }
 
