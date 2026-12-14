@@ -95,7 +95,7 @@ func pushCommands(cwd, command string) []pushCmd {
 			setVars(words, vars)
 			continue
 		}
-		args, chdir := commandArgs(words[i:], vars)
+		args, chdir, envGitDir := commandArgs(words[i:], vars)
 		if len(args) == 0 {
 			continue
 		}
@@ -116,16 +116,16 @@ func pushCommands(cwd, command string) []pushCmd {
 			} else {
 				cur = ""
 			}
-		case "export":
-			if slices.ContainsFunc(words[i:], setsGitDir) {
+		case "export", "declare", "typeset", "local":
+			if exportsGitDir(args, words[i:]) {
 				gitDir = true
 			}
 		case "unset":
-			if slices.ContainsFunc(args[1:], func(a arg) bool { return a.known && a.text == "GIT_DIR" }) {
+			if slices.ContainsFunc(args[1:], namesGitDir) {
 				gitDir = false
 			}
 		case "git":
-			if gitDir || prefixGitDir {
+			if gitDir || prefixGitDir || envGitDir {
 				// The push reads another repository than the checkout at
 				// its directory, so that checkout cannot confirm it.
 				continue
@@ -207,8 +207,9 @@ type arg struct {
 
 // commandArgs expands words and skips the wrappers agents put in front of
 // git, such as `timeout 180` or `env FOO=bar`. chdir lists the directories
-// `env -C` changes to before running the command, in order.
-func commandArgs(words []word, vars map[string]string) (args, chdir []arg) {
+// `env -C` changes to before running the command, in order, and gitDir is
+// set when `env` assigns GIT_DIR for it.
+func commandArgs(words []word, vars map[string]string) (args, chdir []arg, gitDir bool) {
 	args = make([]arg, 0, len(words))
 	for _, w := range words {
 		text, ok := expand(w, vars)
@@ -221,10 +222,11 @@ func commandArgs(words []word, vars map[string]string) (args, chdir []arg) {
 			"do", "then", "else", "elif", "if", "while", "until", "!", "{":
 			args = args[1:]
 		case "env":
-			var ok bool
-			if args, chdir, ok = envArgs(args[1:], chdir); !ok {
-				return nil, nil
+			var ok, envGitDir bool
+			if args, chdir, envGitDir, ok = envArgs(args[1:], chdir); !ok {
+				return nil, nil, false
 			}
+			gitDir = gitDir || envGitDir
 		case "nice":
 			args = skipOptions(args[1:], "-n", "--adjustment")
 		case "timeout":
@@ -233,30 +235,31 @@ func commandArgs(words []word, vars map[string]string) (args, chdir []arg) {
 				args = args[1:] // the duration
 			}
 		default:
-			return args, chdir
+			return args, chdir, gitDir
 		}
 	}
-	return args, chdir
+	return args, chdir, gitDir
 }
 
 // envArgs reads `env`'s options and assignments and returns the command it
 // runs. `-C dir` and `--chdir dir` add to chdir. `-S` splits one argument
 // into a new command line, which this parser does not follow, so ok is false.
-// A GIT_DIR assignment points git at another repository, so ok is false.
-func envArgs(args, chdir []arg) (rest, dirs []arg, ok bool) {
+// gitDir reports a GIT_DIR assignment, which points git at another
+// repository.
+func envArgs(args, chdir []arg) (rest, dirs []arg, gitDir, ok bool) {
 	for len(args) > 0 && strings.HasPrefix(args[0].text, "-") {
 		opt := args[0].text
 		args = args[1:]
 		switch {
 		case opt == "-C" || opt == "--chdir":
 			if len(args) == 0 {
-				return nil, nil, false
+				return nil, nil, false, false
 			}
 			chdir, args = append(chdir, args[0]), args[1:]
 		case strings.HasPrefix(opt, "--chdir="):
 			chdir = append(chdir, arg{text: strings.TrimPrefix(opt, "--chdir="), known: true})
 		case opt == "-S" || opt == "--split-string" || strings.HasPrefix(opt, "--split-string="):
-			return nil, nil, false
+			return nil, nil, false, false
 		case opt == "-u" || opt == "--unset":
 			if len(args) > 0 {
 				args = args[1:]
@@ -264,12 +267,10 @@ func envArgs(args, chdir []arg) (rest, dirs []arg, ok bool) {
 		}
 	}
 	for len(args) > 0 && strings.Contains(args[0].text, "=") {
-		if strings.HasPrefix(args[0].text, "GIT_DIR=") {
-			return nil, nil, false
-		}
+		gitDir = gitDir || strings.HasPrefix(args[0].text, "GIT_DIR=")
 		args = args[1:]
 	}
-	return args, chdir, true
+	return args, chdir, gitDir, true
 }
 
 // skipOptions drops leading options, and the value after any option in
@@ -372,11 +373,18 @@ func gitPushArgs(args []arg) (chdir []arg, gitDir bool, pushArgs []arg, ok bool)
 // the command did. The directory does not matter, because the output names
 // the remote itself.
 func pushOutputTrusted(command string) bool {
+	pushes, dry := outputPushes(command)
+	return pushes && !dry
+}
+
+// outputPushes reports whether command runs a `git push`, and whether any of
+// its pushes is a dry run. It follows `bash -c`, `sh -c` and `eval`, whose
+// argument is itself a command line.
+func outputPushes(command string) (pushes, dry bool) {
 	if !strings.Contains(command, "push") {
-		return false
+		return false, false
 	}
 	vars := map[string]string{}
-	pushes := false
 	for _, seg := range splitCommand(command) {
 		words := seg.words
 		i := 0
@@ -387,8 +395,19 @@ func pushOutputTrusted(command string) bool {
 			setVars(words, vars)
 			continue
 		}
-		args, _ := commandArgs(words[i:], vars)
-		if len(args) == 0 || filepath.Base(args[0].text) != "git" {
+		args, _, _ := commandArgs(words[i:], vars)
+		if len(args) == 0 {
+			continue
+		}
+		if inner, ok := innerCommand(args); ok {
+			innerPushes, innerDry := outputPushes(inner)
+			if innerDry {
+				return true, true
+			}
+			pushes = pushes || innerPushes
+			continue
+		}
+		if filepath.Base(args[0].text) != "git" {
 			continue
 		}
 		_, _, pushArgs, ok := gitPushArgs(args[1:])
@@ -396,11 +415,43 @@ func pushOutputTrusted(command string) bool {
 			continue
 		}
 		if dryRun(pushArgs) {
-			return false
+			return true, true
 		}
 		pushes = true
 	}
-	return pushes
+	return pushes, false
+}
+
+// innerCommand returns the command line a `bash -c`, `sh -c` or `eval` runs.
+func innerCommand(args []arg) (string, bool) {
+	switch filepath.Base(args[0].text) {
+	case "bash", "sh", "zsh", "dash", "ksh":
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case !a.known || !strings.HasPrefix(a.text, "-"):
+				return "", false
+			case a.text == "-o" || a.text == "+o":
+				i++ // the option name, as in `-o pipefail`
+			case !strings.HasPrefix(a.text, "--") && strings.Contains(a.text, "c"):
+				// -c, also inside a cluster such as -lc or -ec.
+				if i+1 < len(args) && args[i+1].known {
+					return args[i+1].text, true
+				}
+				return "", false
+			}
+		}
+	case "eval":
+		parts := make([]string, 0, len(args)-1)
+		for _, a := range args[1:] {
+			if !a.known {
+				return "", false
+			}
+			parts = append(parts, a.text)
+		}
+		return strings.Join(parts, " "), true
+	}
+	return "", false
 }
 
 // dryRun reports whether push arguments ask for a dry run, `--dry-run` or
@@ -465,6 +516,23 @@ func isAssignment(w word) bool {
 	}
 	name, _, ok := strings.Cut(w.parts[0].text, "=")
 	return ok && name != "" && varNameRe.FindString(name) == name
+}
+
+// exportsGitDir reports whether an `export`, `declare`, `typeset` or `local`
+// command exports GIT_DIR, by assigning it or by naming a variable set
+// earlier. The last three export only with -x.
+func exportsGitDir(args []arg, words []word) bool {
+	if args[0].text != "export" && !slices.ContainsFunc(args[1:], func(a arg) bool {
+		return a.known && strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") && strings.Contains(a.text, "x")
+	}) {
+		return false
+	}
+	return slices.ContainsFunc(words, setsGitDir) || slices.ContainsFunc(args[1:], namesGitDir)
+}
+
+// namesGitDir reports whether a is the bare name GIT_DIR.
+func namesGitDir(a arg) bool {
+	return a.known && a.text == "GIT_DIR"
 }
 
 // setsGitDir reports whether w assigns GIT_DIR.
