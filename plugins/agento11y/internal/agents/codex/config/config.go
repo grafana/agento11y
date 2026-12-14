@@ -7,7 +7,6 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/mapper"
-	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
@@ -49,30 +48,8 @@ func AllowsTenantOnlyAuthMode(mode string) bool {
 	return mode == "" || strings.EqualFold(mode, "tenant") || strings.EqualFold(mode, "none")
 }
 
-// FilePath returns the dotenv config path for the consolidated binary.
-func FilePath() string {
-	return dotenv.FilePath()
-}
-
-// ApplyEnv loads the shared agento11y dotenv config and writes keys whose OS
-// env value is empty.
-func ApplyEnv(logger *log.Logger) map[string]string {
-	return dotenv.ApplyEnv(logger)
-}
-
-// LoadDotenv parses a dotenv file at path. Exported for tests that need
-// to drive the parser directly.
-func LoadDotenv(path string, logger *log.Logger) map[string]string {
-	return dotenv.LoadDotenv(path, logger)
-}
-
-// AllowedDotenvKey forwards to the shared dotenv allow-list.
-func AllowedDotenvKey(key string) bool {
-	return dotenv.AllowedDotenvKey(key)
-}
-
-// Load returns the codex-local subset of config from OS env. Call ApplyEnv
-// first so dotenv-only values are reflected in the OS env.
+// Load returns the codex-local subset of config from OS env. Call
+// dotenv.ApplyEnv first so dotenv-only values are reflected in the OS env.
 func Load(logger *log.Logger) Config {
 	return Config{
 		ContentCapture:      envconfig.ResolveContentMode(logger),

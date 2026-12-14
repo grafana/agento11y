@@ -145,36 +145,7 @@ func TestDropCoveredSidechain(t *testing.T) {
 	}
 }
 
-func TestBlockingCompletedKeysSkipsBackground(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "agent-abc.jsonl")
-	lines := []transcript.Line{
-		{
-			Type:    "assistant",
-			Message: []byte(`{"content":[{"type":"tool_use","id":"tu_bg","name":"Agent","input":{"run_in_background":true,"subagent_type":"general-purpose"}}]}`),
-		},
-		{
-			Type:    "user",
-			Message: []byte(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_bg","content":"agentId: abc\n"}]}`),
-		},
-		{
-			Type:    "assistant",
-			Message: []byte(`{"content":[{"type":"tool_use","id":"tu_block","name":"Agent","input":{"subagent_type":"explore"}}]}`),
-		},
-		{
-			Type:    "user",
-			Message: []byte(`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_block","content":"agentId: def\n"}]}`),
-		},
-	}
-	got := BlockingCompletedKeys(lines, []string{file, filepath.Join(t.TempDir(), "agent-def.jsonl")})
-	if got["abc"] {
-		t.Fatal("background agent must not look finished")
-	}
-	if !got["def"] {
-		t.Fatal("blocking agent with a tool result must look finished")
-	}
-}
-
-func TestBlockingCompletedKeysIgnoresSharedTranscriptDir(t *testing.T) {
+func TestCompletedKeysIgnoresSharedTranscriptDir(t *testing.T) {
 	dir := t.TempDir()
 	subDir := filepath.Join(dir, "sess", "subagents")
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
@@ -194,15 +165,10 @@ func TestBlockingCompletedKeysIgnoresSharedTranscriptDir(t *testing.T) {
 			Message: []byte(`{"content":[{"type":"tool_use","id":"tu_done","name":"Agent","input":{"subagent_type":"explore"}}]}`),
 		},
 		toolResultLine(t, "tu_done", "agentId: done\nTranscript dir: "+subDir+"\n"),
-		{
-			Type:    "assistant",
-			Message: []byte(`{"content":[{"type":"tool_use","id":"tu_bg","name":"Agent","input":{"run_in_background":true,"subagent_type":"general-purpose"}}]}`),
-		},
-		toolResultLine(t, "tu_bg", "agentId: bg\nTranscript dir: "+subDir+"\n"),
 	}
-	got := BlockingCompletedKeys(lines, []string{blocking, running})
+	got := CompletedKeys(lines, []string{blocking, running})
 	if !got["done"] {
-		t.Fatal("blocking agent named by agentId must look finished")
+		t.Fatal("agent named by agentId must look finished")
 	}
 	if got["bg"] {
 		t.Fatal("shared Transcript dir must not mark the running sibling done")

@@ -464,7 +464,6 @@ class Agento11yGoogleAdkAdapterTest {
         try {
             AtomicInteger starts = new AtomicInteger(0);
             Agento11yGoogleAdkAdapter adapter = new Agento11yGoogleAdkAdapter(
-                    client,
                     new Agento11yGoogleAdkAdapter.Options(),
                     (start, stream) -> {
                         starts.incrementAndGet();
@@ -507,7 +506,6 @@ class Agento11yGoogleAdkAdapterTest {
         try {
             AtomicInteger starts = new AtomicInteger(0);
             Agento11yGoogleAdkAdapter adapter = new Agento11yGoogleAdkAdapter(
-                    client,
                     new Agento11yGoogleAdkAdapter.Options(),
                     (start, stream) -> stream ? client.startStreamingGeneration(start) : client.startGeneration(start),
                     start -> {

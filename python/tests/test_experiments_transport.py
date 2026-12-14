@@ -981,13 +981,13 @@ def test_export_scores_validates_missing_value() -> None:
         server.server_close()
 
 
-def test_get_experiment_maps_not_found() -> None:
+def test_get_experiment_report_maps_not_found() -> None:
     recorder = _Recorder()
     recorder.push(404, {"error": "missing"})
     server = _serve(recorder)
     try:
         with pytest.raises(NotFoundError):
-            transport.get_experiment(**_args(server), experiment_id="run_missing")
+            transport.get_experiment_report(**_args(server), experiment_id="run_missing")
     finally:
         server.shutdown()
         server.server_close()

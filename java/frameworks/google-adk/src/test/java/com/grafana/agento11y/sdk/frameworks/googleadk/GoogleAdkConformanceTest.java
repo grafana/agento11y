@@ -9,7 +9,6 @@ import com.grafana.agento11y.sdk.ExportGenerationsResponse;
 import com.grafana.agento11y.sdk.Generation;
 import com.grafana.agento11y.sdk.GenerationExportConfig;
 import com.grafana.agento11y.sdk.GenerationExporter;
-import com.grafana.agento11y.sdk.MessagePart;
 import com.grafana.agento11y.sdk.MessageRole;
 import com.grafana.agento11y.sdk.Agento11yClient;
 import com.grafana.agento11y.sdk.Agento11yClientConfig;

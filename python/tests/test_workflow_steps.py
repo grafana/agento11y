@@ -546,7 +546,6 @@ class _CollectingClient:
 
     def __init__(self) -> None:
         self.workflow_steps: list[WorkflowStep] = []
-        self._counter = 0
 
     def enqueue_workflow_step(self, step: WorkflowStep) -> None:
         self.workflow_steps.append(step)

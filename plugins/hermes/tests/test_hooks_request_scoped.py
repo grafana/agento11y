@@ -72,7 +72,7 @@ def attributes(span: Any) -> dict[str, Any]:
     return dict(span.attributes or {})
 
 
-def _pre(client_unused: Any = None, **over: Any) -> None:
+def _pre(**over: Any) -> None:
     kwargs: dict[str, Any] = {
         "task_id": "task-1",
         "turn_id": "turn-1",

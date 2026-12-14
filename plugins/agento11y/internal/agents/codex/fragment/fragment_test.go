@@ -57,7 +57,7 @@ func TestUpdateSessionSaveLoad(t *testing.T) {
 	}
 }
 
-func TestUpdateSubagentLinkSaveLoadDelete(t *testing.T) {
+func TestUpdateSubagentLinkSaveLoad(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	logger := log.New(&bytes.Buffer{}, "", 0)
 	if err := UpdateSubagentLink("child", logger, func(link *SubagentLink) bool {
@@ -73,12 +73,6 @@ func TestUpdateSubagentLinkSaveLoadDelete(t *testing.T) {
 	}
 	if got.ParentSessionID != "parent" || got.AgentRole != "reviewer" {
 		t.Fatalf("unexpected link: %+v", got)
-	}
-	if err := DeleteSubagentLink("child"); err != nil {
-		t.Fatalf("DeleteSubagentLink: %v", err)
-	}
-	if got := LoadSubagentLinkTolerant("child", logger); got != nil {
-		t.Fatalf("expected deleted link, got %+v", got)
 	}
 }
 
@@ -140,7 +134,7 @@ func TestCleanupStaleRemovesOldFragmentsSessionsAndSubagentLinks(t *testing.T) {
 		}
 	}
 
-	CleanupStale(24*time.Hour, time.Now(), logger)
+	CleanupStaleExcept(24*time.Hour, time.Now(), logger, "", "")
 
 	for _, path := range []string{FragmentFilePath("sess", "turn"), SessionFilePath("sess"), SubagentLinkFilePath("sess")} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {

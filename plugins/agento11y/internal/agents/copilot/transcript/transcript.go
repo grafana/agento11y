@@ -68,10 +68,6 @@ type assistantMessageData struct {
 	OutputTokens  *int64 `json:"outputTokens"`
 }
 
-func ReadLatestAssistantTurn(path string) (Snapshot, bool, error) {
-	return ReadAssistantTurn(path, ReadHint{})
-}
-
 func ReadAssistantTurn(path string, hint ReadHint) (Snapshot, bool, error) {
 	return readTranscriptSnapshot(path, hint)
 }

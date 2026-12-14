@@ -208,14 +208,6 @@ func ParseBoolDefault(raw string, def bool) bool {
 	return value
 }
 
-// EnvOr returns the value of key if non-empty (after trimming), else fallback.
-func EnvOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
-}
-
 // IsLocalEndpoint reports whether endpoint points at the local receiver.
 // Local URLs never need real Cloud credentials. The check uses URL parsing
 // so attacker-controlled hostnames like localhost.attacker.com do not match.

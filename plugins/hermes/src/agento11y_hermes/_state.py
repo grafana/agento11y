@@ -235,11 +235,6 @@ def gen_get(key: tuple[str, str, int]) -> GenState | None:
         return _GEN_STATE.get(key)
 
 
-def gen_pop(key: tuple[str, str, int]) -> GenState | None:
-    with _LOCK:
-        return _GEN_STATE.pop(key, None)
-
-
 def gen_pop_session(session_id: str) -> list[tuple[tuple[str, str, int], GenState]]:
     """Pop and return all GenStates for a session, sorted by api_call_count."""
     with _LOCK:

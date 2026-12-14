@@ -1212,10 +1212,6 @@ def _json_artifact(kind: ArtifactKind, name: str, payload: Any) -> Artifact:
     )
 
 
-def _json_text(value: Any) -> str:
-    return _json_bytes(value).decode("utf-8")
-
-
 def _json_bytes(value: Any) -> bytes:
     return json.dumps(_to_plain(value), separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")
 

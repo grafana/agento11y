@@ -197,7 +197,7 @@ def _should_sample() -> bool:
 
     A pre-hook that returns False simply skips ``start_generation`` and
     never stores a recorder, so the matching post-hook becomes a natural
-    no-op (``gen_pop`` returns None). Tool sampling is checked at
+    no-op (the state lookup returns None). Tool sampling is checked at
     ``post_tool_call`` time directly.
     """
     cfg = _client._get_plugin_config()

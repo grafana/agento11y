@@ -1,5 +1,3 @@
-using System.Threading;
-
 namespace Grafana.Agento11y;
 
 public static class Agento11yContext

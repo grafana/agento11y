@@ -41,7 +41,6 @@ public final class Agento11yGoogleAdkAdapter {
     static final String META_RETRY_ATTEMPT = "agento11y.framework.retry_attempt";
     static final String META_EVENT_ID = "agento11y.framework.event_id";
 
-    private final Agento11yClient client;
     private final Options options;
     private final GenerationStarter generationStarter;
     private final ToolStarter toolStarter;
@@ -50,18 +49,15 @@ public final class Agento11yGoogleAdkAdapter {
 
     public Agento11yGoogleAdkAdapter(Agento11yClient client, Options options) {
         this(
-                client,
                 options,
                 (start, stream) -> stream ? client.startStreamingGeneration(start) : client.startGeneration(start),
                 client::startToolExecution);
     }
 
     Agento11yGoogleAdkAdapter(
-            Agento11yClient client,
             Options options,
             GenerationStarter generationStarter,
             ToolStarter toolStarter) {
-        this.client = client;
         this.options = options == null ? new Options() : options.copy();
         this.generationStarter = generationStarter;
         this.toolStarter = toolStarter;

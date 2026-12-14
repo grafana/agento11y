@@ -6,7 +6,6 @@ package subagent
 import (
 	"encoding/json"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -160,44 +159,6 @@ func DropCoveredSidechain(lines []transcript.Line, files []string, selfPath stri
 	return out
 }
 
-// BlockingCompletedKeys is [CompletedKeys] minus Agent calls that ran in the
-// background. A background tool_result arrives when the child is spawned, not
-// when its transcript is finished.
-func BlockingCompletedKeys(lines []transcript.Line, files []string) map[string]bool {
-	background := map[string]bool{}
-	for _, line := range lines {
-		if line.Type != "assistant" {
-			continue
-		}
-		var msg transcript.AssistantMessage
-		if err := json.Unmarshal(line.Message, &msg); err != nil {
-			continue
-		}
-		for _, block := range msg.Content {
-			if block.Type == "tool_use" && block.Name == "Agent" && agentRunInBackground(block.Input) {
-				background[block.ID] = true
-			}
-		}
-	}
-	refs := RefsForFiles(files)
-	keys := map[string]bool{}
-	eachToolResult(lines, func(block transcript.UserContentBlock, content string) {
-		if background[block.ToolUseID] {
-			return
-		}
-		markCompletedKeys(keys, content, refs, files)
-	})
-	return keys
-}
-
-func agentRunInBackground(raw json.RawMessage) bool {
-	var parsed struct {
-		RunInBackground bool `json:"run_in_background"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	return parsed.RunInBackground
-}
-
 // CompletedKeys returns the [FileKey] of every subagent file whose Agent tool
 // result is present in lines. Those runs are finished: Claude Code writes the
 // result only after the subagent transcript is complete.
@@ -327,16 +288,6 @@ func (p Parents) WithFallback(parentByID, nameByID map[string]string) Parents {
 		p.agentNameByAgentID[id] = name
 	}
 	return p
-}
-
-// RememberedParents returns the agent-ID maps Finalize needs on a later hook.
-func (p Parents) RememberedParents() (parentByID, nameByID map[string]string) {
-	if len(p.byAgentID) == 0 && len(p.agentNameByAgentID) == 0 {
-		return nil, nil
-	}
-	parentByID = maps.Clone(p.byAgentID)
-	nameByID = maps.Clone(p.agentNameByAgentID)
-	return parentByID, nameByID
 }
 
 func toolCallParents(gens []agento11y.Generation) (map[string]string, map[string]string) {

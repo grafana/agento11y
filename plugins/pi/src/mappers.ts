@@ -879,18 +879,6 @@ export function redactSpans(value: string, spans: Iterable<string>): string {
   return out + value.slice(pos);
 }
 
-/** Returns `message` with its text redacted when `redactions` has its text. */
-export function withRedactedUserText(
-  message: Message,
-  redactions: Map<string, string>,
-): Message {
-  if (message.role !== "user") return message;
-  const text = extractTextFromAgento11yMessage(message);
-  const redacted = text === null ? undefined : redactions.get(text);
-  if (redacted === undefined) return message;
-  return { ...message, parts: [{ type: "text", text: redacted }] };
-}
-
 function applyRedactedToMessage(pi: PiAgentMessage, sig: Message): boolean {
   const role = (pi as { role?: unknown }).role;
   if (role === "user") {

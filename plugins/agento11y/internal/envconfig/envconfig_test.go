@@ -126,20 +126,6 @@ func TestParseIntValue(t *testing.T) {
 	}
 }
 
-func TestEnvOr(t *testing.T) {
-	t.Setenv("SIGIL_TEST_PRESENT", "present")
-	t.Setenv("SIGIL_TEST_EMPTY", "")
-	if got := EnvOr("SIGIL_TEST_PRESENT", "fallback"); got != "present" {
-		t.Errorf("EnvOr(present) = %q, want %q", got, "present")
-	}
-	if got := EnvOr("SIGIL_TEST_EMPTY", "fallback"); got != "fallback" {
-		t.Errorf("EnvOr(empty) = %q, want %q", got, "fallback")
-	}
-	if got := EnvOr("SIGIL_TEST_MISSING", "fallback"); got != "fallback" {
-		t.Errorf("EnvOr(missing) = %q, want %q", got, "fallback")
-	}
-}
-
 func TestMissingEnvVars(t *testing.T) {
 	order := []string{"A", "B", "C"}
 	vars := map[string]string{"A": "x", "B": "", "C": "y"}

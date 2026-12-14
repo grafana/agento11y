@@ -74,9 +74,4 @@ internal static class InternalUtils
 
         return JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions);
     }
-
-    public static JsonElement SerializeJsonElement(object? value)
-    {
-        return JsonSerializer.SerializeToElement(value, JsonOptions);
-    }
 }

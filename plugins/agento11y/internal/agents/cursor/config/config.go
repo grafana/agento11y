@@ -2,9 +2,9 @@
 // and the shared agento11y dotenv file.
 //
 // Cursor launches hooks under a stripped environment (shell rc files do not
-// run), so the dotenv is the reliable place to put credentials. ApplyEnv
-// copies dotenv values into the process env so the SDK's own canonical
-// SIGIL_* env-var resolution sees them too.
+// run), so the dotenv is the reliable place to put credentials. dotenv.ApplyEnv
+// copies dotenv values into the process env so the SDK's own canonical SIGIL_*
+// env-var resolution sees them too.
 package config
 
 import (
@@ -55,25 +55,8 @@ func HasCredentials() bool {
 	return dotenv.HasCredentials()
 }
 
-// FilePath is the dotenv config path for the consolidated binary.
-func FilePath() string {
-	return dotenv.FilePath()
-}
-
-// ApplyEnv loads the shared agento11y dotenv config and writes keys whose OS
-// env value is empty.
-func ApplyEnv(logger *log.Logger) map[string]string {
-	return dotenv.ApplyEnv(logger)
-}
-
-// LoadDotenv parses a dotenv file at path. Exported for tests that need
-// to drive the parser directly.
-func LoadDotenv(path string, logger *log.Logger) map[string]string {
-	return dotenv.LoadDotenv(path, logger)
-}
-
 // Load resolves the cursor-local subset of config from OS env. Call
-// ApplyEnv first so dotenv-only values are reflected in the OS env.
+// dotenv.ApplyEnv first so dotenv-only values are reflected in the OS env.
 func Load(logger *log.Logger) Config {
 	return Config{
 		ContentCapture:      envconfig.ResolveContentMode(logger),

@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestReadLatestAssistantTurn(t *testing.T) {
+func TestReadAssistantTurn(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.jsonl")
 	contents := "" +
@@ -18,9 +18,9 @@ func TestReadLatestAssistantTurn(t *testing.T) {
 		t.Fatalf("write transcript: %v", err)
 	}
 
-	got, ok, err := ReadLatestAssistantTurn(path)
+	got, ok, err := ReadAssistantTurn(path, ReadHint{})
 	if err != nil {
-		t.Fatalf("ReadLatestAssistantTurn: %v", err)
+		t.Fatalf("ReadAssistantTurn: %v", err)
 	}
 	if !ok {
 		t.Fatal("expected transcript snapshot")

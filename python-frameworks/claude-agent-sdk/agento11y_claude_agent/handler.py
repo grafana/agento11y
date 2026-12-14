@@ -599,9 +599,7 @@ class Agento11yClaudeSDKClient:
 
     def _append_hook(self, hooks: dict[str, list[HookMatcher]], event: str, callback: Any) -> None:
         matchers = hooks.setdefault(event, [])
-        matcher = HookMatcher(hooks=[callback])
-        matcher._agento11y_claude_client = True
-        matchers.append(matcher)
+        matchers.append(HookMatcher(hooks=[callback]))
 
     async def _on_user_prompt_submit(
         self, input_data: HookInput, tool_use_id: str | None, context: Any

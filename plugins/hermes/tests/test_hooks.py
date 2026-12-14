@@ -120,7 +120,7 @@ def test_pre_post_api_request_round_trip(patch_client) -> None:
     )
 
     assert rec.exited
-    assert _state.gen_pop(("t1", "s1", 2)) is None
+    assert _state.gen_get(("t1", "s1", 2)) is None
 
     final = rec.set_result_calls[-1]
     assert final["stop_reason"] == "stop"

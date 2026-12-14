@@ -23,7 +23,6 @@ import com.grafana.agento11y.sdk.providers.openai.OpenAiOptions;
 import com.grafana.agento11y.sdk.providers.openai.OpenAiResponses;
 import com.anthropic.core.http.StreamResponse;
 import com.anthropic.models.messages.MessageCreateParams;
-import com.anthropic.models.messages.RawMessageStreamEvent;
 import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;

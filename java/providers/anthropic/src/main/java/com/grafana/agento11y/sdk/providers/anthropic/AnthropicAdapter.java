@@ -610,23 +610,6 @@ public final class AnthropicAdapter {
         return 0L;
     }
 
-    private static Double asDouble(Object value) {
-        if (value == null) {
-            return null;
-        }
-        if (value instanceof Number number) {
-            return number.doubleValue();
-        }
-        if (value instanceof String text) {
-            try {
-                return Double.parseDouble(text.trim());
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-        return null;
-    }
-
     private static boolean asBoolean(Object value) {
         if (value instanceof Boolean bool) {
             return bool;

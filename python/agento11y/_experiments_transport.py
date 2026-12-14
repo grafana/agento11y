@@ -18,7 +18,6 @@ for generation export:
 
 Reads use the Agent Observability query routes with the same configured endpoint and auth:
 
-  GET    /api/v1/eval/experiments/{experiment_id}           fetch a run
   GET    /api/v1/eval/experiments/{experiment_id}/scores    list run scores (paginated)
   GET    /api/v1/eval/experiments/{experiment_id}/report    aggregated run report
 
@@ -116,22 +115,6 @@ def create_experiment(
     payload = _serialize_upsert_request(request)
     body = _request_json("POST", url, headers, payload, retry, ExperimentTransportError, "experiment create")
     return _parse_experiment_run_response(body)
-
-
-def get_experiment(
-    *,
-    api_endpoint: str,
-    insecure: bool,
-    headers: dict[str, str],
-    experiment_id: str,
-    path_prefix: str = _DEFAULT_PATH_PREFIX,
-    retry: RetryPolicy | None = None,
-) -> Experiment:
-    """Fetches a single experiment run by id."""
-
-    url = _experiment_url(api_endpoint, insecure, experiment_id, path_prefix)
-    body = _request_json("GET", url, headers, None, retry, ExperimentTransportError, "experiment get")
-    return _parse_experiment(body)
 
 
 def finalize_experiment(

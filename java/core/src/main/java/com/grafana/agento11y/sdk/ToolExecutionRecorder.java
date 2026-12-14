@@ -13,7 +13,6 @@ public class ToolExecutionRecorder implements AutoCloseable {
     private final ToolExecutionStart seed;
     private final Span span;
     private final Instant startedAt;
-    private final ContentCaptureMode contentCaptureMode;
     private final boolean includeContent;
     // Tools have no proto export; under both stripped modes the span must
     // not echo raw provider exception text via recordException events or the
@@ -32,7 +31,6 @@ public class ToolExecutionRecorder implements AutoCloseable {
         this.seed = seed;
         this.span = span;
         this.startedAt = startedAt;
-        this.contentCaptureMode = contentCaptureMode;
         this.redactSpanErrors = contentCaptureMode == ContentCaptureMode.METADATA_ONLY
                 || contentCaptureMode == ContentCaptureMode.FULL_WITH_METADATA_SPANS;
         this.includeContent = switch (contentCaptureMode) {
@@ -47,7 +45,6 @@ public class ToolExecutionRecorder implements AutoCloseable {
         this.seed = null;
         this.span = null;
         this.startedAt = null;
-        this.contentCaptureMode = ContentCaptureMode.NO_TOOL_CONTENT;
         this.includeContent = false;
         this.redactSpanErrors = false;
     }

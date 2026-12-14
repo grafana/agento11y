@@ -179,16 +179,6 @@ func UpdateSubagentLink(childSessionID string, logger *log.Logger, mutate func(l
 	})
 }
 
-func DeleteSubagentLink(childSessionID string) error {
-	return fragmentstore.WithFileLock(SubagentLinkFilePath(childSessionID), func() error {
-		err := os.Remove(SubagentLinkFilePath(childSessionID))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	})
-}
-
 func LoadTolerant(sessionID, turnID string, logger *log.Logger) *Fragment {
 	path := FragmentFilePath(sessionID, turnID)
 	f, corrupt, err := fragmentstore.ReadJSON[Fragment](path)
@@ -278,10 +268,6 @@ func DeleteFile(path string) error {
 		}
 		return nil
 	})
-}
-
-func CleanupStale(maxAge time.Duration, now time.Time, logger *log.Logger) {
-	CleanupStaleExcept(maxAge, now, logger, "", "")
 }
 
 func CleanupStaleExcept(maxAge time.Duration, now time.Time, logger *log.Logger, sessionID, turnID string) {

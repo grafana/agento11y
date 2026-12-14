@@ -1,4 +1,3 @@
-using System.ClientModel;
 using System.ClientModel.Primitives;
 using System.Text.Json;
 using AnthropicDelta = Anthropic.Models.Messages.Delta;

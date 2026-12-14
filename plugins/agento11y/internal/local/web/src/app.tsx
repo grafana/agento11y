@@ -8,7 +8,7 @@ import {
   heaviestCostRankingIsExact,
 } from './analytics';
 import { AnalyticsPage } from './analytics-page';
-import { ConversationsView, GROUP_BY_OPTIONS } from './conversations';
+import { ConversationsView, GROUP_BY_OPTIONS, type ListSort } from './conversations';
 import { TraceDetailView } from './detail';
 import type { TimeSpan } from './formatters';
 import {
@@ -80,11 +80,6 @@ import type {
 // ============================================================
 // App container — fetches from the daemon and routes between views.
 // ============================================================
-
-export interface ListSort {
-  key: string;
-  dir: 'asc' | 'desc';
-}
 
 interface DetailReturnState {
   view?: 'analytics' | 'conversations' | 'security';

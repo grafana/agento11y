@@ -343,10 +343,6 @@ def _first_int(value: Any, *names: str) -> int | None:
     return None
 
 
-def _render_prompt(template: str, *, input: Any, output: Any, expected: Any) -> str:
-    return render_case_prompt(template, TestCase("judge", input=input, expected=expected), output)
-
-
 def _parse_passed(value: Any, score: float, threshold: float) -> bool:
     if isinstance(value, bool):
         return value
