@@ -123,6 +123,24 @@ describe('TokenChart', () => {
     expect(screen.getByRole('button', { name: /Reasoning/ })).toBeTruthy();
   });
 
+  it.each([
+    ['loading', 'Loading token usage…', 'status'],
+    ['error', 'Token usage failed to load. Session rows and totals are unaffected.', 'alert'],
+    ['unsupported', 'This receiver does not apply session filters to token usage.', 'status'],
+  ] as const)('replaces the bars with the %s state', (status, text, role) => {
+    renderChart({ status });
+    expect(screen.getByRole(role).textContent).toContain(text);
+    expect(screen.queryByText(/No token usage/)).toBeNull();
+  });
+
+  it('labels the model selector as chart only', () => {
+    renderChart({ model: 'all' });
+    const select = screen.getByTitle(/^Chart model/);
+    expect(select.textContent).toContain('Chart only');
+    expect(select.textContent).toContain('All models');
+    expect(screen.queryByTitle('Filter by model')).toBeNull();
+  });
+
   it('reports a legend click as a series toggle', () => {
     const { onToggleSeries } = renderChart();
     fireEvent.click(screen.getByRole('button', { name: /Input/ }));

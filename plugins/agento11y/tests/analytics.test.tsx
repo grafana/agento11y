@@ -441,6 +441,26 @@ describe('App analytics loading', () => {
       expect(listRequests.length).toBeGreaterThan(0);
       expect(listRequests.map((url) => url.searchParams.get('agent'))).toEqual(listRequests.map(() => 'pi'));
     });
+    await waitFor(() => {
+      const [list, totals, tokens] = [
+        '/api/v1/conversations',
+        '/api/v1/metrics/conversations',
+        '/api/v1/metrics/tokens',
+      ].map(
+        (pathname) =>
+          fetchMock.mock.calls
+            .slice(before)
+            .map(([input]) => new URL(String(input), 'http://local'))
+            .filter((url) => url.pathname === pathname)
+            .at(-1)?.searchParams,
+      );
+      expect(list && totals && tokens).toBeTruthy();
+      for (const key of ['since', 'before', 'workspace', 'agent']) {
+        expect(totals?.get(key), key).toBe(list?.get(key));
+        expect(tokens?.get(key), key).toBe(list?.get(key));
+      }
+      expect(tokens?.get('agent')).toBe('pi');
+    });
   });
 
   it('renders overview before git merge status returns', async () => {

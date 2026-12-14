@@ -946,31 +946,31 @@ type TokenUsageOptions struct {
 	// Workspace filters by the conversation's lifetime cwd when non-nil. The
 	// empty string selects conversations with no known cwd.
 	Workspace *string
-	// Agent keeps conversations whose agent hosts include this value when
-	// non-empty. It is tested the way the conversation list and metrics test
-	// their agent facet: against the period-clipped summary when Since or
-	// Before is set, and against the lifetime summary otherwise, so the token
-	// chart counts the same conversations as the cost KPIs beside it.
-	Agent string
+	// Agent, Model, Status and MinSubagents select sessions with the rules of
+	// the ConversationListOptions fields of the same names. A selected session
+	// contributes all of its in-period usage, including models other than
+	// Model, so the chart sums to the Sessions totals beside it.
+	Agent        string
+	Model        string
+	Status       string
+	MinSubagents int
 	// Interval is the bucket width. Zero asks for a derived interval that
 	// keeps the response under maxTokenUsageBuckets buckets.
 	Interval time.Duration
 }
 
-// agentMatches applies the Agent facet with the rule
-// ConversationListOptions.facetsMatch uses: the period-clipped summary when
-// the request names a period, the lifetime summary otherwise. A conversation
-// that used the agent only outside the range has no in-range generation under
-// it, so it contributes nothing to the chart, matching the cost totals.
-func (opts TokenUsageOptions) agentMatches(entry *fileSummary) bool {
-	if opts.Agent == "" {
-		return true
+// sessionFacets lets the chart select sessions with
+// ConversationListOptions.facetsMatch, the rule the Sessions list and totals
+// use.
+func (opts TokenUsageOptions) sessionFacets() ConversationListOptions {
+	return ConversationListOptions{
+		Since:        opts.Since,
+		Before:       opts.Before,
+		Agent:        opts.Agent,
+		Model:        opts.Model,
+		Status:       opts.Status,
+		MinSubagents: opts.MinSubagents,
 	}
-	if opts.Since.IsZero() && opts.Before.IsZero() {
-		return agentHostListed(entry.summary.Agents, opts.Agent)
-	}
-	clipped, ok := clippedConversationSummary(entry, opts.Since, opts.Before)
-	return ok && agentHostListed(clipped.Agents, opts.Agent)
 }
 
 // maxTokenUsageBuckets caps how many buckets a derived interval produces.
@@ -1015,6 +1015,7 @@ func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) 
 	}
 	var skipped int
 	defer func() { s.logSkipped("token metrics", skipped) }()
+	facets := opts.sessionFacets()
 
 	eligible := make([]*fileSummary, 0, len(files))
 	var first, last time.Time
@@ -1042,7 +1043,7 @@ func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) 
 		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
 			continue
 		}
-		if !opts.agentMatches(entry) {
+		if !facets.facetsMatch(entry, nil) {
 			continue
 		}
 		entryFirst, entryLast, ok := entry.bounds(opts.Since, opts.Before)

@@ -41,6 +41,7 @@ import type {
   ConversationSummary,
   ModelPrices,
   TokenBucketKey,
+  TokenChartStatus,
   TokenUsagePoint,
 } from './types';
 
@@ -432,6 +433,17 @@ interface TokenChartProps {
   switcher: React.ReactNode;
   selection?: TimeSpan | null;
   onBucketClick?: (bucket: TokenChartBucket) => void;
+  status?: TokenChartStatus;
+}
+
+function tokenChartMessage(status: TokenChartStatus, empty: boolean, model: string): string | null {
+  if (status === 'loading') return 'Loading token usage…';
+  if (status === 'error') return 'Token usage failed to load. Session rows and totals are unaffected.';
+  if (status === 'unsupported') {
+    return 'This receiver does not apply session filters to token usage. Update agento11y to chart these filters.';
+  }
+  if (!empty) return null;
+  return `No token usage ${model !== 'all' ? `for ${model} ` : ''}in this range`;
 }
 
 export function TokenChart({
@@ -446,6 +458,7 @@ export function TokenChart({
   switcher,
   selection,
   onBucketClick,
+  status = 'ready',
 }: TokenChartProps) {
   const W = 100,
     H = 32;
@@ -465,7 +478,8 @@ export function TokenChart({
   const visible = TOKEN_SERIES.filter((s) => !hidden.has(s.key));
   const visibleTotal = (d: TokenChartBucket) => visible.reduce((acc, s) => acc + (d[s.key] || 0), 0);
   const max = Math.max(1, ...data.map(visibleTotal));
-  const empty = grandTotal === 0;
+  const empty = grandTotal === 0 || status !== 'ready';
+  const message = tokenChartMessage(status, grandTotal === 0, model);
 
   return (
     <SurfaceCard
@@ -536,7 +550,8 @@ export function TokenChart({
             <Select
               value={model}
               onChange={onModelChange}
-              title="Filter by model"
+              title="Chart model (chart only; session rows and totals keep the toolbar filters)"
+              prefix="Chart only"
               options={[{ value: 'all', label: 'All models' }, ...models.map((m) => ({ value: m, label: m }))]}
               trigger={{
                 height: 24,
@@ -582,7 +597,7 @@ export function TokenChart({
               const barOpacity = isHover || isSel ? 1 : dim ? 0.3 : 0.85;
               let yTop = H;
               const segs: React.ReactElement[] = [];
-              for (const s of visible) {
+              for (const s of status === 'ready' ? visible : []) {
                 const v = d[s.key] || 0;
                 if (v <= 0) continue;
                 const h = (v / max) * H;
@@ -618,8 +633,9 @@ export function TokenChart({
               onActivate: onBucketClick ? () => onBucketClick(d) : undefined,
             }))}
           />
-          {empty && (
+          {message && (
             <div
+              role={status === 'error' ? 'alert' : 'status'}
               style={{
                 position: 'absolute',
                 top: 0,
@@ -635,7 +651,7 @@ export function TokenChart({
                 pointerEvents: 'none',
               }}
             >
-              No token usage {model !== 'all' ? `for ${model} ` : ''}in this range
+              {message}
             </div>
           )}
           {hover !== null && hovered && visibleTotal(hovered) > 0 && (
@@ -2408,6 +2424,9 @@ interface ConversationsViewBaseProps {
   unsupported?: boolean;
   tokenPoints: TokenUsagePoint[] | null;
   tokenIntervalMs: number;
+  /** When the request behind tokenPoints was built; the chart grid is anchored to it. */
+  tokenRequestedAt?: number | null;
+  tokenStatus?: TokenChartStatus;
   loading: boolean;
   error: string | null;
   query: string;
@@ -2466,6 +2485,8 @@ export function ConversationsView({
   unsupported = false,
   tokenPoints,
   tokenIntervalMs,
+  tokenRequestedAt = null,
+  tokenStatus = 'ready',
   loading,
   error,
   query,
@@ -2723,11 +2744,12 @@ export function ConversationsView({
       </span>
     );
 
-  // Token chart has its own model filter and is driven only by the
-  // time range, not the text query (token points carry model, not the
-  // searchable conversation fields). The selection lives in App so it
-  // survives navigating into a conversation and back; a model that
-  // disappears from the store falls back to "all" by derivation.
+  // Token chart has its own model filter and follows the toolbar scope,
+  // not the text query (token points carry model, not the searchable
+  // conversation fields). The selection lives in App so it survives
+  // navigating into a conversation and back; App resets it when the
+  // scope changes, and a model missing from the points falls back to
+  // "all" by derivation.
   const points = tokenPoints || [];
   const tokenUsagePoints = useMemo(
     () => points.filter((point) => TOKEN_SERIES.some((series) => point[series.key] > 0)),
@@ -2765,9 +2787,13 @@ export function ConversationsView({
   // derives it from the whole store while the bars follow the visible
   // window, which a model facet can narrow.
   const serverIntervalMs = executionSessionFilters || range.ms == null ? tokenIntervalMs : 0;
+  // The server counted [since, before) as of the request, so the grid ends
+  // there too. Rendering against the current clock would shift a rolling
+  // window past a bucket boundary and drop the first bar.
+  const chartNow = tokenRequestedAt ?? now;
   const chartWindow = useMemo(() => {
     const times = workspaceRows.map(conversationTime).concat(tokenFiltered.map(tokenPointTime));
-    if (!executionSessionFilters || !exactWindow) return chartGrid(times, timeRange, now, serverIntervalMs);
+    if (!executionSessionFilters || !exactWindow) return chartGrid(times, timeRange, chartNow, serverIntervalMs);
     let start = exactWindow.start;
     if (start == null) {
       for (const value of times) {
@@ -2784,24 +2810,24 @@ export function ConversationsView({
       bucketMs,
       count: Math.round((gridEnd - gridStart) / bucketMs),
     };
-  }, [workspaceRows, tokenFiltered, timeRange, now, serverIntervalMs, executionSessionFilters, exactWindow]);
+  }, [workspaceRows, tokenFiltered, timeRange, chartNow, serverIntervalMs, executionSessionFilters, exactWindow]);
   const activity = useMemo(
     () =>
       executionSessionFilters
         ? { buckets: [], bucketLabel: '' }
-        : bucketActivity(workspaceRows, timeRange, now, {
+        : bucketActivity(workspaceRows, timeRange, chartNow, {
             window: chartWindow,
             count: chartWindow.count,
           }),
-    [workspaceRows, timeRange, now, chartWindow, executionSessionFilters],
+    [workspaceRows, timeRange, chartNow, chartWindow, executionSessionFilters],
   );
   const tokenUsage = useMemo(
     () =>
-      bucketTokenUsage(tokenFiltered, timeRange, now, {
+      bucketTokenUsage(tokenFiltered, timeRange, chartNow, {
         window: chartWindow,
         count: chartWindow.count,
       }),
-    [tokenFiltered, timeRange, now, chartWindow],
+    [tokenFiltered, timeRange, chartNow, chartWindow],
   );
   const effectiveChartMetric = executionSessionFilters ? 'tokens' : chartMetric;
   // Bucket drill-down from a chart bar click: the list narrows to
@@ -3049,8 +3075,9 @@ export function ConversationsView({
           </span>
           <span>
             Summary tiles show in-period generation usage for matched sessions. List summaries show each session's
-            lifetime cost, tokens, and duration. The token chart shows all generation usage in the exact time range and
-            workspace, not usage attributed to the selected {executionSessionFilters.kind}.
+            lifetime cost, tokens, and duration. The token chart shows generation usage in the exact time range and
+            workspace for sessions matching the toolbar filters, not usage attributed to the selected{' '}
+            {executionSessionFilters.kind}.
           </span>
           <button type="button" onClick={onClearExecutionFilter}>
             Clear {executionSessionFilters.kind} filter
@@ -3116,9 +3143,16 @@ export function ConversationsView({
               onToggleSeries={toggleSeries}
               selection={executionSessionFilters ? null : bucketSel}
               onBucketClick={executionSessionFilters ? undefined : onBucketClick}
+              status={tokenStatus}
               switcher={
                 executionSessionFilters ? (
-                  <span style={{ color: 'var(--fg2)', fontSize: 12 }}>Tokens in exact range</span>
+                  <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ color: 'var(--fg2)', fontSize: 12 }}>Tokens in exact range</span>
+                    <span style={{ color: 'var(--fg3)', fontSize: 11 }}>
+                      Sessions in this range and workspace that match the toolbar filters, not only sessions matching
+                      the {executionSessionFilters.kind}
+                    </span>
+                  </span>
                 ) : (
                   <ChartSwitch value={chartMetric} onChange={setChartMetric} />
                 )
