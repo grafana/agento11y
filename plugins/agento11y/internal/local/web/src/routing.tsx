@@ -21,8 +21,17 @@ export function conversationIDFromPath() {
   }
 }
 
-export function conversationPath(id: string) {
-  return `/conversations/${encodeURIComponent(id)}`;
+/** The conversation fields a caller needs to open one. */
+export interface OpenTarget {
+  id: string;
+  title?: string;
+  /** The generation whose turn the detail view scrolls to. */
+  generation_id?: string;
+}
+
+export function conversationPath(id: string, generationID?: string) {
+  const path = `/conversations/${encodeURIComponent(id)}`;
+  return generationID ? `${path}#${encodeURIComponent(generationID)}` : path;
 }
 
 export function conversationsPath(workspace: string | null = null) {

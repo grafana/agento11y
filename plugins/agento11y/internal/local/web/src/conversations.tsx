@@ -32,7 +32,7 @@ import {
 import type { SelectOption } from './notices';
 import { ACTIVE_PILL_BG, Notice, PageHero, PageShell, PillToggle, Select, Stack, SurfaceCard } from './notices';
 import type { ExecutionSessionFilters } from './routing';
-import { conversationPath, isPlainLeftClick } from './routing';
+import { conversationPath, isPlainLeftClick, type OpenTarget } from './routing';
 import { ConversationSearchPanel, useSearchResults } from './search';
 import { HistoryImportBanner } from './settings-screen';
 import { AgentCell, agentHosts, Badge, Icon, iconBtn, ModelCell } from './shell';
@@ -50,12 +50,6 @@ interface ActivityChartBucket extends TimeBucket, ActivityBucket {}
 
 /** One bar of the token chart: the bucket bounds plus its per-series sums. */
 export interface TokenChartBucket extends TimeBucket, TokenBucketTotals {}
-
-/** The conversation fields a caller needs to open one. */
-interface OpenTarget {
-  id: string;
-  title?: string;
-}
 
 /** The list's sort column and direction. */
 export interface ListSort {
@@ -2760,7 +2754,7 @@ export function ConversationsView({
       } else if (e.key === 'Enter' && searchSelectedIndex >= 0) {
         e.preventDefault();
         const hit = searchHits[searchSelectedIndex];
-        if (hit) onOpen({ id: hit.id, title: hit.title });
+        if (hit) onOpen(hit);
       }
     },
     [clearSearch, searchActive, searchHits, searchSelectedIndex, setSearchSelectedIndex, onOpen],
