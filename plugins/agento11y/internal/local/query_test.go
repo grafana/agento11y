@@ -2536,8 +2536,10 @@ func TestConversationDetail_ChildGenerationIDs(t *testing.T) {
 // listed order, which is not always chronological.
 func TestConversationDetail_Resume(t *testing.T) {
 	const (
-		piID     = "01a1b6bf-e6c8-7627-a64e-26fbc210f69f"
-		claudeID = "9F3C2A10-4B7E-4D21-9C5A-0E8F6D1B2C3A"
+		piID       = "01a1b6bf-e6c8-7627-a64e-26fbc210f69f"
+		claudeID   = "9F3C2A10-4B7E-4D21-9C5A-0E8F6D1B2C3A"
+		codexID    = "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b"
+		opencodeID = "ses_1f2e3d4c5b6aAbCdEfGhIjKl09"
 	)
 	type rec struct {
 		agent    string
@@ -2589,6 +2591,226 @@ func TestConversationDetail_Resume(t *testing.T) {
 				"pi.fork.parent_generation_id": "g-parent",
 			}}},
 			want: &ResumeInfo{Status: "ready", Agent: "pi", SessionID: piID, CWD: "/work/repo"},
+		},
+		{
+			name:   "codex cli session",
+			convID: codexID,
+			recs:   []rec{{agent: "codex", tags: cwd("/work/repo")}},
+			want:   &ResumeInfo{Status: "ready", Agent: "codex", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "mistral vibe session",
+			convID: codexID,
+			recs:   []rec{{agent: "mistral-vibe", tags: cwd("/work/repo")}},
+			want:   &ResumeInfo{Status: "ready", Agent: "mistral-vibe", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "kiro cli session",
+			convID: codexID,
+			recs:   []rec{{agent: "kiro", tags: cwd("/work/repo")}},
+			want:   &ResumeInfo{Status: "ready", Agent: "kiro", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "copilot cli session",
+			convID: codexID,
+			recs:   []rec{{agent: "copilot", tags: map[string]string{"cwd": "/work/repo", "hook.surface": "copilot-cli"}}},
+			want:   &ResumeInfo{Status: "ready", Agent: "copilot", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "antigravity cli session",
+			convID: codexID,
+			recs:   []rec{{agent: "agy", tags: map[string]string{"cwd": "/work/repo", "agy.surface": "cli"}}},
+			want:   &ResumeInfo{Status: "ready", Agent: "agy", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "codex desktop thread",
+			convID: codexID,
+			recs:   []rec{{agent: "codex", tags: map[string]string{"cwd": "/work/repo", "codex.originator": "Codex Desktop"}}},
+			want:   &ResumeInfo{Status: "ready", Agent: "codex", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "imported codex session keeps its rollout id",
+			convID: codexID,
+			recs: []rec{{agent: "codex", tags: map[string]string{
+				"cwd": "/work/repo", "entrypoint": "codex", "codex.originator": "codex_cli_rs",
+			}}},
+			want: &ResumeInfo{Status: "ready", Agent: "codex", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "codex subagent directory does not select the workspace",
+			convID: codexID,
+			recs: []rec{
+				{agent: "codex", tags: cwd("/work/repo")},
+				{agent: "codex/subagent", tags: map[string]string{"cwd": "/tmp/other", "subagent": "true"}},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "codex", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "vibe child in another directory",
+			convID: codexID,
+			recs: []rec{
+				{agent: "mistral-vibe", tags: cwd("/work/repo")},
+				{agent: "mistral-vibe", tags: map[string]string{"cwd": "/tmp/other", "vibe.parent_session_id": codexID}},
+				{agent: "mistral-vibe", tags: map[string]string{"cwd": "/tmp/third", "vibe.child_session_id": piID}},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "mistral-vibe", SessionID: codexID, CWD: "/work/repo"},
+		},
+		{
+			name:   "only vibe child records",
+			convID: codexID,
+			recs: []rec{
+				{agent: "mistral-vibe", tags: map[string]string{"cwd": "/work/repo", "vibe.parent_session_id": piID}},
+				{agent: "mistral-vibe", tags: map[string]string{"cwd": "/work/repo", "vibe.parent_session_id": piID, "vibe.child_session_id": codexID}},
+			},
+			want: unavailable("missing_root"),
+		},
+		{
+			name:   "copilot chat in vs code omits resume",
+			convID: codexID,
+			recs:   []rec{{agent: "copilot", tags: map[string]string{"cwd": "/work/repo", "hook.surface": "vscode"}}},
+		},
+		{
+			name:   "copilot without a surface omits resume",
+			convID: codexID,
+			recs:   []rec{{agent: "copilot", tags: cwd("/work/repo")}},
+		},
+		{
+			name:   "copilot with one unconfirmed record omits resume",
+			convID: codexID,
+			recs: []rec{
+				{agent: "copilot", tags: map[string]string{"cwd": "/work/repo", "hook.surface": "copilot-cli"}},
+				{agent: "copilot", tags: cwd("/work/repo")},
+			},
+		},
+		{
+			name:   "antigravity desktop omits resume",
+			convID: codexID,
+			recs:   []rec{{agent: "agy", tags: map[string]string{"cwd": "/work/repo", "agy.surface": "desktop"}}},
+		},
+		{
+			name:   "mixed antigravity clients omit resume",
+			convID: codexID,
+			recs: []rec{
+				{agent: "agy", tags: map[string]string{"cwd": "/work/repo", "agy.surface": "cli"}},
+				{agent: "agy", tags: map[string]string{"cwd": "/work/repo", "agy.surface": "desktop"}},
+			},
+		},
+		{
+			name:   "antigravity desktop next to another host omits resume",
+			convID: codexID,
+			recs: []rec{
+				{agent: "codex", tags: cwd("/work/repo")},
+				{agent: "agy", tags: map[string]string{"cwd": "/work/repo", "agy.surface": "desktop"}},
+			},
+		},
+		{
+			name:   "opencode session",
+			convID: opencodeID,
+			recs:   []rec{{agent: "opencode:build", tags: cwd("/work/repo")}},
+			want:   &ResumeInfo{Status: "ready", Agent: "opencode", SessionID: opencodeID, CWD: "/work/repo"},
+		},
+		{
+			name:   "opencode mode switch",
+			convID: opencodeID,
+			recs: []rec{
+				{agent: "opencode:plan", tags: cwd("/work/repo"), started: "2026-05-21T09:00:00Z"},
+				{agent: "opencode:build", tags: cwd("/work/repo"), started: "2026-05-21T10:00:00Z"},
+				{agent: "opencode", tags: cwd("/work/repo")},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "opencode", SessionID: opencodeID, CWD: "/work/repo"},
+		},
+		{
+			name:   "imported opencode session with a subagent",
+			convID: opencodeID,
+			recs: []rec{
+				{agent: "opencode:build", tags: map[string]string{"cwd": "/work/repo", "entrypoint": "opencode"}},
+				{agent: "opencode:general", tags: map[string]string{"cwd": "/tmp/child", "subagent": "true"}},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "opencode", SessionID: opencodeID, CWD: "/work/repo"},
+		},
+		{
+			name:   "opencode with only subagent records",
+			convID: opencodeID,
+			recs:   []rec{{agent: "opencode:general", tags: map[string]string{"cwd": "/work/repo", "subagent": "true"}}},
+			want:   unavailable("missing_root"),
+		},
+		{
+			name:   "short opencode id",
+			convID: "ses_1f2e3d4c5b6aAbCdEf",
+			recs:   []rec{{agent: "opencode:build", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "opencode id with an upper-case time part",
+			convID: "ses_1F2E3D4C5B6AAbCdEfGhIjKl09",
+			recs:   []rec{{agent: "opencode:build", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "opencode id with a symbol",
+			convID: "ses_1f2e3d4c5b6aAbCdEfGhIj-l09",
+			recs:   []rec{{agent: "opencode", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "opencode id with another prefix",
+			convID: "msg_1f2e3d4c5b6aAbCdEfGhIjKl09",
+			recs:   []rec{{agent: "opencode", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "opencode with a uuid",
+			convID: codexID,
+			recs:   []rec{{agent: "opencode", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "codex with an opencode id",
+			convID: opencodeID,
+			recs:   []rec{{agent: "codex", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "codex import collision id",
+			convID: "histconv-0123456789abcdef",
+			recs:   []rec{{agent: "codex", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "short codex uuid",
+			convID: "019a2b3c-4d5e",
+			recs:   []rec{{agent: "codex", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "copilot session name",
+			convID: "fix-login-bug",
+			recs:   []rec{{agent: "copilot", tags: map[string]string{"cwd": "/work/repo", "hook.surface": "copilot-cli"}}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "vibe session name",
+			convID: "my-vibe-session",
+			recs:   []rec{{agent: "mistral-vibe", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "kiro cloud id",
+			convID: "sess_0123456789abcdef0123456789",
+			recs:   []rec{{agent: "kiro", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "antigravity short id",
+			convID: "019a2b3c",
+			recs:   []rec{{agent: "agy", tags: map[string]string{"cwd": "/work/repo", "agy.surface": "cli"}}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "kiro without a directory",
+			convID: codexID,
+			recs:   []rec{{agent: "kiro"}},
+			want:   unavailable("missing_workspace"),
 		},
 		{
 			name:   "conflicting root directories regardless of timestamps",
@@ -2716,7 +2938,7 @@ func TestConversationDetail_Resume(t *testing.T) {
 			name:   "unsupported root with a supported child",
 			convID: piID,
 			recs: []rec{
-				{agent: "codex", tags: cwd("/work/repo")},
+				{agent: "grok-build", tags: cwd("/work/repo")},
 				{agent: "pi/explore"},
 			},
 			want: unavailable("ambiguous_agent"),
@@ -2731,9 +2953,14 @@ func TestConversationDetail_Resume(t *testing.T) {
 			want: unavailable("missing_root"),
 		},
 		{
-			name:   "unsupported agent omits resume",
+			name:   "grok build omits resume",
 			convID: piID,
-			recs:   []rec{{agent: "codex", tags: cwd("/work/repo")}},
+			recs:   []rec{{agent: "grok-build", tags: cwd("/work/repo")}},
+		},
+		{
+			name:   "legacy cursor omits resume",
+			convID: piID,
+			recs:   []rec{{agent: "cursor", tags: cwd("/work/repo")}},
 		},
 		{
 			name:   "agent names are matched exactly",

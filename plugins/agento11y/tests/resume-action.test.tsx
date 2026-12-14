@@ -76,14 +76,25 @@ describe('ResumeAction clipboard', () => {
     expect(screen.queryByText(/resumed/i)).toBeNull();
   });
 
-  it('omits the Pi fork note for Claude Code', async () => {
+  const PI_NOTE = 'If Pi offers to fork, cancel to avoid creating a new session.';
+  const VIBE_NOTE = 'If Vibe stopped during a reply, it continues that turn. Press Ctrl+C to stop it.';
+  const KIRO_NOTE = 'If cloud sessions are enabled, Kiro checks cloud storage when it cannot find the session locally.';
+  it.each([
+    ['claude-code', `cd '/w' && claude --resume '${ID}'`, null],
+    ['codex', `cd '/w' && codex resume '${ID}'`, null],
+    ['mistral-vibe', `cd '/w' && vibe --resume '${ID}'`, VIBE_NOTE],
+    ['kiro', `cd '/w' && kiro-cli chat --resume-id '${ID}'`, KIRO_NOTE],
+  ] as const)('shows only the %s note', async (agent, command, note) => {
     clipboardWith(() => Promise.resolve());
-    renderAction({ agent: 'claude-code', command: `cd '/w' && claude --resume '${ID}'` });
+    renderAction({ agent, command });
     await act(async () => {
       fireEvent.click(copyButton());
     });
     expect(screen.getByRole('status').textContent).toBe(COPIED);
-    expect(screen.queryByText(/Pi offers to fork/)).toBeNull();
+    for (const other of [PI_NOTE, VIBE_NOTE, KIRO_NOTE]) {
+      if (other === note) expect(screen.getByText(other)).toBeTruthy();
+      else expect(screen.queryByText(other)).toBeNull();
+    }
   });
 
   it.each([

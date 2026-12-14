@@ -209,11 +209,14 @@ export type ResumeUnavailableReason =
   | 'ambiguous_agent'
   | 'missing_root';
 
+/** resumeHosts in resume.go. */
+export type ResumeAgent = 'claude-code' | 'pi' | 'codex' | 'opencode' | 'copilot' | 'mistral-vibe' | 'agy' | 'kiro';
+
 /** ResumeInfo in resume.go. */
 export type ResumeInfo =
   | {
       status: 'ready';
-      agent: 'claude-code' | 'pi';
+      agent: ResumeAgent;
       session_id: string;
       cwd: string;
     }
