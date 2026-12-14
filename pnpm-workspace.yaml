@@ -4,7 +4,7 @@ packages:
   - 'plugins/*'
 
 overrides:
-  protobufjs: 7.6.5
+  protobufjs: 7.6.6
   lodash: 4.18.1
   lodash-es: 4.18.1
   '@mikro-orm/knex': 6.6.14
