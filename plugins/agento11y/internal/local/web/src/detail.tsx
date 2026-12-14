@@ -2,7 +2,21 @@ import { Markdown } from 'markdown-to-jsx';
 import type { CSSProperties, MutableRefObject, ReactNode, TableHTMLAttributes } from 'react';
 import { createContext, Fragment, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { CopyMessage, downloadFile, ExportAction } from './export-action';
-import { durationBetweenSeconds, formatDuration, formatTime, formatTokens, NO_VALUE } from './formatters';
+import {
+  durationBetweenSeconds,
+  ESTIMATED_COST_TOOLTIP,
+  formatCost,
+  formatCostEstimate,
+  formatDuration,
+  formatTime,
+  formatTokens,
+  modelTokenRates,
+  NO_VALUE,
+  sumTokenBuckets,
+  TOKEN_SERIES,
+  tokenBucketCosts,
+  useModelPrices,
+} from './formatters';
 import { Notice } from './notices';
 import { resumeCommand, resumeUnavailableMessage } from './resume';
 import { ResumeAction } from './resume-action';
@@ -16,6 +30,7 @@ import type {
   GuardEventsResponse,
   Message,
   MessageRole,
+  ModelPrices,
   Part,
   PartKind,
   TokenBuckets,
@@ -979,6 +994,123 @@ export function buildTranscriptMetrics(
     toolHistogram: [...histogram.entries()]
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+  };
+}
+
+/** Estimated cost of a set of generations, split by token type. */
+export interface CostBreakdown {
+  /** Split token counts, priced or not. */
+  tokens: TokenBuckets;
+  /** The part of tokens that has a known rate. */
+  pricedTokens: TokenBuckets;
+  /** Unrounded USD per token type, from priced tokens only. */
+  costs: TokenBuckets;
+  /** Sum of costs, or null when no recorded usage has a known rate. */
+  value: number | null;
+  hasUsage: boolean;
+  /** Every recorded token is split by type and priced. */
+  complete: boolean;
+  /** Tokens of generations that recorded a total but no split by type. */
+  unsplitTokens: number;
+  /** Models with split usage but no known rate; '' is unlabeled usage. */
+  unpricedModels: string[];
+}
+
+export interface SessionCostEstimate {
+  session: CostBreakdown;
+  /** Keyed by TranscriptTurn.startGenId. */
+  turns: Map<string, CostBreakdown>;
+  /** Set only when every turn has a complete estimate and the maximum is positive. */
+  top: TranscriptTurn | null;
+}
+
+const ZERO_BUCKETS: TokenBuckets = { fresh_input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 };
+
+function addBuckets(target: TokenBuckets, source: TokenBuckets): void {
+  for (const s of TOKEN_SERIES) target[s.key] += source[s.key];
+}
+
+function costBreakdown(gens: Generation[], prices: ModelPrices | null, children: CostBreakdown[] = []): CostBreakdown {
+  const tokens = { ...ZERO_BUCKETS };
+  const pricedTokens = { ...ZERO_BUCKETS };
+  const costs = { ...ZERO_BUCKETS };
+  const unpriced = new Set<string>();
+  let hasUsage = false;
+  let priced = false;
+  let unsplitTokens = 0;
+  for (const child of children) {
+    addBuckets(tokens, child.tokens);
+    addBuckets(pricedTokens, child.pricedTokens);
+    addBuckets(costs, child.costs);
+    hasUsage ||= child.hasUsage;
+    priced ||= child.value != null;
+    unsplitTokens += child.unsplitTokens;
+    for (const model of child.unpricedModels) unpriced.add(model);
+  }
+  for (const gen of gens) {
+    const buckets = { ...ZERO_BUCKETS };
+    for (const s of TOKEN_SERIES) buckets[s.key] = Math.max(0, Number(gen.token_buckets?.[s.key]) || 0);
+    if (sumTokenBuckets(buckets) === 0) {
+      // A total with no split cannot be priced: the rates differ by type.
+      const total = Math.max(0, Number(gen.total_tokens) || 0);
+      if (total > 0) {
+        hasUsage = true;
+        unsplitTokens += total;
+      }
+      continue;
+    }
+    hasUsage = true;
+    addBuckets(tokens, buckets);
+    const rates = modelTokenRates(gen.model, prices);
+    const genCosts = rates ? tokenBucketCosts(buckets, rates) : null;
+    if (!genCosts || !TOKEN_SERIES.every((s) => Number.isFinite(genCosts[s.key]))) {
+      unpriced.add(gen.model || '');
+      continue;
+    }
+    priced = true;
+    addBuckets(pricedTokens, buckets);
+    addBuckets(costs, genCosts);
+  }
+  return {
+    tokens,
+    pricedTokens,
+    costs,
+    value: priced ? sumTokenBuckets(costs) : null,
+    hasUsage,
+    complete: hasUsage && priced && unsplitTokens === 0 && unpriced.size === 0,
+    unsplitTokens,
+    unpricedModels: [...unpriced].sort(),
+  };
+}
+
+// estimateSessionCost prices every generation at its own model's rates and
+// sums unrounded amounts by turn and token type. turn.gens holds nested
+// subagent generations once, so the session is the sum of its turns.
+export function estimateSessionCost(
+  turns: TranscriptTurn[] | null | undefined,
+  prices: ModelPrices | null,
+): SessionCostEstimate {
+  const byTurn = new Map<string, CostBreakdown>();
+  let top: TranscriptTurn | null = null;
+  let topValue = 0;
+  let ranked = true;
+  for (const turn of turns || []) {
+    const cost = costBreakdown(turn.gens, prices);
+    byTurn.set(turn.startGenId, cost);
+    if (!cost.complete || cost.value == null) {
+      ranked = false;
+      continue;
+    }
+    // Strictly greater, so a tie goes to the earliest turn.
+    if (cost.value > topValue) {
+      top = turn;
+      topValue = cost.value;
+    }
+  }
+  return {
+    session: costBreakdown([], prices, [...byTurn.values()]),
+    turns: byTurn,
+    top: ranked ? top : null,
   };
 }
 
@@ -2425,132 +2557,240 @@ function PanelSection({ title, children, aside }: PanelSectionProps) {
   );
 }
 
-interface TimelinePanelProps {
-  turns: TranscriptTurn[];
-  metrics: TranscriptMetrics;
+type CostStatus = 'none' | 'unavailable' | 'partial' | 'complete';
+
+function costStatus(cost: CostBreakdown | null | undefined): CostStatus {
+  if (!cost?.hasUsage) return 'none';
+  if (cost.value == null) return 'unavailable';
+  return cost.complete ? 'complete' : 'partial';
+}
+
+// Partial amounts use the same lower-bound form as Analytics.
+function formatEstimate(cost: CostBreakdown | null | undefined): string {
+  const status = costStatus(cost);
+  if (!cost || status === 'none' || status === 'unavailable') return NO_VALUE;
+  return formatCostEstimate({ value: cost.value, complete: status === 'complete' });
+}
+
+function estimatePhrase(cost: CostBreakdown | null | undefined): string {
+  const status = costStatus(cost);
+  if (!cost || status === 'none' || status === 'unavailable') return 'estimated cost unavailable';
+  const text = formatEstimate(cost);
+  return status === 'partial' ? `partial estimated cost ${text}` : `estimated cost ${text}`;
+}
+
+// costExclusions says which recorded usage the estimate leaves out.
+function costExclusions(cost: CostBreakdown): string[] {
+  const out: string[] = [];
+  const unpricedTokens = sumTokenBuckets(cost.tokens) - sumTokenBuckets(cost.pricedTokens);
+  if (unpricedTokens > 0) {
+    const models = cost.unpricedModels.map((model) => model || 'an unnamed model').join(', ');
+    out.push(`${formatTokens(unpricedTokens)} tokens from ${models} have no known rate.`);
+  }
+  if (cost.unsplitTokens > 0) {
+    out.push(`${formatTokens(cost.unsplitTokens)} tokens were recorded without a split by type.`);
+  }
+  return out;
+}
+
+function bucketCostText(cost: CostBreakdown, key: keyof TokenBuckets): string {
+  if (cost.pricedTokens[key] === 0) return NO_VALUE;
+  return formatCostEstimate({ value: cost.costs[key], complete: cost.pricedTokens[key] >= cost.tokens[key] });
+}
+
+interface SessionCostPanelProps {
+  cost: SessionCostEstimate;
   onJump: (id: string) => void;
 }
 
-function TimelinePanel({ turns, metrics, onJump }: TimelinePanelProps) {
+function SessionCostPanel({ cost, onJump }: SessionCostPanelProps) {
+  const [open, setOpen] = useState(false);
+  const breakdownId = useId();
+  const { session, top } = cost;
+  const status = costStatus(session);
+  const topCost = top ? cost.turns.get(top.startGenId) : undefined;
+  const expandable = sumTokenBuckets(session.tokens) > 0;
+  const exclusions = status === 'partial' || status === 'unavailable' ? costExclusions(session) : [];
+  const summary = (
+    <>
+      <span className="session-cost-label">Estimated session cost</span>
+      <span className="session-cost-value" title={ESTIMATED_COST_TOOLTIP}>
+        {formatEstimate(session)}
+      </span>
+      {status === 'partial' && <span className="session-cost-flag">Partial</span>}
+    </>
+  );
+  return (
+    <section className="session-cost" aria-label="Estimated session cost">
+      {expandable ? (
+        <button
+          type="button"
+          className="session-cost-summary session-cost-toggle"
+          aria-expanded={open}
+          aria-controls={breakdownId}
+          onClick={() => setOpen((previous) => !previous)}
+        >
+          <Icon name={open ? 'chevron' : 'cright'} size={12} className="session-cost-chevron" />
+          {summary}
+        </button>
+      ) : (
+        <div className="session-cost-summary">{summary}</div>
+      )}
+      {exclusions.length > 0 && (
+        <p className="session-cost-note">
+          {status === 'partial' ? 'Partial: ' : 'Unavailable: '}
+          {exclusions.join(' ')}
+        </p>
+      )}
+      {expandable && (
+        <div id={breakdownId} hidden={!open} className="session-cost-breakdown">
+          <table className="session-cost-table">
+            <caption className="sr-only">Estimated session cost by token type</caption>
+            <thead>
+              <tr>
+                <th scope="col">Token type</th>
+                <th scope="col">Tokens</th>
+                <th scope="col">Est. cost</th>
+              </tr>
+            </thead>
+            <tbody>
+              {TOKEN_SERIES.map((series) => (
+                <tr key={series.key}>
+                  <th scope="row">
+                    <span className="session-cost-swatch" style={{ background: series.color }} />
+                    {series.label}
+                  </th>
+                  <td>{formatTokens(session.tokens[series.key])}</td>
+                  <td>{bucketCostText(session, series.key)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr>
+                <th scope="row">Total</th>
+                <td>{formatTokens(sumTokenBuckets(session.tokens))}</td>
+                <td>{formatEstimate(session)}</td>
+              </tr>
+            </tfoot>
+          </table>
+          <p className="session-cost-note">
+            Input excludes cached tokens. Reasoning is priced at the output rate.
+            {status === 'partial' && ' A ≥ marks an amount that excludes tokens without a known rate.'}
+          </p>
+        </div>
+      )}
+      {top && topCost && (
+        <button type="button" className="session-cost-top" onClick={() => onJump(top.startGenId)}>
+          <span>Most expensive turn</span>
+          <span className="session-cost-top-turn">
+            Turn {top.index} · {formatCost(topCost.value)}
+          </span>
+          <Icon name="cright" size={11} />
+        </button>
+      )}
+    </section>
+  );
+}
+
+interface TimelinePanelProps {
+  turns: TranscriptTurn[];
+  metrics: TranscriptMetrics;
+  cost: SessionCostEstimate | null;
+  onJump: (id: string) => void;
+}
+
+function TimelinePanel({ turns, metrics, cost, onJump }: TimelinePanelProps) {
   const span = Math.max(1, metrics.endMs - metrics.startMs);
   const slowest = turns.reduce<TranscriptTurn | null>(
     (current, turn) => (!current || turn.durationSec > current.durationSec ? turn : current),
     null,
   );
+  const anyPartial = turns.some((turn) => costStatus(cost?.turns.get(turn.startGenId)) === 'partial');
   return (
     <PanelSection title="TIMELINE" aside={`${formatDuration(metrics.idleMs / 1000)} idle`}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-        {turns.map((turn) => {
-          const left = Math.max(0, ((turn.start - metrics.startMs) / span) * 100);
-          const width = Math.max(1.5, ((turn.end - turn.start) / span) * 100);
-          const isSlow = slowest && slowest.startGenId === turn.startGenId;
-          return (
-            <button
-              type="button"
-              key={turn.startGenId}
-              onClick={() => onJump(turn.startGenId)}
-              title={`Jump to turn ${turn.index}`}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '40px 1fr 52px',
-                alignItems: 'center',
-                gap: 8,
-                width: '100%',
-                padding: 0,
-                border: 'none',
-                background: 'transparent',
-                cursor: 'pointer',
-                textAlign: 'left',
-              }}
-            >
-              <span
-                style={{
-                  fontFamily: 'var(--fontFamilyMonospace)',
-                  fontSize: 10.5,
-                  color: 'var(--fg3)',
-                }}
+      <div className="session-timeline">
+        <div className="session-timeline-grid session-timeline-head" aria-hidden="true">
+          <span />
+          <span />
+          <span>time</span>
+          <span>cost</span>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+          {turns.map((turn) => {
+            const left = Math.max(0, ((turn.start - metrics.startMs) / span) * 100);
+            const width = Math.max(1.5, ((turn.end - turn.start) / span) * 100);
+            const isSlow = !!slowest && slowest.startGenId === turn.startGenId;
+            const isTop = !!cost?.top && cost.top.startGenId === turn.startGenId;
+            const turnCost = cost?.turns.get(turn.startGenId);
+            const label = [
+              `Turn ${turn.index}`,
+              formatDuration(turn.durationSec),
+              estimatePhrase(turnCost),
+              isSlow ? 'slowest' : '',
+              isTop ? 'most expensive' : '',
+            ]
+              .filter(Boolean)
+              .join(', ');
+            return (
+              <button
+                type="button"
+                key={turn.startGenId}
+                className="session-timeline-grid session-timeline-row"
+                onClick={() => onJump(turn.startGenId)}
+                title={`Jump to turn ${turn.index}`}
+                aria-label={label}
               >
-                T{turn.index}
-              </span>
-              <span
-                style={{
-                  position: 'relative',
-                  height: 8,
-                  background: 'var(--timeline-track)',
-                  overflow: 'hidden',
-                }}
-              >
+                <span className="session-timeline-turn">T{turn.index}</span>
                 <span
                   style={{
-                    position: 'absolute',
-                    left: `${left}%`,
-                    width: `${Math.min(100 - left, width)}%`,
-                    top: 0,
-                    bottom: 0,
-                    minWidth: 2,
-                    background: isSlow ? 'var(--warning-main)' : 'var(--viz-blue)',
+                    position: 'relative',
+                    height: 8,
+                    background: 'var(--timeline-track)',
+                    overflow: 'hidden',
                   }}
-                />
-                {turn.failedCount > 0 && (
+                >
                   <span
                     style={{
                       position: 'absolute',
-                      left: `${Math.min(98, left + Math.max(0, width - Math.min(width, 18)))}%`,
-                      width: `${Math.min(width, 18)}%`,
+                      left: `${left}%`,
+                      width: `${Math.min(100 - left, width)}%`,
                       top: 0,
                       bottom: 0,
                       minWidth: 2,
-                      background: 'var(--error-main)',
+                      background: isSlow ? 'var(--warning-main)' : 'var(--viz-blue)',
                     }}
                   />
-                )}
-              </span>
-              <span
-                style={{
-                  fontFamily: 'var(--fontFamilyMonospace)',
-                  fontSize: 10.5,
-                  color: 'var(--fg2)',
-                  textAlign: 'right',
-                }}
-              >
-                {formatDuration(turn.durationSec)}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      <div
-        style={{
-          margin: '10px 60px 0 48px',
-          height: 13,
-          borderTop: '1px solid var(--border-weak)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          paddingTop: 3,
-        }}
-      >
-        <span
-          style={{
-            fontFamily: 'var(--fontFamilyMonospace)',
-            fontSize: 9.5,
-            color: 'var(--fg3)',
-          }}
-        >
-          {metrics.startMs ? formatTime(new Date(metrics.startMs).toISOString()) : NO_VALUE}
-        </span>
-        <span
-          style={{
-            fontFamily: 'var(--fontFamilyMonospace)',
-            fontSize: 9.5,
-            color: 'var(--fg3)',
-          }}
-        >
-          {metrics.endMs ? formatTime(new Date(metrics.endMs).toISOString()) : NO_VALUE}
-        </span>
+                  {turn.failedCount > 0 && (
+                    <span
+                      style={{
+                        position: 'absolute',
+                        left: `${Math.min(98, left + Math.max(0, width - Math.min(width, 18)))}%`,
+                        width: `${Math.min(width, 18)}%`,
+                        top: 0,
+                        bottom: 0,
+                        minWidth: 2,
+                        background: 'var(--error-main)',
+                      }}
+                    />
+                  )}
+                </span>
+                <span className="session-timeline-num">{formatDuration(turn.durationSec)}</span>
+                <span className={isTop ? 'session-timeline-num session-timeline-top' : 'session-timeline-num'}>
+                  {formatEstimate(turnCost)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="session-timeline-axis">
+          <span>{metrics.startMs ? formatTime(new Date(metrics.startMs).toISOString()) : NO_VALUE}</span>
+          <span>{metrics.endMs ? formatTime(new Date(metrics.endMs).toISOString()) : NO_VALUE}</span>
+        </div>
       </div>
       <div
         style={{
           display: 'flex',
+          flexWrap: 'wrap',
           gap: 11,
           marginTop: 7,
           color: 'var(--fg3)',
@@ -2606,6 +2846,7 @@ function TimelinePanel({ turns, metrics, onJump }: TimelinePanelProps) {
           />
           failed
         </span>
+        {anyPartial && <span>≥ partial cost</span>}
       </div>
     </PanelSection>
   );
@@ -2775,6 +3016,8 @@ interface MetricsPanelProps {
   metrics: TranscriptMetrics;
   /** Guard events that match no stored tool call, such as preflight events. */
   guardEvents: GuardEvent[];
+  /** Null while the loaded detail belongs to another session. */
+  cost: SessionCostEstimate | null;
   onJump: (id: string) => void;
 }
 
@@ -2833,7 +3076,7 @@ function GuardsPanel({ events }: GuardsPanelProps) {
   );
 }
 
-function MetricsPanel({ conv, steps, turns, metrics, guardEvents, onJump }: MetricsPanelProps) {
+export function MetricsPanel({ conv, steps, turns, metrics, guardEvents, cost, onJump }: MetricsPanelProps) {
   const toolbarH = useContext(ToolbarHeight);
   const maxToolCount = metrics.toolHistogram.reduce((max, item) => Math.max(max, item.count), 0) || 1;
   const host = agentHosts(conv.agents)[0] || '';
@@ -2922,7 +3165,8 @@ function MetricsPanel({ conv, steps, turns, metrics, guardEvents, onJump }: Metr
           <span>{missingUsageNotice(host)}</span>
         </div>
       )}
-      <TimelinePanel turns={turns} metrics={metrics} onJump={onJump} />
+      {cost?.session.hasUsage && <SessionCostPanel cost={cost} onJump={onJump} />}
+      <TimelinePanel turns={turns} metrics={metrics} cost={cost} onJump={onJump} />
       <WorthALook steps={steps} turns={turns} metrics={metrics} onJump={onJump} />
       {guardEvents.length > 0 && <GuardsPanel events={guardEvents} />}
       <PanelSection title="TOOLS USED">
@@ -3021,6 +3265,12 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
       ? resumeUnavailableMessage(resume.status === 'unavailable' ? resume.reason : 'invalid_workspace')
       : null;
   const metrics = useMemo(() => buildTranscriptMetrics(steps, turns), [steps, turns]);
+  const prices = useModelPrices();
+  const detailMatches = !!detail && detail.id === conv.id;
+  const cost = useMemo(
+    () => (detailMatches ? estimateSessionCost(turns, prices) : null),
+    [detailMatches, turns, prices],
+  );
   const jumpRef = useRef<(id: string) => void>(() => {});
   const genCount = steps.length;
   const guardSince = useMemo(() => guardEventsSince(steps), [steps]);
@@ -3256,6 +3506,7 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
               turns={turns}
               metrics={metrics}
               guardEvents={guards.unmatched}
+              cost={cost}
               onJump={(id) => jumpRef.current(id)}
             />
           )}
