@@ -15,6 +15,8 @@ import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -25,6 +27,7 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 class AgentRunTest {
@@ -74,6 +77,9 @@ class AgentRunTest {
                     .setConversationId(start.path("conversation_id").asText()));
             if (test.has("error")) {
                 recorder.setCallError(new IllegalStateException(test.path("error").asText()));
+            }
+            if (test.has("paused_seconds")) {
+                recorder.setPausedDuration(Duration.ofNanos(Math.round(test.path("paused_seconds").asDouble() * 1e9)));
             }
             recorder.end();
 
@@ -172,6 +178,28 @@ class AgentRunTest {
             assertThat(failed.getStatus().getStatusCode()).isEqualTo(StatusCode.ERROR);
             assertThat(stringAttributes(failed)).containsEntry("error.type", "agent_run_error");
             assertThat(failed.getEvents()).isEmpty();
+        }
+    }
+
+    @ParameterizedTest(name = "paused {0} ms")
+    @CsvSource({"-1, 0", "0, 0", "90000, 90"})
+    void pausedDurationKeepsTheRealStart(long pausedMillis, double wantSeconds) {
+        Instant startedAt = Instant.parse("2026-01-02T03:04:05Z");
+        InMemorySpanExporter spans = InMemorySpanExporter.create();
+        try (SdkTracerProvider tracer = SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(spans)).build();
+                Agento11yClient client = newClient(tracer, new Agento11yClientConfig())) {
+            AgentRunRecorder recorder = client.startAgentRun(new AgentRunStart().setAgentName("planner").setStartedAt(startedAt));
+            recorder.setPausedDuration(Duration.ofMillis(pausedMillis));
+            recorder.end();
+
+            SpanData span = spans.getFinishedSpanItems().get(0);
+            assertThat(span.getStartEpochNanos()).isEqualTo(startedAt.getEpochSecond() * 1_000_000_000L);
+            Double paused = span.getAttributes().get(AttributeKey.doubleKey("agento11y.agent_run.paused_duration"));
+            if (wantSeconds == 0) {
+                assertThat(paused).isNull();
+            } else {
+                assertThat(paused).isEqualTo(wantSeconds);
+            }
         }
     }
 }

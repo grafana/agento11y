@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -25,6 +26,7 @@ type agentRunCases struct {
 			ConversationID string `json:"conversation_id"`
 		} `json:"start"`
 		Error             string            `json:"error"`
+		PausedSeconds     float64           `json:"paused_seconds"`
 		SpanName          string            `json:"span_name"`
 		Status            string            `json:"status"`
 		StatusDescription string            `json:"status_description"`
@@ -60,6 +62,9 @@ func TestConformanceAgentRuns(t *testing.T) {
 			})
 			if tc.Error != "" {
 				run.SetCallError(errors.New(tc.Error))
+			}
+			if tc.PausedSeconds != 0 {
+				run.SetPausedDuration(time.Duration(tc.PausedSeconds * float64(time.Second)))
 			}
 			run.End()
 
@@ -209,6 +214,48 @@ func TestAgentRunEndIsIdempotentAndCarriesTags(t *testing.T) {
 	}
 }
 
+// A run that finishes later, such as a chat turn that ends on another worker,
+// starts at its real start time, and its pause is recorded beside the span's
+// real duration.
+func TestAgentRunPausedDuration(t *testing.T) {
+	startedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name   string
+		paused []time.Duration
+		want   float64
+	}{
+		{name: "not paused", want: 0},
+		{name: "zero is not recorded", paused: []time.Duration{0}, want: 0},
+		{name: "negative is not recorded", paused: []time.Duration{-time.Second}, want: 0},
+		{name: "later call replaces earlier", paused: []time.Duration{time.Minute, 90 * time.Second}, want: 90},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, recorder, _ := newTestClient(t, Config{})
+			_, run := client.StartAgentRun(context.Background(), AgentRunStart{AgentName: "planner", StartedAt: startedAt})
+			for _, paused := range tt.paused {
+				run.SetPausedDuration(paused)
+			}
+			run.End()
+
+			span := recorder.Ended()[0]
+			if !span.StartTime().Equal(startedAt) {
+				t.Errorf("start = %v, want %v", span.StartTime(), startedAt)
+			}
+			value, ok := spanAttributeMap(span)[spanAttrAgentRunPausedDuration]
+			if tt.want == 0 {
+				if ok {
+					t.Errorf("%s = %v, want unset", spanAttrAgentRunPausedDuration, value.Emit())
+				}
+				return
+			}
+			if got := value.AsFloat64(); got != tt.want {
+				t.Errorf("%s = %v, want %v", spanAttrAgentRunPausedDuration, got, tt.want)
+			}
+		})
+	}
+}
+
 // In otel export mode the generation spans are the export to Agent
 // Observability, so the run must take the same provider to reach the same tenant.
 func TestAgentRunUsesTheGenerationProviderInOTelMode(t *testing.T) {
@@ -254,5 +301,6 @@ func TestAgentRunOnNilClient(t *testing.T) {
 	run.End()
 	var nilRecorder *AgentRunRecorder
 	nilRecorder.SetCallError(errors.New("boom"))
+	nilRecorder.SetPausedDuration(time.Second)
 	nilRecorder.End()
 }
