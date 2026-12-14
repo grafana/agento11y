@@ -423,10 +423,11 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		// A subagent whose own transcript is imported must not also appear as
 		// the parent's one-line Agent summary.
 		SuppressSyntheticSubagentToolCallIDs: subagent.SyntheticToolCallIDs(lines, refs),
+		// The checkouts have moved on, so pushes come from recorded output.
+		PushedRefs: importPushedRefs(),
 		// nil redactor: Turns returns raw content and the framework Sanitizer
 		// redacts once before export. The title is the exception: the mapper
 		// cuts it, so it redacts it first, as the Sanitizer would.
-		PushedRefs: importPushedRefs(),
 	}, nil)
 	ids.Unique(gens)
 	return claudeProcessedTranscript{

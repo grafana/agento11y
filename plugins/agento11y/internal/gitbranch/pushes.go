@@ -18,9 +18,9 @@ type Ref struct {
 }
 
 // String renders the ref as `owner/name:branch@sha`, or `owner/name:branch`
-// without a commit. Git branch names cannot contain `:` or `@{`, and a ref
-// never contains whitespace, so a list of refs packs into one
-// space-separated tag value.
+// without a commit. A branch name cannot contain `:` or whitespace, but it
+// can contain `@`, so a value only splits back into its parts when the
+// branch has no `@`; autotag.AppendPushes leaves out the refs that do.
 func (r Ref) String() string {
 	if r.SHA == "" {
 		return r.Repo + ":" + r.Branch
@@ -133,7 +133,7 @@ func parsePush(args []arg) (pushSpec, bool) {
 		case text == "--":
 			options = false
 		case name == "--delete" || name == "--tags" || name == "--all" || name == "--branches" ||
-			name == "--mirror" || name == "--dry-run":
+			name == "--mirror" || name == "--dry-run" || name == "--help":
 			return pushSpec{}, false
 		case name == "--repo":
 			if !hasValue {
@@ -144,13 +144,14 @@ func parsePush(args []arg) (pushSpec, bool) {
 				value = args[i].text
 			}
 			spec.remote, repoOption = value, true
-		case name == "-o" || name == "--push-option" || name == "--receive-pack" || name == "--exec":
+		case name == "--push-option" || name == "--receive-pack" || name == "--exec":
 			if !hasValue {
 				i++
 			}
-		case !strings.HasPrefix(text, "--") && strings.ContainsAny(text[1:], "dn"):
-			// -d is --delete and -n is --dry-run, also inside a cluster such as -nu.
-			return pushSpec{}, false
+		case !strings.HasPrefix(text, "--"):
+			if !shortOptions(text, &i) {
+				return pushSpec{}, false
+			}
 		}
 	}
 	switch {
@@ -161,6 +162,25 @@ func parsePush(args []arg) (pushSpec, bool) {
 		spec.remote, spec.refspecs = positional[0], positional[1:]
 	}
 	return spec, true
+}
+
+// shortOptions reads a cluster of short options such as `-fu`. It is false
+// for -d (--delete), -n (--dry-run) and -h (help). -o takes the rest of the
+// word as its value, as in `-ofoo`, or else the next word, which it skips by
+// advancing *i.
+func shortOptions(text string, i *int) bool {
+	for j := 1; j < len(text); j++ {
+		switch text[j] {
+		case 'd', 'n', 'h':
+			return false
+		case 'o':
+			if j == len(text)-1 {
+				*i++
+			}
+			return true
+		}
+	}
+	return true
 }
 
 // checkout is a git checkout read from files.
@@ -241,16 +261,39 @@ func pushedRefs(dir string, spec pushSpec) []Ref {
 	return refs
 }
 
-// branchName strips refs/heads/ and rejects any other ref, such as a tag.
-// HEAD stands for a detached HEAD.
+// branchName strips refs/heads/ and rejects any other ref, such as a tag,
+// and any name git would reject. HEAD stands for a detached HEAD.
 func branchName(ref string) (string, bool) {
 	if ref == "HEAD" {
 		return ref, true
 	}
 	if name, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
-		return name, name != ""
+		return name, validRefName(name)
 	}
-	return ref, ref != "" && !strings.HasPrefix(ref, "refs/")
+	return ref, !strings.HasPrefix(ref, "refs/") && validRefName(ref)
+}
+
+// badRefRune reports a character git does not allow anywhere in a ref name.
+func badRefRune(r rune) bool {
+	return r < 0x20 || r == 0x7f || strings.ContainsRune(" ~^:?*[\\", r)
+}
+
+// validRefName reports whether a branch or remote name taken from a command
+// is one git accepts, following the rules of `git check-ref-format`. Those
+// names become paths under the git directory, so a name git refuses, such as
+// `../x`, must not reach the filesystem.
+func validRefName(name string) bool {
+	if name == "" || name == "@" || strings.HasPrefix(name, "-") || strings.HasSuffix(name, ".") ||
+		strings.Contains(name, "..") || strings.Contains(name, "@{") ||
+		strings.ContainsFunc(name, badRefRune) {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
 }
 
 // confirm reports src as pushed when the remote-tracking ref of the branch it
@@ -265,7 +308,7 @@ func (c checkout) confirm(remote, src, dst string) (Ref, bool) {
 	if remote == "" {
 		remote = firstNonEmpty(c.cfg[section+"pushremote"], c.cfg["remote.pushdefault"], c.cfg[section+"remote"], "origin")
 	}
-	if remote == "." {
+	if remote == "." || !validRefName(remote) {
 		return Ref{}, false
 	}
 	// A remote given as a URL has no remote-tracking refs to confirm against,

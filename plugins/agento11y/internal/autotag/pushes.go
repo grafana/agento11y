@@ -35,7 +35,8 @@ func PushesEnabled(look envconfig.Lookup, logger *log.Logger) bool {
 
 // AppendPushes adds refs to a KeyPushes value and returns the new value. A
 // value already present is not repeated, and only the newest MaxPushes values
-// are kept, because the latest push is the one a pull request shows.
+// are kept, because the latest push is the one a pull request shows. A ref
+// that would not split back into its parts is left out (see packable).
 func AppendPushes(value string, refs []gitbranch.Ref) string {
 	values := strings.Fields(value)
 	seen := make(map[string]bool, len(values)+len(refs))
@@ -44,7 +45,7 @@ func AppendPushes(value string, refs []gitbranch.Ref) string {
 	}
 	for _, ref := range refs {
 		v := ref.String()
-		if seen[v] || strings.ContainsFunc(v, isSpace) {
+		if seen[v] || !packable(ref) {
 			continue
 		}
 		seen[v] = true
@@ -54,6 +55,15 @@ func AppendPushes(value string, refs []gitbranch.Ref) string {
 		values = values[len(values)-MaxPushes:]
 	}
 	return strings.Join(values, " ")
+}
+
+// packable reports whether ref's value splits back into its parts: the repo
+// before the first `:`, then the branch, then the commit after the `@`. Git
+// allows `@` in a branch name, and such a branch on a value without a commit
+// would read as a branch and a short commit.
+func packable(ref gitbranch.Ref) bool {
+	return !strings.ContainsFunc(ref.String(), isSpace) &&
+		!strings.ContainsAny(ref.Repo, ":@") && !strings.Contains(ref.Branch, "@")
 }
 
 func isSpace(r rune) bool {

@@ -51,6 +51,16 @@ func TestAppendPushes(t *testing.T) {
 	if got := AppendPushes("", []gitbranch.Ref{{Repo: "o/has space", Branch: "b"}}); got != "" {
 		t.Fatalf("whitespace ref kept: %q", got)
 	}
+	for _, ref := range []gitbranch.Ref{
+		{Repo: "o/n", Branch: "fix@abc1234"},
+		{Repo: "o/n", Branch: "user@feature", SHA: "abc123"},
+		{Repo: "o:n/x", Branch: "b"},
+		{Repo: "o@n/x", Branch: "b"},
+	} {
+		if got := AppendPushes("", []gitbranch.Ref{ref}); got != "" {
+			t.Fatalf("ambiguous ref %+v kept: %q", ref, got)
+		}
+	}
 
 	var refs []gitbranch.Ref
 	for i := range MaxPushes + 5 {

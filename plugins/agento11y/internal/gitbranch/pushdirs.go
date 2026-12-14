@@ -46,7 +46,8 @@ type pushCmd struct {
 // pushCommands returns the `git push` commands in command, in order and
 // without duplicates. It follows `cd`, `pushd`, `popd`, subshells, `env -C`,
 // `git -C` and plain variable assignments; a push whose directory depends on
-// anything else is skipped.
+// anything else is skipped, and so is one that GIT_DIR or `--git-dir` points
+// at another repository.
 func pushCommands(cwd, command string) []pushCmd {
 	if !strings.Contains(command, "push") {
 		return nil
@@ -58,21 +59,25 @@ func pushCommands(cwd, command string) []pushCmd {
 	var (
 		pushes []pushCmd
 		seen   = map[string]bool{}
-		// stack saves the directory and the pushd stack at each subshell
-		// boundary, because neither change leaves the subshell.
+		// stack saves the directory, the pushd stack and an exported GIT_DIR
+		// at each subshell boundary, because no change to them leaves the
+		// subshell.
 		stack []subshell
 		// pushed is the `pushd` directory stack, which `popd` returns to.
 		pushed []string
 		vars   = map[string]string{}
+		// gitDir is set once the shell exports GIT_DIR, which sends every
+		// later git command to a repository other than its directory's.
+		gitDir bool
 	)
 	for _, seg := range splitCommand(command) {
 		switch {
 		case seg.open:
-			stack = append(stack, subshell{cur: cur, pushed: slices.Clone(pushed)})
+			stack = append(stack, subshell{cur: cur, pushed: slices.Clone(pushed), gitDir: gitDir})
 			continue
 		case seg.close:
 			if n := len(stack); n > 0 {
-				cur, pushed, stack = stack[n-1].cur, stack[n-1].pushed, stack[:n-1]
+				cur, pushed, gitDir, stack = stack[n-1].cur, stack[n-1].pushed, stack[n-1].gitDir, stack[:n-1]
 			}
 			continue
 		}
@@ -81,6 +86,8 @@ func pushCommands(cwd, command string) []pushCmd {
 		for i < len(words) && isAssignment(words[i]) {
 			i++
 		}
+		// GIT_DIR in front of a command reaches only that command.
+		prefixGitDir := slices.ContainsFunc(words[:i], setsGitDir)
 		if i == len(words) {
 			// A line of bare assignments sets shell variables, left to
 			// right. Assignments in front of a command only reach that
@@ -116,7 +123,20 @@ func pushCommands(cwd, command string) []pushCmd {
 			} else {
 				cur = ""
 			}
+		case "export":
+			if slices.ContainsFunc(words[i:], setsGitDir) {
+				gitDir = true
+			}
+		case "unset":
+			if slices.ContainsFunc(args[1:], func(a arg) bool { return a.known && a.text == "GIT_DIR" }) {
+				gitDir = false
+			}
 		case "git":
+			if gitDir || prefixGitDir {
+				// The push reads another repository than the checkout at
+				// its directory, so that checkout cannot confirm it.
+				continue
+			}
 			base := cur
 			for _, d := range chdir {
 				if !d.known {
@@ -182,6 +202,7 @@ func resolveCurrentBranch(args []arg, shell, dir string) []arg {
 type subshell struct {
 	cur    string
 	pushed []string
+	gitDir bool
 }
 
 // arg is an expanded word. known is false when the word could not be
@@ -228,6 +249,7 @@ func commandArgs(words []word, vars map[string]string) (args, chdir []arg) {
 // envArgs reads `env`'s options and assignments and returns the command it
 // runs. `-C dir` and `--chdir dir` add to chdir. `-S` splits one argument
 // into a new command line, which this parser does not follow, so ok is false.
+// A GIT_DIR assignment points git at another repository, so ok is false.
 func envArgs(args, chdir []arg) (rest, dirs []arg, ok bool) {
 	for len(args) > 0 && strings.HasPrefix(args[0].text, "-") {
 		opt := args[0].text
@@ -249,6 +271,9 @@ func envArgs(args, chdir []arg) (rest, dirs []arg, ok bool) {
 		}
 	}
 	for len(args) > 0 && strings.Contains(args[0].text, "=") {
+		if strings.HasPrefix(args[0].text, "GIT_DIR=") {
+			return nil, nil, false
+		}
 		args = args[1:]
 	}
 	return args, chdir, true
@@ -292,6 +317,8 @@ func changeDir(cur string, args []arg) string {
 
 // gitPush reads git's global options and reports the directory a
 // `git ... push` runs in, after every `-C`, and the arguments after `push`.
+// `--git-dir` sends the push to another repository than the checkout in that
+// directory, so ok is false.
 func gitPush(cur string, args []arg) (string, []arg, bool) {
 	dir := cur
 	for i := 0; i < len(args); i++ {
@@ -306,7 +333,9 @@ func gitPush(cur string, args []arg) (string, []arg, bool) {
 			}
 			i++
 			dir = resolveDir(dir, args[i].text)
-		case a.text == "-c" || a.text == "--git-dir" || a.text == "--work-tree" || a.text == "--namespace":
+		case a.text == "--git-dir" || strings.HasPrefix(a.text, "--git-dir="):
+			return "", nil, false
+		case a.text == "-c" || a.text == "--work-tree" || a.text == "--namespace":
 			i++
 		case strings.HasPrefix(a.text, "-"):
 		default:
@@ -345,6 +374,11 @@ func isAssignment(w word) bool {
 	}
 	name, _, ok := strings.Cut(w.parts[0].text, "=")
 	return ok && name != "" && varNameRe.FindString(name) == name
+}
+
+// setsGitDir reports whether w assigns GIT_DIR.
+func setsGitDir(w word) bool {
+	return len(w.parts) > 0 && !w.parts[0].isVar && strings.HasPrefix(w.parts[0].text, "GIT_DIR=")
 }
 
 // assignment splits an isAssignment word into its name and expanded value.
