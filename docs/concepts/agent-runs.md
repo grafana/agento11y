@@ -6,7 +6,7 @@ Without the span, the backend sees only the individual model calls and tool exec
 
 ## What Agent Observability does with the span
 
-- It records the span's duration, minus any [paused time](#paused-time), in the histogram `agento11y_agent_invocation_duration_seconds`, labeled with `gen_ai_agent_name`. The backend writes the histogram to your stack's own Prometheus, next to `agento11y_generation_cost_usd_total`.
+- It records the span's duration in the histogram `agento11y_agent_invocation_duration_seconds`, labeled with `gen_ai_agent_name`, and the same duration minus any [paused time](#paused-time) in `agento11y_agent_invocation_active_duration_seconds`. The backend writes the histogram to your stack's own Prometheus, next to `agento11y_generation_cost_usd_total`.
 - It does not store the span as a generation. The span names no provider or model and carries no content, so it adds nothing to conversations, token counts, or cost.
 - Nested runs, for example a sub-agent that a tool starts, each add a sample under their own agent name. Filter by the root agent to see end-to-end time.
 
@@ -88,7 +88,7 @@ A run can stop and wait for a person, for example for a tool approval or for an 
 | Java | `run.setPausedDuration(duration)` with a `java.time.Duration` |
 | .NET | `run.SetPausedDuration(timeSpan)` |
 
-The span keeps the run's real start and end, so traces show the whole run. The SDK adds `agento11y.agent_run.paused_duration` in seconds, and Agent Observability subtracts it from the span's duration when it records the histogram. A later call replaces the earlier value. Zero or less records nothing.
+The span keeps the run's real start and end, so traces show the whole run, and `agento11y_agent_invocation_duration_seconds` keeps the wall-clock time. The SDK adds `agento11y.agent_run.paused_duration` in seconds, and Agent Observability records the duration without it in `agento11y_agent_invocation_active_duration_seconds`: the time the agent worked. A later call replaces the earlier value. Zero or less records nothing.
 
 A run that ends in another process than the one it started in, such as a durable chat turn, can be recorded at the end: pass the run's real start as `StartedAt` (`started_at`, `startedAt`), set the paused time, and end the run.
 
@@ -115,7 +115,7 @@ The span is an `INTERNAL` span named `invoke_agent {gen_ai.agent.name}`, or `inv
 | `gen_ai.agent.version` | no | The agent version. |
 | `gen_ai.conversation.id` | no | The conversation the run belongs to. |
 | `agento11y.tag.<key>` | no | Client tags, and in Go also context tags. |
-| `agento11y.agent_run.paused_duration` | no | Seconds the run waited for a person. Agent Observability subtracts it from the duration. |
+| `agento11y.agent_run.paused_duration` | no | Seconds the run waited for a person. Agent Observability leaves it out of the active duration. |
 | `error.type`, `error.category` | when status is `ERROR` | `agent_run_error` and the error category. |
 
 The span never carries `gen_ai.provider.name`, `gen_ai.request.model`, messages, token usage, or the conversation title. The shared [conformance cases](../../conformance/agent-runs/README.md) define the exact attributes for every SDK.

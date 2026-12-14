@@ -112,8 +112,8 @@ public sealed class AgentRunRecorder : IDisposable
 {
     // The error message is never recorded: it can carry the user's input or the model's answer.
     internal const string ErrorType = "agent_run_error";
-    // The time, in seconds, a run was paused waiting for a person. Agent Observability subtracts it
-    // from the span's duration when it measures the run.
+    // The time, in seconds, a run was paused waiting for a person. Agent Observability leaves it out
+    // of the run's active duration.
     internal const string SpanAttrPausedDuration = "agento11y.agent_run.paused_duration";
 
     private readonly Agento11yClient _client;
@@ -155,9 +155,10 @@ public sealed class AgentRunRecorder : IDisposable
     /// Records how long the run was paused waiting for a person, such as for a tool approval.
     /// </summary>
     /// <remarks>
-    /// Agent Observability subtracts it from the span's duration, so the run's measured duration is
-    /// the time the agent worked. The span keeps the run's real start and end. A later call replaces
-    /// the earlier value; zero or less records nothing.
+    /// The span keeps the run's real start and end, and
+    /// <c>agento11y_agent_invocation_duration_seconds</c> the whole run;
+    /// <c>agento11y_agent_invocation_active_duration_seconds</c> leaves the pause out, so it is the
+    /// time the agent worked. A later call replaces the earlier value; zero or less records nothing.
     /// </remarks>
     public void SetPausedDuration(TimeSpan duration)
     {

@@ -647,9 +647,9 @@ export interface AgentRunRecorder {
   setCallError(error: unknown): void;
   /**
    * Records how long the run was paused waiting for a person, such as for a tool approval, in milliseconds.
-   * Agent Observability subtracts it from the span's duration, so the run's measured duration is the time the
-   * agent worked. The span keeps the run's real start and end. A later call replaces the earlier value; zero or
-   * less records nothing.
+   * The span keeps the run's real start and end, and `agento11y_agent_invocation_duration_seconds` the whole run;
+   * `agento11y_agent_invocation_active_duration_seconds` leaves the pause out, so it is the time the agent worked.
+   * A later call replaces the earlier value; zero or less records nothing.
    */
   setPausedDurationMs(durationMs: number): void;
   end(): void;

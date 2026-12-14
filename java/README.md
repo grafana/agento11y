@@ -111,7 +111,7 @@ String answer = client.withAgentRun(
         run -> agent.answer(question)); // generations and tool executions here are children of the run
 ```
 
-If the run waits for a person, such as for an approval, record the wait with `run.setPausedDuration(duration)`; the metric subtracts it. With `startAgentRun`, open `run.makeCurrent()` in try-with-resources and close it before `run.end()`. See [agent runs](../docs/concepts/agent-runs.md).
+If the run waits for a person, such as for an approval, record the wait with `run.setPausedDuration(duration)`; Agent Observability then also reports the run without the wait. With `startAgentRun`, open `run.makeCurrent()` in try-with-resources and close it before `run.end()`. See [agent runs](../docs/concepts/agent-runs.md).
 
 ## Tool Execution Observability
 

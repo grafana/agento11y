@@ -21,8 +21,8 @@ _agent_run_operation = "invoke_agent"
 # The error message is never recorded: it can carry the user's input or the model's answer.
 _agent_run_error_type = "agent_run_error"
 _span_attr_record = "agento11y.record"
-# The time, in seconds, a run was paused waiting for a person. Agent Observability subtracts it
-# from the span's duration when it measures the run.
+# The time, in seconds, a run was paused waiting for a person. Agent Observability leaves it out
+# of the run's active duration.
 _span_attr_paused_duration = "agento11y.agent_run.paused_duration"
 
 
@@ -85,10 +85,10 @@ class AgentRunRecorder:
     def set_paused_duration(self, duration: timedelta | float) -> None:
         """Records how long the run was paused waiting for a person, such as for a tool approval.
 
-        ``duration`` is a ``timedelta`` or a number of seconds. Agent Observability subtracts it from
-        the span's duration, so the run's measured duration is the time the agent worked. The span
-        keeps the run's real start and end. A later call replaces the earlier value; zero or less
-        records nothing.
+        ``duration`` is a ``timedelta`` or a number of seconds. The span keeps the run's real start
+        and end, and ``agento11y_agent_invocation_duration_seconds`` the whole run;
+        ``agento11y_agent_invocation_active_duration_seconds`` leaves the pause out, so it is the time
+        the agent worked. A later call replaces the earlier value; zero or less records nothing.
         """
 
         seconds = duration.total_seconds() if isinstance(duration, timedelta) else float(duration)

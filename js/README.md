@@ -304,7 +304,7 @@ const answer = await client.startAgentRun({ agentName: 'support-agent', conversa
 });
 ```
 
-If the run waits for a person, such as for an approval, record the wait with `run.setPausedDurationMs(ms)`; the metric subtracts it. The callback form needs an OpenTelemetry context manager, such as the one `NodeTracerProvider.register()` installs. A thrown error marks the run failed. See [agent runs](../docs/concepts/agent-runs.md).
+If the run waits for a person, such as for an approval, record the wait with `run.setPausedDurationMs(ms)`; Agent Observability then also reports the run without the wait. The callback form needs an OpenTelemetry context manager, such as the one `NodeTracerProvider.register()` installs. A thrown error marks the run failed. See [agent runs](../docs/concepts/agent-runs.md).
 
 ## Embedding Observability
 

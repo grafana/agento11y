@@ -17,8 +17,8 @@ public final class AgentRunRecorder implements AutoCloseable {
     static final String OPERATION_NAME = "invoke_agent";
     // The error message is never recorded: it can carry the user's input or the model's answer.
     static final String ERROR_TYPE = "agent_run_error";
-    // The time, in seconds, a run was paused waiting for a person. Agent Observability subtracts it
-    // from the span's duration when it measures the run.
+    // The time, in seconds, a run was paused waiting for a person. Agent Observability leaves it out
+    // of the run's active duration.
     static final String SPAN_ATTR_PAUSED_DURATION = "agento11y.agent_run.paused_duration";
 
     private final Agento11yClient client;
@@ -60,9 +60,11 @@ public final class AgentRunRecorder implements AutoCloseable {
     /**
      * Records how long the run was paused waiting for a person, such as for a tool approval.
      *
-     * <p>Agent Observability subtracts it from the span's duration, so the run's measured duration is
-     * the time the agent worked. The span keeps the run's real start and end. A later call replaces the
-     * earlier value; a null, zero, or negative duration records nothing.</p>
+     * <p>The span keeps the run's real start and end, and
+     * {@code agento11y_agent_invocation_duration_seconds} the whole run;
+     * {@code agento11y_agent_invocation_active_duration_seconds} leaves the pause out, so it is the time
+     * the agent worked. A later call replaces the earlier value; a null, zero, or negative duration
+     * records nothing.</p>
      */
     public void setPausedDuration(Duration duration) {
         synchronized (lock) {

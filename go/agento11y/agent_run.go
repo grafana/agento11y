@@ -18,8 +18,8 @@ const (
 	// never recorded: it can carry the user's input or the model's answer.
 	agentRunErrorType = "agent_run_error"
 	// spanAttrAgentRunPausedDuration is the time, in seconds, a run was paused
-	// waiting for a person. Agent Observability subtracts it from the span's
-	// duration when it measures the run.
+	// waiting for a person. Agent Observability leaves it out of the run's
+	// active duration.
 	spanAttrAgentRunPausedDuration = "agento11y.agent_run.paused_duration"
 )
 
@@ -137,10 +137,11 @@ func (r *AgentRunRecorder) SetCallError(err error) {
 }
 
 // SetPausedDuration records how long the run was paused waiting for a person,
-// such as for a tool approval or an answer. Agent Observability subtracts it
-// from the span's duration, so the run's measured duration is the time the
-// agent worked. The span itself keeps the run's real start and end. A later
-// call replaces the earlier value; a duration of zero or less records nothing.
+// such as for a tool approval or an answer. The span keeps the run's real start
+// and end, and agento11y_agent_invocation_duration_seconds the whole run;
+// agento11y_agent_invocation_active_duration_seconds leaves the pause out, so
+// it is the time the agent worked. A later call replaces the earlier value; a
+// duration of zero or less records nothing.
 func (r *AgentRunRecorder) SetPausedDuration(d time.Duration) {
 	if r == nil {
 		return

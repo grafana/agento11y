@@ -404,7 +404,7 @@ with client.start_agent_run(AgentRunStart(agent_name="support-agent", conversati
     ...  # generations and tool executions started here are children of the run
 ```
 
-If the run waits for a person, such as for an approval, record the wait with `rec.set_paused_duration(d)`; the metric subtracts it. An exception raised in the block marks the run failed. See [agent runs](../docs/concepts/agent-runs.md).
+If the run waits for a person, such as for an approval, record the wait with `rec.set_paused_duration(d)`; Agent Observability then also reports the run without the wait. An exception raised in the block marks the run failed. See [agent runs](../docs/concepts/agent-runs.md).
 
 ## Embedding Observability
 
