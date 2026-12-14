@@ -10,6 +10,7 @@ import (
 
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -205,6 +206,40 @@ func TestAgentRunEndIsIdempotentAndCarriesTags(t *testing.T) {
 	attrs := spanAttributeMap(spans[0])
 	if attrs[spanAttrTagPrefix+"team"].AsString() != "obs" || attrs[spanAttrTagPrefix+"origin"].AsString() != "slack" {
 		t.Errorf("tag attributes = %v, want the client and context tags", attrs)
+	}
+}
+
+// In otel export mode the generation spans are the export to Agent
+// Observability, so the run must take the same provider to reach the same tenant.
+func TestAgentRunUsesTheGenerationProviderInOTelMode(t *testing.T) {
+	companion := tracetest.NewSpanRecorder()
+	companionProvider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(companion))
+	t.Cleanup(func() { _ = companionProvider.Shutdown(context.Background()) })
+	client, generations, _ := newOTelTestClient(t, func(cfg *Config) {
+		cfg.Tracer = companionProvider.Tracer("companion")
+	})
+
+	runCtx, run := client.StartAgentRun(context.Background(), AgentRunStart{AgentName: "GDPAgent"})
+	_, generation := client.StartGeneration(runCtx, GenerationStart{Model: ModelRef{Provider: "openai", Name: "gpt-5"}})
+	generation.End()
+	run.End()
+
+	if len(companion.Ended()) != 0 {
+		t.Fatalf("companion spans = %d, want 0", len(companion.Ended()))
+	}
+	var runSpan, generationSpan sdktrace.ReadOnlySpan
+	for _, span := range generations.Ended() {
+		if spanAttributeMap(span)[spanAttrOperationName].AsString() == agentRunOperation {
+			runSpan = span
+		} else {
+			generationSpan = span
+		}
+	}
+	if runSpan == nil || generationSpan == nil {
+		t.Fatalf("generation provider spans = %d, want the run and its generation", len(generations.Ended()))
+	}
+	if generationSpan.Parent().SpanID() != runSpan.SpanContext().SpanID() {
+		t.Error("the generation is not a child of the run")
 	}
 }
 

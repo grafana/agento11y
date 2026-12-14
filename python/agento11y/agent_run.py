@@ -105,6 +105,7 @@ def _agent_run_span_name(agent_name: str) -> str:
 def _start_agent_run(client: Client, start: AgentRunStart) -> AgentRunRecorder:
     from .client import (
         _datetime_to_ns,
+        _instrumentation_name,
         _sdk_name,
         _span_attr_agent_name,
         _span_attr_agent_version,
@@ -146,7 +147,14 @@ def _start_agent_run(client: Client, start: AgentRunStart) -> AgentRunRecorder:
     if seed.conversation_id:
         attributes[_span_attr_conversation_id] = seed.conversation_id
 
-    span = client._tracer.start_span(
+    # In otel export mode the run goes where the generation spans go, the export to Agent
+    # Observability, so it reaches the same tenant as its generations.
+    tracer = (
+        trace.get_tracer(_instrumentation_name, tracer_provider=client._config.tracer_provider)
+        if client._otel_handler is not None
+        else client._tracer
+    )
+    span = tracer.start_span(
         _agent_run_span_name(seed.agent_name),
         kind=SpanKind.INTERNAL,
         start_time=_datetime_to_ns(started_at),

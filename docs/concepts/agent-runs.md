@@ -12,6 +12,8 @@ Without the span, the backend sees only the individual model calls and tool exec
 
 The span sets `agento11y.record=true`, so Grafana Cloud forwards it to Agent Observability. Register a tracer provider before you create the client, as for the other SDK spans; without one the span is not recorded. Refer to [OpenTelemetry setup](./otel-setup.md#provider-setup).
 
+With the experimental OTel generation export protocol (Go and Python), the run span uses the tracer provider of the generation spans (`Config.TracerProvider`, `tracer_provider` in Python), not the companion tracer. The generation spans are the export to Agent Observability in that mode, so the run reaches the same stack as its generations.
+
 ## Go
 
 ```go

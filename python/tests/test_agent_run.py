@@ -154,6 +154,38 @@ def test_agent_run_context_manager_records_an_exception_and_restores_context(har
     assert "gen_ai.conversation.id" not in generation.attributes
 
 
+def test_agent_run_uses_the_generation_provider_in_otel_mode() -> None:
+    # In otel export mode the generation spans are the export to Agent Observability, so the run
+    # must take the same provider to reach the same tenant.
+    pytest.importorskip("opentelemetry.util.genai", reason="requires agento11y[otel]")
+    generations = InMemorySpanExporter()
+    generation_provider = TracerProvider()
+    generation_provider.add_span_processor(SimpleSpanProcessor(generations))
+    companion = InMemorySpanExporter()
+    companion_provider = TracerProvider()
+    companion_provider.add_span_processor(SimpleSpanProcessor(companion))
+    client = Client(
+        ClientConfig(
+            generation_export=GenerationExportConfig(protocol="otel"),
+            tracer_provider=generation_provider,
+            tracer=companion_provider.get_tracer("companion"),
+        )
+    )
+    try:
+        with client.start_agent_run(AgentRunStart(agent_name="GDPAgent")):
+            with client.start_generation(GenerationStart(model=ModelRef(provider="openai", name="gpt-5"))):
+                pass
+    finally:
+        client.shutdown()
+
+    assert not companion.get_finished_spans()
+    by_operation = {span.attributes.get("gen_ai.operation.name"): span for span in generations.get_finished_spans()}
+    run = by_operation.pop("invoke_agent")
+    (generation,) = by_operation.values()
+    assert generation.parent is not None
+    assert generation.parent.span_id == run.context.span_id
+
+
 def test_agent_run_end_is_idempotent(harness) -> None:
     h = harness()
     rec = h.client.start_agent_run(AgentRunStart(agent_name="planner"))

@@ -99,11 +99,7 @@ func (c *Client) StartAgentRun(ctx context.Context, start AgentRunStart) (contex
 		startedAt = startedAt.UTC()
 	}
 
-	tracer := c.tracer
-	if tracer == nil {
-		tracer = otel.Tracer(instrumentationName)
-	}
-	runCtx, span := tracer.Start(
+	runCtx, span := c.agentRunTracer().Start(
 		ctx,
 		agentRunSpanName(seed.AgentName),
 		trace.WithSpanKind(trace.SpanKindInternal),
@@ -163,6 +159,24 @@ func (r *AgentRunRecorder) End() {
 		r.span.SetStatus(codes.Ok, "")
 	}
 	r.span.End(trace.WithTimestamp(r.client.now().UTC()))
+}
+
+// agentRunTracer is the tracer of the run span. In otel export mode the run
+// goes where the generation spans go, the export to Agent Observability, so it
+// reaches the same tenant as its generations. Otherwise it goes with the other
+// companion spans.
+func (c *Client) agentRunTracer() trace.Tracer {
+	if c.otelExportEnabled() {
+		provider := c.config.TracerProvider
+		if provider == nil {
+			provider = otel.GetTracerProvider()
+		}
+		return provider.Tracer(instrumentationName)
+	}
+	if c.tracer != nil {
+		return c.tracer
+	}
+	return otel.Tracer(instrumentationName)
 }
 
 func agentRunSpanName(agentName string) string {
