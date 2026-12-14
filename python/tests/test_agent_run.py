@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -77,6 +77,8 @@ def test_agent_run_conformance(case, harness) -> None:
     rec = h.client.start_agent_run(AgentRunStart(**case["start"]))
     if "error" in case:
         rec.set_call_error(RuntimeError(case["error"]))
+    if "paused_seconds" in case:
+        rec.set_paused_duration(case["paused_seconds"])
     rec.end()
 
     spans = h.spans()
@@ -192,3 +194,25 @@ def test_agent_run_end_is_idempotent(harness) -> None:
     rec.end()
     rec.end()
     assert len(h.spans()) == 1
+
+
+@pytest.mark.parametrize(
+    ("paused", "expected"),
+    [
+        (None, None),
+        (0, None),
+        (-1.0, None),
+        (timedelta(minutes=1, seconds=30), 90.0),
+    ],
+)
+def test_agent_run_paused_duration(paused, expected, harness) -> None:
+    h = harness()
+    started_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    rec = h.client.start_agent_run(AgentRunStart(agent_name="planner", started_at=started_at))
+    if paused is not None:
+        rec.set_paused_duration(paused)
+    rec.end()
+
+    span = h.spans()[0]
+    assert span.start_time == int(started_at.timestamp() * 1_000_000_000)
+    assert span.attributes.get("agento11y.agent_run.paused_duration") == expected

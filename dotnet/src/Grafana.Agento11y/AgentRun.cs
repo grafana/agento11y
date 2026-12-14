@@ -112,6 +112,9 @@ public sealed class AgentRunRecorder : IDisposable
 {
     // The error message is never recorded: it can carry the user's input or the model's answer.
     internal const string ErrorType = "agent_run_error";
+    // The time, in seconds, a run was paused waiting for a person. Agent Observability subtracts it
+    // from the span's duration when it measures the run.
+    internal const string SpanAttrPausedDuration = "agento11y.agent_run.paused_duration";
 
     private readonly Agento11yClient _client;
     private readonly Activity? _activity;
@@ -125,6 +128,7 @@ public sealed class AgentRunRecorder : IDisposable
 
     private bool _ended;
     private Exception? _callError;
+    private TimeSpan _pausedDuration;
 
     internal AgentRunRecorder(Agento11yClient client, Activity? activity, List<IDisposable> scopes)
     {
@@ -148,11 +152,28 @@ public sealed class AgentRunRecorder : IDisposable
     }
 
     /// <summary>
+    /// Records how long the run was paused waiting for a person, such as for a tool approval.
+    /// </summary>
+    /// <remarks>
+    /// Agent Observability subtracts it from the span's duration, so the run's measured duration is
+    /// the time the agent worked. The span keeps the run's real start and end. A later call replaces
+    /// the earlier value; zero or less records nothing.
+    /// </remarks>
+    public void SetPausedDuration(TimeSpan duration)
+    {
+        lock (_gate)
+        {
+            _pausedDuration = duration;
+        }
+    }
+
+    /// <summary>
     /// Ends the run span and restores the context. Safe to call multiple times.
     /// </summary>
     public void End()
     {
         Exception? callError;
+        TimeSpan pausedDuration;
         lock (_gate)
         {
             if (_ended)
@@ -162,10 +183,15 @@ public sealed class AgentRunRecorder : IDisposable
 
             _ended = true;
             callError = _callError;
+            pausedDuration = _pausedDuration;
         }
 
         if (_activity != null)
         {
+            if (pausedDuration > TimeSpan.Zero)
+            {
+                _activity.SetTag(SpanAttrPausedDuration, pausedDuration.TotalSeconds);
+            }
             if (callError != null)
             {
                 var category = Agento11yClient.ErrorCategoryFromException(callError, true);

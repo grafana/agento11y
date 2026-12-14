@@ -645,6 +645,13 @@ export interface AgentRunStart {
 /** Recorder API for one agent run. Only the error's category reaches the span. */
 export interface AgentRunRecorder {
   setCallError(error: unknown): void;
+  /**
+   * Records how long the run was paused waiting for a person, such as for a tool approval, in milliseconds.
+   * Agent Observability subtracts it from the span's duration, so the run's measured duration is the time the
+   * agent worked. The span keeps the run's real start and end. A later call replaces the earlier value; zero or
+   * less records nothing.
+   */
+  setPausedDurationMs(durationMs: number): void;
   end(): void;
   getError(): Error | undefined;
 }

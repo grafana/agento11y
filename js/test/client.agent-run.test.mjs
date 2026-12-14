@@ -50,6 +50,9 @@ for (const tc of fixture.cases) {
       if (tc.error !== undefined) {
         recorder.setCallError(new Error(tc.error));
       }
+      if (tc.paused_seconds !== undefined) {
+        recorder.setPausedDurationMs(tc.paused_seconds * 1000);
+      }
       recorder.end();
 
       const spans = harness.spanExporter.getFinishedSpans();
@@ -157,5 +160,32 @@ test('agent run callback records a thrown error and ends the span once', async (
     assert.equal(failed.events.length, 0);
   } finally {
     await shutdown(harness);
+  }
+});
+
+test('agent run paused duration keeps the real start and skips no pause', async () => {
+  const startedAt = new Date('2026-01-02T03:04:05Z');
+  const cases = [
+    { name: 'not paused', paused: undefined, want: undefined },
+    { name: 'zero', paused: 0, want: undefined },
+    { name: 'negative', paused: -1000, want: undefined },
+    { name: 'later call replaces earlier', paused: [60_000, 90_000], want: 90 },
+  ];
+  for (const tc of cases) {
+    const harness = newHarness();
+    try {
+      const recorder = harness.client.startAgentRun({ agentName: 'planner', startedAt });
+      for (const paused of [tc.paused].flat()) {
+        if (paused !== undefined) {
+          recorder.setPausedDurationMs(paused);
+        }
+      }
+      recorder.end();
+      const [span] = harness.spanExporter.getFinishedSpans();
+      assert.deepEqual(span.startTime, [Math.floor(startedAt.getTime() / 1000), 0], tc.name);
+      assert.equal(span.attributes['agento11y.agent_run.paused_duration'], tc.want, tc.name);
+    } finally {
+      await shutdown(harness);
+    }
   }
 });

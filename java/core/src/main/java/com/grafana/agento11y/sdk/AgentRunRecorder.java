@@ -4,6 +4,7 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
+import java.time.Duration;
 
 /**
  * Recorder for one agent run.
@@ -16,6 +17,9 @@ public final class AgentRunRecorder implements AutoCloseable {
     static final String OPERATION_NAME = "invoke_agent";
     // The error message is never recorded: it can carry the user's input or the model's answer.
     static final String ERROR_TYPE = "agent_run_error";
+    // The time, in seconds, a run was paused waiting for a person. Agent Observability subtracts it
+    // from the span's duration when it measures the run.
+    static final String SPAN_ATTR_PAUSED_DURATION = "agento11y.agent_run.paused_duration";
 
     private final Agento11yClient client;
     private final AgentRunStart seed;
@@ -24,6 +28,7 @@ public final class AgentRunRecorder implements AutoCloseable {
     private final Object lock = new Object();
     private boolean ended;
     private Throwable callError;
+    private Duration pausedDuration = Duration.ZERO;
 
     AgentRunRecorder(Agento11yClient client, AgentRunStart seed, Span span) {
         this.client = client;
@@ -52,15 +57,33 @@ public final class AgentRunRecorder implements AutoCloseable {
         }
     }
 
+    /**
+     * Records how long the run was paused waiting for a person, such as for a tool approval.
+     *
+     * <p>Agent Observability subtracts it from the span's duration, so the run's measured duration is
+     * the time the agent worked. The span keeps the run's real start and end. A later call replaces the
+     * earlier value; a null, zero, or negative duration records nothing.</p>
+     */
+    public void setPausedDuration(Duration duration) {
+        synchronized (lock) {
+            this.pausedDuration = duration == null ? Duration.ZERO : duration;
+        }
+    }
+
     /** Ends the run span. Safe to call multiple times. */
     public void end() {
         Throwable error;
+        Duration paused;
         synchronized (lock) {
             if (ended) {
                 return;
             }
             ended = true;
             error = callError;
+            paused = pausedDuration;
+        }
+        if (!paused.isNegative() && !paused.isZero()) {
+            span.setAttribute(SPAN_ATTR_PAUSED_DURATION, paused.toNanos() / 1e9);
         }
         if (error != null) {
             String category = Agento11yClient.errorCategoryFromThrowable(error, true);

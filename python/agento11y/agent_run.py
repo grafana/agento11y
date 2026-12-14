@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import threading
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from opentelemetry import context as otel_context
@@ -20,6 +21,9 @@ _agent_run_operation = "invoke_agent"
 # The error message is never recorded: it can carry the user's input or the model's answer.
 _agent_run_error_type = "agent_run_error"
 _span_attr_record = "agento11y.record"
+# The time, in seconds, a run was paused waiting for a person. Agent Observability subtracts it
+# from the span's duration when it measures the run.
+_span_attr_paused_duration = "agento11y.agent_run.paused_duration"
 
 
 class AgentRunRecorder:
@@ -37,6 +41,7 @@ class AgentRunRecorder:
         self._lock = threading.Lock()
         self._ended = False
         self._error: BaseException | None = None
+        self._paused_seconds = 0.0
         self._tokens: list[tuple[object, list[tuple[contextvars.ContextVar[str | None], contextvars.Token]]]] = []
 
     def __enter__(self) -> AgentRunRecorder:
@@ -77,6 +82,19 @@ class AgentRunRecorder:
         with self._lock:
             self._error = error
 
+    def set_paused_duration(self, duration: timedelta | float) -> None:
+        """Records how long the run was paused waiting for a person, such as for a tool approval.
+
+        ``duration`` is a ``timedelta`` or a number of seconds. Agent Observability subtracts it from
+        the span's duration, so the run's measured duration is the time the agent worked. The span
+        keeps the run's real start and end. A later call replaces the earlier value; zero or less
+        records nothing.
+        """
+
+        seconds = duration.total_seconds() if isinstance(duration, timedelta) else float(duration)
+        with self._lock:
+            self._paused_seconds = seconds
+
     def end(self) -> None:
         """Ends the run span. Safe to call multiple times."""
 
@@ -85,9 +103,12 @@ class AgentRunRecorder:
                 return
             self._ended = True
             error = self._error
+            paused_seconds = self._paused_seconds
 
         from .client import _datetime_to_ns, _error_category_from_exception, _span_attr_error_category, _to_utc
 
+        if paused_seconds > 0:
+            self._span.set_attribute(_span_attr_paused_duration, paused_seconds)
         if error is not None:
             category = _error_category_from_exception(error, fallback_sdk=True)
             self._span.set_attribute("error.type", _agent_run_error_type)

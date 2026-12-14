@@ -17,6 +17,10 @@ const (
 	// agentRunErrorType is the error.type of a failed run. The error message is
 	// never recorded: it can carry the user's input or the model's answer.
 	agentRunErrorType = "agent_run_error"
+	// spanAttrAgentRunPausedDuration is the time, in seconds, a run was paused
+	// waiting for a person. Agent Observability subtracts it from the span's
+	// duration when it measures the run.
+	spanAttrAgentRunPausedDuration = "agento11y.agent_run.paused_duration"
 )
 
 // AgentRunStart seeds an agent run span.
@@ -40,6 +44,7 @@ type AgentRunRecorder struct {
 
 	mu     sync.Mutex
 	runErr error
+	paused time.Duration
 	ended  bool
 }
 
@@ -131,6 +136,20 @@ func (r *AgentRunRecorder) SetCallError(err error) {
 	r.mu.Unlock()
 }
 
+// SetPausedDuration records how long the run was paused waiting for a person,
+// such as for a tool approval or an answer. Agent Observability subtracts it
+// from the span's duration, so the run's measured duration is the time the
+// agent worked. The span itself keeps the run's real start and end. A later
+// call replaces the earlier value; a duration of zero or less records nothing.
+func (r *AgentRunRecorder) SetPausedDuration(d time.Duration) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.paused = d
+	r.mu.Unlock()
+}
+
 // End ends the run span. End is idempotent; later calls are no-ops.
 func (r *AgentRunRecorder) End() {
 	if r == nil {
@@ -142,11 +161,14 @@ func (r *AgentRunRecorder) End() {
 		return
 	}
 	r.ended = true
-	runErr := r.runErr
+	runErr, paused := r.runErr, r.paused
 	r.mu.Unlock()
 
 	if r.client == nil || r.span == nil {
 		return
+	}
+	if paused > 0 {
+		r.span.SetAttributes(attribute.Float64(spanAttrAgentRunPausedDuration, paused.Seconds()))
 	}
 	if runErr != nil {
 		category := classifyErrorCategory(runErr, true)
