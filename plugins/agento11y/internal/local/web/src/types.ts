@@ -26,6 +26,8 @@ export interface ConversationSummary {
   title?: string;
   started_at: string;
   last_activity: string;
+  /** Latest start or completion time of a captured model call. History imports do not count. */
+  last_capture_at?: string;
   calls: number;
   input_tokens: number;
   output_tokens: number;
