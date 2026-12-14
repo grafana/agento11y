@@ -27,10 +27,14 @@ type ConversationSummary struct {
 	Title        string    `json:"title,omitempty"`
 	StartedAt    time.Time `json:"started_at"`
 	LastActivity time.Time `json:"last_activity"`
-	Calls        int       `json:"calls"`
-	InputTokens  int64     `json:"input_tokens"`
-	OutputTokens int64     `json:"output_tokens"`
-	TotalTokens  int64     `json:"total_tokens"`
+	// LastCaptureAt is the latest started_at or completed_at of a model call
+	// the receiver captured. History imports and receipt times do not count:
+	// an import can be stamped with the time it ran, not when the call did.
+	LastCaptureAt time.Time `json:"last_capture_at,omitzero"`
+	Calls         int       `json:"calls"`
+	InputTokens   int64     `json:"input_tokens"`
+	OutputTokens  int64     `json:"output_tokens"`
+	TotalTokens   int64     `json:"total_tokens"`
 	// TokenBuckets sums the disjoint per-generation buckets across the
 	// conversation, for the list's token breakdown tooltip.
 	TokenBuckets        TokenBuckets            `json:"token_buckets"`
@@ -1208,15 +1212,19 @@ func tokenUsagePoint(rec summaryRecord) (TokenUsagePoint, bool) {
 // therefore never below the point in the same record, so the chart can skip
 // a file by its modification time.
 func recordActivity(gen summaryGeneration, receivedAt string) time.Time {
-	when := gen.CompletedAt
-	if gen.StartedAt.After(when) {
-		when = gen.StartedAt
-	}
+	when := explicitActivity(gen)
 	if !when.IsZero() {
 		return when
 	}
 	when, _ = time.Parse(time.RFC3339Nano, receivedAt)
 	return when
+}
+
+func explicitActivity(gen summaryGeneration) time.Time {
+	if gen.StartedAt.After(gen.CompletedAt) {
+		return gen.StartedAt
+	}
+	return gen.CompletedAt
 }
 
 // generationTime is the wall-clock moment a generation ran, preferring

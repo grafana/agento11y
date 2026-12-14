@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -905,6 +906,121 @@ func TestConversationQueriesUseLatestGenerationRecord(t *testing.T) {
 	require.Len(t, detail.Generations, 1)
 	assert.Equal(t, "g1", detail.Generations[0].GenerationID)
 	assert.Equal(t, int64(20), detail.Generations[0].TotalTokens)
+}
+
+func TestListConversationsLastCaptureAt(t *testing.T) {
+	type record struct {
+		id         string
+		started    string
+		completed  string
+		receivedAt string
+		imported   bool
+	}
+	cases := []struct {
+		name         string
+		records      []record
+		wantCapture  string // empty: omitted
+		wantActivity string
+	}{
+		{
+			name:         "captured call",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"}},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+		{
+			name:         "imports only",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z", imported: true}},
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+		{
+			name: "history arrives after a captured call",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g2", started: "2026-05-21T11:00:00Z", completed: "2026-05-21T11:00:05Z", receivedAt: "2026-05-21T11:00:06Z", imported: true},
+			},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T11:00:05Z",
+		},
+		{
+			name: "out of order appends take the latest call",
+			records: []record{
+				{id: "g2", started: "2026-05-21T10:01:00Z", completed: "2026-05-21T10:01:05Z", receivedAt: "2026-05-21T10:01:06Z"},
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:02:00Z"},
+			},
+			wantCapture:  "2026-05-21T10:01:05Z",
+			wantActivity: "2026-05-21T10:01:05Z",
+		},
+		{
+			name:         "started after completed",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:09Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantCapture:  "2026-05-21T10:00:09Z",
+			wantActivity: "2026-05-21T10:00:09Z",
+		},
+		{
+			name:         "only a start time",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantCapture:  "2026-05-21T10:00:00Z",
+			wantActivity: "2026-05-21T10:00:00Z",
+		},
+		{
+			name:         "untimed call ignores the receipt time",
+			records:      []record{{id: "g1", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantActivity: "2026-05-21T10:00:10Z",
+		},
+		{
+			name: "untimed call after a timed one",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g2", receivedAt: "2026-05-21T10:05:00Z"},
+			},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T10:05:00Z",
+		},
+		{
+			name: "a later import record replaces the captured one",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:10:00Z", imported: true},
+			},
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			for _, r := range tc.records {
+				gen := agento11y.Generation{AgentName: "pi", Model: agento11y.ModelRef{Provider: "anthropic", Name: "claude-opus-4-7"}}
+				if r.started != "" {
+					gen.StartedAt = mustParse(t, r.started)
+				}
+				if r.completed != "" {
+					gen.CompletedAt = mustParse(t, r.completed)
+				}
+				if r.imported {
+					gen.Metadata = map[string]any{history.MetaBackfill: true}
+				}
+				writeGen(t, s, "conv", r.id, gen, r.receivedAt)
+			}
+
+			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, mustParse(t, tc.wantActivity), got[0].LastActivity.UTC())
+
+			var wire map[string]any
+			raw, err := json.Marshal(got[0])
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(raw, &wire))
+			if tc.wantCapture == "" {
+				assert.True(t, got[0].LastCaptureAt.IsZero(), "last_capture_at = %v", got[0].LastCaptureAt)
+				assert.NotContains(t, wire, "last_capture_at")
+				return
+			}
+			assert.Equal(t, mustParse(t, tc.wantCapture), got[0].LastCaptureAt.UTC())
+			assert.Equal(t, tc.wantCapture, wire["last_capture_at"])
+		})
+	}
 }
 
 // TestListConversations_LimitAndEmpty covers the limit knob and the

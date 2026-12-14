@@ -68,6 +68,35 @@ describe('ConvRow', () => {
     expect(screen.queryByTitle(/subagent/)).toBeNull();
   });
 
+  it.each([
+    ['a call just now', new Date(NOW).toISOString(), true],
+    ['a call just inside the window', new Date(NOW - 119_999).toISOString(), true],
+    ['a call exactly two minutes ago', new Date(NOW - 120_000).toISOString(), false],
+    ['no capture time', undefined, false],
+    ['an invalid capture time', 'not a time', false],
+    ['a future capture time', new Date(NOW + 1).toISOString(), false],
+  ])('marks the row as recently active for %s', (_name, captured, want) => {
+    render(<ConvRow c={conversation({ last_capture_at: captured })} now={NOW} onOpen={vi.fn()} prices={null} />);
+    expect(screen.queryByText('Recently active') != null).toBe(want);
+  });
+
+  it('keeps the error and subagent indicators beside the activity badge', () => {
+    render(
+      <ConvRow
+        c={conversation({ last_capture_at: new Date(NOW - 1_000).toISOString(), status: 'err', subagents: 2 })}
+        now={NOW}
+        onOpen={vi.fn()}
+        prices={null}
+      />,
+    );
+    const badge = screen.getByText('Recently active');
+    expect(badge.getAttribute('data-tone')).toBe('info');
+    expect(badge.getAttribute('title')).toBe('Model call recorded in the last 2 minutes');
+    expect(screen.getByTitle('2 subagent steps')).toBeTruthy();
+    expect(screen.getByText('ERR')).toBeTruthy();
+    expect(screen.getByText('30m ago')).toBeTruthy();
+  });
+
   it('falls back to the id when the conversation has no title', () => {
     render(<ConvRow c={conversation({ title: '' })} now={NOW} onOpen={vi.fn()} prices={null} />);
     expect(screen.getAllByText('conv-1').length).toBeGreaterThan(0);
