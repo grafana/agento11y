@@ -26,6 +26,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/guardeval"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/localhealth"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -237,6 +238,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	mux.HandleFunc("GET /api/v1/metrics/conversations", s.handleConversationMetrics)
 	mux.HandleFunc("POST /api/v1/metrics/branch-merges", s.handleBranchMerges)
+	mux.HandleFunc("POST /api/v1/transcripts:redact", s.handleRedactTranscript)
 	mux.HandleFunc("GET /api/v1/metrics/tokens", s.handleTokenMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/tools", s.handleToolMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/skills-tools", s.handleSkillsToolsMetrics)
@@ -1480,6 +1482,50 @@ type branchMergeRow struct {
 	Name        string `json:"name"`
 	Workspace   string `json:"workspace,omitempty"`
 	MergeStatus string `json:"merge_status,omitempty"`
+}
+
+// transcriptRedactor matches email addresses too, because a shared
+// transcript names people more often than a tool call does. The cost is
+// that it can replace text in prose that only looks like an address.
+var transcriptRedactor = redact.NewWithOptions(redact.Options{RedactEmailAddresses: true})
+
+type transcriptMessages struct {
+	Messages []string `json:"messages"`
+}
+
+// handleRedactTranscript returns the viewer's transcript messages with known
+// secrets and email addresses replaced, in request order. The text is only
+// held for the request: it is not logged, stored, cached or forwarded, and
+// errors never echo it.
+func (s *Server) handleRedactTranscript(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	body, ok := s.readHookSizedBody(w, r)
+	if !ok {
+		return
+	}
+	var req transcriptMessages
+	dec := json.NewDecoder(bytes.NewReader(body))
+	// The request holds only the text, so session identifiers cannot ride
+	// along with it.
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&req)
+	if err == nil {
+		_, err = dec.Token()
+		if errors.Is(err, io.EOF) {
+			err = nil
+		} else if err == nil {
+			err = errors.New("trailing data")
+		}
+	}
+	if err != nil || req.Messages == nil {
+		http.Error(w, `invalid request: want {"messages": [string, ...]}`, http.StatusBadRequest)
+		return
+	}
+	out := transcriptMessages{Messages: make([]string, len(req.Messages))}
+	for i, message := range req.Messages {
+		out.Messages[i] = transcriptRedactor.Redact(message)
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 // handleBranchMerges fills git merge status for branch rows the overview

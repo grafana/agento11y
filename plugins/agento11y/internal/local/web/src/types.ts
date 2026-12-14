@@ -188,6 +188,11 @@ export interface ConversationDetail {
   generations: Generation[];
   /** Absent for unsupported agents and from an older daemon. */
   resume?: ResumeInfo;
+  /**
+   * Generations recorded as subagent runs, including those only a tag marks.
+   * Not part of the JSON export.
+   */
+  child_generation_ids?: string[];
 }
 
 export type ResumeUnavailableReason =

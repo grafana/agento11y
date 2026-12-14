@@ -56,10 +56,8 @@ func (r *resumeScan) add(gen storedGeneration) {
 	if gen.AgentName == "" {
 		return
 	}
-	host, _, suffixed := strings.Cut(gen.AgentName, "/")
-	// A Claude sidechain without attribution keeps the bare agent name, so
-	// the subagent tag is the only sign that it is a child.
-	if suffixed || gen.Tags["subagent"] == "true" {
+	host, _, _ := strings.Cut(gen.AgentName, "/")
+	if gen.isChild() {
 		r.childHosts[host] = struct{}{}
 		return
 	}
@@ -67,6 +65,13 @@ func (r *resumeScan) add(gen storedGeneration) {
 	if cwd := gen.Tags["cwd"]; cwd != "" {
 		r.cwds[cwd] = struct{}{}
 	}
+}
+
+// isChild reports a subagent run. A Claude sidechain without attribution
+// keeps the bare agent name, so the subagent tag is the only sign that it is
+// a child.
+func (g storedGeneration) isChild() bool {
+	return strings.Contains(g.AgentName, "/") || g.Tags["subagent"] == "true"
 }
 
 // result returns nil when no supported host recorded the conversation.

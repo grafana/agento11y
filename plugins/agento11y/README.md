@@ -182,6 +182,18 @@ Manage the app with `agento11y local start|open|status|stop|restart`. `agento11y
 
 A Go program can host the receiver in its own process with the `github.com/grafana/agento11y/plugins/agento11y/localreceiver` package. Then `agento11y local status` reports the PID of the program that hosts the receiver, and `agento11y local stop` asks that program to stop it.
 
+### Export or copy a session
+
+A session page has three ways to take text out of the app. They differ in what they include:
+
+| Action | What you get | Redaction |
+|--------|--------------|-----------|
+| **Export > Markdown transcript…** | `transcript.md` with each turn's prompt and the top-level agent's replies. It leaves out harness preambles, tool calls and results, reasoning, errors, media, subagent runs, the title and the session ID. | On by default. The app sends only the message strings to its own local receiver, which replaces known secrets and email addresses and returns them. The receiver does not log, store or forward them. Turn off **Redact known secrets and email addresses** to export the original text. |
+| **Export > Download JSON** | `<session-id>.json`, the full diagnostic record. It can include tool inputs, tool results and reasoning. | None. |
+| **Copy** beside a prompt or reply | The complete message, also when the page shows it clipped. A prompt is copied without its folded preamble, and a reply as its original Markdown. | None. |
+
+The Markdown dialog shows the exact file contents before you download it. The download is that preview, even if the session gets new turns while the dialog is open. Redaction only matches known secret formats and email addresses. It can miss names, paths, private code and other secrets, and it can also replace prose that looks like an address. Read the preview before you share the file.
+
 ### Forward to extra destinations
 
 The local daemon can forward each live payload to the existing connection from `config.env`, named `primary`, and up to three extra destinations (four total). `primary` is reserved, even when disabled. This applies only to daemon forwarding; direct export and `--no-local` are unchanged.

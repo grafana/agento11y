@@ -162,6 +162,10 @@ type ConversationDetail struct {
 	Generations []GenerationView `json:"generations"`
 	// Resume is nil for conversations no supported agent recorded.
 	Resume *ResumeInfo `json:"resume,omitempty"`
+	// ChildGenerationIDs lists the subagent generations in display order.
+	// The viewer cannot see the subagent tag, which is the only mark on a
+	// Claude sidechain without attribution.
+	ChildGenerationIDs []string `json:"child_generation_ids,omitempty"`
 }
 
 // ConversationListOptions selects rows for list and metrics queries. Limit
@@ -840,11 +844,15 @@ func (s *Storage) ConversationDetail(id string) (*ConversationDetail, error) {
 	path := filepath.Join(s.dir, ConversationsDir, id+".jsonl")
 	out := &ConversationDetail{ID: id}
 	resume := newResumeScan()
+	children := map[string]bool{}
 	skipped, err := scanLatestGenerationRecords(path, func(_ generationRecord, gen storedGeneration) {
 		if out.Title == "" && gen.title() != "" {
 			out.Title = gen.title()
 		}
 		resume.add(gen)
+		if gen.isChild() {
+			children[gen.ID] = true
+		}
 		usage := gen.Usage.toSDK()
 		input := gen.inputMessages()
 		output := gen.outputMessages()
@@ -884,6 +892,11 @@ func (s *Storage) ConversationDetail(id string) (*ConversationDetail, error) {
 	sort.SliceStable(out.Generations, func(i, j int) bool {
 		return out.Generations[i].StartedAt.Before(out.Generations[j].StartedAt)
 	})
+	for _, gen := range out.Generations {
+		if children[gen.GenerationID] {
+			out.ChildGenerationIDs = append(out.ChildGenerationIDs, gen.GenerationID)
+		}
+	}
 
 	// Each step shows the data of exactly one model call: its own input (the
 	// user prompt, or the tool results the harness fed into THIS request)
