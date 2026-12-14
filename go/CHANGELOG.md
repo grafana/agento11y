@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.22.0] - 2026-12-14
+
+### Features
+
+- **sdk**: record agent runs as invoke_agent spans in every SDK (#1315)
+
 ## [0.21.0] - 2026-12-10
 
 ### Features
