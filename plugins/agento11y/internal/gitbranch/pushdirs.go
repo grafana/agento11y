@@ -63,9 +63,9 @@ func pushCommands(cwd, command string) []pushCmd {
 	var (
 		pushes []pushCmd
 		seen   = map[string]bool{}
-		// stack saves the directory, the pushd stack and an exported GIT_DIR
-		// at each subshell boundary, because no change to them leaves the
-		// subshell.
+		// stack saves the directory, the pushd stack, the shell variables
+		// and an exported GIT_DIR at each subshell boundary, because no
+		// change to them leaves the subshell.
 		stack []subshell
 		// pushed is the `pushd` directory stack, which `popd` returns to.
 		pushed []string
@@ -77,11 +77,12 @@ func pushCommands(cwd, command string) []pushCmd {
 	for _, seg := range splitCommand(command) {
 		switch {
 		case seg.open:
-			stack = append(stack, subshell{cur: cur, pushed: slices.Clone(pushed), gitDir: gitDir})
+			stack = append(stack, subshell{cur: cur, pushed: slices.Clone(pushed), vars: maps.Clone(vars), gitDir: gitDir})
 			continue
 		case seg.close:
 			if n := len(stack); n > 0 {
-				cur, pushed, gitDir, stack = stack[n-1].cur, stack[n-1].pushed, stack[n-1].gitDir, stack[:n-1]
+				top := stack[n-1]
+				cur, pushed, vars, gitDir, stack = top.cur, top.pushed, top.vars, top.gitDir, stack[:n-1]
 			}
 			continue
 		}
@@ -126,12 +127,12 @@ func pushCommands(cwd, command string) []pushCmd {
 				cur = ""
 			}
 		case "export", "declare", "typeset", "local":
-			setVars(declared(words[i+1:]), vars)
+			varBuiltin(args, words[i+1:], vars)
 			if exported, changed := gitDirExport(args, words[i:]); changed {
 				gitDir = exported
 			}
 		case "unset":
-			if slices.ContainsFunc(args[1:], namesGitDir) {
+			if slices.Contains(varBuiltin(args, nil, vars), "GIT_DIR") {
 				gitDir = false
 			}
 		case "git":
@@ -205,6 +206,7 @@ func resolveCurrentBranch(args []arg, shell, dir string) []arg {
 type subshell struct {
 	cur    string
 	pushed []string
+	vars   map[string]string
 	gitDir bool
 }
 
@@ -445,7 +447,19 @@ func outputPushes(command string, vars map[string]string) (pushes, dry bool) {
 	if !strings.Contains(command, "push") {
 		return false, false
 	}
+	// stack saves the shell variables at each subshell boundary.
+	var stack []map[string]string
 	for _, seg := range splitCommand(command) {
+		switch {
+		case seg.open:
+			stack = append(stack, maps.Clone(vars))
+			continue
+		case seg.close:
+			if n := len(stack); n > 0 {
+				vars, stack = stack[n-1], stack[:n-1]
+			}
+			continue
+		}
 		words := seg.words
 		i := 0
 		for i < len(words) && isAssignment(words[i]) {
@@ -455,13 +469,17 @@ func outputPushes(command string, vars map[string]string) (pushes, dry bool) {
 			setVars(words, vars)
 			continue
 		}
-		args, _ := commandArgs(words[i:], vars)
+		args, wrapped := commandArgs(words[i:], vars)
 		if len(args) == 0 {
 			continue
 		}
-		switch filepath.Base(args[0].text) {
-		case "export", "declare", "typeset", "local":
-			setVars(declared(words[i+1:]), vars)
+		switch name := filepath.Base(args[0].text); {
+		case wrapped.external && name != "git" && !slices.Contains(shells, name):
+			// A builtin run as a program, `eval` included, does not
+			// change this shell or run a command line.
+			continue
+		case name == "export" || name == "declare" || name == "typeset" || name == "local" || name == "unset":
+			varBuiltin(args, words[i+1:], vars)
 			continue
 		}
 		if inner, sameShell, ok := innerCommand(args); ok {
@@ -491,11 +509,14 @@ func outputPushes(command string, vars map[string]string) (pushes, dry bool) {
 	return pushes, false
 }
 
+// shells are the shells whose `-c` argument innerCommand follows.
+var shells = []string{"bash", "sh", "zsh", "dash", "ksh"}
+
 // innerCommand returns the command line a `bash -c`, `sh -c` or `eval` runs,
 // and whether it runs in this shell, as `eval` does.
 func innerCommand(args []arg) (inner string, sameShell, ok bool) {
-	switch filepath.Base(args[0].text) {
-	case "bash", "sh", "zsh", "dash", "ksh":
+	switch name := filepath.Base(args[0].text); {
+	case slices.Contains(shells, name):
 		for i := 1; i < len(args); i++ {
 			a := args[i]
 			switch {
@@ -511,7 +532,7 @@ func innerCommand(args []arg) (inner string, sameShell, ok bool) {
 				return "", false, false
 			}
 		}
-	case "eval":
+	case name == "eval":
 		parts := make([]string, 0, len(args)-1)
 		for _, a := range args[1:] {
 			if !a.known {
@@ -654,17 +675,32 @@ func assignment(w word, vars map[string]string) (string, *string) {
 	return name, &text
 }
 
-// declared returns the assignments among the words after `export`,
-// `declare`, `typeset` or `local`, which set shell variables as bare
-// assignments do.
-func declared(words []word) []word {
-	var out []word
-	for _, w := range words {
-		if isAssignment(w) {
-			out = append(out, w)
+// varBuiltin applies a builtin that sets or removes shell variables to
+// vars: the assignments among words after `export`, `declare`, `typeset` or
+// `local`, which set variables as bare assignments do, or the names after
+// `unset`, which it returns. `unset -f` removes functions, not variables.
+func varBuiltin(args []arg, words []word, vars map[string]string) (unset []string) {
+	if args[0].text != "unset" {
+		for _, w := range words {
+			if isAssignment(w) {
+				setVars([]word{w}, vars)
+			}
+		}
+		return nil
+	}
+	for _, a := range args[1:] {
+		switch {
+		case !a.known:
+		case strings.HasPrefix(a.text, "-"):
+			if strings.Contains(a.text, "f") {
+				return nil
+			}
+		default:
+			delete(vars, a.text)
+			unset = append(unset, a.text)
 		}
 	}
-	return out
+	return unset
 }
 
 // setVars applies a line of bare assignments to vars, left to right.
