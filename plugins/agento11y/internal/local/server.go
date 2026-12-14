@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1206,6 +1207,10 @@ const conversationListLimit = 200
 // ?subagents= facets, are applied to each decoded candidate before it counts
 // toward that cap; see ConversationListOptions.
 //
+// ?paged=1 opts into cursor paging: the response echoes "paged": true and,
+// while more rows match, a next_cursor to pass back as ?cursor= with the same
+// other parameters. Without paged the response shape is unchanged.
+//
 // total_conversations counts the conversation files in the store, before
 // either bound. The viewer needs it to tell an empty store from an empty
 // range: with a range-scoped page it cannot otherwise distinguish first
@@ -1233,7 +1238,20 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	exact := hasBefore || workspace != nil || tool != nil || skill != nil
 	facets.Limit, facets.Since, facets.Before = limit, since, before
 	facets.Workspace, facets.Tool, facets.Skill, facets.Exact = workspace, tool, skill, exact
-	convs, total, err := s.storage.ListConversations(r.Context(), facets)
+	paged, cursor, ok := conversationPageParams(w, r)
+	if !ok {
+		return
+	}
+	var convs []ConversationSummary
+	var next *ConversationCursor
+	var total int
+	var err error
+	if paged {
+		facets.After = cursor
+		convs, next, total, err = s.storage.ListConversationsPage(r.Context(), facets)
+	} else {
+		convs, total, err = s.storage.ListConversations(r.Context(), facets)
+	}
 	if err != nil {
 		s.logger.Printf("local: list conversations: %v", err)
 		http.Error(w, "list conversations: "+err.Error(), http.StatusInternalServerError)
@@ -1252,8 +1270,61 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if skill != nil {
 		response["applied_skill"] = *skill
 	}
+	if paged {
+		// The last page has no next_cursor either, so only this field tells an
+		// older receiver, which ignores paged, from the end of the list.
+		response["paged"] = true
+		if next != nil {
+			response["next_cursor"] = encodeConversationCursor(*next)
+		}
+	}
 	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
+}
+
+// conversationPageParams reads the opt-in ?paged= flag and the ?cursor= a
+// previous paged response returned. A cursor without paged is rejected so a
+// client cannot mistake an unpaged first page for the page it asked for.
+func conversationPageParams(w http.ResponseWriter, r *http.Request) (paged bool, cursor *ConversationCursor, ok bool) {
+	query := r.URL.Query()
+	if raw := query.Get("paged"); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			http.Error(w, "invalid paged: want 1 or 0", http.StatusBadRequest)
+			return false, nil, false
+		}
+		paged = value
+	}
+	if !query.Has("cursor") {
+		return paged, nil, true
+	}
+	if !paged {
+		http.Error(w, "cursor requires paged=1", http.StatusBadRequest)
+		return false, nil, false
+	}
+	c, valid := decodeConversationCursor(query.Get("cursor"))
+	if !valid {
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+		return false, nil, false
+	}
+	return true, &c, true
+}
+
+func encodeConversationCursor(c ConversationCursor) string {
+	data, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func decodeConversationCursor(raw string) (ConversationCursor, bool) {
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return ConversationCursor{}, false
+	}
+	var c ConversationCursor
+	if err := json.Unmarshal(data, &c); err != nil || c.ModTime.IsZero() || c.ID == "" {
+		return ConversationCursor{}, false
+	}
+	return c, true
 }
 
 // toolParam reads the presence-sensitive ?tool= filter. A present but empty

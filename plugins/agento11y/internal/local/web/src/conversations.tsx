@@ -281,6 +281,8 @@ interface ActivityChartProps {
   selection?: TimeSpan | null;
   onBucketClick?: (bucket: ActivityChartBucket) => void;
   accent?: string;
+  /** Names the rows the bars count when they are not every match. */
+  coverage?: string | null;
 }
 
 function ActivityChart({
@@ -290,6 +292,7 @@ function ActivityChart({
   selection,
   onBucketClick,
   accent = 'var(--brand-orange)',
+  coverage = null,
 }: ActivityChartProps) {
   const W = 100,
     H = 32;
@@ -344,6 +347,7 @@ function ActivityChart({
             />{' '}
             count
           </span>
+          {coverage && <span data-testid="activity-coverage">{coverage}</span>}
           <span>{bucketLabel}</span>
         </div>
       </div>
@@ -2393,6 +2397,11 @@ interface CollapsedGroups {
 
 interface ConversationsViewBaseProps {
   conversations: ConversationSummary[];
+  /**
+   * Parent-range rows for the activity chart while a bucket narrows
+   * `conversations`. Undefined means the chart draws `conversations`.
+   */
+  chartConversations?: ConversationSummary[];
   workspaceFacetConversations: ConversationSummary[];
   /** Conversations the daemon holds before the list's range bounds; null from an older daemon. */
   storeCount: number | null;
@@ -2437,6 +2446,15 @@ interface ConversationsViewBaseProps {
   onOpen: (c: OpenTarget) => void;
   onRefresh: () => void;
   refreshing: boolean;
+  /** True when the receiver honoured ?paged=1 for the rows shown. */
+  listPaged?: boolean;
+  /** True while the receiver reported a next_cursor for the rows shown. */
+  hasMoreSessions?: boolean;
+  onLoadMoreSessions?: () => void;
+  loadingMoreSessions?: boolean;
+  loadMoreSessionsError?: string | null;
+  /** True when live updates arrived while older rows were loaded and the list was held. */
+  listUpdatesPending?: boolean;
   onOpenSettings: (tab: string) => void;
   /** The import state the banner renders, as useHistoryImport reports it. */
   history?: React.ComponentProps<typeof HistoryImportBanner>['history'] | null;
@@ -2457,6 +2475,7 @@ function executionRangeLabel(filter: ExecutionSessionFilters) {
 
 export function ConversationsView({
   conversations,
+  chartConversations,
   workspaceFacetConversations,
   storeCount,
   aggregate,
@@ -2494,6 +2513,12 @@ export function ConversationsView({
   onOpen,
   onRefresh,
   refreshing,
+  listPaged = false,
+  hasMoreSessions = false,
+  onLoadMoreSessions,
+  loadingMoreSessions = false,
+  loadMoreSessionsError = null,
+  listUpdatesPending = false,
   onOpenSettings,
   history,
   executionSessionFilters,
@@ -2593,6 +2618,14 @@ export function ConversationsView({
       activeWorkspace == null ? rangeFiltered : rangeFiltered.filter((c) => (c.workspace || '') === activeWorkspace),
     [rangeFiltered, activeWorkspace],
   );
+  // A selected bucket narrows the rows on the receiver, while the charts keep
+  // the parent range and highlight the bucket.
+  const chartRows = useMemo(() => {
+    if (!bucketSel || chartConversations == null) return workspaceRows;
+    return activeWorkspace == null
+      ? chartConversations
+      : chartConversations.filter((c) => (c.workspace || '') === activeWorkspace);
+  }, [bucketSel, chartConversations, workspaceRows, activeWorkspace]);
 
   // Keep the selected value when no match contains it so the control shows the
   // requested filter.
@@ -2766,7 +2799,7 @@ export function ConversationsView({
   // window, which a model facet can narrow.
   const serverIntervalMs = executionSessionFilters || range.ms == null ? tokenIntervalMs : 0;
   const chartWindow = useMemo(() => {
-    const times = workspaceRows.map(conversationTime).concat(tokenFiltered.map(tokenPointTime));
+    const times = chartRows.map(conversationTime).concat(tokenFiltered.map(tokenPointTime));
     if (!executionSessionFilters || !exactWindow) return chartGrid(times, timeRange, now, serverIntervalMs);
     let start = exactWindow.start;
     if (start == null) {
@@ -2784,16 +2817,16 @@ export function ConversationsView({
       bucketMs,
       count: Math.round((gridEnd - gridStart) / bucketMs),
     };
-  }, [workspaceRows, tokenFiltered, timeRange, now, serverIntervalMs, executionSessionFilters, exactWindow]);
+  }, [chartRows, tokenFiltered, timeRange, now, serverIntervalMs, executionSessionFilters, exactWindow]);
   const activity = useMemo(
     () =>
       executionSessionFilters
         ? { buckets: [], bucketLabel: '' }
-        : bucketActivity(workspaceRows, timeRange, now, {
+        : bucketActivity(chartRows, timeRange, now, {
             window: chartWindow,
             count: chartWindow.count,
           }),
-    [workspaceRows, timeRange, now, chartWindow, executionSessionFilters],
+    [chartRows, timeRange, now, chartWindow, executionSessionFilters],
   );
   const tokenUsage = useMemo(
     () =>
@@ -2804,9 +2837,8 @@ export function ConversationsView({
     [tokenFiltered, timeRange, now, chartWindow],
   );
   const effectiveChartMetric = executionSessionFilters ? 'tokens' : chartMetric;
-  // Bucket drill-down from a chart bar click: the list narrows to
-  // conversations active inside the picked bucket, while the charts
-  // keep the full window and just highlight the selection.
+  // Bucket drill-down from a chart bar click: the list request narrows to
+  // conversations with a generation inside the picked bucket.
   const onBucketClick = useCallback(
     (b: TimeSpan) => {
       setBucketSel((sel) =>
@@ -2815,17 +2847,6 @@ export function ConversationsView({
     },
     [setBucketSel],
   );
-  const listFiltered = useMemo(() => {
-    if (!bucketSel) return workspaceRows;
-    return workspaceRows.filter((c) => {
-      const endT = conversationTime(c);
-      if (endT == null) return false;
-      const startT = new Date(c.started_at).getTime();
-      const s = Number.isFinite(startT) ? startT : endT;
-      return s < bucketSel.end && endT >= bucketSel.start;
-    });
-  }, [workspaceRows, bucketSel]);
-
   const handleSort = useCallback(
     (key: string) => {
       setListSort((s) => (s.key === key ? { key, dir: s.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' }));
@@ -2844,8 +2865,8 @@ export function ConversationsView({
       const t = conversationTime(c);
       return t == null ? 0 : t;
     };
-    return [...listFiltered].sort((a, b) => (val(a) - val(b)) * dir);
-  }, [listFiltered, listSort, prices]);
+    return [...workspaceRows].sort((a, b) => (val(a) - val(b)) * dir);
+  }, [workspaceRows, listSort, prices]);
 
   const grouped = useMemo<SessionGroup[]>(() => {
     if (groupBy === 'none') return [];
@@ -2949,9 +2970,34 @@ export function ConversationsView({
   }, [aggregate, matchedConversations, activeWorkspace, prices]);
   // The list request returns at most one page of rows, newest first, while the
   // totals cover every match. More matches than rows means the table below is
-  // a sample of what the tiles count.
+  // a sample of what the tiles count. A paging receiver discloses this in the
+  // footer instead.
   const listUnavailable = !!error || unsupported || (executionSessionFilters?.kind === 'skill' && !!metricsError);
-  const sampledRows = !listUnavailable && matchedConversations != null && matchedConversations > conversations.length;
+  const sampledRows =
+    !listUnavailable &&
+    !listPaged &&
+    !bucketSel &&
+    matchedConversations != null &&
+    matchedConversations > conversations.length;
+  const loadedCount = workspaceRows.length;
+  // A bucket's rows are not the set the parent-range totals count.
+  const matchedForRows =
+    !listUnavailable && !bucketSel && matchedConversations != null && matchedConversations >= loadedCount
+      ? matchedConversations
+      : null;
+  const loadedLabel =
+    matchedForRows == null
+      ? `${loadedCount} ${loadedCount === 1 ? 'session' : 'sessions'} loaded`
+      : `${loadedCount} of ${matchedForRows} ${matchedForRows === 1 ? 'session' : 'sessions'} loaded`;
+  const rowsPartial = !listUnavailable && (hasMoreSessions || sampledRows);
+  // Under a bucket the chart draws the parent range's first page, which the
+  // parent totals can outnumber.
+  const chartPartial = bucketSel
+    ? !listUnavailable && matchedConversations != null && matchedConversations > chartRows.length
+    : rowsPartial;
+  const chartCoverage = chartPartial
+    ? `${chartRows.length} loaded ${chartRows.length === 1 ? 'session' : 'sessions'}`
+    : null;
 
   return (
     <PageShell maxWidth={1400}>
@@ -3102,6 +3148,7 @@ export function ConversationsView({
               bucketLabel={activity.bucketLabel}
               selection={bucketSel}
               onBucketClick={onBucketClick}
+              coverage={chartCoverage}
               switcher={<ChartSwitch value={chartMetric} onChange={setChartMetric} />}
             />
           ) : (
@@ -3161,12 +3208,50 @@ export function ConversationsView({
             </div>
           )}
 
+          {listUpdatesPending && (
+            <div style={{ marginTop: 18 }}>
+              <Notice kind="info" title="New session activity">
+                The list is held while older sessions are loaded.{' '}
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  disabled={refreshing}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    cursor: refreshing ? 'wait' : 'pointer',
+                    color: 'var(--fg-link)',
+                    font: 'inherit',
+                  }}
+                >
+                  Show newest sessions
+                </button>
+              </Notice>
+            </div>
+          )}
+
           <SurfaceCard
             style={{
               marginTop: 18,
               overflow: 'hidden',
             }}
           >
+            {rowsPartial && (
+              <div
+                data-testid="loaded-rows-scope"
+                style={{
+                  padding: '8px 16px',
+                  borderBottom: '1px solid var(--border-weak)',
+                  fontSize: 11,
+                  color: 'var(--fg3)',
+                  fontFamily: 'var(--fontFamilyMonospace)',
+                }}
+              >
+                {groupBy === 'none' ? 'Sorting covers' : 'Sorting and group totals cover'} the {loadedCount} loaded{' '}
+                {loadedCount === 1 ? 'session' : 'sessions'}, not older matches.
+              </div>
+            )}
             <div
               style={{
                 display: 'grid',
@@ -3242,6 +3327,7 @@ export function ConversationsView({
             {!listUnavailable &&
               !loading &&
               !executionSessionFilters &&
+              !bucketSel &&
               activeWorkspace == null &&
               rangeFiltered.length === 0 &&
               (storeCount === 0 || (storeCount == null && conversations.length === 0)) && (
@@ -3257,6 +3343,7 @@ export function ConversationsView({
             {!listUnavailable &&
               !loading &&
               !executionSessionFilters &&
+              !bucketSel &&
               activeWorkspace == null &&
               !facetActive &&
               rangeFiltered.length === 0 &&
@@ -3274,6 +3361,7 @@ export function ConversationsView({
             {!listUnavailable &&
               !loading &&
               !executionSessionFilters &&
+              !bucketSel &&
               !facetActive &&
               selectedWorkspaceRangeAggregate?.count === 0 && (
                 <div
@@ -3300,6 +3388,7 @@ export function ConversationsView({
             )}
             {!listUnavailable &&
               !executionSessionFilters &&
+              !bucketSel &&
               workspaceRows.length === 0 &&
               (rangeFiltered.length > 0 || facetActive) &&
               (activeWorkspace == null || facetActive || (selectedWorkspaceRangeAggregate?.count ?? 0) > 0) && (
@@ -3313,7 +3402,7 @@ export function ConversationsView({
                   No sessions match the current filters.
                 </div>
               )}
-            {!listUnavailable && bucketSel && listFiltered.length === 0 && workspaceRows.length > 0 && (
+            {!listUnavailable && !loading && bucketSel && workspaceRows.length === 0 && (
               <div
                 style={{
                   padding: '16px 18px',
@@ -3373,7 +3462,7 @@ export function ConversationsView({
                 fontFamily: 'var(--fontFamilyMonospace)',
               }}
             >
-              {sorted.length} of {workspaceRows.length} {workspaceRows.length === 1 ? 'session' : 'sessions'}
+              <span>{loadedLabel}</span>
               {collapsed.groups > 0 && (
                 <Fragment>
                   {' · '}
@@ -3390,7 +3479,34 @@ export function ConversationsView({
               {activeFilterCount > 0
                 ? ` · ${activeFilterCount} ${activeFilterCount === 1 ? 'filter' : 'filters'} active`
                 : ''}
+              {hasMoreSessions && onLoadMoreSessions && (
+                <Fragment>
+                  {' · '}
+                  <button
+                    type="button"
+                    onClick={onLoadMoreSessions}
+                    disabled={loadingMoreSessions}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      cursor: loadingMoreSessions ? 'default' : 'pointer',
+                      color: 'var(--fg-link)',
+                      font: 'inherit',
+                    }}
+                  >
+                    {loadingMoreSessions ? 'Loading older sessions…' : 'Load older sessions'}
+                  </button>
+                </Fragment>
+              )}
             </div>
+            {loadMoreSessionsError && (
+              <div style={{ padding: '0 16px 12px' }}>
+                <Notice kind="error" title="Failed to load older sessions">
+                  {loadMoreSessionsError}
+                </Notice>
+              </div>
+            )}
           </SurfaceCard>
         </Fragment>
       )}

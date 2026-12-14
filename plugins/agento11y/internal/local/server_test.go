@@ -4506,3 +4506,101 @@ func TestServer_Guards_UnknownPackRejected(t *testing.T) {
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
+
+type pagedListResponse struct {
+	Conversations      []ConversationSummary `json:"conversations"`
+	TotalConversations int                   `json:"total_conversations"`
+	Paged              *bool                 `json:"paged"`
+	NextCursor         *string               `json:"next_cursor"`
+}
+
+func getConversationList(t *testing.T, srv *Server, query string) (int, pagedListResponse, map[string]json.RawMessage) {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/conversations?"+query, nil))
+	var body pagedListResponse
+	var fields map[string]json.RawMessage
+	if rr.Code == http.StatusOK {
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &fields))
+	}
+	return rr.Code, body, fields
+}
+
+func TestServer_ListConversationsPaged(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	base := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	seedPagedConversations(t, storage, base, 201, 2, 1)
+
+	t.Run("unpaged response keeps its shape", func(t *testing.T) {
+		code, body, fields := getConversationList(t, srv, "")
+		require.Equal(t, http.StatusOK, code)
+		assert.Len(t, body.Conversations, conversationListLimit)
+		assert.Equal(t, 201, body.TotalConversations)
+		assert.NotContains(t, fields, "paged")
+		assert.NotContains(t, fields, "next_cursor")
+		code, _, fields = getConversationList(t, srv, "paged=0")
+		require.Equal(t, http.StatusOK, code)
+		assert.NotContains(t, fields, "paged")
+	})
+
+	t.Run("pages through 201 matches", func(t *testing.T) {
+		code, first, _ := getConversationList(t, srv, "paged=1")
+		require.Equal(t, http.StatusOK, code)
+		require.Len(t, first.Conversations, conversationListLimit)
+		require.NotNil(t, first.Paged)
+		assert.True(t, *first.Paged)
+		require.NotNil(t, first.NextCursor)
+		assert.Equal(t, 201, first.TotalConversations)
+
+		code, second, fields := getConversationList(t, srv, "paged=1&cursor="+url.QueryEscape(*first.NextCursor))
+		require.Equal(t, http.StatusOK, code)
+		require.Len(t, second.Conversations, 1)
+		require.NotNil(t, second.Paged)
+		assert.True(t, *second.Paged)
+		assert.NotContains(t, fields, "next_cursor")
+
+		ids := append(summaryIDs(first.Conversations), summaryIDs(second.Conversations)...)
+		unique := map[string]bool{}
+		for _, id := range ids {
+			unique[id] = true
+		}
+		assert.Len(t, unique, 201)
+	})
+
+	t.Run("an insertion between pages does not repeat or skip rows", func(t *testing.T) {
+		srv, storage, _ := newTestServerStorage(t)
+		seedPagedConversations(t, storage, base, 5, 1, 1)
+		code, first, _ := getConversationList(t, srv, "paged=1&limit=2")
+		require.Equal(t, http.StatusOK, code)
+		require.NotNil(t, first.NextCursor)
+		writeGen(t, storage, "conv-new", "g-new", agento11y.Generation{Model: agento11y.ModelRef{Name: "m"}}, base.Add(time.Hour).Format(time.RFC3339Nano))
+		setConversationModTime(t, storage, "conv-new", base.Add(time.Hour))
+
+		seen := summaryIDs(first.Conversations)
+		cursor := *first.NextCursor
+		for cursor != "" {
+			code, page, _ := getConversationList(t, srv, "paged=1&limit=2&cursor="+url.QueryEscape(cursor))
+			require.Equal(t, http.StatusOK, code)
+			seen = append(seen, summaryIDs(page.Conversations)...)
+			cursor = ""
+			if page.NextCursor != nil {
+				cursor = *page.NextCursor
+			}
+		}
+		assert.Equal(t, []string{"conv-004", "conv-003", "conv-002", "conv-001", "conv-000"}, seen)
+	})
+
+	for _, query := range []string{
+		"paged=1&cursor=not-a-cursor",
+		"paged=1&cursor=",
+		"paged=1&cursor=" + base64.RawURLEncoding.EncodeToString([]byte(`{"id":"conv-001"}`)),
+		"cursor=" + url.QueryEscape(encodeConversationCursor(ConversationCursor{ModTime: base, ID: "conv-001"})),
+		"paged=maybe",
+	} {
+		t.Run("rejects "+query, func(t *testing.T) {
+			code, _, _ := getConversationList(t, srv, query)
+			assert.Equal(t, http.StatusBadRequest, code)
+		})
+	}
+}
