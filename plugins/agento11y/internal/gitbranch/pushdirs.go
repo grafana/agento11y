@@ -1,6 +1,7 @@
 package gitbranch
 
 import (
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -14,6 +15,9 @@ import (
 type word struct {
 	parts   []wordPart
 	dynamic bool
+	// lead marks a word that starts with an expansion, so it could expand
+	// to an option.
+	lead bool
 }
 
 type wordPart struct {
@@ -95,11 +99,16 @@ func pushCommands(cwd, command string) []pushCmd {
 			setVars(words, vars)
 			continue
 		}
-		args, chdir, envGitDir := commandArgs(words[i:], vars)
+		args, wrapped := commandArgs(words[i:], vars)
 		if len(args) == 0 {
 			continue
 		}
-		switch filepath.Base(args[0].text) {
+		name := filepath.Base(args[0].text)
+		if wrapped.external && name != "git" {
+			// A builtin run as a program does not change this shell.
+			continue
+		}
+		switch name {
 		case "cd":
 			cur = changeDir(cur, args[1:])
 		case "pushd":
@@ -117,21 +126,21 @@ func pushCommands(cwd, command string) []pushCmd {
 				cur = ""
 			}
 		case "export", "declare", "typeset", "local":
-			if exportsGitDir(args, words[i:]) {
-				gitDir = true
+			if exported, changed := gitDirExport(args, words[i:]); changed {
+				gitDir = exported
 			}
 		case "unset":
 			if slices.ContainsFunc(args[1:], namesGitDir) {
 				gitDir = false
 			}
 		case "git":
-			if gitDir || prefixGitDir || envGitDir {
+			if gitDir || prefixGitDir || wrapped.gitDir {
 				// The push reads another repository than the checkout at
 				// its directory, so that checkout cannot confirm it.
 				continue
 			}
 			base := cur
-			for _, d := range chdir {
+			for _, d := range wrapped.chdir {
 				if !d.known {
 					base = ""
 					break
@@ -203,42 +212,65 @@ type subshell struct {
 type arg struct {
 	text  string
 	known bool
+	// maybeOption marks an unexpanded word that could expand to an option.
+	maybeOption bool
+}
+
+// mayBeOption reports whether an unexpanded word could expand to an
+// option: it starts with an expansion and has no literal `:`, which would
+// make it a refspec such as `"$SHA:refs/heads/x"`.
+func mayBeOption(w word) bool {
+	return w.lead && !slices.ContainsFunc(w.parts, func(p wordPart) bool {
+		return !p.isVar && strings.Contains(p.text, ":")
+	})
+}
+
+// wrapping is what the wrappers in front of a command change about it.
+type wrapping struct {
+	// chdir lists the directories `env -C` changes to, in order.
+	chdir []arg
+	// gitDir is set when `env` assigns GIT_DIR for the command.
+	gitDir bool
+	// external is set when a wrapper such as `env` or `timeout` runs the
+	// command as a program, so a builtin such as `cd` cannot change this
+	// shell.
+	external bool
 }
 
 // commandArgs expands words and skips the wrappers agents put in front of
-// git, such as `timeout 180` or `env FOO=bar`. chdir lists the directories
-// `env -C` changes to before running the command, in order, and gitDir is
-// set when `env` assigns GIT_DIR for it.
-func commandArgs(words []word, vars map[string]string) (args, chdir []arg, gitDir bool) {
+// git, such as `timeout 180` or `env FOO=bar`, and reports what they change.
+func commandArgs(words []word, vars map[string]string) (args []arg, w wrapping) {
 	args = make([]arg, 0, len(words))
-	for _, w := range words {
-		text, ok := expand(w, vars)
-		args = append(args, arg{text: text, known: ok})
+	for _, word := range words {
+		text, ok := expand(word, vars)
+		args = append(args, arg{text: text, known: ok, maybeOption: !ok && mayBeOption(word)})
 	}
 	for len(args) > 0 && args[0].known {
 		switch args[0].text {
-		case "command", "exec", "nohup", "time",
+		case "command", "time",
 			// Shell keywords that start a command inside a loop or branch.
 			"do", "then", "else", "elif", "if", "while", "until", "!", "{":
 			args = args[1:]
+		case "exec", "nohup":
+			args, w.external = args[1:], true
 		case "env":
-			var ok, envGitDir bool
-			if args, chdir, envGitDir, ok = envArgs(args[1:], chdir); !ok {
-				return nil, nil, false
+			var ok, gitDir bool
+			if args, w.chdir, gitDir, ok = envArgs(args[1:], w.chdir); !ok {
+				return nil, wrapping{}
 			}
-			gitDir = gitDir || envGitDir
+			w.gitDir, w.external = w.gitDir || gitDir, true
 		case "nice":
-			args = skipOptions(args[1:], "-n", "--adjustment")
+			args, w.external = skipOptions(args[1:], "-n", "--adjustment"), true
 		case "timeout":
-			args = skipOptions(args[1:], "-s", "--signal", "-k", "--kill-after")
+			args, w.external = skipOptions(args[1:], "-s", "--signal", "-k", "--kill-after"), true
 			if len(args) > 0 {
 				args = args[1:] // the duration
 			}
 		default:
-			return args, chdir, gitDir
+			return args, w
 		}
 	}
-	return args, chdir, gitDir
+	return args, w
 }
 
 // envArgs reads `env`'s options and assignments and returns the command it
@@ -373,18 +405,18 @@ func gitPushArgs(args []arg) (chdir []arg, gitDir bool, pushArgs []arg, ok bool)
 // the command did. The directory does not matter, because the output names
 // the remote itself.
 func pushOutputTrusted(command string) bool {
-	pushes, dry := outputPushes(command)
+	pushes, dry := outputPushes(command, map[string]string{})
 	return pushes && !dry
 }
 
 // outputPushes reports whether command runs a `git push`, and whether any of
-// its pushes is a dry run. It follows `bash -c`, `sh -c` and `eval`, whose
-// argument is itself a command line.
-func outputPushes(command string) (pushes, dry bool) {
+// its pushes may be a dry run. It follows `bash -c`, `sh -c` and `eval`,
+// whose argument is itself a command line; only `eval` sees this shell's
+// variables. vars holds the shell variables set so far.
+func outputPushes(command string, vars map[string]string) (pushes, dry bool) {
 	if !strings.Contains(command, "push") {
 		return false, false
 	}
-	vars := map[string]string{}
 	for _, seg := range splitCommand(command) {
 		words := seg.words
 		i := 0
@@ -395,12 +427,16 @@ func outputPushes(command string) (pushes, dry bool) {
 			setVars(words, vars)
 			continue
 		}
-		args, _, _ := commandArgs(words[i:], vars)
+		args, _ := commandArgs(words[i:], vars)
 		if len(args) == 0 {
 			continue
 		}
-		if inner, ok := innerCommand(args); ok {
-			innerPushes, innerDry := outputPushes(inner)
+		if inner, sameShell, ok := innerCommand(args); ok {
+			innerVars := map[string]string{}
+			if sameShell {
+				innerVars = maps.Clone(vars)
+			}
+			innerPushes, innerDry := outputPushes(inner, innerVars)
 			if innerDry {
 				return true, true
 			}
@@ -422,44 +458,52 @@ func outputPushes(command string) (pushes, dry bool) {
 	return pushes, false
 }
 
-// innerCommand returns the command line a `bash -c`, `sh -c` or `eval` runs.
-func innerCommand(args []arg) (string, bool) {
+// innerCommand returns the command line a `bash -c`, `sh -c` or `eval` runs,
+// and whether it runs in this shell, as `eval` does.
+func innerCommand(args []arg) (inner string, sameShell, ok bool) {
 	switch filepath.Base(args[0].text) {
 	case "bash", "sh", "zsh", "dash", "ksh":
 		for i := 1; i < len(args); i++ {
 			a := args[i]
 			switch {
 			case !a.known || !strings.HasPrefix(a.text, "-"):
-				return "", false
+				return "", false, false
 			case a.text == "-o" || a.text == "+o":
 				i++ // the option name, as in `-o pipefail`
 			case !strings.HasPrefix(a.text, "--") && strings.Contains(a.text, "c"):
 				// -c, also inside a cluster such as -lc or -ec.
 				if i+1 < len(args) && args[i+1].known {
-					return args[i+1].text, true
+					return args[i+1].text, false, true
 				}
-				return "", false
+				return "", false, false
 			}
 		}
 	case "eval":
 		parts := make([]string, 0, len(args)-1)
 		for _, a := range args[1:] {
 			if !a.known {
-				return "", false
+				return "", false, false
 			}
 			parts = append(parts, a.text)
 		}
-		return strings.Join(parts, " "), true
+		return strings.Join(parts, " "), true, true
 	}
-	return "", false
+	return "", false, false
 }
 
-// dryRun reports whether push arguments ask for a dry run, `--dry-run` or
-// `-n`, also inside a cluster such as `-nu`.
+// dryRun reports whether push arguments may ask for a dry run, `--dry-run`
+// or `-n`, also inside a cluster such as `-nu`, or through a word that could
+// expand to one, such as `$FLAGS` or `"$@"`.
 func dryRun(args []arg) bool {
 	for i := 0; i < len(args); i++ {
 		text := args[i].text
-		if !args[i].known || !strings.HasPrefix(text, "-") {
+		if !args[i].known {
+			if args[i].maybeOption {
+				return true
+			}
+			continue
+		}
+		if !strings.HasPrefix(text, "-") {
 			continue
 		}
 		name, _, hasValue := strings.Cut(text, "=")
@@ -518,16 +562,37 @@ func isAssignment(w word) bool {
 	return ok && name != "" && varNameRe.FindString(name) == name
 }
 
-// exportsGitDir reports whether an `export`, `declare`, `typeset` or `local`
-// command exports GIT_DIR, by assigning it or by naming a variable set
-// earlier. The last three export only with -x.
-func exportsGitDir(args []arg, words []word) bool {
-	if args[0].text != "export" && !slices.ContainsFunc(args[1:], func(a arg) bool {
-		return a.known && strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") && strings.Contains(a.text, "x")
-	}) {
-		return false
+// gitDirExport reports whether an `export`, `declare`, `typeset` or `local`
+// command changes whether GIT_DIR is exported, and to what. It names GIT_DIR
+// by assigning it or by naming a variable set earlier. `export -n` and
+// `+x` remove the export; the last three commands export only with -x.
+func gitDirExport(args []arg, words []word) (exported, changed bool) {
+	if !slices.ContainsFunc(words, setsGitDir) && !slices.ContainsFunc(args[1:], namesGitDir) {
+		return false, false
 	}
-	return slices.ContainsFunc(words, setsGitDir) || slices.ContainsFunc(args[1:], namesGitDir)
+	isExport := args[0].text == "export"
+	var minusN, minusX, plusX bool
+	for _, a := range args[1:] {
+		if !a.known || len(a.text) < 2 || strings.HasPrefix(a.text, "--") {
+			continue
+		}
+		switch a.text[0] {
+		case '-':
+			minusN = minusN || strings.Contains(a.text, "n")
+			minusX = minusX || strings.Contains(a.text, "x")
+		case '+':
+			plusX = plusX || strings.Contains(a.text, "x")
+		}
+	}
+	switch {
+	case isExport:
+		return !minusN, true
+	case plusX:
+		return false, true
+	case minusX:
+		return true, true
+	}
+	return false, false
 }
 
 // namesGitDir reports whether a is the bare name GIT_DIR.
@@ -810,6 +875,9 @@ func (s *splitter) substitution(inner string) {
 func (s *splitter) add(text string, isVar bool) {
 	s.inWord = true
 	n := len(s.cur.parts)
+	if n == 0 && isVar {
+		s.cur.lead = true
+	}
 	if !isVar && n > 0 && !s.cur.parts[n-1].isVar {
 		s.cur.parts[n-1].text += text
 		return
@@ -818,6 +886,9 @@ func (s *splitter) add(text string, isVar bool) {
 }
 
 func (s *splitter) markDynamic() {
+	if len(s.cur.parts) == 0 {
+		s.cur.lead = true
+	}
 	s.cur.dynamic, s.inWord = true, true
 }
 
