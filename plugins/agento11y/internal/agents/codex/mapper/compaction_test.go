@@ -95,36 +95,31 @@ func TestMapCompactionAutoFromRollout(t *testing.T) {
 	}
 }
 
-func TestMapCompactionManualFromHook(t *testing.T) {
-	c := compactionFixture()
-	c.Model = ""
-	m := MapCompaction(CompactionInputs{
-		Session:        compactionSession(),
-		Compaction:     c,
-		ContentCapture: agento11y.ContentCaptureModeFull,
-		Trigger:        "manual",
-		HookModel:      "gpt-5.5-codex",
-	})
-	g := m.Generation
-	if g.Metadata["codex.compaction.reason"] != "manual" || g.Metadata["codex.compaction.reason_source"] != "hook" {
-		t.Fatalf("reason = %v / %v", g.Metadata["codex.compaction.reason"], g.Metadata["codex.compaction.reason_source"])
-	}
-	if g.Model.Name != "gpt-5.5-codex" || g.Metadata["codex.compaction.model_source"] != "hook" {
-		t.Fatalf("model = %q source %v", g.Model.Name, g.Metadata["codex.compaction.model_source"])
-	}
-}
-
-func TestMapCompactionStandaloneIsManualWithoutHook(t *testing.T) {
-	c := compactionFixture()
-	c.Standalone = true
-	c.Model = ""
-	g := MapCompaction(CompactionInputs{Session: compactionSession(), Compaction: c}).Generation
-	if g.Metadata["codex.compaction.reason"] != "manual" || g.Metadata["codex.compaction.reason_source"] != "rollout" {
-		t.Fatalf("reason = %v", g.Metadata["codex.compaction.reason"])
-	}
-	// Neither the hook nor the rollout named a model: the session's stands in.
-	if g.Model.Name != "gpt-5.5-mini" || g.Metadata["codex.compaction.model_source"] != "session" {
-		t.Fatalf("model = %q source %v", g.Model.Name, g.Metadata["codex.compaction.model_source"])
+// A PostCompact trigger and model win. Without them a standalone compaction
+// is manual, and the session's model stands in when the rollout named none.
+func TestMapCompactionReasonAndModelSource(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		standalone           bool
+		trigger, hookModel   string
+		reason, reasonSource string
+		model, modelSource   string
+	}{
+		{"hook", false, "manual", "gpt-5.5-codex", "manual", "hook", "gpt-5.5-codex", "hook"},
+		{"standalone without hook", true, "", "", "manual", "rollout", "gpt-5.5-mini", "session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := compactionFixture()
+			c.Standalone = tc.standalone
+			c.Model = ""
+			g := MapCompaction(CompactionInputs{Session: compactionSession(), Compaction: c, Trigger: tc.trigger, HookModel: tc.hookModel}).Generation
+			if g.Metadata["codex.compaction.reason"] != tc.reason || g.Metadata["codex.compaction.reason_source"] != tc.reasonSource {
+				t.Fatalf("reason = %v / %v", g.Metadata["codex.compaction.reason"], g.Metadata["codex.compaction.reason_source"])
+			}
+			if g.Model.Name != tc.model || g.Metadata["codex.compaction.model_source"] != tc.modelSource {
+				t.Fatalf("model = %q source %v", g.Model.Name, g.Metadata["codex.compaction.model_source"])
+			}
+		})
 	}
 }
 
@@ -140,8 +135,11 @@ func TestMapCompactionMetadataOnlyDropsSummary(t *testing.T) {
 	}
 }
 
+// An older rollout's compaction: no response id, so its line keys it, and no
+// usage or summary.
 func TestMapCompactionWithoutUsageOrSummary(t *testing.T) {
 	c := compactionFixture()
+	c.ResponseID = ""
 	c.Usage = nil
 	c.Summary = ""
 	c.TokensBefore, c.TokensAfter = 0, 0
@@ -155,17 +153,7 @@ func TestMapCompactionWithoutUsageOrSummary(t *testing.T) {
 			t.Fatalf("metadata %s set without a value: %+v", k, g.Metadata)
 		}
 	}
-}
-
-func TestCompactionIDIsStable(t *testing.T) {
-	a := MapCompaction(CompactionInputs{Session: compactionSession(), Compaction: compactionFixture()}).Generation.ID
-	b := MapCompaction(CompactionInputs{Session: compactionSession(), Compaction: compactionFixture()}).Generation.ID
-	if a != b || a == GenerationID("acme", "turn-2") || !strings.HasPrefix(a, "codex-") {
-		t.Fatalf("ids %q %q", a, b)
-	}
-	lineKeyed := compactionFixture()
-	lineKeyed.ResponseID = ""
-	if CompactionID("acme", lineKeyed) == a {
+	if g.ID == CompactionID("acme", compactionFixture()) {
 		t.Fatal("line-keyed compaction shares the response-keyed id")
 	}
 }

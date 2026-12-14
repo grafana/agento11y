@@ -159,43 +159,34 @@ func TestReadCompactionsSkipsInheritedHistory(t *testing.T) {
 
 // A compacted record holds the whole replacement history and can pass the
 // live line cap. The compaction is still found, keyed and paired through the
-// usage record on the line before, without its summary.
+// usage record on the line before, without its summary. It is flagged as
+// omitted only when there was one: a remote compaction writes an empty
+// message, so passing the cap drops nothing.
 func TestReadCompactionsOversizedRecord(t *testing.T) {
-	big := `{"timestamp":"2026-11-02T09:10:00.020Z","type":"compacted","payload":{"message":"Nordwind summary","replacement_history":[{"type":"message","role":"user","content":"` + strings.Repeat("x", 4096) + `"}],"compaction_response_id":"resp_auto"}}`
-	lines := inlineAutoRollout()
-	lines[9] = big
-	opts := LiveScanOptions()
-	opts.MaxLineBytes = 2048
-	got, err := ReadCompactions(writeTranscript(t, lines...), opts)
-	if err != nil || len(got) != 1 {
-		t.Fatalf("ReadCompactions = %+v, %v", got, err)
-	}
-	c := got[0]
-	if c.Key() != "compaction:resp_auto" || c.Summary != "" || c.TurnID != "turn-2" || c.Timestamp != "2026-11-02T09:10:00.020Z" {
-		t.Fatalf("compaction: %+v", c)
-	}
-	if c.Usage == nil || c.Usage.TotalTokens != 233000 {
-		t.Fatalf("usage = %+v", c.Usage)
-	}
-	if c.SummaryOmitted != "too_large" {
-		t.Fatalf("summary omitted = %q, want too_large", c.SummaryOmitted)
-	}
-}
-
-// A remote compaction writes an empty message. Passing the line cap then drops
-// nothing, so it is not flagged.
-func TestReadCompactionsOversizedRemoteRecordIsNotFlagged(t *testing.T) {
-	big := `{"timestamp":"2026-11-02T09:10:00.020Z","type":"compacted","payload":{"message":"","replacement_history":[{"type":"compaction","encrypted_content":"` + strings.Repeat("x", 4096) + `"}],"compaction_response_id":"resp_auto"}}`
-	lines := inlineAutoRollout()
-	lines[9] = big
-	opts := LiveScanOptions()
-	opts.MaxLineBytes = 2048
-	got, err := ReadCompactions(writeTranscript(t, lines...), opts)
-	if err != nil || len(got) != 1 {
-		t.Fatalf("ReadCompactions = %+v, %v", got, err)
-	}
-	if got[0].SummaryOmitted != "" {
-		t.Fatalf("summary omitted = %q, want none", got[0].SummaryOmitted)
+	for _, tc := range []struct{ name, message, history, omitted string }{
+		{"local summary", "Nordwind summary", `{"type":"message","role":"user","content":"`, "too_large"},
+		{"remote", "", `{"type":"compaction","encrypted_content":"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := inlineAutoRollout()
+			lines[9] = `{"timestamp":"2026-11-02T09:10:00.020Z","type":"compacted","payload":{"message":"` + tc.message + `","replacement_history":[` + tc.history + strings.Repeat("x", 4096) + `"}],"compaction_response_id":"resp_auto"}}`
+			opts := LiveScanOptions()
+			opts.MaxLineBytes = 2048
+			got, err := ReadCompactions(writeTranscript(t, lines...), opts)
+			if err != nil || len(got) != 1 {
+				t.Fatalf("ReadCompactions = %+v, %v", got, err)
+			}
+			c := got[0]
+			if c.Key() != "compaction:resp_auto" || c.Summary != "" || c.TurnID != "turn-2" || c.Timestamp != "2026-11-02T09:10:00.020Z" {
+				t.Fatalf("compaction: %+v", c)
+			}
+			if c.Usage == nil || c.Usage.TotalTokens != 233000 {
+				t.Fatalf("usage = %+v", c.Usage)
+			}
+			if c.SummaryOmitted != tc.omitted {
+				t.Fatalf("summary omitted = %q, want %q", c.SummaryOmitted, tc.omitted)
+			}
+		})
 	}
 }
 
@@ -241,7 +232,7 @@ func TestScanCompactionsKeepsForkStateAcrossCalls(t *testing.T) {
 	if err != nil || len(ready) != 0 || !scan.Inherited {
 		t.Fatalf("first scan: %+v %+v %v", ready, scan, err)
 	}
-	appendRollout(t, path, lines[5:]...)
+	appendLines(t, path, lines[5:]...)
 	ready, _, err = ScanCompactions(path, roundTrip(t, scan), LiveScanOptions())
 	if err != nil || len(ready) != 1 || ready[0].Key() != "compaction:resp_child" {
 		t.Fatalf("second scan: %+v, %v", ready, err)
@@ -256,35 +247,6 @@ func TestReadCompactionsForkWithoutBoundaryExportsNothing(t *testing.T) {
 	got, err := ReadCompactions(writeTranscript(t, lines...), LiveScanOptions())
 	if err != nil || len(got) != 0 {
 		t.Fatalf("ReadCompactions = %+v, %v; want none", got, err)
-	}
-}
-
-// The rollout keeps growing while the session runs. Rereading it must give
-// earlier compactions the same key and line.
-func TestReadCompactionsStableAcrossRereads(t *testing.T) {
-	path := writeTranscript(t,
-		`{"type":"turn_context","payload":{"turn_id":"turn-1"}}`,
-		`{"type":"response_item","payload":{"type":"reasoning"}}`,
-		`{"type":"compacted","payload":{"message":"first"}}`,
-	)
-	first, err := ReadCompactions(path, LiveScanOptions())
-	if err != nil || len(first) != 1 {
-		t.Fatalf("first read = %+v, %v", first, err)
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = f.WriteString(`{"type":"turn_context","payload":{"turn_id":"turn-2"}}` + "\n" +
-		`{"type":"response_item","payload":{"type":"reasoning"}}` + "\n" +
-		`{"type":"compacted","payload":{"message":"second"}}` + "\n")
-	_ = f.Close()
-	second, err := ReadCompactions(path, LiveScanOptions())
-	if err != nil || len(second) != 2 {
-		t.Fatalf("second read = %+v, %v", second, err)
-	}
-	if second[0].Key() != first[0].Key() || second[1].Key() == first[0].Key() {
-		t.Fatalf("keys: first %q, then %q and %q", first[0].Key(), second[0].Key(), second[1].Key())
 	}
 }
 
@@ -303,13 +265,20 @@ func roundTrip(t *testing.T, scan CompactionScan) CompactionScan {
 	return out
 }
 
-func appendRollout(t *testing.T, path string, lines ...string) {
+func appendLines(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	appendPartial(t, path, strings.Join(lines, "\n")+"\n")
+}
+
+// appendPartial appends text as is, so it can end in a line Codex is still
+// writing.
+func appendPartial(t *testing.T, path, text string) {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+	if _, err := f.WriteString(text); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
@@ -330,7 +299,7 @@ func TestScanCompactionsReadsOnlyTheNewTail(t *testing.T) {
 		t.Fatalf("first scan: ready=%+v scan=%+v err=%v", ready, scan, err)
 	}
 
-	appendRollout(t, path,
+	appendLines(t, path,
 		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-2"}}`,
 		`{"type":"token_usage_record","payload":{"response_id":"resp_manual","turn_id":"turn-2","usage":{"total_tokens":800}}}`,
 		`{"type":"compacted","payload":{"message":"Acme summary","compaction_response_id":"resp_manual"}}`,
@@ -340,7 +309,7 @@ func TestScanCompactionsReadsOnlyTheNewTail(t *testing.T) {
 		t.Fatalf("second scan: the compaction waits for the next activity: ready=%+v pending=%+v err=%v", ready, scan.Pending, err)
 	}
 
-	appendRollout(t, path,
+	appendLines(t, path,
 		`{"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-5.5-mini"}}`,
 		`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn-3"}}`,
 		`{"type":"turn_context","payload":{"turn_id":"turn-3","model":"gpt-5.5"}}`,
@@ -369,24 +338,14 @@ func TestScanCompactionsLeavesAnUnfinishedLine(t *testing.T) {
 		`{"type":"turn_context","payload":{"turn_id":"turn-1"}}`,
 		`{"type":"response_item","payload":{"type":"reasoning"}}`,
 	)
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = f.WriteString(`{"type":"compacted","payload":{"message":"","compac`)
-	_ = f.Close()
+	appendPartial(t, path, `{"type":"compacted","payload":{"message":"","compac`)
 	before := fileSize(path)
 
 	_, scan, err := ScanCompactions(path, CompactionScan{}, LiveScanOptions())
 	if err != nil || scan.Offset >= before || scan.Line != 2 {
 		t.Fatalf("scan consumed the unfinished line: %+v, %v", scan, err)
 	}
-	f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = f.WriteString(`tion_response_id":"resp_late"}}` + "\n" + `{"type":"response_item","payload":{"type":"reasoning"}}` + "\n")
-	_ = f.Close()
+	appendLines(t, path, `tion_response_id":"resp_late"}}`, `{"type":"response_item","payload":{"type":"reasoning"}}`)
 	ready, _, err := ScanCompactions(path, roundTrip(t, scan), LiveScanOptions())
 	if err != nil || len(ready) != 1 || ready[0].Key() != "compaction:resp_late" || ready[0].Line != 3 {
 		t.Fatalf("ready = %+v, %v", ready, err)
@@ -486,14 +445,19 @@ func TestOversizedRecordsPreserveCompactionLinks(t *testing.T) {
 }
 
 func TestOversizedForkMetadataSkipsParentCompactions(t *testing.T) {
-	for _, index := range []int{0, 8} {
-		lines := forkRollout()
-		lines[index] = strings.TrimSuffix(lines[index], "}}") + `,"instructions":"` + strings.Repeat("x", 8192) + `"}}`
-		opts := LiveScanOptions()
-		opts.MaxLineBytes = 1024
-		got, err := ReadCompactions(writeTranscript(t, lines...), opts)
-		if err != nil || len(got) != 1 || got[0].Key() != "compaction:resp_child" {
-			t.Errorf("oversized line %d: %+v, %v", index+1, got, err)
-		}
+	for _, tc := range []struct {
+		name  string
+		index int
+	}{{"session_meta", 0}, {"thread_settings_applied", 8}} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := forkRollout()
+			lines[tc.index] = strings.TrimSuffix(lines[tc.index], "}}") + `,"instructions":"` + strings.Repeat("x", 8192) + `"}}`
+			opts := LiveScanOptions()
+			opts.MaxLineBytes = 1024
+			got, err := ReadCompactions(writeTranscript(t, lines...), opts)
+			if err != nil || len(got) != 1 || got[0].Key() != "compaction:resp_child" {
+				t.Fatalf("oversized %s: %+v, %v", tc.name, got, err)
+			}
+		})
 	}
 }

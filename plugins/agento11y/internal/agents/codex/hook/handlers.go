@@ -45,6 +45,10 @@ const (
 // can lower it.
 var compactionScanMaxBytes int64 = 512 * 1024 * 1024
 
+// liveScanOptions is [codexlog.LiveScanOptions]. A variable so tests can lower
+// the 32 MiB live byte budget without writing rollouts that large.
+var liveScanOptions = codexlog.LiveScanOptions
+
 func SessionStart(p Payload, cfg config.Config, logger *log.Logger) {
 	if p.SessionID == "" {
 		return
@@ -504,7 +508,7 @@ func tokenSnapshotForStop(p Payload, frag *fragment.Fragment, logger *log.Logger
 	if path == "" || p.TurnID == "" {
 		return nil
 	}
-	snapshot, ok, err := codexlog.ReadTokenUsageForTurn(path, p.TurnID, codexlog.LiveScanOptions())
+	snapshot, ok, err := codexlog.ReadTokenUsageForTurn(path, p.TurnID, liveScanOptions())
 	if err != nil {
 		logger.Printf("token usage: read %s: %v", path, err)
 		return nil
@@ -550,7 +554,7 @@ func scanSessionCompactions(ctx context.Context, sessionID, path string, cfg con
 		}
 		ready = sess.ReadyCompactions
 	}
-	opts := codexlog.LiveScanOptions()
+	opts := liveScanOptions()
 	opts.MaxBytes = maxBytes
 	found, next, err := codexlog.ScanCompactionsContext(ctx, path, scan, opts)
 	if err != nil {
@@ -827,7 +831,7 @@ func originatorForStop(p Payload, frag *fragment.Fragment, logger *log.Logger) s
 	if path == "" {
 		return ""
 	}
-	meta, _, err := codexlog.ReadSessionMeta(path, codexlog.LiveScanOptions())
+	meta, _, err := codexlog.ReadSessionMeta(path, liveScanOptions())
 	if err != nil {
 		logger.Printf("originator: read session meta: %v", err)
 		return ""
@@ -839,7 +843,7 @@ func recordSubagentLink(sessionID, transcriptPath string, logger *log.Logger) *f
 	if sessionID == "" || transcriptPath == "" {
 		return nil
 	}
-	meta, ok, err := codexlog.ReadSessionMeta(transcriptPath, codexlog.LiveScanOptions())
+	meta, ok, err := codexlog.ReadSessionMeta(transcriptPath, liveScanOptions())
 	if err != nil {
 		logger.Printf("subagent: read session meta: %v", err)
 		return nil
@@ -888,7 +892,7 @@ func resolveSubagentLinkForStop(p Payload, frag *fragment.Fragment, logger *log.
 		return link
 	}
 
-	spawn, ok, err := codexlog.ResolveSpawnLink(parentSession.TranscriptPath, p.SessionID, codexlog.LiveScanOptions(), mapper.GenerationID)
+	spawn, ok, err := codexlog.ResolveSpawnLink(parentSession.TranscriptPath, p.SessionID, liveScanOptions(), mapper.GenerationID)
 	if err != nil {
 		logger.Printf("subagent: resolve spawn link: %v", err)
 		return link

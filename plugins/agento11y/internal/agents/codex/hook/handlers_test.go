@@ -643,7 +643,7 @@ func TestStopResolvesSubagentParentGeneration(t *testing.T) {
 }
 
 func TestStopLinksSubagentToForkTurn(t *testing.T) {
-	sink := newContinuationSink(t)
+	sink := newGenerationSink(t)
 	logger := log.New(io.Discard, "", 0)
 	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
 	forkTranscript := writeHookTranscript(t,
