@@ -83,12 +83,23 @@ func PushedRefsOrOutput(cwd, command, output string) []Ref {
 	for _, ref := range refs {
 		confirmed[[2]string{ref.Repo, ref.Branch}] = true
 	}
-	for _, ref := range ParsePushOutput(output) {
+	for _, ref := range PushOutputRefs(command, output) {
 		if !confirmed[[2]string{ref.Repo, ref.Branch}] {
 			refs = append(refs, ref)
 		}
 	}
 	return refs
+}
+
+// PushOutputRefs is ParsePushOutput for the output of command. It reads the
+// output only when command runs a `git push` and none of its pushes is a dry
+// run, because a dry run prints the same ref lines as a push, and the output
+// of a command that runs no push names nothing it pushed.
+func PushOutputRefs(command, output string) []Ref {
+	if !pushOutputTrusted(command) {
+		return nil
+	}
+	return ParsePushOutput(output)
 }
 
 // pushSpec is what a `git push` names: the remote, empty for the push

@@ -92,14 +92,7 @@ func pushCommands(cwd, command string) []pushCmd {
 			// A line of bare assignments sets shell variables, left to
 			// right. Assignments in front of a command only reach that
 			// command, so they are skipped.
-			for _, w := range words {
-				name, value := assignment(w, vars)
-				if value == nil {
-					delete(vars, name)
-				} else {
-					vars[name] = *value
-				}
-			}
+			setVars(words, vars)
 			continue
 		}
 		args, chdir := commandArgs(words[i:], vars)
@@ -320,32 +313,130 @@ func changeDir(cur string, args []arg) string {
 // `--git-dir` sends the push to another repository than the checkout in that
 // directory, so ok is false.
 func gitPush(cur string, args []arg) (string, []arg, bool) {
+	chdir, gitDir, pushArgs, ok := gitPushArgs(args)
+	if !ok || gitDir {
+		return "", nil, false
+	}
 	dir := cur
+	for _, d := range chdir {
+		if !d.known {
+			return "", nil, false
+		}
+		dir = resolveDir(dir, d.text)
+	}
+	if dir == "" {
+		return "", nil, false
+	}
+	return dir, pushArgs, true
+}
+
+// gitPushArgs reads git's global options in front of `push`: the `-C`
+// directories in order, whether `--git-dir` names the repository, and the
+// arguments after `push`. ok is false for any other subcommand, and for a
+// word before it that cannot be expanded, other than a `-C` directory.
+func gitPushArgs(args []arg) (chdir []arg, gitDir bool, pushArgs []arg, ok bool) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !a.known {
-			return "", nil, false
+			return nil, false, nil, false
 		}
 		switch {
 		case a.text == "-C":
-			if i+1 >= len(args) || !args[i+1].known {
-				return "", nil, false
+			if i+1 >= len(args) {
+				return nil, false, nil, false
 			}
 			i++
-			dir = resolveDir(dir, args[i].text)
+			chdir = append(chdir, args[i])
 		case a.text == "--git-dir" || strings.HasPrefix(a.text, "--git-dir="):
-			return "", nil, false
+			gitDir = true
+			if a.text == "--git-dir" {
+				i++
+			}
 		case a.text == "-c" || a.text == "--work-tree" || a.text == "--namespace":
 			i++
 		case strings.HasPrefix(a.text, "-"):
 		default:
-			if a.text != "push" || dir == "" {
-				return "", nil, false
+			if a.text != "push" {
+				return nil, false, nil, false
 			}
-			return dir, args[i+1:], true
+			return chdir, gitDir, args[i+1:], true
 		}
 	}
-	return "", nil, false
+	return nil, false, nil, false
+}
+
+// pushOutputTrusted reports whether command's output can say what it
+// pushed: the command runs a `git push`, and none of its pushes is a dry run,
+// which prints the same ref lines without pushing anything. Output from a
+// command that only mentions a push, such as `cat push.log`, names nothing
+// the command did. The directory does not matter, because the output names
+// the remote itself.
+func pushOutputTrusted(command string) bool {
+	if !strings.Contains(command, "push") {
+		return false
+	}
+	vars := map[string]string{}
+	pushes := false
+	for _, seg := range splitCommand(command) {
+		words := seg.words
+		i := 0
+		for i < len(words) && isAssignment(words[i]) {
+			i++
+		}
+		if i == len(words) {
+			setVars(words, vars)
+			continue
+		}
+		args, _ := commandArgs(words[i:], vars)
+		if len(args) == 0 || filepath.Base(args[0].text) != "git" {
+			continue
+		}
+		_, _, pushArgs, ok := gitPushArgs(args[1:])
+		if !ok {
+			continue
+		}
+		if dryRun(pushArgs) {
+			return false
+		}
+		pushes = true
+	}
+	return pushes
+}
+
+// dryRun reports whether push arguments ask for a dry run, `--dry-run` or
+// `-n`, also inside a cluster such as `-nu`.
+func dryRun(args []arg) bool {
+	for i := 0; i < len(args); i++ {
+		text := args[i].text
+		if !args[i].known || !strings.HasPrefix(text, "-") {
+			continue
+		}
+		name, _, hasValue := strings.Cut(text, "=")
+		switch {
+		case text == "--":
+			return false
+		case name == "--dry-run":
+			return true
+		case name == "--repo" || name == "--push-option" || name == "--receive-pack" || name == "--exec":
+			if !hasValue {
+				i++
+			}
+		case !strings.HasPrefix(text, "--"):
+			for j := 1; j < len(text); j++ {
+				if text[j] == 'n' {
+					return true
+				}
+				if text[j] == 'o' {
+					// -o takes the rest of the word, or else the next word.
+					if j == len(text)-1 {
+						i++
+					}
+					break
+				}
+			}
+		}
+	}
+	return false
 }
 
 // resolveDir joins target onto cur, expanding a leading `~`. A relative
@@ -391,6 +482,18 @@ func assignment(w word, vars map[string]string) (string, *string) {
 		return name, nil
 	}
 	return name, &text
+}
+
+// setVars applies a line of bare assignments to vars, left to right.
+func setVars(words []word, vars map[string]string) {
+	for _, w := range words {
+		name, value := assignment(w, vars)
+		if value == nil {
+			delete(vars, name)
+		} else {
+			vars[name] = *value
+		}
+	}
 }
 
 func expand(w word, vars map[string]string) (string, bool) {

@@ -317,6 +317,39 @@ func TestPushedRefsOrOutput(t *testing.T) {
 	}
 	assertRefs(t, PushedRefsOrOutput("/", cmd, output), want)
 	assertRefs(t, PushedRefsOrOutput("/", "git status", ""), nil)
+	// A dry run prints the same lines without pushing.
+	assertRefs(t, PushedRefsOrOutput("/", "git -C "+sh(b)+" push --dry-run", output), nil)
+}
+
+func TestPushOutputRefs(t *testing.T) {
+	output := "To https://github.com/grafana/one.git\n   aaaa111..bbbb222  feat -> feat\n"
+	want := []Ref{{Repo: "grafana/one", Branch: "feat", SHA: "bbbb222"}}
+	cases := []struct {
+		name, command string
+		want          []Ref
+	}{
+		{"push", "git push origin feat", want},
+		{"directory the parser cannot follow", `cd "$(mktemp -d)" && git push`, want},
+		{"git -C an unknown directory", `git -C "$DIR" push`, want},
+		{"refspec the parser cannot follow", `git push origin "$SHA:refs/heads/feat"`, want},
+		{"another repository", "git --git-dir=/x/.git push", want},
+		{"dry run", "git push --dry-run origin feat", nil},
+		{"short dry run", "git push -n origin feat", nil},
+		{"dry run in a cluster", "git push -nu origin feat", nil},
+		{"dry run from a variable", "F=--dry-run; git push $F origin feat", nil},
+		{"dry run next to a push", "git push origin a && git push -n origin feat", nil},
+		{"-o value is not a flag", "git push -o ci.skip -u origin feat", want},
+		{"-o attached value is not a flag", "git push -onotify=no origin feat", want},
+		{"push option value is not a flag", "git push --push-option -n origin feat", want},
+		{"no git push", "cat push.log", nil},
+		{"push is not the subcommand", "git log --grep push", nil},
+		{"echoed", "echo git push", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertRefs(t, PushOutputRefs(tc.command, output), tc.want)
+		})
+	}
 }
 
 func TestPushDirs(t *testing.T) {

@@ -391,8 +391,8 @@ func importPushedRefs() func(cwd, command, output string) []gitbranch.Ref {
 	if !autotag.PushesEnabled(nil, nil) {
 		return nil
 	}
-	return func(_, _, output string) []gitbranch.Ref {
-		return gitbranch.ParsePushOutput(output)
+	return func(_, command, output string) []gitbranch.Ref {
+		return gitbranch.PushOutputRefs(command, output)
 	}
 }
 
