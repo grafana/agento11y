@@ -126,6 +126,7 @@ func pushCommands(cwd, command string) []pushCmd {
 				cur = ""
 			}
 		case "export", "declare", "typeset", "local":
+			setVars(declared(words[i+1:]), vars)
 			if exported, changed := gitDirExport(args, words[i:]); changed {
 				gitDir = exported
 			}
@@ -212,17 +213,44 @@ type subshell struct {
 type arg struct {
 	text  string
 	known bool
-	// maybeOption marks an unexpanded word that could expand to an option.
-	maybeOption bool
+	// maybeDryRun marks an unexpanded word that could expand to a dry-run
+	// option.
+	maybeDryRun bool
 }
 
-// mayBeOption reports whether an unexpanded word could expand to an
-// option: it starts with an expansion and has no literal `:`, which would
-// make it a refspec such as `"$SHA:refs/heads/x"`.
-func mayBeOption(w word) bool {
-	return w.lead && !slices.ContainsFunc(w.parts, func(p wordPart) bool {
-		return !p.isVar && strings.Contains(p.text, ":")
-	})
+// mayBeDryRun reports whether an unexpanded word could expand to
+// `--dry-run` or a short option cluster with `-n`. A word that starts with
+// an expansion can, unless a literal `:` makes it a refspec such as
+// `"$SHA:refs/heads/x"`. A word that starts with `-` can, unless its literal
+// start settles it, as `--push-option=…` or `-o…` do.
+func mayBeDryRun(w word) bool {
+	if w.lead {
+		return !slices.ContainsFunc(w.parts, func(p wordPart) bool {
+			return !p.isVar && strings.Contains(p.text, ":")
+		})
+	}
+	if len(w.parts) == 0 || !strings.HasPrefix(w.parts[0].text, "-") {
+		return false
+	}
+	if w.dynamic {
+		// A substitution leaves no part behind, so the literal text may
+		// continue after it.
+		return true
+	}
+	prefix := w.parts[0].text
+	if strings.HasPrefix(prefix, "--") {
+		name, _, hasValue := strings.Cut(prefix, "=")
+		return !hasValue || name == "--dry-run"
+	}
+	for _, c := range prefix[1:] {
+		switch c {
+		case 'n':
+			return true
+		case 'o':
+			return false // the rest of the word is -o's value
+		}
+	}
+	return true
 }
 
 // wrapping is what the wrappers in front of a command change about it.
@@ -243,7 +271,7 @@ func commandArgs(words []word, vars map[string]string) (args []arg, w wrapping) 
 	args = make([]arg, 0, len(words))
 	for _, word := range words {
 		text, ok := expand(word, vars)
-		args = append(args, arg{text: text, known: ok, maybeOption: !ok && mayBeOption(word)})
+		args = append(args, arg{text: text, known: ok, maybeDryRun: !ok && mayBeDryRun(word)})
 	}
 	for len(args) > 0 && args[0].known {
 		switch args[0].text {
@@ -431,6 +459,11 @@ func outputPushes(command string, vars map[string]string) (pushes, dry bool) {
 		if len(args) == 0 {
 			continue
 		}
+		switch filepath.Base(args[0].text) {
+		case "export", "declare", "typeset", "local":
+			setVars(declared(words[i+1:]), vars)
+			continue
+		}
 		if inner, sameShell, ok := innerCommand(args); ok {
 			innerVars := map[string]string{}
 			if sameShell {
@@ -498,7 +531,7 @@ func dryRun(args []arg) bool {
 	for i := 0; i < len(args); i++ {
 		text := args[i].text
 		if !args[i].known {
-			if args[i].maybeOption {
+			if args[i].maybeDryRun {
 				return true
 			}
 			continue
@@ -572,8 +605,12 @@ func gitDirExport(args []arg, words []word) (exported, changed bool) {
 	}
 	isExport := args[0].text == "export"
 	var minusN, minusX, plusX bool
+	// Options come before the first name; `--` ends them.
 	for _, a := range args[1:] {
-		if !a.known || len(a.text) < 2 || strings.HasPrefix(a.text, "--") {
+		if !a.known || a.text == "--" || len(a.text) < 2 || (a.text[0] != '-' && a.text[0] != '+') {
+			break
+		}
+		if strings.HasPrefix(a.text, "--") {
 			continue
 		}
 		switch a.text[0] {
@@ -615,6 +652,19 @@ func assignment(w word, vars map[string]string) (string, *string) {
 		return name, nil
 	}
 	return name, &text
+}
+
+// declared returns the assignments among the words after `export`,
+// `declare`, `typeset` or `local`, which set shell variables as bare
+// assignments do.
+func declared(words []word) []word {
+	var out []word
+	for _, w := range words {
+		if isAssignment(w) {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // setVars applies a line of bare assignments to vars, left to right.
