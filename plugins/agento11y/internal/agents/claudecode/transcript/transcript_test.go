@@ -627,3 +627,22 @@ func TestReadSkipsOverlongLineAndKeepsReading(t *testing.T) {
 		t.Fatalf("EndOffset %d, want %d", lines[1].EndOffset, len(content))
 	}
 }
+
+func TestToolUseResultBackgroundTaskID(t *testing.T) {
+	cases := map[string]string{
+		`{"type":"user","toolUseResult":{"stdout":"","backgroundTaskId":"bx1"}}`: "bx1",
+		`{"type":"user","toolUseResult":{"stdout":"done"}}`:                      "",
+		`{"type":"user","toolUseResult":"Error: Exit code 1"}`:                   "",
+		`{"type":"user","toolUseResult":[{"type":"text","text":"x"}]}`:           "",
+		`{"type":"user"}`: "",
+	}
+	for raw, want := range cases {
+		var line Line
+		if err := json.Unmarshal([]byte(raw), &line); err != nil {
+			t.Fatalf("unmarshal %s: %v", raw, err)
+		}
+		if got := line.ToolUseResult.BackgroundTaskID; got != want {
+			t.Fatalf("BackgroundTaskID for %s = %q, want %q", raw, got, want)
+		}
+	}
+}
