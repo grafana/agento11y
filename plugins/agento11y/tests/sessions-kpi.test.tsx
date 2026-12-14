@@ -1,8 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
 import { ESTIMATED_COST_TOOLTIP } from '../internal/local/web/src/formatters';
-import type { ConversationSummary, ModelPrices, TokenBuckets } from '../internal/local/web/src/types';
+import type { ConversationSummary, HistoryOffer, ModelPrices, TokenBuckets } from '../internal/local/web/src/types';
 import { aggregate, EMPTY_BUCKETS, metricsResponse, response } from './fixtures';
 
 afterEach(() => {
@@ -292,6 +292,168 @@ describe('Sessions headline numbers', () => {
     expect(lastRequest(fetchMock, '/api/v1/metrics/conversations')?.searchParams.get('subagents')).toBe('1');
     expect(screen.getByText('No sessions match the current filters.')).toBeTruthy();
     expect(screen.queryByText('No sessions in this range.')).toBeNull();
+  });
+});
+
+class FakeEventSource {
+  static last: FakeEventSource | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  constructor() {
+    FakeEventSource.last = this;
+  }
+  close() {}
+}
+
+interface ListBody {
+  conversations: ConversationSummary[];
+  total_conversations: number;
+}
+
+// list answers each list request. A function result lets a test hold the
+// request open or fail it.
+function stubSessionsFetch(list: () => ListBody | Promise<Response>, offers: HistoryOffer[] = []) {
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.startsWith('/api/v1/metrics/conversations?')) {
+      return Promise.resolve(response(metricsResponse()));
+    }
+    if (url.startsWith('/api/v1/conversations?')) {
+      const body = list();
+      return body instanceof Promise ? body : Promise.resolve(response(body));
+    }
+    if (url.startsWith('/api/v1/metrics/tokens')) {
+      return Promise.resolve(response({ points: [], interval_seconds: 3600 }));
+    }
+    if (url.startsWith('/api/v1/search?')) return Promise.resolve(response({ hits: [], mode: 'fts' }));
+    if (url === '/api/v1/history/offer') return Promise.resolve(response({ offers }));
+    if (url === '/api/v1/history/agents') return Promise.resolve(response({ agents: [] }));
+    return Promise.resolve(response({}));
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+const NOTICE = 'No sessions yet';
+const EMPTY_STORE: ListBody = { conversations: [], total_conversations: 0 };
+
+function follows(first: Node, second: Node) {
+  return (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+}
+
+function searchInput() {
+  return screen.getByPlaceholderText(/Search prompts, responses/);
+}
+
+describe('Sessions first-launch notice', () => {
+  afterEach(() => {
+    FakeEventSource.last = null;
+  });
+
+  it('shows the launch commands once, above the filters, metrics and chart', async () => {
+    stubLocalStorage();
+    stubSessionsFetch(() => EMPTY_STORE);
+
+    render(<App />);
+
+    const notice = await screen.findByText(NOTICE);
+    expect(screen.getAllByText(NOTICE)).toHaveLength(1);
+    const card = notice.parentElement as HTMLElement;
+    expect(card.textContent).toContain('agento11y pi --local');
+    expect(card.textContent).toContain('agento11y claude --local');
+    await waitFor(() => kpiCard('Total tokens'));
+    expect(follows(notice, searchInput())).toBe(true);
+    expect(follows(notice, kpiCard('Total tokens'))).toBe(true);
+    expect(follows(notice, screen.getByRole('button', { name: 'Tokens', pressed: true }))).toBe(true);
+    expect(follows(notice, screen.getByText('Last activity'))).toBe(true);
+  });
+
+  it('places a history import offer above the launch commands', async () => {
+    stubLocalStorage();
+    const offer: HistoryOffer = {
+      agent: 'claude-code',
+      display_name: 'Claude Code',
+      sessions: 3,
+      turns: 12,
+      approx_turns: false,
+      show: true,
+    };
+    stubSessionsFetch(() => EMPTY_STORE, [offer]);
+
+    render(<App />);
+
+    const banner = await screen.findByText('Existing history');
+    const notice = await screen.findByText(NOTICE);
+    expect(follows(banner, notice)).toBe(true);
+    expect(follows(notice, searchInput())).toBe(true);
+  });
+
+  it('replaces the notice with the first session when it arrives', async () => {
+    stubLocalStorage();
+    vi.stubGlobal('EventSource', FakeEventSource);
+    let body = EMPTY_STORE;
+    stubSessionsFetch(() => body);
+
+    render(<App />);
+    await screen.findByText(NOTICE);
+
+    body = { conversations: [conversation({ id: 'first', title: 'First session' })], total_conversations: 1 };
+    act(() => {
+      FakeEventSource.last?.onmessage?.({ data: JSON.stringify({ conversation_id: 'first', generation_id: 'g-1' }) });
+    });
+
+    await waitFor(() => expect(document.querySelector('a[href="/conversations/first"]')).toBeTruthy());
+    expect(screen.queryByText(NOTICE)).toBeNull();
+  });
+
+  it('shows the range empty state, not the notice, when a stored session is out of range', async () => {
+    stubLocalStorage();
+    stubSessionsFetch(() => ({ conversations: [], total_conversations: 5 }));
+
+    render(<App />);
+
+    await screen.findByText(/No sessions in/);
+    expect(screen.queryByText(NOTICE)).toBeNull();
+  });
+
+  it('hides the notice while a status filter or a search is active on an empty store', async () => {
+    stubLocalStorage();
+    stubSessionsFetch(() => EMPTY_STORE);
+
+    render(<App />);
+    await screen.findByText(NOTICE);
+
+    fireEvent.click(screen.getByTitle('Filter by status'));
+    fireEvent.click(screen.getByRole('option', { name: 'Has subagents' }));
+    await screen.findByText('No sessions match the current filters.');
+    expect(screen.queryByText(NOTICE)).toBeNull();
+
+    fireEvent.click(screen.getByTitle('Filter by status'));
+    fireEvent.click(screen.getByRole('option', { name: 'All status' }));
+    await screen.findByText(NOTICE);
+
+    fireEvent.change(searchInput(), { target: { value: 'hello' } });
+    await waitFor(() => expect(screen.queryByText(NOTICE)).toBeNull());
+
+    fireEvent.change(searchInput(), { target: { value: '' } });
+    await screen.findByText(NOTICE);
+  });
+
+  it('shows loading, then the list error, without the notice', async () => {
+    stubLocalStorage();
+    let fail: (error: Error) => void = () => undefined;
+    const pending = new Promise<Response>((_, reject) => {
+      fail = reject;
+    });
+    stubSessionsFetch(() => pending);
+
+    render(<App />);
+
+    await screen.findByText('Loading…');
+    expect(screen.queryByText(NOTICE)).toBeNull();
+
+    await act(async () => fail(new Error('daemon unreachable')));
+    await screen.findByText('Failed to load sessions');
+    expect(screen.queryByText(NOTICE)).toBeNull();
   });
 });
 

@@ -2952,6 +2952,19 @@ export function ConversationsView({
   // a sample of what the tiles count.
   const listUnavailable = !!error || unsupported || (executionSessionFilters?.kind === 'skill' && !!metricsError);
   const sampledRows = !listUnavailable && matchedConversations != null && matchedConversations > conversations.length;
+  // The list request is range-scoped, so an empty page does not mean an empty
+  // store. storeCount counts the store before any bound. Null (no response for
+  // this scope yet, or an older daemon) falls back to reading a settled page.
+  // A known-empty store keeps the notice through a background refresh, so the
+  // layout above the filters does not jump on every poll.
+  const emptyStore =
+    !searchActive &&
+    !listUnavailable &&
+    !executionSessionFilters &&
+    activeWorkspace == null &&
+    !facetActive &&
+    conversations.length === 0 &&
+    (storeCount === 0 || (storeCount == null && !loading));
 
   return (
     <PageShell maxWidth={1400}>
@@ -2995,6 +3008,15 @@ export function ConversationsView({
         }
       />
       {history && <HistoryImportBanner history={history} onOpenSettings={onOpenSettings} />}
+      {emptyStore && (
+        <div style={{ marginBottom: 14 }}>
+          <Notice kind="info" title="No sessions yet">
+            Run an agent against this daemon with <code style={{ color: 'var(--fg1)' }}>agento11y pi --local</code> or{' '}
+            <code style={{ color: 'var(--fg1)' }}>agento11y claude --local</code>. Captured generations appear here as
+            soon as the agent emits its first one.
+          </Notice>
+        </div>
+      )}
       <FilterBar
         query={query}
         onQueryChange={setQuery}
@@ -3235,25 +3257,6 @@ export function ConversationsView({
                 Loading…
               </div>
             )}
-            {/* The list request is range-scoped, so an empty page does not
-                            mean an empty store. storeCount comes from the response and
-                            decides which notice applies; null (no response yet, or an
-                            older daemon) falls back to reading the page. */}
-            {!listUnavailable &&
-              !loading &&
-              !executionSessionFilters &&
-              activeWorkspace == null &&
-              rangeFiltered.length === 0 &&
-              (storeCount === 0 || (storeCount == null && conversations.length === 0)) && (
-                <div style={{ padding: 16 }}>
-                  <Notice kind="info" title="No sessions yet">
-                    Run an agent against this daemon with{' '}
-                    <code style={{ color: 'var(--fg1)' }}>agento11y pi --local</code> or{' '}
-                    <code style={{ color: 'var(--fg1)' }}>agento11y claude --local</code>. Captured generations appear
-                    here as soon as the agent emits its first one.
-                  </Notice>
-                </div>
-              )}
             {!listUnavailable &&
               !loading &&
               !executionSessionFilters &&
