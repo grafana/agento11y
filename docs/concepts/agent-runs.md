@@ -14,6 +14,8 @@ The span sets `agento11y.record=true`, so Grafana Cloud forwards it to Agent Obs
 
 With the experimental OTel generation export protocol (Go and Python), the run span uses the tracer provider of the generation spans (`Config.TracerProvider`, `tracer_provider` in Python), not the companion tracer. The generation spans are the export to Agent Observability in that mode, so the run reaches the same stack as its generations.
 
+Agent Observability measures only the runs it receives, so a run span that sampling drops is missing from the histogram. If the run's tracer provider samples every span while your own provider uses a parent-based sampler, every span you start under the run is recorded too, because its parent is sampled. To keep your own sampling for those spans, start them from a context in which the run span is not the current span, and pass the run context only to the SDK's generation calls.
+
 ## Go
 
 ```go
