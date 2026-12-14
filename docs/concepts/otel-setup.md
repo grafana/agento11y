@@ -37,6 +37,10 @@ By default, the Grafana SDK sends generations directly and emits companion OTel 
 
 Agent Observability calculates generation cost at ingest from reported token usage and the applicable model price. It does not require client-emitted `gen_ai.client.token.usage` metrics for that calculation. Missing usage or an unknown model price can leave cost unavailable. Refer to [Configure your model prices](https://grafana.com/docs/grafana-cloud/observe-and-act/agent-observability/observe-and-troubleshoot/model-prices/).
 
+### Agent run spans
+
+[Agent runs](./agent-runs.md) also travel only on the OTel pipeline. All five SDKs record each run as an `invoke_agent` span with `agento11y.record=true` and no model or content. Agent Observability measures the run from the span and stores no generation for it. Without a registered tracer provider nothing is recorded.
+
 ### Decision spans (experimental)
 
 [Decisions](./decisions.md) travel only on the OTel pipeline. The Go and Python SDKs record each decision call as a span with `gen_ai.operation.name=decision` and `agento11y.record=true`, plus decision metrics. There is no generation export for decisions, so without a registered tracer provider nothing is recorded. Check the backend requirement in [Decisions](./decisions.md#before-you-start) before you enable them.

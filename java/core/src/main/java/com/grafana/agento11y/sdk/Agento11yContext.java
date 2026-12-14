@@ -86,6 +86,21 @@ public final class Agento11yContext {
         return value == null ? "" : value;
     }
 
+    /** Returns {@code context} with the non-blank identity values set, for an agent run's children. */
+    static Context withAgentRunIdentity(Context context, String agentName, String agentVersion, String conversationId) {
+        Context result = context;
+        if (!agentName.isBlank()) {
+            result = result.with(AGENT_NAME, agentName);
+        }
+        if (!agentVersion.isBlank()) {
+            result = result.with(AGENT_VERSION, agentVersion);
+        }
+        if (!conversationId.isBlank()) {
+            result = result.with(CONVERSATION_ID, conversationId);
+        }
+        return result;
+    }
+
     static Scope withContentCaptureMode(ContentCaptureMode mode) {
         return Context.current().with(CONTENT_CAPTURE_MODE, mode).makeCurrent();
     }

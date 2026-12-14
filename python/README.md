@@ -393,6 +393,19 @@ with client.start_decision(start) as rec:
     rec.set_result(DecisionEnd(results=[DecisionResult.choice("verdict", "later", probability=0.71)]))
 ```
 
+## Agent Runs
+
+Wrap each agent run (the model calls and tool executions for one input) in an `invoke_agent` span. Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it.
+
+```python
+from agento11y import AgentRunStart
+
+with client.start_agent_run(AgentRunStart(agent_name="support-agent", conversation_id=conversation_id)):
+    ...  # generations and tool executions started here are children of the run
+```
+
+An exception raised in the block marks the run failed. See [agent runs](../docs/concepts/agent-runs.md).
+
 ## Embedding Observability
 
 Use `start_embedding(...)` for embedding API calls. Embedding recording emits OTel spans and SDK metrics only, and does not enqueue generation exports.

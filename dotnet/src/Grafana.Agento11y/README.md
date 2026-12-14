@@ -233,6 +233,19 @@ static async IAsyncEnumerable<string> StreamAsync()
 }
 ```
 
+## Agent runs
+
+Wrap each agent run (the model calls and tool executions for one input) in an `invoke_agent` span. Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it.
+
+```csharp
+using (var run = client.StartAgentRun(new AgentRunStart { AgentName = "support-agent", ConversationId = conversationId }))
+{
+    // Generations and tool executions started here are children of the run.
+}
+```
+
+Call `run.SetCallError(exception)` when the run fails. See [agent runs](https://github.com/grafana/agento11y/blob/main/docs/concepts/agent-runs.md).
+
 ## Tool execution instrumentation
 
 ```csharp

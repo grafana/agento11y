@@ -101,6 +101,18 @@ AutoConfiguredOpenTelemetrySdk.initialize();
 
 Use `startStreamingGeneration(...)` or `withStreamingGeneration(...)`. The SDK sets mode to `STREAM` and keeps operation naming consistent.
 
+## Agent Runs
+
+Wrap each agent run (the model calls and tool executions for one input) in an `invoke_agent` span. Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it.
+
+```java
+String answer = client.withAgentRun(
+        new AgentRunStart().setAgentName("support-agent").setConversationId(conversationId),
+        run -> agent.answer(question)); // generations and tool executions here are children of the run
+```
+
+With `startAgentRun`, open `run.makeCurrent()` in try-with-resources and close it before `run.end()`. See [agent runs](../docs/concepts/agent-runs.md).
+
 ## Tool Execution Observability
 
 Use `startToolExecution(...)` / `withToolExecution(...)` to instrument your tool handler code. This is distinct from **tool calls** (what the LLM requests) which are captured automatically by provider wrappers as part of generation output.

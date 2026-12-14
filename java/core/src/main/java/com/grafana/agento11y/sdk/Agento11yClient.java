@@ -45,6 +45,7 @@ import java.util.regex.Pattern;
 public final class Agento11yClient implements AutoCloseable {
     static final String SPAN_ATTR_GENERATION_ID = "agento11y.generation.id";
     static final String SPAN_ATTR_SDK_NAME = "agento11y.sdk.name";
+    static final String SPAN_ATTR_RECORD = "agento11y.record";
     static final String SPAN_ATTR_CONVERSATION_ID = "gen_ai.conversation.id";
     static final String SPAN_ATTR_CONVERSATION_TITLE = "agento11y.conversation.title";
     static final String SPAN_ATTR_USER_ID = "user.id";
@@ -339,6 +340,80 @@ public final class Agento11yClient implements AutoCloseable {
                 throw new RuntimeException(throwable);
             }
         }
+    }
+
+    /**
+     * Starts an {@code invoke_agent} span for one agent run.
+     *
+     * <p>Call {@link AgentRunRecorder#makeCurrent()} so the run's generations and tool executions are
+     * its children and inherit its identity, or use {@link #withAgentRun}. The span carries no
+     * provider, model, or content: Agent Observability does not store it as a generation, and records
+     * the run's duration as {@code agento11y_agent_invocation_duration_seconds}. The span sets
+     * {@code agento11y.record=true}, so Grafana Cloud forwards it to Agent Observability.</p>
+     */
+    public AgentRunRecorder startAgentRun(AgentRunStart start) {
+        assertOpen();
+
+        AgentRunStart seed = start == null ? new AgentRunStart() : start.copy();
+        seed.setAgentName(firstNonBlank(seed.getAgentName(), Agento11yContext.agentNameFromContext(), config.getAgentName()));
+        seed.setAgentVersion(firstNonBlank(
+                seed.getAgentVersion(), Agento11yContext.agentVersionFromContext(), config.getAgentVersion()));
+        seed.setConversationId(firstNonBlank(seed.getConversationId(), Agento11yContext.conversationIdFromContext()));
+        Instant startedAt = seed.getStartedAt() == null ? now() : seed.getStartedAt();
+        seed.setStartedAt(startedAt);
+
+        AttributesBuilder attributes = Attributes.builder()
+                .put(SPAN_ATTR_OPERATION_NAME, AgentRunRecorder.OPERATION_NAME)
+                .put(SPAN_ATTR_RECORD, "true")
+                .put(SPAN_ATTR_SDK_NAME, SDK_NAME);
+        if (!seed.getAgentName().isBlank()) {
+            attributes.put(SPAN_ATTR_AGENT_NAME, seed.getAgentName());
+        }
+        if (!seed.getAgentVersion().isBlank()) {
+            attributes.put(SPAN_ATTR_AGENT_VERSION, seed.getAgentVersion());
+        }
+        if (!seed.getConversationId().isBlank()) {
+            attributes.put(SPAN_ATTR_CONVERSATION_ID, seed.getConversationId());
+        }
+        String spanName = seed.getAgentName().isBlank()
+                ? AgentRunRecorder.OPERATION_NAME
+                : AgentRunRecorder.OPERATION_NAME + " " + seed.getAgentName();
+        Span span = tracer.spanBuilder(spanName)
+                .setSpanKind(SpanKind.INTERNAL)
+                .setStartTimestamp(startedAt)
+                .setAllAttributes(attributes.build())
+                .startSpan();
+        span.setAllAttributes(clientTagAttributes());
+        return new AgentRunRecorder(this, seed, span);
+    }
+
+    /**
+     * Runs a callback as one agent run, with the run current.
+     *
+     * <p>The run is always ended. Callback exceptions are propagated and also captured via
+     * {@link AgentRunRecorder#setCallError(Throwable)}.</p>
+     */
+    public <T> T withAgentRun(AgentRunStart start, ThrowingFunction<AgentRunRecorder, T> fn) throws Exception {
+        try (AgentRunRecorder recorder = startAgentRun(start); Scope ignored = recorder.makeCurrent()) {
+            try {
+                return fn.apply(recorder);
+            } catch (Exception exception) {
+                recorder.setCallError(exception);
+                throw exception;
+            } catch (Throwable throwable) {
+                recorder.setCallError(throwable);
+                throw new RuntimeException(throwable);
+            }
+        }
+    }
+
+    private static String firstNonBlank(String... values) {
+        for (String value : values) {
+            if (value != null && !value.isBlank()) {
+                return value.trim();
+            }
+        }
+        return "";
     }
 
     /**

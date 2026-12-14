@@ -381,6 +381,21 @@ class ToolExecutionStart:
 
 
 @dataclass(slots=True)
+class AgentRunStart:
+    """Seed fields for an agent run span.
+
+    An agent run is the work an agent does for one input: from its first model call to its final
+    answer, with the tool calls between. Blank fields are read from the context, then from the
+    client configuration, like a generation.
+    """
+
+    agent_name: str = ""
+    agent_version: str = ""
+    conversation_id: str = ""
+    started_at: datetime | None = None
+
+
+@dataclass(slots=True)
 class ToolExecutionEnd:
     """Completion payload for execute_tool span recording."""
 

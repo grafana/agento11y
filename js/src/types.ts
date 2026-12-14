@@ -628,6 +628,27 @@ export interface GenerationRecorder {
   getError(): Error | undefined;
 }
 
+/**
+ * Seed fields for an agent run span.
+ *
+ * An agent run is the work an agent does for one input: from its first model call to its final
+ * answer, with the tool calls between. Blank fields are read from the context, then from the
+ * client configuration, like a generation.
+ */
+export interface AgentRunStart {
+  agentName?: string;
+  agentVersion?: string;
+  conversationId?: string;
+  startedAt?: Date;
+}
+
+/** Recorder API for one agent run. Only the error's category reaches the span. */
+export interface AgentRunRecorder {
+  setCallError(error: unknown): void;
+  end(): void;
+  getError(): Error | undefined;
+}
+
 /** Recorder API for tool execution lifecycle. */
 export interface ToolExecutionRecorder {
   /** Binds only parentage; other options resolve at the child call. The caller must end the child. */

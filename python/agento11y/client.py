@@ -48,6 +48,7 @@ from .exporters import GRPCGenerationExporter, HTTPGenerationExporter, NoopGener
 from .hooks import HookEvaluateRequest, HookEvaluateResponse
 from .hooks import evaluate_hook as _evaluate_hook
 from .models import (
+    AgentRunStart,
     ContentCaptureMode,
     ConversationRating,
     ConversationRatingInput,
@@ -83,6 +84,7 @@ from .validation import validate_embedding_result, validate_embedding_start, val
 if TYPE_CHECKING:
     from opentelemetry.util.genai.invocation import InferenceInvocation
 
+    from .agent_run import AgentRunRecorder
     from .decision import DecisionOutcome, DecisionRecorder, DecisionStart, DecisionValidationError
 
 _span_attr_generation_id = "agento11y.generation.id"
@@ -612,6 +614,22 @@ class Client:
         from .decision import _record_decision_outcome
 
         return _record_decision_outcome(self, outcome)
+
+    def start_agent_run(self, start: AgentRunStart | None = None) -> AgentRunRecorder:
+        """Starts an ``invoke_agent`` span for one agent run.
+
+        Use the recorder as a context manager, so the run's generations and tool executions are
+        its children and inherit its agent name, agent version, and conversation ID. The span
+        carries no provider, model, or content: Agent Observability does not store it as a
+        generation, and records the run's duration as
+        ``agento11y_agent_invocation_duration_seconds``. The span sets ``agento11y.record=true``,
+        so Grafana Cloud forwards it to Agent Observability.
+        """
+
+        from .agent_run import _start_agent_run
+
+        self._assert_open()
+        return _start_agent_run(self, start if start is not None else AgentRunStart())
 
     def start_tool_execution(self, start: ToolExecutionStart) -> ToolExecutionRecorder:
         """Starts a tool execution recorder."""
