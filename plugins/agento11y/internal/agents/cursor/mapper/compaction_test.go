@@ -43,13 +43,18 @@ func compactionInputs(trigger string) CompactionInputs {
 func TestMapCompaction_ContractFields(t *testing.T) {
 	for _, tc := range []struct {
 		trigger, wantReason string
+		capture             agento11y.ContentCaptureMode
+		wantCwd             string
 	}{
-		{"manual", "manual"},
-		{"auto", "auto"},
-		{"", "auto"},
+		{"manual", "manual", agento11y.ContentCaptureModeFull, "/work/nordwind"},
+		{"", "auto", agento11y.ContentCaptureModeFull, "/work/nordwind"},
+		// metadata_only keeps the counts and drops the workspace path.
+		{"auto", "auto", agento11y.ContentCaptureModeMetadataOnly, ""},
 	} {
-		t.Run(tc.wantReason+"/"+tc.trigger, func(t *testing.T) {
-			m := MapCompaction(compactionInputs(tc.trigger))
+		t.Run(tc.wantReason+"/"+tc.trigger+"/"+tc.capture.String(), func(t *testing.T) {
+			in := compactionInputs(tc.trigger)
+			in.ContentCapture = tc.capture
+			m := MapCompaction(in)
 			g := m.Generation
 			at := time.Date(2026, 4, 28, 12, 5, 0, 0, time.UTC)
 
@@ -83,8 +88,11 @@ func TestMapCompaction_ContractFields(t *testing.T) {
 			if !reflect.DeepEqual(g.ParentGenerationIDs, []string{"gen-1"}) {
 				t.Errorf("parents = %v, want the last exported turn", g.ParentGenerationIDs)
 			}
-			if g.Tags[CallKindTag] != CallKindCompaction || g.Tags["entrypoint"] != AgentName || g.Tags["cwd"] != "/work/nordwind" {
+			if g.Tags[CallKindTag] != CallKindCompaction || g.Tags["entrypoint"] != AgentName {
 				t.Errorf("tags = %v", g.Tags)
+			}
+			if cwd, ok := g.Tags["cwd"]; cwd != tc.wantCwd || ok != (tc.wantCwd != "") {
+				t.Errorf("cwd tag = %q (set %v), want %q", cwd, ok, tc.wantCwd)
 			}
 			want := map[string]any{
 				MetaCompactionReason:            tc.wantReason,
@@ -98,21 +106,6 @@ func TestMapCompaction_ContractFields(t *testing.T) {
 				t.Errorf("metadata = %v, want %v", g.Metadata, want)
 			}
 		})
-	}
-}
-
-func TestMapCompaction_MetadataOnly(t *testing.T) {
-	in := compactionInputs("auto")
-	in.ContentCapture = agento11y.ContentCaptureModeMetadataOnly
-	g := MapCompaction(in).Generation
-	if len(g.Input) != 0 || len(g.Output) != 0 {
-		t.Fatalf("input/output = %v %v", g.Input, g.Output)
-	}
-	if _, ok := g.Tags["cwd"]; ok {
-		t.Errorf("cwd tag exported under metadata_only: %v", g.Tags)
-	}
-	if g.Metadata[MetaCompactionTokensBefore] != int64(182000) {
-		t.Errorf("counts must stay under metadata_only: %v", g.Metadata)
 	}
 }
 

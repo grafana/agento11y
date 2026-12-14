@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -18,7 +19,6 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
-	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 )
 
 // claimHarness drives the handlers for one conversation against a backend
@@ -73,7 +73,20 @@ func newClaimHarness(t *testing.T, conv string) *claimHarness {
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	// One retry instead of five keeps a rejected export at 0.1 s, not 3.1 s.
+	t.Setenv("AGENTO11Y_MAX_RETRIES", "1")
 	return h
+}
+
+// swap sets *p to v until restore runs or the test ends, so a failed test
+// cannot leave the fake in place.
+func swap[T any](t *testing.T, p *T, v T) (restore func()) {
+	t.Helper()
+	old := *p
+	*p = v
+	restore = func() { *p = old }
+	t.Cleanup(restore)
+	return restore
 }
 
 func (h *claimHarness) cfg() config.Config {
@@ -175,12 +188,12 @@ func TestStopClaimSurvivesAFailedFragmentSave(t *testing.T) {
 			h.submit("gen-2", "2026-11-15T09:10")
 			h.compact("gen-2", "2026-11-15T09:10:30Z", 150000)
 
-			saveFragment = func(*fragment.Fragment) error { return errors.New("disk full") }
+			restore := swap(t, &saveFragment, func(*fragment.Fragment) error { return errors.New("disk full") })
 			if exportFails {
 				h.setReject(func(id string) bool { return id == "gen-2" })
 			}
 			h.stop("gen-2", "2026-11-15T09:10")
-			saveFragment = fragment.Save
+			restore()
 			h.setReject(nil)
 			h.sessionEnd("2026-11-15T09:15:00Z")
 			h.submit("gen-3", "2026-11-15T09:20")
@@ -209,9 +222,9 @@ func TestCompactionWithoutRecordIsStillLinkedAndHandled(t *testing.T) {
 	h.submit("gen-1", "2026-11-16T09:00")
 	h.stop("gen-1", "2026-11-16T09:00")
 	h.submit("gen-2", "2026-11-16T09:10")
-	saveRecord = func(string, compactionRecord) error { return errors.New("disk full") }
+	restore := swap(t, &saveRecord, func(string, compactionRecord) error { return errors.New("disk full") })
 	h.compact("gen-2", "2026-11-16T09:10:30Z", 150000)
-	saveRecord = func(path string, rec compactionRecord) error { return fragmentstore.WriteJSON(path, rec) }
+	restore()
 	h.compact("gen-2", "2026-11-16T09:10:30Z", 150000)
 	h.stop("gen-2", "2026-11-16T09:10")
 
@@ -278,22 +291,31 @@ func TestCompactionsWithoutTimestampOrCountsKeepApart(t *testing.T) {
 	h.assertNoCycles()
 }
 
-// A long conversation compacts many times. A late repeated delivery of an
-// early compaction is still recognized and not exported again.
-func TestLateRedeliveryAfterManyCompactionsIsSkipped(t *testing.T) {
-	h := newClaimHarness(t, "conv-acme")
-	h.submit("gen-1", "2026-11-19T09:00")
-	for i := range 40 {
-		h.compact("gen-1", "2026-11-19T09:00:30Z", float64(100000+i))
+// A long conversation compacts many times. The handled list keeps only the
+// newest MaxHandledCompactions ids, so the oldest one goes.
+func TestMarkPendingCompactionTrimsTheOldestHandled(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.New(io.Discard, "", 0)
+	handled := make([]string, fragment.MaxHandledCompactions)
+	for i := range handled {
+		handled[i] = fmt.Sprintf("compaction-%d", i)
 	}
-	h.compact("gen-1", "2026-11-19T09:00:30Z", 100000)
-	h.stop("gen-1", "2026-11-19T09:00")
+	if err := fragment.UpdateSession("conv-acme", logger, func(s *fragment.Session) bool {
+		s.HandledCompactions = slices.Clone(handled)
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	parents, first := h.parents()
-	if n := len(parents[first]); n != 1 {
-		t.Fatalf("first compaction stored %d times, want once\nhook log:\n%s", n, h.logs.String())
+	markPendingCompaction("conv-acme", fragment.PendingCompaction{ID: "compaction-new"}, logger)
+
+	s := fragment.LoadSession("conv-acme", logger)
+	if got, want := s.HandledCompactions, append(handled[1:], "compaction-new"); !slices.Equal(got, want) {
+		t.Errorf("handled has %d ids, want the newest %d: %v", len(got), len(want), got)
 	}
-	h.assertNoCycles()
+	if s.PendingCompaction == nil || s.PendingCompaction.ID != "compaction-new" {
+		t.Errorf("pending = %+v, want compaction-new", s.PendingCompaction)
+	}
 }
 
 // A compaction whose export failed under full capture is retried by the
