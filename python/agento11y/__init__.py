@@ -1,5 +1,6 @@
 """Public exports for the agento11y Python SDK."""
 
+from .agent_run import AgentRunRecorder
 from .cache_diagnostics import (
     CACHE_DIAGNOSTICS_MISS_REASON_KEY,
     CACHE_DIAGNOSTICS_MISSED_INPUT_TOKENS_KEY,
@@ -78,6 +79,7 @@ from .hooks import (
     hook_denied_from_response,
 )
 from .models import (
+    AgentRunStart,
     Artifact,
     ArtifactKind,
     ContentCaptureMode,
@@ -136,6 +138,8 @@ from .redaction import (
 from .validation import validate_embedding_result, validate_embedding_start, validate_generation
 
 __all__ = [
+    "AgentRunRecorder",
+    "AgentRunStart",
     "Artifact",
     "ArtifactKind",
     "AuthConfig",

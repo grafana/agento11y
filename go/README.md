@@ -720,6 +720,18 @@ rec.SetResult(agento11y.Generation{
 }, nil)
 ```
 
+## Agent runs
+
+Wrap each agent run (the model calls and tool executions for one input) in an `invoke_agent` span. Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it.
+
+```go
+ctx, run := client.StartAgentRun(ctx, agento11y.AgentRunStart{AgentName: "support-agent", ConversationID: conversationID})
+defer run.End()
+// Start the run's generations and tool executions with ctx.
+```
+
+Call `run.SetCallError(err)` when the run fails. See [agent runs](../docs/concepts/agent-runs.md).
+
 ## Embedding observability
 
 Use `StartEmbedding` for embedding API calls. Embedding recording emits OTel spans and SDK metrics only, and does not enqueue generation export payloads.
