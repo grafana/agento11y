@@ -193,6 +193,10 @@ type ConversationListOptions struct {
 	// pointer to the empty string selects conversations whose lifetime cwd is
 	// unknown.
 	Workspace *string
+	// Branch filters by the session's recorded git.branch with the same scope
+	// and presence rule as Workspace: exact and case-sensitive, and a pointer to
+	// the empty string selects sessions without a recorded branch.
+	Branch *string
 	// Tool keeps conversations with a matching observation, ignoring capitalization.
 	// ConversationMetrics always applies it; ListConversations applies it only
 	// when Exact is true. A non-nil pointer to an empty string matches no valid
@@ -205,7 +209,7 @@ type ConversationListOptions struct {
 	// Order selects the metrics row order. "tokens" uses tokens in the
 	// requested time range, counted once. Empty keeps newest activity first.
 	Order string
-	// Exact applies the workspace, tool/skill, and half-open generation-time filters
+	// Exact applies the workspace, branch, tool/skill, and half-open generation-time filters
 	// before Limit. The plain list leaves this false to retain its bounded
 	// file-order fast path.
 	Exact bool
@@ -393,7 +397,7 @@ func (s *Storage) listConversations(ctx context.Context, opts ConversationListOp
 		}
 		var matchedTool *toolMatch
 		if opts.Exact {
-			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
+			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchMatches(entry.summary.Branch, opts.Branch) {
 				continue
 			}
 			if opts.Tool != nil || opts.Skill != nil {
@@ -538,7 +542,7 @@ func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationList
 			return nil, 0, ConversationMetricsAggregate{}, err
 		}
 		skipped += entry.skipped
-		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
+		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchMatches(entry.summary.Branch, opts.Branch) {
 			continue
 		}
 		match, matchedTool := toolMatches[f.id]
@@ -757,6 +761,10 @@ func (s *Storage) ToolUsage(ctx context.Context, opts ConversationListOptions) (
 
 func workspaceMatches(workspace string, filter *string) bool {
 	return filter == nil || workspace == *filter
+}
+
+func branchMatches(branch string, filter *string) bool {
+	return filter == nil || branch == *filter
 }
 
 // inPeriod applies the shared half-open generation-time range. A zero
@@ -1022,6 +1030,9 @@ type TokenUsageOptions struct {
 	// Workspace filters by the conversation's lifetime cwd when non-nil. The
 	// empty string selects conversations with no known cwd.
 	Workspace *string
+	// Branch filters by the conversation's recorded git.branch when non-nil,
+	// as ConversationListOptions.Branch does.
+	Branch *string
 	// Agent, Model, Status and MinSubagents select sessions with the rules of
 	// the ConversationListOptions fields of the same names. A selected session
 	// contributes all of its in-period usage, including models other than
@@ -1116,7 +1127,7 @@ func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) 
 		// file left with no point is skipped rather than ending the walk: a copy
 		// or restore that rewrote modification times orders the files by
 		// something other than their activity.
-		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
+		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchMatches(entry.summary.Branch, opts.Branch) {
 			continue
 		}
 		if !facets.facetsMatch(entry, nil) {

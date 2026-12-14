@@ -1205,7 +1205,7 @@ const conversationListLimit = 200
 
 // handleListConversations returns the aggregated conversation list as JSON.
 // The response is newest-first. ?limit= caps matching rows. Exact time,
-// workspace, and tool/skill filters, plus the ?agent=, ?model=, ?status= and
+// workspace, branch, and tool/skill filters, plus the ?agent=, ?model=, ?status= and
 // ?subagents= facets, are applied to each decoded candidate before it counts
 // toward that cap; see ConversationListOptions.
 //
@@ -1237,9 +1237,10 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	_, hasBefore := r.URL.Query()["before"]
 	// A since-only request without facets is the normal ranged list and uses last
 	// activity. Facets still use period-clipped summaries.
-	exact := hasBefore || workspace != nil || tool != nil || skill != nil
+	branch := branchParam(r)
+	exact := hasBefore || workspace != nil || branch != nil || tool != nil || skill != nil
 	facets.Limit, facets.Since, facets.Before = limit, since, before
-	facets.Workspace, facets.Tool, facets.Skill, facets.Exact = workspace, tool, skill, exact
+	facets.Workspace, facets.Branch, facets.Tool, facets.Skill, facets.Exact = workspace, branch, tool, skill, exact
 	paged, cursor, ok := conversationPageParams(w, r)
 	if !ok {
 		return
@@ -1272,6 +1273,9 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if skill != nil {
 		response["applied_skill"] = *skill
 	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+	}
 	if paged {
 		// The last page has no next_cursor either, so only this field tells an
 		// older receiver, which ignores paged, from the end of the list.
@@ -1282,6 +1286,21 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	}
 	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
+}
+
+// branchParam reads the presence-sensitive ?branch= filter. A present but
+// empty value selects sessions without a recorded branch. Handlers echo it as
+// applied_branch so clients can confirm filter support.
+func branchParam(r *http.Request) *string {
+	values, present := r.URL.Query()["branch"]
+	if !present {
+		return nil
+	}
+	value := ""
+	if len(values) > 0 {
+		value = values[0]
+	}
+	return &value
 }
 
 // conversationPageParams reads the opt-in ?paged= flag and the ?cursor= a
@@ -1485,8 +1504,9 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
+	branch := branchParam(r)
 	points, used, err := s.storage.TokenUsagePoints(r.Context(), TokenUsageOptions{
-		Since: since, Before: before, Workspace: workspace, Interval: interval,
+		Since: since, Before: before, Workspace: workspace, Branch: branch, Interval: interval,
 		Agent: facets.Agent, Model: facets.Model, Status: facets.Status, MinSubagents: facets.MinSubagents,
 	})
 	if err != nil {
@@ -1500,11 +1520,15 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	// session_facets_applied tells the viewer this receiver filtered the
 	// points by agent, model, status and subagents. An older receiver
 	// ignores those parameters and omits the field.
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"points":                 points,
 		"interval_seconds":       int64(used.Seconds()),
 		"session_facets_applied": true,
-	})
+	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+	}
+	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
 }
 
@@ -1536,7 +1560,8 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	facets.Limit, facets.Since, facets.Before = limit, since, before
-	facets.Workspace, facets.Tool, facets.Skill, facets.Order = workspace, tool, skill, order
+	branch := branchParam(r)
+	facets.Workspace, facets.Branch, facets.Tool, facets.Skill, facets.Order = workspace, branch, tool, skill, order
 	rows, matched, aggregate, err := s.storage.ConversationMetrics(r.Context(), facets)
 	if err != nil {
 		s.logger.Printf("local: conversation metrics: %v", err)
@@ -1553,6 +1578,9 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 	}
 	if skill != nil {
 		response["applied_skill"] = *skill
+	}
+	if branch != nil {
+		response["applied_branch"] = *branch
 	}
 	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()

@@ -45,6 +45,7 @@ export interface ConversationSummary {
 
 export interface ConversationListResponse {
   applied_skill?: string;
+  applied_branch?: string;
   conversations: ConversationSummary[];
   total_conversations: number;
   /** Set when the receiver honoured ?paged=1; an older receiver omits it. */
@@ -106,6 +107,7 @@ export interface ConversationMetricsAggregate {
 
 export interface ConversationMetricsResponse {
   applied_skill?: string;
+  applied_branch?: string;
   aggregate: ConversationMetricsAggregate;
   conversations: ConversationSummary[];
   matched_conversations: number;
@@ -234,6 +236,7 @@ export interface TokenUsagePoint extends TokenBuckets {
 export type TokenChartStatus = 'loading' | 'ready' | 'unsupported' | 'error';
 
 export interface TokenUsageResponse {
+  applied_branch?: string;
   points: TokenUsagePoint[];
   interval_seconds: number;
   /** Set by receivers that filter points by agent, model, status and subagents. */
