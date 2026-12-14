@@ -2387,6 +2387,58 @@ func TestConversationDetail_SubagentTreeAndThinking(t *testing.T) {
 	child := byID["child-1"]
 	assert.False(t, child.ThinkingEnabled)
 	assert.Equal(t, []string{"parent-1"}, child.ParentGenerationIDs, "child links back to its spawning generation")
+	assert.Equal(t, []string{"child-1"}, got.ChildGenerationIDs)
+}
+
+// TestConversationDetail_ChildGenerationIDs covers the children the viewer
+// cannot see in a generation: a sidechain that only the subagent tag marks.
+// Records are written out of order; the list follows display order.
+func TestConversationDetail_ChildGenerationIDs(t *testing.T) {
+	type rec struct {
+		id, agent, started string
+		tags               map[string]string
+	}
+	cases := []struct {
+		name string
+		gens []rec
+		want []string
+	}{
+		{
+			name: "tag-only and suffixed children in display order",
+			gens: []rec{
+				{id: "tagged", agent: "claude-code", started: "2026-05-21T10:00:04Z", tags: map[string]string{"subagent": "true"}},
+				{id: "root", agent: "claude-code", started: "2026-05-21T10:00:00Z"},
+				{id: "suffixed", agent: "claude-code/Explore", started: "2026-05-21T10:00:02Z"},
+				{id: "not-a-child", agent: "claude-code", started: "2026-05-21T10:00:06Z", tags: map[string]string{"subagent": "false"}},
+			},
+			want: []string{"suffixed", "tagged"},
+		},
+		{
+			name: "no children",
+			gens: []rec{
+				{id: "root", agent: "pi", started: "2026-05-21T10:00:00Z"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			for _, g := range tc.gens {
+				writeGen(t, s, "conv-C", g.id, agento11y.Generation{
+					AgentName: g.agent,
+					StartedAt: mustParse(t, g.started),
+					Tags:      g.tags,
+				}, g.started)
+			}
+			got, err := s.ConversationDetail("conv-C")
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got.ChildGenerationIDs)
+			body, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want != nil, strings.Contains(string(body), `"child_generation_ids"`))
+		})
+	}
 }
 
 // TestConversationDetail_Resume covers which recorded identity and directory
