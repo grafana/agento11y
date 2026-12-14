@@ -678,7 +678,8 @@ func assignment(w word, vars map[string]string) (string, *string) {
 // varBuiltin applies a builtin that sets or removes shell variables to
 // vars: the assignments among words after `export`, `declare`, `typeset` or
 // `local`, which set variables as bare assignments do, or the names after
-// `unset`, which it returns. `unset -f` removes functions, not variables.
+// `unset`, which it returns. `unset -f` removes functions, not variables,
+// and an `unset` operand it cannot expand forgets every variable.
 func varBuiltin(args []arg, words []word, vars map[string]string) (unset []string) {
 	if args[0].text != "unset" {
 		for _, w := range words {
@@ -688,9 +689,11 @@ func varBuiltin(args []arg, words []word, vars map[string]string) (unset []strin
 		}
 		return nil
 	}
+	var unknown bool
 	for _, a := range args[1:] {
 		switch {
 		case !a.known:
+			unknown = true
 		case strings.HasPrefix(a.text, "-"):
 			if strings.Contains(a.text, "f") {
 				return nil
@@ -699,6 +702,10 @@ func varBuiltin(args []arg, words []word, vars map[string]string) (unset []strin
 			delete(vars, a.text)
 			unset = append(unset, a.text)
 		}
+	}
+	if unknown {
+		// An operand that cannot be expanded can name any variable.
+		clear(vars)
 	}
 	return unset
 }
@@ -843,6 +850,11 @@ func (s *splitter) step() {
 	case c == '&' || c == '|':
 		s.endSegment()
 		s.i++
+	case strings.HasPrefix(src[s.i:], "(("):
+		// An arithmetic command, alone or in `for (( … ))`, is no
+		// subshell and runs nothing this parser follows.
+		s.endSegment()
+		s.i = skipBalanced(src, s.i)
 	case c == '(':
 		s.endSegment()
 		s.segs = append(s.segs, segment{open: true})
