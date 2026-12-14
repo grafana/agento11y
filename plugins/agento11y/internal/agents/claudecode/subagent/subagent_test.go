@@ -274,8 +274,12 @@ func TestFinalizeRejectsCircularSpawnLinks(t *testing.T) {
 	next := []agento11y.Generation{{ID: "birke-compact"}, {ID: "birke-turn", ParentGenerationIDs: []string{"birke-compact"}}}
 	Finalize("agent-acme.jsonl", first, parents, "lumen", "nordwind")
 	Finalize("agent-birke.jsonl", next, parents, "lumen", "nordwind")
-	if len(first[0].ParentGenerationIDs) > 0 && len(next[0].ParentGenerationIDs) > 0 {
+	firstLinked, nextLinked := len(first[0].ParentGenerationIDs) > 0, len(next[0].ParentGenerationIDs) > 0
+	if firstLinked && nextLinked {
 		t.Fatal("inferred spawn links closed a cycle through both compactions")
+	}
+	if !firstLinked && !nextLinked {
+		t.Fatal("both inferred spawn links were dropped, want only the one that closes the cycle")
 	}
 }
 

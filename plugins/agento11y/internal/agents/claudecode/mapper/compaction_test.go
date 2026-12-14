@@ -107,24 +107,20 @@ func TestProcess_AutoCompactionBetweenPromptAndAnswer(t *testing.T) {
 		t.Errorf("state = %q %v", st.LastGenerationID, st.ExportedCompactions)
 	}
 
-	// Mapping the same transcript again gives the same compaction ID.
-	again, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-c", Titles: titles}, nil)
+	// Mapping the same transcript again gives the same compaction ID, and
+	// metadata_only keeps the metadata but not the summary.
+	again, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-c", Titles: titles, ContentCapture: agento11y.ContentCaptureModeMetadataOnly}, nil)
+	if len(again) != 3 || !IsCompaction(again[1]) {
+		t.Fatalf("metadata_only: got %d generations", len(again))
+	}
 	if again[1].ID != compaction.ID {
 		t.Errorf("compaction ID not stable: %s vs %s", again[1].ID, compaction.ID)
 	}
-}
-
-func TestProcess_CompactionMetadataOnlyDropsSummary(t *testing.T) {
-	lines, _, titles := readCompactionFixture(t, compactAssistant1, compactPrompt2, compactBoundary, compactSummary, compactAssistant2)
-	gens, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-c", Titles: titles, ContentCapture: agento11y.ContentCaptureModeMetadataOnly}, nil)
-	if len(gens) != 3 || !IsCompaction(gens[1]) {
-		t.Fatalf("generations = %d", len(gens))
+	if len(again[1].Output) != 0 {
+		t.Errorf("metadata_only must not carry the summary, got %v", again[1].Output)
 	}
-	if len(gens[1].Output) != 0 {
-		t.Errorf("metadata_only must not carry the summary, got %v", gens[1].Output)
-	}
-	if gens[1].Metadata["claude_code.compaction.tokens_before"] != int64(180000) {
-		t.Errorf("metadata stays under metadata_only, got %v", gens[1].Metadata)
+	if again[1].Metadata["claude_code.compaction.tokens_before"] != int64(180000) {
+		t.Errorf("metadata stays under metadata_only, got %v", again[1].Metadata)
 	}
 }
 
@@ -217,13 +213,13 @@ func TestProcess_BoundaryWithoutMetadata(t *testing.T) {
 func TestRememberCompactionIsBounded(t *testing.T) {
 	var ids []string
 	for i := range maxExportedCompactions + 10 {
-		ids = rememberCompaction(ids, string(rune('a'+i%26))+strings.Repeat("x", i))
+		ids = rememberCompaction(ids, fmt.Sprint(i))
 	}
 	if len(ids) != maxExportedCompactions {
 		t.Fatalf("kept %d ids", len(ids))
 	}
-	if last := ids[len(ids)-1]; !strings.HasSuffix(last, strings.Repeat("x", maxExportedCompactions+9)) {
-		t.Errorf("newest id dropped")
+	if ids[0] != "10" || ids[len(ids)-1] != fmt.Sprint(maxExportedCompactions+9) {
+		t.Errorf("kept %s..%s, want the newest", ids[0], ids[len(ids)-1])
 	}
 }
 
@@ -245,85 +241,67 @@ func TestProcess_CompactionsBeforeCoversDroppedLines(t *testing.T) {
 
 // /compact then quitting exports the compaction at SessionEnd, after the last
 // turn. The next turn comes in a later hook run, after a resume, and must
-// still name the compaction as its parent.
+// still name the compaction as its parent. Forked or resumed desktop
+// transcripts can carry another session's id on their lines: the compaction
+// keeps the id its line gives it, and the link holds whatever session id the
+// hook reports.
 func TestProcess_TurnAfterCompactionFromEarlierRun(t *testing.T) {
 	const (
 		nextPrompt    = `{"type":"user","uuid":"u4","sessionId":"sess-c","timestamp":"2026-06-01T10:03:00Z","message":{"role":"user","content":"Go on with the Birke chapter"}}`
 		nextAssistant = `{"type":"assistant","uuid":"a3","sessionId":"sess-c","timestamp":"2026-06-01T10:03:10Z","version":"2.1.0","requestId":"req-3","message":{"model":"claude-sonnet-5-5","id":"msg-3","content":[{"type":"text","text":"Written."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}}`
 	)
 	lines, _, titles := readCompactionFixture(t, compactAssistant1, manualBoundary, manualSummary, manualCommand, nextPrompt, nextAssistant)
-	split := -1
-	for i, l := range lines {
-		if l.UUID == "u4" {
-			split = i
-		}
-	}
+	split := slices.IndexFunc(lines, func(l transcript.Line) bool { return l.UUID == "u4" })
 	if split < 0 {
 		t.Fatal("next prompt not found")
 	}
 
-	st := &state.Session{}
-	first, _ := Process(lines[:split], st, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
-	if len(first) != 2 || !IsCompaction(first[1]) {
-		t.Fatalf("first run: got %d generations", len(first))
-	}
-	compactionID := first[1].ID
+	var compactionID string
+	for _, sessionID := range []string{"sess-c", "hook-session"} {
+		st := &state.Session{}
+		opts := Options{SessionID: sessionID, Titles: titles, TrailingCompactions: true}
+		first, _ := Process(lines[:split], st, opts, nil)
+		if len(first) != 2 || !IsCompaction(first[1]) {
+			t.Fatalf("%s: first run got %d generations", sessionID, len(first))
+		}
+		if compactionID == "" {
+			compactionID = first[1].ID
+		} else if first[1].ID != compactionID {
+			t.Errorf("%s: compaction ID %s follows the hook's session id, want the line's %s", sessionID, first[1].ID, compactionID)
+		}
 
-	second, _ := Process(lines[split:], st, Options{SessionID: "sess-c", Titles: titles}, nil)
-	if len(second) != 1 || IsCompaction(second[0]) {
-		t.Fatalf("second run: got %d generations", len(second))
-	}
-	if got := second[0].ParentGenerationIDs; len(got) != 1 || got[0] != compactionID {
-		t.Errorf("turn after the compaction has parents %v, want [%s]", got, compactionID)
-	}
+		opts.TrailingCompactions = false
+		second, _ := Process(lines[split:], st, opts, nil)
+		if len(second) != 1 || IsCompaction(second[0]) {
+			t.Fatalf("%s: second run got %d generations", sessionID, len(second))
+		}
+		if got := second[0].ParentGenerationIDs; !slices.Equal(got, []string{first[1].ID}) {
+			t.Errorf("%s: turn after the compaction has parents %v, want [%s]", sessionID, got, first[1].ID)
+		}
 
-	// A turn that follows an ordinary turn keeps no parent.
-	third, _ := Process(lines[split:], st, Options{SessionID: "sess-c", Titles: titles}, nil)
-	for _, g := range third {
-		if len(g.ParentGenerationIDs) != 0 {
-			t.Errorf("turn after a turn has parents %v", g.ParentGenerationIDs)
+		// A turn that follows an ordinary turn keeps no parent.
+		third, _ := Process(lines[split:], st, opts, nil)
+		for _, g := range third {
+			if len(g.ParentGenerationIDs) != 0 {
+				t.Errorf("%s: turn after a turn has parents %v", sessionID, g.ParentGenerationIDs)
+			}
 		}
 	}
 }
 
-// A boundary without a UUID falls back to its timestamp for its id; the same
-// key keeps a re-read at a later SessionEnd from sending it twice.
-func TestProcess_BoundaryWithoutUUIDIsExportedOnce(t *testing.T) {
-	noUUID := `{"type":"system","subtype":"compact_boundary","sessionId":"sess-c","timestamp":"2026-06-01T10:02:00Z","version":"2.1.0","compactMetadata":{"trigger":"manual"}}`
-	lines, _, titles := readCompactionFixture(t, compactAssistant1, noUUID)
-	st := &state.Session{}
-	first, _ := Process(lines, st, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
-	if len(first) != 2 || !IsCompaction(first[1]) {
-		t.Fatalf("first SessionEnd: got %d generations", len(first))
+// A boundary without a UUID falls back to its timestamp for its id, so two
+// of them are two compactions.
+func TestProcess_BoundariesWithoutUUIDGetDistinctIDs(t *testing.T) {
+	noUUID := func(ts string) string {
+		return `{"type":"system","subtype":"compact_boundary","sessionId":"sess-c","timestamp":"` + ts + `","version":"2.1.0","compactMetadata":{"trigger":"manual"}}`
 	}
-	again, _ := Process(nil, st, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
-	for _, g := range again {
-		if IsCompaction(g) {
-			t.Fatal("UUID-less compaction exported twice")
-		}
+	lines, _, titles := readCompactionFixture(t, compactAssistant1, noUUID("2026-06-01T10:02:00Z"), noUUID("2026-06-01T10:03:00Z"))
+	gens, _ := Process(lines, &state.Session{}, Options{SessionID: "sess-c", Titles: titles, TrailingCompactions: true}, nil)
+	if len(gens) != 3 || !IsCompaction(gens[1]) || !IsCompaction(gens[2]) {
+		t.Fatalf("got %d generations, want a turn and two compactions", len(gens))
 	}
-}
-
-// Forked or resumed desktop transcripts can carry another session's id on
-// their lines. The turn after a compaction exported in an earlier run still
-// names it, whatever session id the hook reports.
-func TestProcess_TurnAfterCompactionWhenLinesCarryAnotherSessionID(t *testing.T) {
-	const (
-		nextPrompt    = `{"type":"user","uuid":"u4","sessionId":"sess-c","timestamp":"2026-06-01T10:03:00Z","message":{"role":"user","content":"Go on with the Birke chapter"}}`
-		nextAssistant = `{"type":"assistant","uuid":"a3","sessionId":"sess-c","timestamp":"2026-06-01T10:03:10Z","version":"2.1.0","requestId":"req-3","message":{"model":"claude-sonnet-5-5","id":"msg-3","content":[{"type":"text","text":"Written."}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}}`
-	)
-	lines, _, titles := readCompactionFixture(t, compactAssistant1, manualBoundary, manualSummary, manualCommand, nextPrompt, nextAssistant)
-	split := slices.IndexFunc(lines, func(l transcript.Line) bool { return l.UUID == "u4" })
-	st := &state.Session{}
-	opts := Options{SessionID: "hook-session", Titles: titles, TrailingCompactions: true}
-	first, _ := Process(lines[:split], st, opts, nil)
-	if len(first) != 2 || !IsCompaction(first[1]) {
-		t.Fatalf("first run: got %d generations", len(first))
-	}
-	opts.TrailingCompactions = false
-	second, _ := Process(lines[split:], st, opts, nil)
-	if len(second) != 1 || len(second[0].ParentGenerationIDs) != 1 || second[0].ParentGenerationIDs[0] != first[1].ID {
-		t.Fatalf("turn after the compaction has parents %v, want [%s]", second[0].ParentGenerationIDs, first[1].ID)
+	if gens[1].ID == gens[2].ID {
+		t.Errorf("both UUID-less compactions got ID %s", gens[1].ID)
 	}
 }
 
