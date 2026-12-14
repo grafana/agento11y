@@ -42,6 +42,10 @@ type compactionPlan struct {
 // recordCompaction is emit.Record; tests replace it to make one export fail.
 var recordCompaction = emit.Record
 
+// liveScanOptions is transcript.LiveCompactionScanOptions; tests shrink its
+// byte caps so small files stand for a long transcript.
+var liveScanOptions = transcript.LiveCompactionScanOptions
+
 // Stop exports one piece and can look ahead for its parent. At sessionEnd
 // only the time budget limits how many pieces can be exported.
 const (
@@ -126,7 +130,7 @@ func scanCompactions(path string, session *fragment.Session, mode agento11y.Cont
 	if session.CompactionScan != nil {
 		scan = *session.CompactionScan
 	}
-	opts := transcript.LiveCompactionScanOptions(mode != agento11y.ContentCaptureModeMetadataOnly)
+	opts := liveScanOptions(mode != agento11y.ContentCaptureModeMetadataOnly)
 	opts.Deadline = time.Now().Add(scanBudget)
 	resume := scan
 	exported := make(map[string]bool, len(session.ExportedCompactions))
@@ -391,8 +395,8 @@ func carriedSession(s *fragment.Session, scan *transcript.CompactionScan, sent [
 // plugins/copilot/hooks.json). The compaction export at sessionEnd, from the
 // scan to the last shutdown, ends within sessionEndBudget, and the export and
 // flushes leave sessionEndCleanupReserve of it for the shutdowns. The rest of
-// the 10 seconds is for saving the state.
-const (
+// the 10 seconds is for saving the state. Vars so tests can shrink them.
+var (
 	sessionEndBudget         = 7 * time.Second
 	sessionEndCleanupReserve = 2 * time.Second
 )

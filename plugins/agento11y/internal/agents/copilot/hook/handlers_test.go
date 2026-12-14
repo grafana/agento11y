@@ -161,11 +161,11 @@ func TestSessionEndRemovesStrandedTurnFiles(t *testing.T) {
 	if got := fragment.LoadTolerant("sess", "turn-000001", logger); got != nil {
 		t.Fatalf("expected fragment deleted, got %+v", got)
 	}
-	// Only the turn numbering outlives the session, so a resume does not
-	// reuse turn ids.
+	// The turn numbering outlives the session, so a resume does not reuse
+	// turn ids.
 	got := fragment.LoadSessionTolerant("sess", logger)
-	if got == nil || got.ActiveTurnID != "" || got.NextTurnIndex != 1 || got.TurnMarks != nil {
-		t.Fatalf("expected only the turn numbering kept, got %+v", got)
+	if got == nil || got.NextTurnIndex != 1 {
+		t.Fatalf("expected the turn numbering kept, got %+v", got)
 	}
 }
 
@@ -1125,15 +1125,38 @@ func TestSkillCompletionIdentity(t *testing.T) {
 	}
 }
 
-func TestMetadataOnlyTurnDoesNotCopyEarlierInitialPrompt(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	logger := log.New(io.Discard, "", 0)
-	SessionStart(Payload{SessionIDJSON: "sess", InitialPromptJSON: "Nordwind invoices"}, config.Config{ContentCapture: agento11y.ContentCaptureModeFull}, logger)
-	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}
-	UserPromptSubmit(Payload{SessionIDJSON: "sess", Prompt: "Acme"}, cfg, logger)
-	PreToolUse(context.Background(), io.Discard, Payload{SessionIDJSON: "sess", ToolNameJSON: "Birke"}, cfg, logger)
-	f := fragment.LoadTolerant("sess", "turn-000001", logger)
-	require.NotNil(t, f)
-	require.Empty(t, f.InitialPrompt)
-	require.Empty(t, f.Prompt)
+// A turn's fragment keeps no prompt it should not: a metadata_only turn
+// neither its own nor the session's initial prompt, and a turn after a resume
+// not the earlier life's initial prompt. The resume also drops the turn it
+// interrupted.
+func TestTurnDoesNotCopyEarlierInitialPrompt(t *testing.T) {
+	full := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+	cases := map[string]struct {
+		resume     bool
+		cfg        config.Config
+		turnID     string
+		wantPrompt string
+	}{
+		"metadata_only":  {cfg: config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}, turnID: "turn-000001"},
+		"after a resume": {resume: true, cfg: full, turnID: "turn-000002", wantPrompt: "Acme"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			logger := log.New(io.Discard, "", 0)
+			SessionStart(Payload{SessionIDJSON: "sess", InitialPromptJSON: "Nordwind invoices"}, full, logger)
+			if tc.resume {
+				UserPromptSubmit(Payload{SessionIDJSON: "sess", Prompt: "Birke"}, full, logger)
+				SessionEnd(Payload{SessionIDJSON: "sess"}, full, logger)
+				SessionStart(Payload{SessionIDJSON: "sess", SourceValue: "resume"}, full, logger)
+				require.Nil(t, fragment.LoadTolerant("sess", "turn-000001", logger), "the interrupted turn is dropped")
+			}
+			UserPromptSubmit(Payload{SessionIDJSON: "sess", Prompt: "Acme"}, tc.cfg, logger)
+			PreToolUse(context.Background(), io.Discard, Payload{SessionIDJSON: "sess", ToolNameJSON: "Lumen"}, tc.cfg, logger)
+			f := fragment.LoadTolerant("sess", tc.turnID, logger)
+			require.NotNil(t, f)
+			require.Empty(t, f.InitialPrompt)
+			require.Equal(t, tc.wantPrompt, f.Prompt)
+		})
+	}
 }

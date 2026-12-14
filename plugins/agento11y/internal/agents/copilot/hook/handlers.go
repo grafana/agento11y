@@ -32,9 +32,12 @@ import (
 const (
 	otelInstrumentationName = "agento11y.copilot"
 	stopExportTimeout       = 20 * time.Second
-	transcriptRetryWindow   = 1500 * time.Millisecond
 	transcriptRetryInterval = 100 * time.Millisecond
 )
+
+// transcriptRetryWindow is how long Stop waits for the turn's assistant
+// message to reach the transcript. A var so tests can skip the wait.
+var transcriptRetryWindow = 1500 * time.Millisecond
 
 var (
 	loadFragment   = fragment.LoadTolerant

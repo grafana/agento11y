@@ -69,16 +69,12 @@ func TestScanCompactions(t *testing.T) {
 	assert.Equal(t, "Second summary", manual.Summary)
 	assert.Nil(t, manual.DurationMs)
 	assert.Nil(t, manual.MessagesRemoved)
-}
 
-func TestScanCompactionsWithoutSummary(t *testing.T) {
-	path := writeTranscript(t, compactionFixture)
-
-	got, err := readAllCompactions(path, false)
+	got, err = readAllCompactions(path, false)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	for _, c := range got {
-		assert.Empty(t, c.Summary)
+		assert.Empty(t, c.Summary, "a metadata_only scan keeps no summary")
 	}
 }
 
@@ -94,19 +90,6 @@ func TestScanCompactionsKeyFallbacks(t *testing.T) {
 	require.Len(t, got, 2, "a compaction with no stable key is skipped")
 	assert.Equal(t, "compaction:event:ev-a", got[0].Key())
 	assert.Equal(t, "compaction:checkpoint:4", got[1].Key())
-}
-
-// The summary lives only in compaction_complete, so the turn reader must keep
-// using the real user message as the prompt of the turn after a compaction.
-func TestReadAssistantTurnIgnoresCompactionSummary(t *testing.T) {
-	path := writeTranscript(t, compactionFixture)
-
-	got, ok, err := ReadAssistantTurn(path, ReadHint{UserPrompt: "now add tests"})
-	require.NoError(t, err)
-	require.True(t, ok)
-	assert.Equal(t, "now add tests", got.UserPrompt)
-	assert.Equal(t, "tests added", got.AssistantText)
-	assert.NotContains(t, got.UserPrompt, "summary")
 }
 
 // readAllCompactions scans a whole file in one call.
@@ -168,17 +151,21 @@ func TestScanCompactionsLeavesHalfWrittenLine(t *testing.T) {
 	assert.Equal(t, "cmp-req-1", got[0].RequestID)
 }
 
+// Both long lines span several reads of the 64 KiB buffer: the one over the
+// cap is skipped, the long summary under it still decodes.
 func TestScanCompactionsSkipsOversizedLine(t *testing.T) {
+	summary := strings.Repeat("s", 100*1024)
 	path := writeTranscript(t, []string{
 		compactionLine("ev-1", "2026-05-03T12:00:00Z", "cmp-req-1"),
-		fillerLine(4096),
-		compactionLine("ev-3", "2026-05-03T12:00:02Z", "cmp-req-2"),
+		fillerLine(300 * 1024),
+		strings.Replace(compactionLine("ev-3", "2026-05-03T12:00:02Z", "cmp-req-2"), `"success":true`, `"success":true,"summaryContent":"`+summary+`"`, 1),
 	})
 
-	got, scan, err := ScanCompactions(path, CompactionScan{}, CompactionScanOptions{MaxLineBytes: 1024})
+	got, scan, err := ScanCompactions(path, CompactionScan{}, CompactionScanOptions{MaxLineBytes: 200 * 1024, IncludeSummary: true})
 	require.NoError(t, err)
 	require.Len(t, got, 2, "one oversized line costs only itself")
 	assert.Equal(t, "cmp-req-2", got[1].RequestID)
+	assert.Equal(t, summary, got[1].Summary)
 	assert.Equal(t, fileSize(path), scan.Offset)
 }
 

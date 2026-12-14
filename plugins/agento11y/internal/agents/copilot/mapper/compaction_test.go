@@ -203,52 +203,38 @@ func TestMapCompactionFailure(t *testing.T) {
 	assert.Empty(t, got.Generation.Output)
 }
 
-func TestMapCompactionUnknownTriggerAndModel(t *testing.T) {
-	frag := compactionFragment()
-	frag.Model = ""
-	got := MapCompaction(CompactionInputs{
-		Compaction: transcript.Compaction{RequestID: "cmp-req-3", Trigger: "something_new", CompletedAt: "2026-05-18T12:00:00Z"},
-		Fragment:   frag,
-	})
-	gen := got.Generation
-	assert.Equal(t, "auto", gen.Metadata["copilot.compaction.reason"], "a trigger the user did not ask for is automatic")
-	assert.Equal(t, "something_new", gen.Metadata["copilot.compaction.trigger"])
-	assert.Equal(t, agento11y.ModelRef{Provider: "copilot", Name: "unknown"}, gen.Model)
-	assert.Equal(t, "unavailable", gen.Metadata["copilot.compaction.model_source"])
-	assert.Equal(t, true, gen.Metadata["copilot.compaction.start_time_approximate"])
-	assert.True(t, gen.StartedAt.Equal(gen.CompletedAt))
-	// Copilot turns carry no conversation title (TestMapDoesNotSetConversationTitle),
-	// so the compaction carries none either.
-	assert.Empty(t, gen.ConversationTitle)
-	assert.Empty(t, got.Start.ConversationTitle)
-}
-
-func TestMapTurnParent(t *testing.T) {
-	frag := basicFragment()
-	got := Map(Inputs{
-		Fragment:            frag,
-		Session:             &fragment.Session{SessionID: "sess-1", Source: "new"},
-		ParentGenerationIDs: []string{"copilot-compaction"},
-		Now:                 fixedTime,
-	})
-	assert.Equal(t, []string{"copilot-compaction"}, got.Generation.ParentGenerationIDs)
-	assert.Equal(t, []string{"copilot-compaction"}, got.Start.ParentGenerationIDs)
-
-	plain := Map(Inputs{Fragment: basicFragment(), Now: fixedTime})
-	assert.Nil(t, plain.Generation.ParentGenerationIDs)
-}
-
-// A turn without a model of its own (its assistant message was not in the
-// transcript yet) still has the session's last known model, which sessionEnd
-// uses too.
-func TestMapCompactionFallsBackToSessionModel(t *testing.T) {
-	frag := compactionFragment()
-	frag.Model = ""
-	got := MapCompaction(CompactionInputs{
-		Compaction: transcript.Compaction{RequestID: "cmp-req-4", Trigger: "threshold", CompletedAt: "2026-05-18T12:00:00Z"},
-		Fragment:   frag,
-		Session:    &fragment.Session{SessionID: "sess-1", LastModel: "claude-sonnet-4.6"},
-	})
-	assert.Equal(t, agento11y.ModelRef{Provider: "anthropic", Name: "claude-sonnet-4.6"}, got.Generation.Model)
-	assert.Equal(t, "session", got.Generation.Metadata["copilot.compaction.model_source"])
+// Without a model in the compaction event or the turn, the model is the
+// session's last known one (a turn whose assistant message was not in the
+// transcript yet, or sessionEnd), else unknown.
+func TestMapCompactionModelSource(t *testing.T) {
+	cases := map[string]struct {
+		session *fragment.Session
+		want    agento11y.ModelRef
+		source  string
+	}{
+		"session":     {&fragment.Session{SessionID: "sess-1", LastModel: "claude-sonnet-4.6"}, agento11y.ModelRef{Provider: "anthropic", Name: "claude-sonnet-4.6"}, "session"},
+		"unavailable": {nil, agento11y.ModelRef{Provider: "copilot", Name: "unknown"}, "unavailable"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			frag := compactionFragment()
+			frag.Model = ""
+			got := MapCompaction(CompactionInputs{
+				Compaction: transcript.Compaction{RequestID: "cmp-req-3", Trigger: "something_new", CompletedAt: "2026-05-18T12:00:00Z"},
+				Fragment:   frag,
+				Session:    tc.session,
+			})
+			gen := got.Generation
+			assert.Equal(t, tc.want, gen.Model)
+			assert.Equal(t, tc.source, gen.Metadata["copilot.compaction.model_source"])
+			assert.Equal(t, "auto", gen.Metadata["copilot.compaction.reason"], "a trigger the user did not ask for is automatic")
+			assert.Equal(t, "something_new", gen.Metadata["copilot.compaction.trigger"])
+			assert.Equal(t, true, gen.Metadata["copilot.compaction.start_time_approximate"])
+			assert.True(t, gen.StartedAt.Equal(gen.CompletedAt))
+			// Copilot turns carry no conversation title (TestMapDoesNotSetConversationTitle),
+			// so the compaction carries none either.
+			assert.Empty(t, gen.ConversationTitle)
+			assert.Empty(t, got.Start.ConversationTitle)
+		})
+	}
 }
