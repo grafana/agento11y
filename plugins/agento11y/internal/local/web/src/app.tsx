@@ -15,7 +15,6 @@ import {
   chartBucketMs,
   DEFAULT_TIME_RANGE,
   LIST_PAGE_SIZE,
-  requestWindow,
   TIME_RANGES,
   TOKEN_SERIES,
   timeRangeOption,
@@ -73,6 +72,7 @@ import type {
   SkillsToolsMetricsResponse,
   ThemePreference,
   TokenBucketKey,
+  TokenChartStatus,
   TokenUsagePoint,
   TokenUsageResponse,
 } from './types';
@@ -195,6 +195,50 @@ function sessionRequestParams(scope: SessionScope, now: number): URLSearchParams
   return params;
 }
 
+// tokenRequestParams derives the chart query from the cycle's shared session
+// query, so the chart reads the same bounds, workspace and facets as the rows
+// and totals. The chart omits the tool or skill identity: it shows usage
+// across the workspace and range, not usage attributed to one execution.
+function tokenRequestParams(sessionParams: URLSearchParams): URLSearchParams {
+  const params = new URLSearchParams(sessionParams);
+  params.delete('limit');
+  params.delete('tool');
+  params.delete('skill');
+  const since = Date.parse(params.get('since') || '');
+  const before = Date.parse(params.get('before') || '');
+  if (Number.isFinite(since) && Number.isFinite(before) && since < before) {
+    params.set('interval', String(Math.round(chartBucketMs(before - since) / 1000)));
+  }
+  return params;
+}
+
+// SessionRequest is one load or refresh cycle: the query every Sessions
+// request shares, the clock reading it was built from, and the scope key the
+// responses belong to.
+interface SessionRequest {
+  params: URLSearchParams;
+  now: number;
+  scope: string;
+}
+
+const SESSION_FACET_PARAMS = ['agent', 'model', 'status', 'subagents'];
+
+function sessionRequest(scope: SessionScope): SessionRequest {
+  const now = Date.now();
+  return { params: sessionRequestParams(scope, now), now, scope: sessionRequestParams(scope, 0).toString() };
+}
+
+// TokenChartState ties the chart's points to the request that produced them.
+// requestedAt anchors the chart grid, so a render after the clock crosses a
+// bucket boundary still shows the window the server counted.
+interface TokenChartState {
+  scope: string;
+  status: TokenChartStatus;
+  points: TokenUsagePoint[];
+  intervalMs: number;
+  requestedAt: number | null;
+}
+
 interface SessionConfirmation {
   scope: string;
   supported: boolean;
@@ -239,8 +283,7 @@ export function App() {
   // the list's page and range bounds. The list itself is range-scoped,
   // so only this count distinguishes an empty store from a quiet range.
   const [storeCount, setStoreCount] = useState<number | null>(null);
-  const [tokenPoints, setTokenPoints] = useState<TokenUsagePoint[]>([]);
-  const [tokenIntervalMs, setTokenIntervalMs] = useState(0);
+  const [tokenChart, setTokenChart] = useState<TokenChartState | null>(null);
   const [loadingList, setLoadingList] = useState(true);
   const [errList, setErrList] = useState<string | null>(null);
   // Session headline numbers come from the conversation-metrics aggregate for
@@ -532,15 +575,16 @@ export function App() {
   // response lands.
   // Exclude refresh timestamps from the scope key so refreshes keep visible data.
   // Scope changes hide stale data before effects run.
-  const sessionScopeKey = sessionRequestParams(
-    {
+  const sessionScope = useMemo<SessionScope>(
+    () => ({
       timeRange,
       executionSessionFilters,
       workspace,
       facets: { agent: agentFilter, model: modelFilter, status: statusFilter },
-    },
-    0,
-  ).toString();
+    }),
+    [timeRange, executionSessionFilters, workspace, agentFilter, modelFilter, statusFilter],
+  );
+  const sessionScopeKey = sessionRequestParams(sessionScope, 0).toString();
   const skillScope = executionSessionFilters?.kind === 'skill';
   const skillScopeConfirmed =
     !skillScope ||
@@ -557,7 +601,7 @@ export function App() {
   const sessionVerificationPending = !errList && !errSessionMetrics && !skillScopeUnsupported;
   const listSeqRef = useRef(0);
   const fetchList = useCallback(
-    (reset = false) => {
+    (params: URLSearchParams, reset = false) => {
       const seq = ++listSeqRef.current;
       setLoadingList(true);
       setErrList(null);
@@ -567,15 +611,6 @@ export function App() {
         setListConfirmation(null);
         setWorkspaceFacetScope(null);
       }
-      const params = sessionRequestParams(
-        {
-          timeRange,
-          executionSessionFilters,
-          workspace,
-          facets: { agent: agentFilter, model: modelFilter, status: statusFilter },
-        },
-        Date.now(),
-      );
       if (params.has('workspace')) {
         const facetParams = new URLSearchParams(params);
         facetParams.delete('workspace');
@@ -618,7 +653,7 @@ export function App() {
           setLoadingList(false);
         });
     },
-    [timeRange, executionSessionFilters, workspace, agentFilter, modelFilter, statusFilter, sessionScopeKey],
+    [sessionScopeKey],
   );
 
   // fetchSessionMetrics is what makes the Sessions headline numbers exact:
@@ -628,7 +663,7 @@ export function App() {
   // list request selected, including the ones its page could not hold.
   const sessionMetricsSeqRef = useRef(0);
   const fetchSessionMetrics = useCallback(
-    (reset = false) => {
+    (params: URLSearchParams, reset = false) => {
       const seq = ++sessionMetricsSeqRef.current;
       setLoadingSessionMetrics(true);
       setErrSessionMetrics(null);
@@ -637,15 +672,6 @@ export function App() {
         setSessionMatched(null);
         setMetricsConfirmation(null);
       }
-      const params = sessionRequestParams(
-        {
-          timeRange,
-          executionSessionFilters,
-          workspace,
-          facets: { agent: agentFilter, model: modelFilter, status: statusFilter },
-        },
-        Date.now(),
-      );
       return fetch(`/api/v1/metrics/conversations?${params}`)
         .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
         .then((body: ConversationMetricsResponse) => {
@@ -672,64 +698,60 @@ export function App() {
           setLoadingSessionMetrics(false);
         });
     },
-    [timeRange, executionSessionFilters, workspace, agentFilter, modelFilter, statusFilter, sessionScopeKey],
+    [sessionScopeKey],
   );
 
   // Token points back the usage chart. The server aggregates them per
   // bucket and model over the requested range, so the payload follows
-  // the number of bars, not the number of generations. A failure here is
-  // swallowed: the chart is supplementary, and a hiccup shouldn't surface
-  // an error banner over the conversation list.
+  // the number of bars, not the number of generations. A failure leaves the
+  // list and totals in place.
   //
-  // The response is range-specific, and this runs from mount, an SSE
-  // flush, the 60s backstop and a range change. It therefore carries the
-  // same sequence guard as fetchList: a slow response for the previous
-  // range must not replace a fast one for the current range.
+  // This runs from mount, an SSE flush, the 60s backstop and every scope
+  // change. Only the latest request may fill the chart or report a failure,
+  // and the points render only while their scope is the active one.
   const tokenSeqRef = useRef(0);
-  const fetchTokens = useCallback(
-    (reset = false) => {
-      const seq = ++tokenSeqRef.current;
-      // As with the list, a range change invalidates the points and the
-      // interval they were aggregated on. Clearing them keeps a narrower
-      // window's chart from reading as the new range's usage, which a
-      // swallowed failure would otherwise leave in place until the next
-      // flush or backstop.
-      if (reset) {
-        setTokenPoints([]);
-        setTokenIntervalMs(0);
-      }
-      const w = requestWindow(timeRange, LIST_PAGE_SIZE);
-      const params = new URLSearchParams();
-      if (executionSessionFilters) {
-        if (executionSessionFilters.since) params.set('since', executionSessionFilters.since);
-        if (executionSessionFilters.before) params.set('before', executionSessionFilters.before);
-        if (executionSessionFilters.workspace != null) params.set('workspace', executionSessionFilters.workspace);
-        const since = executionSessionFilters.since ? Date.parse(executionSessionFilters.since) : Number.NaN;
-        const before = executionSessionFilters.before ? Date.parse(executionSessionFilters.before) : Number.NaN;
-        if (Number.isFinite(since) && Number.isFinite(before) && since < before) {
-          params.set('interval', String(Math.round(chartBucketMs(before - since) / 1000)));
-        }
-      } else {
-        if (w.since) params.set('since', w.since);
-        if (w.intervalSec) params.set('interval', String(w.intervalSec));
-        if (workspace != null) params.set('workspace', workspace);
-      }
-      const query = params.toString();
-      return fetch(`/api/v1/metrics/tokens${query ? `?${query}` : ''}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((body: TokenUsageResponse | null) => {
-          if (!body || tokenSeqRef.current !== seq) return;
-          setTokenPoints(body.points || []);
-          // The chart never draws a bar finer than the width the server
-          // aggregated on, so read it back instead of assuming the
-          // requested one ("All" requests none).
-          const seconds = Number(body.interval_seconds);
-          setTokenIntervalMs(Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0);
-        })
-        .catch(() => {});
-    },
-    [timeRange, executionSessionFilters, workspace],
-  );
+  const fetchTokens = useCallback((request: SessionRequest, reset = false) => {
+    const seq = ++tokenSeqRef.current;
+    // A scope change invalidates the points and the interval they were
+    // aggregated on. A refresh in the same scope keeps them until the
+    // response replaces them.
+    setTokenChart((prev) =>
+      reset || prev?.scope !== request.scope
+        ? { scope: request.scope, status: 'loading', points: [], intervalMs: 0, requestedAt: null }
+        : prev,
+    );
+    const query = tokenRequestParams(request.params).toString();
+    return fetch(`/api/v1/metrics/tokens${query ? `?${query}` : ''}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((body: TokenUsageResponse) => {
+        if (tokenSeqRef.current !== seq) return;
+        // An older receiver ignores the session filters and returns the
+        // whole workspace, which would read as the filtered usage.
+        const unverified =
+          body?.session_facets_applied !== true && SESSION_FACET_PARAMS.some((key) => request.params.has(key));
+        // The chart never draws a bar finer than the width the server
+        // aggregated on, so read it back instead of assuming the
+        // requested one ("All" requests none).
+        const seconds = Number(body?.interval_seconds);
+        setTokenChart({
+          scope: request.scope,
+          status: unverified ? 'unsupported' : 'ready',
+          points: unverified ? [] : body?.points || [],
+          intervalMs: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0,
+          requestedAt: request.now,
+        });
+      })
+      .catch(() => {
+        if (tokenSeqRef.current !== seq) return;
+        // A failed refresh keeps the points it would have replaced.
+        setTokenChart((prev) =>
+          prev?.scope === request.scope && prev.status === 'ready'
+            ? prev
+            : { scope: request.scope, status: 'error', points: [], intervalMs: 0, requestedAt: null },
+        );
+      });
+  }, []);
+  const tokenChartVisible = tokenChart?.scope === sessionScopeKey ? tokenChart : null;
 
   const analyticsSeqRef = useRef(0);
   const analyticsAgentOptionsScopeRef = useRef('');
@@ -1126,21 +1148,36 @@ export function App() {
       return;
     }
     refreshInFlightRef.current = true;
-    Promise.all([fetchList(), fetchTokens(), fetchSessionMetrics()]).finally(() => {
+    const request = sessionRequest(sessionScope);
+    Promise.all([fetchList(request.params), fetchTokens(request), fetchSessionMetrics(request.params)]).finally(() => {
       refreshInFlightRef.current = false;
       if (!refreshDirtyRef.current) return;
       refreshDirtyRef.current = false;
       refreshAllRef.current?.();
     });
-  }, [fetchList, fetchTokens, fetchSessionMetrics]);
+  }, [sessionScope, fetchList, fetchTokens, fetchSessionMetrics]);
 
-  // Arm Sessions metrics only while the Sessions view is active. Analytics
-  // uses separate totals. An SSE flush can still update Sessions metrics while
-  // a conversation is open; the 60-second list backstop cannot.
+  // One load sends the list, token and totals requests with one query built
+  // from one clock reading, so all three count the same [since, before)
+  // window. A scope change resets the rows and the chart. Entering Sessions
+  // reloads all three without the reset, because the totals are armed only
+  // while the Sessions view is active: Analytics uses separate totals. An SSE
+  // flush can still update Sessions metrics while a conversation is open; the
+  // 60-second list backstop cannot.
   const conversationsActive = view === 'conversations';
+  const loadedSessionScopeRef = useRef<string | null>(null);
   useEffect(() => {
-    if (conversationsActive) fetchSessionMetrics(true);
-  }, [conversationsActive, fetchSessionMetrics]);
+    const scopeChanged = loadedSessionScopeRef.current !== sessionScopeKey;
+    loadedSessionScopeRef.current = sessionScopeKey;
+    if (!scopeChanged && !conversationsActive) return;
+    // The chart's model selector inspects one scope; a new scope starts
+    // from all models.
+    if (scopeChanged) setTokenModel('all');
+    const request = sessionRequest(sessionScope);
+    fetchList(request.params, scopeChanged);
+    fetchTokens(request, scopeChanged);
+    if (conversationsActive) fetchSessionMetrics(request.params, true);
+  }, [sessionScope, sessionScopeKey, conversationsActive, fetchList, fetchTokens, fetchSessionMetrics]);
 
   // fetchDetailCore is the shared fetch body for both an explicit
   // open (quiet=false: shows a spinner and clears stale content) and
@@ -1191,17 +1228,6 @@ export function App() {
   }, []);
   const fetchDetail = useCallback((id: string) => fetchDetailCore(id, false), [fetchDetailCore]);
   const quietRefreshDetail = useCallback((id: string) => fetchDetailCore(id, true), [fetchDetailCore]);
-
-  // Reset list rows and token points only when each request's scope changes.
-  // Token metrics do not use the agent, model, or status facets, so facet
-  // changes must not clear or refetch the chart.
-  useEffect(() => {
-    fetchList(true);
-  }, [fetchList]);
-
-  useEffect(() => {
-    fetchTokens(true);
-  }, [fetchTokens]);
 
   useEffect(() => {
     if (view !== 'analytics' || analyticsTab !== 'overview') return;
@@ -1737,8 +1763,10 @@ export function App() {
             metricsLoading={loadingSessionMetrics || (!sessionMetricsVisible && sessionVerificationPending)}
             unsupported={skillScopeUnsupported}
             metricsError={errSessionMetrics}
-            tokenPoints={tokenPoints}
-            tokenIntervalMs={tokenIntervalMs}
+            tokenPoints={tokenChartVisible?.points ?? []}
+            tokenIntervalMs={tokenChartVisible?.intervalMs ?? 0}
+            tokenRequestedAt={tokenChartVisible?.requestedAt ?? null}
+            tokenStatus={tokenChartVisible?.status ?? 'loading'}
             loading={loadingList || (!sessionRowsVisible && sessionVerificationPending)}
             error={errList}
             query={query}

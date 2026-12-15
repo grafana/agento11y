@@ -226,9 +226,14 @@ export interface TokenUsagePoint extends TokenBuckets {
   calls: number;
 }
 
+/** Whether the Sessions token chart holds data for the active filters. */
+export type TokenChartStatus = 'loading' | 'ready' | 'unsupported' | 'error';
+
 export interface TokenUsageResponse {
   points: TokenUsagePoint[];
   interval_seconds: number;
+  /** Set by receivers that filter points by agent, model, status and subagents. */
+  session_facets_applied?: boolean;
 }
 
 export interface ToolAnalyticsTotals {

@@ -1393,10 +1393,15 @@ func (s *Server) handleSearchCapabilities(w http.ResponseWriter, _ *http.Request
 // range and ?interval= sets the bucket width in seconds; when the client
 // omits the interval the server derives one from the span it found and
 // reports it as interval_seconds, which the viewer widens its bars to so a
-// server bucket never straddles two of them. An empty store returns an
-// empty array, never null.
+// server bucket never straddles two of them. ?agent=, ?model=, ?status= and
+// ?subagents= select sessions as the conversation endpoints do. An empty
+// store returns an empty array, never null.
 func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	since, before, workspace, ok := metricsPeriodParams(w, r)
+	if !ok {
+		return
+	}
+	facets, ok := conversationFacetParams(w, r)
 	if !ok {
 		return
 	}
@@ -1411,7 +1416,7 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	points, used, err := s.storage.TokenUsagePoints(r.Context(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: workspace, Interval: interval,
-		Agent: r.URL.Query().Get("agent"),
+		Agent: facets.Agent, Model: facets.Model, Status: facets.Status, MinSubagents: facets.MinSubagents,
 	})
 	if err != nil {
 		s.logger.Printf("local: token metrics: %v", err)
@@ -1421,9 +1426,13 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	if points == nil {
 		points = []TokenUsagePoint{}
 	}
+	// session_facets_applied tells the viewer this receiver filtered the
+	// points by agent, model, status and subagents. An older receiver
+	// ignores those parameters and omits the field.
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"points":           points,
-		"interval_seconds": int64(used.Seconds()),
+		"points":                 points,
+		"interval_seconds":       int64(used.Seconds()),
+		"session_facets_applied": true,
 	})
 	s.warmSummariesInBackground()
 }

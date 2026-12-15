@@ -629,6 +629,30 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 					assert.Equal(t, len(tc.want), got.MatchedConversations, path)
 				}
 			}
+
+			period := "since=2026-08-21T09:00:00Z&before=2026-08-21T11:00:00Z&" + tc.query
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/conversations?limit=1&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var metrics struct {
+				Aggregate ConversationMetricsAggregate `json:"aggregate"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &metrics)
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens?interval=60&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var tokens struct {
+				Points  []TokenUsagePoint `json:"points"`
+				Applied *bool             `json:"session_facets_applied"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &tokens)
+			require.NotNil(t, tokens.Applied, "the receiver confirms it applied the session filters")
+			assert.True(t, *tokens.Applied)
+			var total TokenBuckets
+			for _, p := range tokens.Points {
+				total = total.plus(p.TokenBuckets)
+			}
+			assert.Equal(t, metrics.Aggregate.TokenBuckets, total, "the chart sums to the totals for the same filters")
 		})
 	}
 
@@ -658,6 +682,9 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 			"/api/v1/conversations?subagents=-1",
 			"/api/v1/metrics/conversations?status=maybe",
 			"/api/v1/metrics/conversations?subagents=many",
+			"/api/v1/metrics/tokens?status=maybe",
+			"/api/v1/metrics/tokens?subagents=many",
+			"/api/v1/metrics/tokens?subagents=-1",
 		} {
 			rr := httptest.NewRecorder()
 			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, path, nil))
@@ -1759,7 +1786,7 @@ func TestServer_APITokenMetrics_EmptyStorage(t *testing.T) {
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, `{"interval_seconds":10,"points":[]}`, strings.TrimSpace(rr.Body.String()))
+	assert.Equal(t, `{"interval_seconds":10,"points":[],"session_facets_applied":true}`, strings.TrimSpace(rr.Body.String()))
 }
 
 // configPathFor returns the dotenv path newTestServer wired into the server,
