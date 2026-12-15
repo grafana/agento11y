@@ -15,6 +15,7 @@ It skips the span as `agent_span_without_model` and records its duration in `age
 - `cases`: independent runs, each producing exactly one INTERNAL span.
 - `id`: unique test name.
 - `start`: snake-case public start fields (`agent_name`, `agent_version`, `conversation_id`). Adapters map names to each language's API. Each case sets every field it lists explicitly, so no case depends on client configuration or context.
+- `paused_seconds`: optional time the run was paused waiting for a person. Adapters pass it to each language's paused-duration API, and the span carries it as `agento11y.agent_run.paused_duration` in seconds.
 - `error`: optional run error. The message is content, so it must not appear on the span: not as an attribute, an event, or the status description.
 - `span_name`: exact finished name.
 - `status`: `OK` for a run without an error, `ERROR` otherwise.
@@ -32,3 +33,4 @@ Each SDK also tests, outside this fixture:
 - A generation and a tool execution started inside the run are children of the run span and inherit its agent name, agent version, and conversation ID when they set none.
 - Without an explicit start field, the run reads the agent name, agent version, and conversation ID from the context, then from the client configuration, like a generation.
 - Ending a run twice records one span.
+- A paused duration of zero or less records no `agento11y.agent_run.paused_duration`, a later paused duration replaces an earlier one, and an explicit start time is the span's start.

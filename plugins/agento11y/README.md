@@ -182,6 +182,18 @@ Manage the app with `agento11y local start|open|status|stop|restart`. `agento11y
 
 A Go program can host the receiver in its own process with the `github.com/grafana/agento11y/plugins/agento11y/localreceiver` package. Then `agento11y local status` reports the PID of the program that hosts the receiver, and `agento11y local stop` asks that program to stop it.
 
+### Export or copy a session
+
+A session page has three ways to take text out of the app. They differ in what they include:
+
+| Action | What you get | Redaction |
+|--------|--------------|-----------|
+| **Export > Markdown transcript…** | `transcript.md` with each turn's prompt and the top-level agent's replies. It leaves out harness preambles, tool calls and results, reasoning, errors, media, subagent runs, the title and the session ID. | On by default. The app sends only the message strings to its own local receiver, which replaces known secrets and email addresses and returns them. The receiver does not log, store or forward them. Turn off **Redact known secrets and email addresses** to export the original text. |
+| **Export > Download JSON** | `<session-id>.json`, the full diagnostic record. It can include tool inputs, tool results and reasoning. | None. |
+| **Copy** beside a prompt or reply | The complete message, also when the page shows it clipped. A prompt is copied without its folded preamble, and a reply as its original Markdown. | None. |
+
+The Markdown dialog shows the exact file contents before you download it. The download is that preview, even if the session gets new turns while the dialog is open. Redaction only matches known secret formats and email addresses. It can miss names, paths, private code and other secrets, and it can also replace prose that looks like an address. Read the preview before you share the file.
+
 ### Forward to extra destinations
 
 The local daemon can forward each live payload to the existing connection from `config.env`, named `primary`, and up to three extra destinations (four total). `primary` is reserved, even when disabled. This applies only to daemon forwarding; direct export and `--no-local` are unchanged.
@@ -478,7 +490,7 @@ AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo
 
 A key already set in `AGENTO11Y_TAGS` wins, an unresolved value leaves its key off, and an unsupported name is logged and skipped. The allowlist does nothing while the switch is off. Because these are client tags, they arrive in Prometheus as `agento11y_tag_user`, `agento11y_tag_repo`, and `agento11y_tag_git_branch`.
 
-With both `repo` and `branch` enabled, Claude Code generations also carry a per-generation `git.pushes` tag. It lists the branches that generation's shell commands pushed, wherever the checkout is, as space-separated `owner/name:branch@sha` values. The commit after the `@` is empty when only the push output names the branch, or when the push may still have been running, as with a background command. Split a value at its first `:` and its last `@`, because a branch name can contain `@`. Agent Observability uses it to match a session to its pull requests. It is not a client tag, so it never becomes a metric label. The hook reads the pushed checkouts from files when the turn ends, following each push's refspec. Dry runs and pushes that delete branches or send tags are not listed. `agento11y history import` reads the recorded push output instead.
+With both `repo` and `branch` enabled, Claude Code, Codex and Grok Build generations also carry a per-generation `git.pushes` tag. It lists the branches that generation's shell commands pushed, wherever the checkout is, as space-separated `owner/name:branch@sha` values. The commit after the `@` is empty when only the push output names the branch, or when the push may still have been running, as with a background command. Split a value at its first `:` and its last `@`, because a branch name can contain `@`. Agent Observability uses it to match a session to its pull requests. It is not a client tag, so it never becomes a metric label. The Claude Code hook reads the pushed checkouts from files when the turn ends, and the Codex and Grok Build hooks as each command finishes, following each push's refspec. A Grok Build call without its own `cwd` is read only from an absolute `cd` in the command or from the push output. Dry runs and pushes that delete branches or send tags are not listed. `agento11y history import` reads the recorded push output instead, for Claude Code and Codex. Grok Build transcripts keep no tool output, so imported Grok Build sessions carry no `git.pushes`.
 
 `agento11y login` asks the same question. Choose On under "Automatic tags" and it opens a checklist of the three values, ticked to match the saved allowlist. A first run ticks all three. Login then writes the switch and the allowlist for you. Choosing Off sets the switch to false and deletes the allowlist.
 

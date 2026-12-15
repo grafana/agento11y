@@ -730,7 +730,7 @@ defer run.End()
 // Start the run's generations and tool executions with ctx.
 ```
 
-Call `run.SetCallError(err)` when the run fails. See [agent runs](../docs/concepts/agent-runs.md).
+If the run waits for a person, such as for an approval, record the wait with `run.SetPausedDuration(d)`; Agent Observability then also reports the run without the wait. Call `run.SetCallError(err)` when the run fails. See [agent runs](../docs/concepts/agent-runs.md).
 
 ## Embedding observability
 

@@ -1,6 +1,7 @@
 import { Markdown } from 'markdown-to-jsx';
 import type { CSSProperties, MutableRefObject, ReactNode, TableHTMLAttributes } from 'react';
 import { createContext, Fragment, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { CopyMessage, downloadFile, ExportAction } from './export-action';
 import { durationBetweenSeconds, formatDuration, formatTime, formatTokens, NO_VALUE } from './formatters';
 import { Notice } from './notices';
 import { resumeCommand, resumeUnavailableMessage } from './resume';
@@ -14,6 +15,7 @@ import type {
   GuardEvent,
   GuardEventsResponse,
   Message,
+  MessageRole,
   Part,
   PartKind,
   TokenBuckets,
@@ -144,6 +146,18 @@ function scanPreambleBlocks(source: string): PreambleScan {
 interface PreambleSplit {
   preamble: string;
   prompt: string;
+}
+
+/**
+ * The prompt a transcript export keeps: the text after any harness preamble,
+ * or nothing when the input is only preamble. The display rule differs: it
+ * shows a preamble-only input rather than an empty prompt.
+ */
+export function promptWithoutPreamble(text: string | null | undefined): string {
+  const source = String(text || '');
+  const scan = scanPreambleBlocks(source);
+  if (scan.tags.length === 0) return source;
+  return source.slice(scan.end).replace(/^\s+/, '');
 }
 
 export function splitPreamble(text: string | null | undefined): PreambleSplit {
@@ -576,6 +590,10 @@ interface TranscriptProseBlock {
   kind: 'prose';
   text: string;
   genId: string;
+  /** The output message's role; hosts can record text under another role. */
+  role: MessageRole;
+  /** The output message's position, which groups the parts of one reply. */
+  messageIndex: number;
 }
 
 interface TranscriptReasoningBlock {
@@ -679,7 +697,7 @@ function generationTranscriptBlocks(
     return work;
   };
 
-  for (const message of gen.output || []) {
+  for (const [messageIndex, message] of (gen.output || []).entries()) {
     for (const part of message.parts || []) {
       const kind = partKind(part);
       if (kind === 'tool_call' && part.tool_call) {
@@ -704,6 +722,8 @@ function generationTranscriptBlocks(
           kind: 'prose',
           text: part.text ?? '',
           genId: gen.generation_id,
+          role: message.role,
+          messageIndex,
         });
       } else if (kind === 'thinking' && (part.thinking || '').trim()) {
         sawReasoning = true;
@@ -1264,27 +1284,48 @@ function UserMessage({ turn }: UserMessageProps) {
           No user message content captured.
         </div>
       )}
-      {clamp && (
-        <button
-          type="button"
-          onClick={() => setFull((value) => !value)}
-          style={{
-            marginTop: 7,
-            padding: 0,
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--fg3)',
-            cursor: 'pointer',
-            fontSize: 11.5,
-          }}
-          onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg1)')}
-          onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg3)')}
-        >
-          {full ? 'Show less' : `Show full message · ${lineCount} lines`}
-        </button>
+      {split.prompt && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 14, marginTop: 7 }}>
+          {clamp && (
+            <button
+              type="button"
+              onClick={() => setFull((value) => !value)}
+              style={{
+                padding: 0,
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--fg3)',
+                cursor: 'pointer',
+                fontSize: 11.5,
+              }}
+              onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg1)')}
+              onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg3)')}
+            >
+              {full ? 'Show less' : `Show full message · ${lineCount} lines`}
+            </button>
+          )}
+          <CopyMessage text={split.prompt} label="Copy prompt" />
+        </div>
       )}
     </div>
   );
+}
+
+/**
+ * Maps the last prose block of each output message to the message's full
+ * text, so one copy control follows a reply that spans several parts.
+ */
+function proseMessageEnds(blocks: TranscriptBlock[]): Map<number, string> {
+  const groups = new Map<string, { last: number; texts: string[] }>();
+  blocks.forEach((block, index) => {
+    if (block.kind !== 'prose') return;
+    const key = `${block.genId}\u0000${block.messageIndex}`;
+    const group = groups.get(key) ?? { last: index, texts: [] };
+    group.last = index;
+    group.texts.push(block.text);
+    groups.set(key, group);
+  });
+  return new Map(Array.from(groups.values(), (group) => [group.last, group.texts.join('\n\n')]));
 }
 
 interface ProseBlockProps {
@@ -1970,6 +2011,7 @@ interface AgentBlockProps {
 }
 
 function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReasoning }: AgentBlockProps) {
+  const messageEnds = useMemo(() => proseMessageEnds(turn.blocks), [turn.blocks]);
   return (
     <div style={{ marginTop: 10, paddingBottom: 2 }}>
       <SpeakerLabel speaker="agent" />
@@ -1989,7 +2031,19 @@ function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReason
         </div>
       )}
       {turn.blocks.map((block, index) => {
-        if (block.kind === 'prose') return <ProseBlock key={`p${block.genId}-${index}`} text={block.text} />;
+        if (block.kind === 'prose') {
+          const copyText = messageEnds.get(index);
+          return (
+            <Fragment key={`p${block.genId}-${index}`}>
+              <ProseBlock text={block.text} />
+              {copyText != null && (
+                <div style={{ marginTop: -4, marginBottom: 12 }}>
+                  <CopyMessage text={copyText} label="Copy reply" />
+                </div>
+              )}
+            </Fragment>
+          );
+        }
         if (block.kind === 'reasoning') {
           return (
             <ReasoningBlock
@@ -2959,6 +3013,7 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
   // The list row can belong to a newer selection than the loaded detail for
   // one render, and only matching detail may supply a command.
   const resume = detail && detail.id === conv.id ? detail.resume : undefined;
+  const exportReady = !!detail && detail.id === conv.id && !loading && !error;
   const command = resumeCommand(resume);
   const resumeNoteId = useId();
   const resumeUnavailable =
@@ -3041,15 +3096,7 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
     whiteSpace: 'nowrap',
   };
   const onExport = () => {
-    const blob = new Blob([JSON.stringify({ ...conv, generations: steps }, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${conv.id}.json`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadFile(JSON.stringify({ ...conv, generations: steps }, null, 2), `${conv.id}.json`, 'application/json');
   };
   return (
     <ToolbarHeight.Provider value={toolbarH}>
@@ -3155,17 +3202,13 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
                 buttonStyle={buttonStyle}
               />
             )}
-            <button
-              type="button"
-              title="Download trace as JSON"
-              onClick={onExport}
-              style={buttonStyle}
-              onMouseEnter={(event) => (event.currentTarget.style.background = 'var(--action-hover)')}
-              onMouseLeave={(event) => (event.currentTarget.style.background = 'transparent')}
-            >
-              <Icon name="download" size={12} />
-              Export JSON
-            </button>
+            <ExportAction
+              conversationId={conv.id}
+              detail={exportReady ? detail : null}
+              ready={exportReady}
+              onDownloadJSON={onExport}
+              buttonStyle={buttonStyle}
+            />
           </div>
         </div>
         {resumeUnavailable && (

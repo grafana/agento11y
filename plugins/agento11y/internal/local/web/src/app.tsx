@@ -1572,6 +1572,12 @@ export function App() {
   const themeShortcutRef = useRef<ThemeShortcutState>({ prefix: '', at: 0 });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // A modal dialog owns the keyboard, even when focus has fallen back to
+      // the page: Cmd+K would navigate away from the session under review.
+      if (document.querySelector('dialog[open]')) {
+        themeShortcutRef.current.prefix = '';
+        return;
+      }
       if (themeShortcutToggles(e, themeShortcutRef.current)) {
         if ((view === 'settings' || view === 'security') && settingsThemePreview !== null) return;
         e.preventDefault();

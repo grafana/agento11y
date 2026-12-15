@@ -7,6 +7,7 @@ import { metricsResponse } from './fixtures';
 const A = '01a1b6bf-e6c8-7627-a64e-26fbc210f69f';
 const B = '9f3c2a10-4b7e-4d21-9c5a-0e8f6d1b2c3a';
 const COPIED = 'Command copied. Paste it into your terminal.';
+const REDACT = '/api/v1/transcripts:redact';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -47,6 +48,7 @@ class FakeEventSource {
 function installFetch(queues: Record<string, Promise<Response>[]>) {
   const fetchMock = vi.fn((input: string | URL | Request) => {
     const url = String(input);
+    if (url === REDACT) return queues[REDACT]?.shift() ?? new Promise<Response>(() => {});
     const prefix = '/api/v1/conversations/';
     if (url.startsWith(prefix)) {
       const id = decodeURIComponent(url.slice(prefix.length));
@@ -325,5 +327,104 @@ describe('resume command across detail requests', () => {
     await liveUpdate(fetchMock, A);
     await waitFor(() => expect(copiedShown()).toBe(false));
     expect(await copiedText(writeText)).toBe(command(A, '/work/moved'));
+  });
+});
+
+function transcriptDetail(id: string, turns: [string, string][]): ConversationDetail {
+  return {
+    id,
+    generations: turns.map(([prompt, reply], index) => ({
+      generation_id: `${id}-g${index}`,
+      agent_name: 'pi',
+      started_at: `2026-05-21T10:00:0${index * 2}Z`,
+      completed_at: `2026-05-21T10:00:0${index * 2 + 1}Z`,
+      duration_seconds: 1,
+      input_tokens: 0,
+      output_tokens: 0,
+      total_tokens: 0,
+      token_buckets: { fresh_input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 },
+      input: [{ role: 'user', parts: [{ kind: 'text', text: prompt }] }],
+      output: [{ role: 'assistant', parts: [{ kind: 'text', text: reply }] }],
+    })),
+  };
+}
+
+function redacted(...messages: string[]) {
+  return jsonResponse({ messages });
+}
+
+async function openMarkdown() {
+  const exportButton = await screen.findByRole('button', { name: 'Export' });
+  await waitFor(() => expect((exportButton as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(exportButton);
+  fireEvent.click(screen.getByRole('button', { name: 'Markdown transcript…' }));
+}
+
+function markdownPreview() {
+  return screen.queryByRole('textbox', { name: 'Markdown preview' }) as HTMLTextAreaElement | null;
+}
+
+describe('Markdown export across detail requests', () => {
+  it('keeps the reviewed preview and download when a live update adds a turn', async () => {
+    const fetchMock = installFetch({
+      [A]: [
+        Promise.resolve(jsonResponse(transcriptDetail(A, [['First prompt', 'First reply']]))),
+        Promise.resolve(
+          jsonResponse(
+            transcriptDetail(A, [
+              ['First prompt', 'First reply'],
+              ['Second prompt', 'Second reply'],
+            ]),
+          ),
+        ),
+      ],
+      [REDACT]: [Promise.resolve(redacted('First prompt', 'First reply'))],
+    });
+    const saved: Blob[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob) => {
+      saved.push(blob as Blob);
+      return 'blob:test';
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    await act(async () => {
+      render(<App />);
+    });
+    await openMarkdown();
+    await waitFor(() => expect(markdownPreview()).not.toBeNull());
+    const reviewed = markdownPreview()?.value ?? '';
+
+    await liveUpdate(fetchMock, A);
+    await waitFor(() => expect(screen.queryAllByText('Second prompt').length).toBeGreaterThan(0));
+    expect(markdownPreview()?.value).toBe(reviewed);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download Markdown' }));
+    expect(await saved[0]?.text()).toBe(reviewed);
+    expect(reviewed).not.toContain('Second');
+    const redactCalls = fetchMock.mock.calls.filter(([input]) => String(input) === REDACT);
+    expect(redactCalls).toHaveLength(1);
+  });
+
+  it('drops a redaction response that arrives after navigating to another session', async () => {
+    const late = deferred<Response>();
+    installFetch({
+      [A]: [Promise.resolve(jsonResponse(transcriptDetail(A, [['A prompt', 'A reply']])))],
+      [B]: [Promise.resolve(jsonResponse(transcriptDetail(B, [['B prompt', 'B reply']])))],
+      [REDACT]: [late.promise],
+    });
+    await act(async () => {
+      render(<App />);
+    });
+    await openMarkdown();
+    expect(document.querySelector('dialog[open]')).not.toBeNull();
+
+    navigate(B);
+    await waitFor(() => expect(screen.queryAllByText('B prompt').length).toBeGreaterThan(0));
+    await act(async () => {
+      late.resolve(redacted('A prompt', 'A reply'));
+    });
+
+    expect(document.querySelector('dialog')).toBeNull();
+    expect(screen.queryAllByText('A reply')).toHaveLength(0);
   });
 });

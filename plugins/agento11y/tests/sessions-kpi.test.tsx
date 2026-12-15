@@ -1,5 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
 import { chartBucketMs, ESTIMATED_COST_TOOLTIP } from '../internal/local/web/src/formatters';
 import type { ConversationSummary, ModelPrices, TokenBuckets } from '../internal/local/web/src/types';
@@ -693,5 +693,230 @@ describe('Sessions token chart states', () => {
     await waitFor(() => expect(chartModel().textContent).toContain('All models'));
     // The legend toggle is a view preference, not part of the scope.
     expect(screen.getByTitle('Show Input')).toBeTruthy();
+  });
+});
+
+class FakeEventSource {
+  static last: FakeEventSource | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  constructor() {
+    FakeEventSource.last = this;
+  }
+  close() {}
+}
+
+// Serves the current rows on every list request, narrowed by the status facet
+// the way the daemon would, so a test can change what the next refresh returns.
+function serveRows(rows: () => ConversationSummary[]) {
+  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'http://localhost');
+    const params = url.searchParams;
+    const matching = rows().filter(
+      (row) =>
+        (!params.has('subagents') || (row.subagents ?? 0) > 0) &&
+        (params.get('status') !== 'err' || row.status === 'err'),
+    );
+    if (url.pathname === '/api/v1/metrics/conversations') {
+      return Promise.resolve(response(metricsResponse({ matched_conversations: matching.length })));
+    }
+    if (url.pathname === '/api/v1/conversations') {
+      return Promise.resolve(response({ conversations: matching, total_conversations: rows().length }));
+    }
+    if (url.pathname === '/api/v1/metrics/tokens') {
+      return Promise.resolve(response({ points: [], interval_seconds: 3600 }));
+    }
+    return Promise.resolve(response({}));
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  vi.stubGlobal('EventSource', FakeEventSource);
+  return fetchMock;
+}
+
+function listRequests(fetchMock: ReturnType<typeof vi.fn>): number {
+  return fetchMock.mock.calls.filter(
+    (call) => new URL(String(call[0]), 'http://localhost').pathname === '/api/v1/conversations',
+  ).length;
+}
+
+function rowOrder(): (string | null)[] {
+  return [...document.querySelectorAll('a[href^="/conversations/"]')].map((row) => row.getAttribute('href'));
+}
+
+function row(id: string): HTMLElement {
+  const link = document.querySelector(`a[href="/conversations/${id}"]`);
+  if (!link) throw new Error(`missing row ${id}`);
+  return link as HTMLElement;
+}
+
+function groupHeader(workspace: string): HTMLElement {
+  const header = screen
+    .getAllByTitle(workspace)
+    .map((node) => node.closest('button[aria-expanded]'))
+    .find((node) => node != null);
+  if (!header) throw new Error(`missing group ${workspace}`);
+  return header as HTMLElement;
+}
+
+function ago(ms: number): string {
+  return new Date(Date.now() - ms).toISOString();
+}
+
+let visibility: DocumentVisibilityState = 'visible';
+
+function setVisibility(state: DocumentVisibilityState) {
+  visibility = state;
+  act(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+}
+
+describe('Sessions activity indicators', () => {
+  beforeEach(() => {
+    visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    FakeEventSource.last = null;
+  });
+
+  it('marks a recent low-cost session in cost order beside its error and subagents', async () => {
+    stubLocalStorage([['sigil.local.groupBy', 'none']]);
+    const empty = { ...EMPTY_BUCKETS };
+    const costly = conversation({
+      id: 'costly',
+      last_activity: ago(30_000),
+      last_capture_at: ago(10 * 60_000),
+      token_buckets: { ...empty, fresh_input: 5e6 },
+      token_buckets_by_model: { 'costly-model': { ...empty, fresh_input: 5e6 } },
+    });
+    const cheap = conversation({
+      id: 'cheap',
+      last_activity: ago(20_000),
+      last_capture_at: ago(20_000),
+      status: 'err',
+      subagents: 2,
+      token_buckets: { ...empty, fresh_input: 1e3 },
+      token_buckets_by_model: { 'costly-model': { ...empty, fresh_input: 1e3 } },
+    });
+    serveRows(() => [cheap, costly]);
+
+    render(<App />);
+    await waitFor(() => expect(rowOrder()).toEqual(['/conversations/cheap', '/conversations/costly']));
+    fireEvent.click(screen.getByTitle('Sort by cost'));
+    await waitFor(() => expect(rowOrder()).toEqual(['/conversations/costly', '/conversations/cheap']));
+
+    expect(within(row('cheap')).getByText('Recently active')).toBeTruthy();
+    expect(within(row('cheap')).getByText('ERR')).toBeTruthy();
+    expect(within(row('cheap')).getByTitle('2 subagent steps')).toBeTruthy();
+    expect(within(row('costly')).queryByText('Recently active')).toBeNull();
+  });
+
+  it('counts only recent sessions that pass the filter on a collapsed group', async () => {
+    stubLocalStorage([['sigil.local.groupBy', 'workspace']]);
+    const rows = [
+      conversation({ id: 'recent-subagents', last_capture_at: ago(10_000), subagents: 1 }),
+      conversation({ id: 'recent-plain', last_capture_at: ago(20_000) }),
+      conversation({ id: 'recent-future', last_capture_at: new Date(Date.now() + 60_000).toISOString() }),
+      conversation({ id: 'old-error', last_capture_at: ago(5 * 60_000), subagents: 1, status: 'err' }),
+    ];
+    serveRows(() => rows);
+
+    render(<App />);
+    await waitFor(() => expect(rowOrder()).toHaveLength(4));
+    const header = () => groupHeader('/repo');
+    // An open group leaves the indicator to its rows.
+    expect(header().textContent).not.toContain('recent');
+
+    fireEvent.click(header());
+    await waitFor(() => expect(header().getAttribute('aria-expanded')).toBe('false'));
+    expect(header().textContent).toContain('2 recent');
+    expect(header().textContent).toContain('4 sessions');
+
+    fireEvent.click(screen.getByTitle('Filter by status'));
+    fireEvent.click(screen.getByRole('option', { name: 'Has subagents' }));
+    await waitFor(() => expect(header().textContent).toContain('2 sessions'));
+    expect(header().textContent).toContain('1 recent');
+
+    fireEvent.click(screen.getByTitle('Filter by status'));
+    fireEvent.click(screen.getByRole('option', { name: 'Errors' }));
+    await waitFor(() => expect(header().textContent).toContain('1 session'));
+    expect(header().textContent).not.toContain('recent');
+  });
+
+  it('keeps the badge until a refreshed deadline and then drops it without a request', async () => {
+    vi.useFakeTimers();
+    const start = Date.parse('2026-05-21T10:00:00Z');
+    vi.setSystemTime(start);
+    stubLocalStorage([['sigil.local.groupBy', 'none']]);
+    const active = conversation({
+      id: 'active',
+      last_activity: new Date(start - 30_500).toISOString(),
+      last_capture_at: new Date(start - 30_500).toISOString(),
+    });
+    const quiet = conversation({ id: 'quiet', last_activity: new Date(start - 600_000).toISOString() });
+    let rows = [active, quiet];
+    const fetchMock = serveRows(() => rows);
+    const advance = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+    const badge = () => within(row('active')).queryByText('Recently active');
+
+    await act(async () => {
+      render(<App />);
+    });
+    await advance(0);
+    expect(rowOrder()).toEqual(['/conversations/active', '/conversations/quiet']);
+    expect(badge()).toBeTruthy();
+
+    // Another call arrives 10s in, before the first deadline at +89.5s.
+    await advance(10_000);
+    const capturedAt = new Date(start + 10_000).toISOString();
+    rows = [{ ...active, last_activity: capturedAt, last_capture_at: capturedAt }, quiet];
+    const before = listRequests(fetchMock);
+    act(() => {
+      FakeEventSource.last?.onmessage?.({ data: JSON.stringify({ conversation_id: 'active', generation_id: 'g2' }) });
+    });
+    await advance(250);
+    expect(listRequests(fetchMock)).toBeGreaterThan(before);
+
+    await advance(start + 89_500 - Date.now());
+    expect(badge()).toBeTruthy();
+    await advance(start + 129_999 - Date.now());
+    expect(badge()).toBeTruthy();
+
+    const requests = listRequests(fetchMock);
+    await advance(1);
+    expect(badge()).toBeNull();
+    expect(listRequests(fetchMock)).toBe(requests);
+    expect(rowOrder()).toEqual(['/conversations/active', '/conversations/quiet']);
+  });
+
+  it('clears an expired count from a collapsed group when the tab becomes visible', async () => {
+    vi.useFakeTimers();
+    const start = Date.parse('2026-05-21T10:00:00Z');
+    vi.setSystemTime(start);
+    stubLocalStorage([['sigil.local.groupBy', 'workspace']]);
+    const capturedAt = new Date(start - 100_000).toISOString();
+    const fetchMock = serveRows(() => [
+      conversation({ id: 'active', last_activity: capturedAt, last_capture_at: capturedAt }),
+    ]);
+
+    await act(async () => {
+      render(<App />);
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    fireEvent.click(groupHeader('/repo'));
+    expect(groupHeader('/repo').getAttribute('aria-expanded')).toBe('false');
+    expect(groupHeader('/repo').textContent).toContain('1 recent');
+
+    // A hidden tab can hold its timers past the deadline.
+    setVisibility('hidden');
+    const requests = listRequests(fetchMock);
+    vi.setSystemTime(start + 30_000);
+    expect(groupHeader('/repo').textContent).toContain('1 recent');
+
+    setVisibility('visible');
+    expect(groupHeader('/repo').textContent).not.toContain('recent');
+    expect(listRequests(fetchMock)).toBe(requests);
   });
 });

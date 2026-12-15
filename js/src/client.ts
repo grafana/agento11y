@@ -2188,10 +2188,14 @@ class ToolExecutionRecorderImpl implements ToolExecutionRecorder {
 const agentRunOperation = 'invoke_agent';
 // The error message is never recorded: it can carry the user's input or the model's answer.
 const agentRunErrorType = 'agent_run_error';
+// The time, in seconds, a run was paused waiting for a person. Agent Observability leaves it out of the run's
+// active duration.
+const spanAttrAgentRunPausedDuration = 'agento11y.agent_run.paused_duration';
 
 class AgentRunRecorderImpl implements AgentRunRecorder {
   private ended = false;
   private callError?: Error;
+  private pausedDurationMs = 0;
 
   constructor(
     private readonly client: Agento11yClient,
@@ -2205,11 +2209,21 @@ class AgentRunRecorderImpl implements AgentRunRecorder {
     this.callError = asError(error);
   }
 
+  setPausedDurationMs(durationMs: number): void {
+    if (this.ended) {
+      return;
+    }
+    this.pausedDurationMs = durationMs;
+  }
+
   end(): void {
     if (this.ended) {
       return;
     }
     this.ended = true;
+    if (Number.isFinite(this.pausedDurationMs) && this.pausedDurationMs > 0) {
+      this.span.setAttribute(spanAttrAgentRunPausedDuration, this.pausedDurationMs / 1000);
+    }
     if (this.callError !== undefined) {
       const category = errorCategoryFromError(this.callError, true);
       this.span.setAttribute(spanAttrErrorType, agentRunErrorType);

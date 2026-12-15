@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 )
 
 // fileSummary holds one conversation file's list, token, and tool projections
@@ -451,6 +452,11 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		when := recordActivity(gen, r.ReceivedAt)
 		if when.After(sum.LastActivity) {
 			sum.LastActivity = when
+		}
+		if gen.Metadata[history.MetaBackfill] != true {
+			if captured := explicitActivity(gen); captured.After(sum.LastCaptureAt) {
+				sum.LastCaptureAt = captured
+			}
 		}
 
 		if gen.AgentName != "" {

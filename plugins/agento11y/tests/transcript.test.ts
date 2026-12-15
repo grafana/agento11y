@@ -6,13 +6,15 @@ import {
   MARKDOWN_OPTIONS,
   markdownURL,
   missingUsageNotice,
+  promptWithoutPreamble,
   resultBody,
   SafeAnchor,
   splitPreamble,
   type TranscriptBlock,
   type TranscriptWorkBlock,
 } from '../internal/local/web/src/detail';
-import type { Generation, Message, MessageRole, Part } from '../internal/local/web/src/types';
+import { formatTranscript, transcriptMessages } from '../internal/local/web/src/transcript-export';
+import type { ConversationDetail, Generation, Message, MessageRole, Part } from '../internal/local/web/src/types';
 
 // The transcript is derived, not stored: the daemon records generations, and
 // the viewer folds them into turns, pairs each tool call with the result that
@@ -372,6 +374,197 @@ describe('splitting the harness preamble off a prompt', () => {
       prompt: 'fix rebase issues',
     });
     expect(splitPreamble(skill)).toEqual({ preamble: '', prompt: skill });
+  });
+
+  it('drops a preamble-only input for export while the display keeps it', () => {
+    const only = '<user_info>A</user_info>\n<rules>B</rules>';
+    expect(promptWithoutPreamble(only)).toBe('');
+    expect(promptWithoutPreamble(`${only}\n\nCompare <old> and <new>.`)).toBe('Compare <old> and <new>.');
+    expect(promptWithoutPreamble('Compare <old> and <new>.')).toBe('Compare <old> and <new>.');
+  });
+});
+
+describe('Markdown transcript text', () => {
+  const SESSION = '01a1b6bf-e6c8-7627-a64e-26fbc210f69f';
+  const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, '0')}Z`;
+  function step(id: string, second: number, input: Message[], output: Message[], extra: Partial<Generation> = {}) {
+    return generation(id, input, output, { started_at: at(second), completed_at: at(second + 1), ...extra });
+  }
+  function detailOf(generations: Generation[], extra: Partial<ConversationDetail> = {}): ConversationDetail {
+    return { id: SESSION, title: 'Private title', generations, ...extra };
+  }
+  const text = (value: string): Part => ({ kind: 'text', text: value });
+
+  it('keeps a repeated prompt once and joins the parts of one reply in order', () => {
+    const prompt = message('user', [text('Fix the parser')]);
+    const first = step('g1', 0, [prompt], [message('assistant', [text('Looking.'), callPart('c1', 'read')])]);
+    const second = step(
+      'g2',
+      2,
+      [
+        prompt,
+        message('assistant', [text('Looking.'), callPart('c1', 'read')]),
+        message('tool', [resultPart('c1', 'read', 'file body')]),
+      ],
+      [message('assistant', [text('First part.'), callPart('c2', 'edit'), text('Second part.')])],
+    );
+    expect(transcriptMessages(detailOf([first, second]))).toEqual([
+      { turn: 1, role: 'user', text: 'Fix the parser' },
+      { turn: 1, role: 'assistant', text: 'Looking.' },
+      { turn: 1, role: 'assistant', text: 'First part.\n\nSecond part.' },
+    ]);
+  });
+
+  it('numbers turns and keeps speaker order across mixed roles', () => {
+    const gens = [
+      step(
+        'g1',
+        0,
+        [message('user', [text('one')])],
+        [message('assistant', [text('reply one')]), message('tool', [text('tool text')])],
+      ),
+      step(
+        'g2',
+        2,
+        [message('user', [text('two')])],
+        [message('user', [text('echoed input')]), message('assistant', [text('reply two')])],
+      ),
+    ];
+    const messages = transcriptMessages(detailOf(gens));
+    expect(messages).toEqual([
+      { turn: 1, role: 'user', text: 'one' },
+      { turn: 1, role: 'assistant', text: 'reply one' },
+      { turn: 2, role: 'user', text: 'two' },
+      { turn: 2, role: 'assistant', text: 'reply two' },
+    ]);
+    expect(formatTranscript(messages)).toBe(
+      [
+        '## Turn 1',
+        '',
+        '### You',
+        '',
+        '```text',
+        'one',
+        '```',
+        '',
+        '### Agent',
+        '',
+        '```text',
+        'reply one',
+        '```',
+        '',
+        '## Turn 2',
+        '',
+        '### You',
+        '',
+        '```text',
+        'two',
+        '```',
+        '',
+        '### Agent',
+        '',
+        '```text',
+        'reply two',
+        '```',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('excludes preambles, tools, reasoning, media, errors, children and session metadata', () => {
+    const preamble = '<user_info>OS: secret-host</user_info>';
+    const gens = [
+      step('g1', 0, [message('user', [text(preamble)])], [message('assistant', [text('Hello.')])]),
+      step(
+        'g2',
+        2,
+        [message('user', [text(`${preamble}\n\nReal prompt`)])],
+        [
+          message('assistant', [
+            { kind: 'thinking', thinking: 'private reasoning' },
+            callPart('c1', 'bash', { command: 'cat secrets.env' }),
+            { kind: 'media', text: 'media caption' },
+            text('Answer.'),
+          ]),
+        ],
+        { call_error: 'upstream exploded', thinking_enabled: true },
+      ),
+      step(
+        'g3',
+        3,
+        [message('tool', [resultPart('c1', 'bash', 'tool output')])],
+        [message('assistant', [text('After tools.')])],
+      ),
+      step('sub', 4, [message('user', [text('suffixed task')])], [message('assistant', [text('suffixed reply')])], {
+        agent_name: 'cursor/explore',
+        parent_generation_ids: ['g2'],
+      }),
+      step('tagged', 5, [message('user', [text('tag-only task')])], [message('assistant', [text('tag-only reply')])]),
+    ];
+    const messages = transcriptMessages(detailOf(gens, { child_generation_ids: ['tagged'] }));
+    expect(messages).toEqual([
+      { turn: 1, role: 'assistant', text: 'Hello.' },
+      { turn: 2, role: 'user', text: 'Real prompt' },
+      { turn: 2, role: 'assistant', text: 'Answer.' },
+      { turn: 2, role: 'assistant', text: 'After tools.' },
+    ]);
+    const markdown = formatTranscript(messages);
+    for (const leaked of [
+      'secret-host',
+      'private reasoning',
+      'cat secrets.env',
+      'media caption',
+      'upstream exploded',
+      'tool output',
+      'suffixed',
+      'tag-only',
+      SESSION,
+      'Private title',
+      'g2',
+    ]) {
+      expect(markdown).not.toContain(leaked);
+    }
+  });
+
+  it('returns nothing for a session without eligible text', () => {
+    const gens = [
+      step('g1', 0, [message('user', [text('<rules>only</rules>')])], [message('assistant', [callPart('c1', 'read')])]),
+    ];
+    expect(transcriptMessages(detailOf(gens))).toEqual([]);
+    expect(transcriptMessages(null)).toEqual([]);
+  });
+
+  it('fences each body with a delimiter longer than any backtick run in it', () => {
+    const reply = [
+      'Use this:',
+      '````ts',
+      'const a = `x`;',
+      '````',
+      '<img src="https://example.test/x.png">',
+      '![logo](https://example.test/logo.png)',
+    ].join('\n');
+    const messages = [
+      { turn: 1, role: 'user' as const, text: '<script>alert(1)</script> ``` inline' },
+      { turn: 1, role: 'assistant' as const, text: reply },
+    ];
+    const markdown = formatTranscript(messages);
+    expect(markdown).toContain(`\`\`\`\`text\n<script>alert(1)</script> \`\`\` inline\n\`\`\`\`\n`);
+    expect(markdown).toContain(`\`\`\`\`\`text\n${reply}\n\`\`\`\`\`\n`);
+  });
+
+  it('fences a body with more backtick runs than fit in one call', () => {
+    const reply = `${'x`'.repeat(150_000)}\n\`\`\`\`\`\``;
+    const markdown = formatTranscript([{ turn: 1, role: 'assistant', text: reply }]);
+    expect(markdown).toContain(`\`\`\`\`\`\`\`text\n${reply}\n\`\`\`\`\`\`\`\n`);
+  });
+
+  it('lays out replacement texts in message order', () => {
+    const messages = [
+      { turn: 1, role: 'user' as const, text: 'mail a@example.test' },
+      { turn: 1, role: 'assistant' as const, text: 'ok' },
+    ];
+    expect(formatTranscript(messages, ['mail [REDACTED]', 'ok'])).toContain('mail [REDACTED]');
+    expect(() => formatTranscript(messages, ['only one'])).toThrow();
   });
 });
 

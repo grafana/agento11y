@@ -62,6 +62,20 @@
         "error.type": "agent_run_error",
         "error.category": "sdk_error"
       }
+    },
+    {
+      "id": "paused",
+      "start": {"agent_name": "planner", "conversation_id": "conv-3"},
+      "paused_seconds": 12.5,
+      "span_name": "invoke_agent planner",
+      "status": "OK",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_agent",
+        "agento11y.record": "true",
+        "gen_ai.agent.name": "planner",
+        "gen_ai.conversation.id": "conv-3",
+        "agento11y.agent_run.paused_duration": "12.5"
+      }
     }
   ]
 }

@@ -87,6 +87,10 @@ public sealed class AgentRunTests
         {
             recorder.SetCallError(new InvalidOperationException(error.GetString()));
         }
+        if (testCase.TryGetProperty("paused_seconds", out var pausedSeconds))
+        {
+            recorder.SetPausedDuration(TimeSpan.FromSeconds(pausedSeconds.GetDouble()));
+        }
         recorder.End();
 
         var span = Assert.Single(harness.Spans);
@@ -185,5 +189,22 @@ public sealed class AgentRunTests
 
         var span = Assert.Single(harness.Spans);
         Assert.Equal("obs", Tags(span)["agento11y.tag.team"]);
+    }
+
+    [Theory]
+    [InlineData(-1, null)]
+    [InlineData(0, null)]
+    [InlineData(90_000, 90.0)]
+    public async Task PausedDurationKeepsTheRealStart(int pausedMilliseconds, double? wantSeconds)
+    {
+        var startedAt = new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        await using var harness = new Harness();
+        var recorder = harness.Client.StartAgentRun(new AgentRunStart { AgentName = "planner", StartedAt = startedAt });
+        recorder.SetPausedDuration(TimeSpan.FromMilliseconds(pausedMilliseconds));
+        recorder.End();
+
+        var span = Assert.Single(harness.Spans);
+        Assert.Equal(startedAt.UtcDateTime, span.StartTimeUtc);
+        Assert.Equal(wantSeconds, span.GetTagItem("agento11y.agent_run.paused_duration") as double?);
     }
 }

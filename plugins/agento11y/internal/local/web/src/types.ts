@@ -26,6 +26,8 @@ export interface ConversationSummary {
   title?: string;
   started_at: string;
   last_activity: string;
+  /** Latest start or completion time of a captured model call. History imports do not count. */
+  last_capture_at?: string;
   calls: number;
   input_tokens: number;
   output_tokens: number;
@@ -188,6 +190,11 @@ export interface ConversationDetail {
   generations: Generation[];
   /** Absent for unsupported agents and from an older daemon. */
   resume?: ResumeInfo;
+  /**
+   * Generations recorded as subagent runs, including those only a tag marks.
+   * Not part of the JSON export.
+   */
+  child_generation_ids?: string[];
 }
 
 export type ResumeUnavailableReason =

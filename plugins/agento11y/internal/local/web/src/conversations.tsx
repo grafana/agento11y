@@ -35,7 +35,7 @@ import type { ExecutionSessionFilters } from './routing';
 import { conversationPath, isPlainLeftClick } from './routing';
 import { ConversationSearchPanel, useSearchResults } from './search';
 import { HistoryImportBanner } from './settings-screen';
-import { AgentCell, agentHosts, Icon, iconBtn, ModelCell } from './shell';
+import { AgentCell, agentHosts, Badge, Icon, iconBtn, ModelCell } from './shell';
 import type {
   ConversationMetricsAggregate,
   ConversationSummary,
@@ -1606,6 +1606,36 @@ function FilterBar({
   );
 }
 
+/** A session counts as recently active for this long after its last captured model call. */
+export const RECENT_ACTIVITY_MS = 2 * 60 * 1000;
+const RECENT_ACTIVITY_TITLE = 'Model call recorded in the last 2 minutes';
+
+/**
+ * The epoch milliseconds at which the session stops counting as recently
+ * active, or null when it does not count at `now`. A future capture time is
+ * treated as unusable rather than as fresh.
+ */
+function recentActivityDeadline(c: ConversationSummary, now: number): number | null {
+  if (!c.last_capture_at) return null;
+  const at = Date.parse(c.last_capture_at);
+  if (!Number.isFinite(at) || at > now) return null;
+  const deadline = at + RECENT_ACTIVITY_MS;
+  return now < deadline ? deadline : null;
+}
+
+export function isRecentlyActive(c: ConversationSummary, now: number): boolean {
+  return recentActivityDeadline(c, now) != null;
+}
+
+function nextRecentActivityDeadline(rows: ConversationSummary[], now: number): number | null {
+  let next: number | null = null;
+  for (const c of rows) {
+    const deadline = recentActivityDeadline(c, now);
+    if (deadline != null && (next == null || deadline < next)) next = deadline;
+  }
+  return next;
+}
+
 interface ConvRowProps {
   c: ConversationSummary;
   now: number;
@@ -1691,6 +1721,13 @@ export function ConvRow({ c, now, onOpen, prices, grouped = false, hideWorkspace
               ⊂ {c.subagents}
             </span>
           )}
+          {isRecentlyActive(c, now) && (
+            <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+              <Badge tone="info" title={RECENT_ACTIVITY_TITLE}>
+                Recently active
+              </Badge>
+            </span>
+          )}
         </span>
         {!hideWorkspace && (
           <span
@@ -1772,6 +1809,8 @@ interface SessionGroupHeaderProps {
   open?: boolean;
   onToggle: () => void;
   count: number;
+  /** Recently active sessions among the group's rows. Shown only while the group is collapsed. */
+  recent: number;
   cost: number | null;
   tokens: number;
   /** Last activity, in epoch milliseconds. */
@@ -1786,6 +1825,7 @@ function SessionGroupHeader({
   open,
   onToggle,
   count,
+  recent,
   cost,
   tokens,
   last,
@@ -1927,6 +1967,14 @@ function SessionGroupHeader({
           whiteSpace: 'nowrap',
         }}
       >
+        {!open && recent > 0 && (
+          <Badge
+            tone="info"
+            title={`${recent} ${recent === 1 ? 'session has' : 'sessions have'} a model call in the last 2 minutes`}
+          >
+            {recent} recent
+          </Badge>
+        )}
         <span style={{ color: 'var(--fg2)' }}>
           {count} {count === 1 ? 'session' : 'sessions'}
         </span>
@@ -2928,6 +2976,25 @@ export function ConversationsView({
     }
     return priced ? cost : null;
   }, [grouped]);
+  // Badges expire on the render clock. One timer re-renders at the next
+  // deadline, and a tab coming back into view re-renders at once because
+  // browsers delay timers in hidden tabs.
+  const [clockTick, setClockTick] = useState(0);
+  const nextRecentDeadline = nextRecentActivityDeadline(sorted, now);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each tick re-arms the timer in case it fired early
+  useEffect(() => {
+    if (nextRecentDeadline == null) return;
+    const timer = setTimeout(() => setClockTick((tick) => tick + 1), Math.max(0, nextRecentDeadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextRecentDeadline, clockTick]);
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') setClockTick((tick) => tick + 1);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   const collapsed = useMemo<CollapsedGroups>(() => {
     if (groupBy === 'none' || (groupBy === 'workspace' && activeWorkspace != null)) return { groups: 0, sessions: 0 };
     let groups = 0;
@@ -3374,6 +3441,7 @@ export function ConversationsView({
                           open={open}
                           onToggle={() => toggleGroup(group.key, open)}
                           count={group.count}
+                          recent={group.rows.filter((c) => isRecentlyActive(c, now)).length}
                           cost={group.cost}
                           tokens={group.tokens}
                           last={group.last}
