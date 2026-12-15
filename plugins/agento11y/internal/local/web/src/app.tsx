@@ -198,13 +198,14 @@ function sessionRequestParams(scope: SessionScope, now: number): URLSearchParams
 // bucketListParams narrows the parent query to a selected chart bucket, so the
 // receiver returns the bucket's sessions however deep they sit in the parent
 // range. The lower bound stays inside the header range, because the chart grid
-// floors its first bucket to before the range start.
+// floors its first bucket to before the range start. A rolling range can pass
+// the whole bucket, which leaves an empty window rather than an inverted one.
 function bucketListParams(parent: URLSearchParams, bucket: TimeSpan): URLSearchParams {
   const params = new URLSearchParams(parent);
   const parentSince = Date.parse(parent.get('since') ?? '');
   const start = Number.isFinite(parentSince) ? Math.max(bucket.start, parentSince) : bucket.start;
   params.set('since', new Date(start).toISOString());
-  params.set('before', new Date(bucket.end).toISOString());
+  params.set('before', new Date(Math.max(bucket.end, start)).toISOString());
   return params;
 }
 
@@ -766,12 +767,14 @@ export function App() {
 
   // loadMoreList appends the page after the saved cursor. It starts a new list
   // sequence, so a first-page refresh already in flight cannot replace the
-  // rows it extends. A failure keeps the rows and the cursor for a retry.
+  // rows it extends. A failure keeps the rows and the cursor for a retry, and
+  // releases the hold if no older page was loaded before.
   const loadMoreList = useCallback(() => {
     const paging = listPagingRef.current;
     if (!paging?.nextCursor || paging.scope !== listScopeKey) return;
     const base = ++listSeqRef.current;
     const seq = ++listMoreSeqRef.current;
+    const wasHeld = listHeldRef.current;
     listHeldRef.current = true;
     setLoadingList(false);
     setLoadingMoreList(true);
@@ -798,6 +801,7 @@ export function App() {
       .catch((e) => {
         if (!current()) return;
         setErrMoreList(String(e.message || e));
+        if (!wasHeld) listHeldRef.current = false;
       })
       .finally(() => {
         if (!current()) return;
