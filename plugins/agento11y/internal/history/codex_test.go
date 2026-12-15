@@ -17,6 +17,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/userid"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
@@ -681,5 +682,74 @@ func TestCodexSubagentInheritsInputItemTitle(t *testing.T) {
 		if parent[0].Gen.ConversationTitle != "delegate this" || child[0].Gen.ConversationTitle != parent[0].Gen.ConversationTitle {
 			t.Fatalf("titles = (%q, %q), want delegate this", parent[0].Gen.ConversationTitle, child[0].Gen.ConversationTitle)
 		}
+	}
+}
+
+// TestCodexImportTagsPushesFromCommandOutput imports a turn whose finished
+// shell commands pushed, and checks the turn carries the branch the push
+// output names only with repo and branch tagging on, and never for a dry run.
+func TestCodexImportTagsPushesFromCommandOutput(t *testing.T) {
+	const output = "To https://github.com/fixture/deploy.git\n   a24c433d..db64c0ac  HEAD -> feat\n"
+	tests := []struct {
+		name    string
+		env     map[string]string
+		command string
+		want    string
+	}{
+		{name: "tagging off", command: "git push origin HEAD"},
+		{
+			name:    "tagging on",
+			env:     map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true"},
+			command: "git push origin HEAD",
+			want:    "fixture/deploy:feat@db64c0ac",
+		},
+		{
+			name:    "dry run",
+			env:     map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true"},
+			command: "git push --dry-run origin HEAD",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			root := t.TempDir()
+			sessionID := "019a4a49-979a-7382-abb5-a9a4e8740115"
+			body := codexRecord("2026-01-10T12:00:00Z", "session_meta", map[string]any{"id": sessionID, "cwd": "/work/repo"}) +
+				codexRecord("2026-01-10T12:00:01Z", "turn_context", map[string]any{"turn_id": "turn-1", "cwd": "/work/repo", "model": "gpt-5.5"}) +
+				codexRecord("2026-01-10T12:00:02Z", "event_msg", map[string]any{"type": "user_message", "message": "ship it"}) +
+				codexRecord("2026-01-10T12:00:03Z", "event_msg", map[string]any{
+					"type": "item_completed", "turn_id": "turn-1",
+					"item": map[string]any{
+						"type": "CommandExecution", "status": "completed",
+						"command":           []string{"/bin/zsh", "-lc", tt.command},
+						"cwd":               "file:///work/other",
+						"aggregated_output": output,
+					},
+				}) +
+				codexRecord("2026-01-10T12:00:04Z", "response_item", map[string]any{
+					"type": "message", "role": "assistant",
+					"content": []map[string]any{{"type": "output_text", "text": "Pushed."}},
+				}) +
+				codexRecord("2026-01-10T12:00:05Z", "event_msg", map[string]any{
+					"type": "token_count",
+					"info": map[string]any{
+						"total_token_usage": map[string]any{"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+						"last_token_usage":  map[string]any{"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+					},
+				})
+			path := writeFile(t, filepath.Join(root, "rollout-2026-01-10T12-00-00-"+sessionID+".jsonl"), body)
+
+			imp := codexImporterAt(root)
+			turns := collectTurns(t, imp, codexPreview(t, imp, path))
+			if len(turns) != 1 {
+				t.Fatalf("got %d turns, want 1", len(turns))
+			}
+			if got := turns[0].Gen.Tags[autotag.KeyPushes]; got != tt.want {
+				t.Fatalf("%s = %q, want %q", autotag.KeyPushes, got, tt.want)
+			}
+		})
 	}
 }

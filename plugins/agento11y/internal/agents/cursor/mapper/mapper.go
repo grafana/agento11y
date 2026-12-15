@@ -17,6 +17,7 @@ import (
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/tags"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -137,6 +138,13 @@ func MapFragment(in Inputs) Mapped {
 		IsBackgroundAgent: isBackgroundAgent,
 		ContentCapture:    in.ContentCapture,
 	})
+
+	if frag.Pushes != "" {
+		if tagMap == nil {
+			tagMap = map[string]string{}
+		}
+		tagMap[autotag.KeyPushes] = frag.Pushes
+	}
 
 	uid := resolveUserID(in.UserIDOverride, userEmail)
 
