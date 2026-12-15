@@ -98,6 +98,17 @@ func NewStorage(dir string) (*Storage, error) {
 	return &Storage{dir: dir, locks: map[string]*sync.Mutex{}}, nil
 }
 
+// OpenStorageReadOnly returns a read-only handle rooted at dir without
+// creating dir or any subdirectories. Callers that only inspect existing
+// local conversations use this so reading on a fresh machine never leaves
+// empty state directories behind.
+func OpenStorageReadOnly(dir string) (*Storage, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("local storage: empty dir")
+	}
+	return &Storage{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+}
+
 // Dir returns the storage root directory.
 func (s *Storage) Dir() string { return s.dir }
 
