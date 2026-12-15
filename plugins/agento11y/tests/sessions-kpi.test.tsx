@@ -368,6 +368,638 @@ describe('Sessions per-model cost', () => {
   });
 });
 
+describe('Sessions older pages', () => {
+  function rowIDs(): string[] {
+    return [...document.querySelectorAll('a[href^="/conversations/"]')].map(
+      (row) => row.getAttribute('href')?.replace('/conversations/', '') ?? '',
+    );
+  }
+
+  function listRequests(fetchMock: ReturnType<typeof vi.fn>): URL[] {
+    return fetchMock.mock.calls
+      .map((call) => new URL(String(call[0]), 'http://localhost'))
+      .filter((url) => url.pathname === '/api/v1/conversations');
+  }
+
+  function failure(status: number, body: string): Response {
+    return { ok: false, status, json: () => Promise.resolve({}), text: () => Promise.resolve(body) } as Response;
+  }
+
+  // Each later id is older, so the table's last-activity sort keeps page order.
+  let rowAge = 0;
+  const rows = (...ids: string[]) =>
+    ids.map((id) =>
+      conversation({
+        id,
+        title: `Session ${id}`,
+        last_activity: new Date(Date.now() - 60_000 * (10 + Number(id.replace(/\D/g, '') || ++rowAge))).toISOString(),
+      }),
+    );
+
+  // stubSessions answers list requests with list(url), detail requests with
+  // an empty session, and the metrics request with two agent options.
+  function stubSessions(list: (url: URL) => Response | Promise<Response>, matched = 3) {
+    stubLocalStorage();
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/metrics/conversations') {
+        return Promise.resolve(
+          response(
+            metricsResponse({
+              matched_conversations: matched,
+              aggregate: aggregate({ agents: 2, agent_hosts: ['claude-code', 'pi'] }),
+            }),
+          ),
+        );
+      }
+      if (url.pathname === '/api/v1/conversations') return Promise.resolve(list(url));
+      if (url.pathname.startsWith('/api/v1/conversations/')) {
+        const id = decodeURIComponent(url.pathname.slice('/api/v1/conversations/'.length));
+        return Promise.resolve(response({ id, title: `Session ${id}`, generations: [] }));
+      }
+      if (url.pathname === '/api/v1/metrics/tokens') {
+        return Promise.resolve(response({ points: [], interval_seconds: 3600 }));
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  it('requests the next page with the first page query and appends each session once', async () => {
+    const fetchMock = stubSessions((url) => {
+      if (url.searchParams.get('cursor') === 'c1') {
+        return response({ conversations: rows('s2', 's3'), total_conversations: 3, paged: true });
+      }
+      return response({ conversations: rows('s1', 's2'), total_conversations: 3, paged: true, next_cursor: 'c1' });
+    });
+
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    const [first] = listRequests(fetchMock);
+    expect(first?.searchParams.get('paged')).toBe('1');
+    expect(first?.searchParams.has('cursor')).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+    const second = listRequests(fetchMock).at(-1);
+    const expected = new URLSearchParams(first?.searchParams);
+    expected.set('cursor', 'c1');
+    expect(second?.searchParams.toString()).toBe(expected.toString());
+    expect(screen.queryByRole('button', { name: 'Load older sessions' })).toBeNull();
+  });
+
+  it('keeps the loaded rows and the cursor after a failed page', async () => {
+    let fail = true;
+    const fetchMock = stubSessions((url) => {
+      if (url.searchParams.get('cursor') === 'c1') {
+        if (fail) return failure(500, 'store unavailable');
+        return response({ conversations: rows('s3'), total_conversations: 3, paged: true });
+      }
+      return response({ conversations: rows('s1', 's2'), total_conversations: 3, paged: true, next_cursor: 'c1' });
+    });
+
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await screen.findByText('Failed to load older sessions');
+    expect(screen.getByText('store unavailable')).toBeTruthy();
+    expect(rowIDs()).toEqual(['s1', 's2']);
+
+    fail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+    expect(listRequests(fetchMock).filter((url) => url.searchParams.get('cursor') === 'c1')).toHaveLength(2);
+    expect(screen.queryByText('Failed to load older sessions')).toBeNull();
+  });
+
+  it('drops an older page that lands after the agent filter changes', async () => {
+    let releaseLate: (value: Response) => void = () => undefined;
+    stubSessions((url) => {
+      if (url.searchParams.get('agent') === 'claude-code') {
+        return response({ conversations: rows('cc1'), total_conversations: 3, paged: true });
+      }
+      if (url.searchParams.get('cursor') === 'c1') {
+        return new Promise<Response>((resolve) => {
+          releaseLate = resolve;
+        });
+      }
+      return response({ conversations: rows('s1', 's2'), total_conversations: 3, paged: true, next_cursor: 'c1' });
+    });
+
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await screen.findByRole('button', { name: 'Loading older sessions…' });
+
+    fireEvent.click(screen.getByTitle('Filter by agent'));
+    fireEvent.click(screen.getByRole('option', { name: 'claude-code' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['cc1']));
+
+    releaseLate(response({ conversations: rows('late'), total_conversations: 3, paged: true, next_cursor: 'c2' }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(rowIDs()).toEqual(['cc1']);
+    expect(screen.queryByRole('button', { name: /older sessions/ })).toBeNull();
+  });
+
+  it('shows no load button for a receiver that ignores paged', async () => {
+    stubSessions(() => response({ conversations: rows('s1'), total_conversations: 3, next_cursor: 'ignored' }));
+
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1']));
+    expect(screen.queryByRole('button', { name: 'Load older sessions' })).toBeNull();
+    expect(screen.getByText('Session row and total counts differ')).toBeTruthy();
+    expect(screen.getByText('1 of 3 sessions loaded')).toBeTruthy();
+  });
+
+  it('keeps sibling workspace options when an older page loads before them', async () => {
+    window.history.replaceState({}, '', '/?workspace=%2Frepo');
+    let releaseFacet: (value: Response) => void = () => undefined;
+    stubSessions((url) => {
+      if (!url.searchParams.has('workspace')) {
+        return new Promise<Response>((resolve) => {
+          releaseFacet = resolve;
+        });
+      }
+      if (url.searchParams.get('cursor') === 'c1') {
+        return response({ conversations: rows('s3'), total_conversations: 3, paged: true });
+      }
+      return response({ conversations: rows('s1', 's2'), total_conversations: 3, paged: true, next_cursor: 'c1' });
+    });
+
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+
+    act(() =>
+      releaseFacet(
+        response({
+          conversations: [...rows('s1'), conversation({ id: 'o1', title: 'Sibling', workspace: '/other' })],
+          total_conversations: 9,
+        }),
+      ),
+    );
+    fireEvent.click(screen.getByTitle('Filter by workspace'));
+    await screen.findByRole('option', { name: /other/ });
+  });
+
+  it('says how many sessions are loaded and what the loaded rows cover', async () => {
+    const ids = Array.from({ length: 201 }, (_, index) => `s${index + 1}`);
+    stubSessions((url) => {
+      if (url.searchParams.get('cursor') === 'c1') {
+        return response({ conversations: rows(...ids.slice(200)), total_conversations: 201, paged: true });
+      }
+      return response({
+        conversations: rows(...ids.slice(0, 200)),
+        total_conversations: 201,
+        paged: true,
+        next_cursor: 'c1',
+      });
+    }, 201);
+
+    render(<App />);
+    await screen.findByText('200 of 201 sessions loaded');
+    expect(screen.getByTestId('loaded-rows-scope').textContent).toBe(
+      'Sorting and group totals cover the 200 loaded sessions, not older matches.',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions', pressed: false }));
+    expect(screen.getByTestId('activity-coverage').textContent).toBe('200 loaded sessions');
+    expect(screen.queryByText('Session row and total counts differ')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await screen.findByText('201 of 201 sessions loaded');
+    expect(new Set(rowIDs()).size).toBe(201);
+    expect(screen.queryByRole('button', { name: 'Load older sessions' })).toBeNull();
+    expect(screen.queryByTestId('loaded-rows-scope')).toBeNull();
+    expect(screen.queryByTestId('activity-coverage')).toBeNull();
+  });
+});
+
+describe('Sessions live refresh with older pages', () => {
+  class FakeEventSource {
+    static last: FakeEventSource | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    constructor() {
+      FakeEventSource.last = this;
+    }
+    close() {}
+  }
+
+  afterEach(() => {
+    FakeEventSource.last = null;
+  });
+
+  function live(conversationID: string) {
+    act(() => {
+      FakeEventSource.last?.onmessage?.({ data: JSON.stringify({ conversation_id: conversationID }) });
+    });
+  }
+
+  function rowIDs(): string[] {
+    return [...document.querySelectorAll('a[href^="/conversations/"]')].map(
+      (row) => row.getAttribute('href')?.replace('/conversations/', '') ?? '',
+    );
+  }
+
+  function row(id: string, minutesAgo: number) {
+    return conversation({
+      id,
+      title: `Session ${id}`,
+      last_activity: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+    });
+  }
+
+  // The newest page gains s0 once `grown` is set. The older page fails while
+  // `olderFails` is set.
+  function stubLiveSessions() {
+    stubLocalStorage();
+    const state = { grown: false, olderFails: false };
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/metrics/conversations') {
+        return Promise.resolve(response(metricsResponse({ matched_conversations: 3 })));
+      }
+      if (url.pathname === '/api/v1/conversations') {
+        if (url.searchParams.get('cursor') === 'c1') {
+          if (state.olderFails) {
+            return Promise.resolve({
+              ok: false,
+              status: 500,
+              json: () => Promise.resolve({}),
+              text: () => Promise.resolve('store unavailable'),
+            } as Response);
+          }
+          return Promise.resolve(response({ conversations: [row('s3', 30)], total_conversations: 3, paged: true }));
+        }
+        const first = [row('s1', 10), row('s2', 20)];
+        return Promise.resolve(
+          response({
+            conversations: state.grown ? [row('s0', 1), ...first] : first,
+            total_conversations: 3,
+            paged: true,
+            next_cursor: 'c1',
+          }),
+        );
+      }
+      if (url.pathname.startsWith('/api/v1/conversations/')) {
+        const id = decodeURIComponent(url.pathname.slice('/api/v1/conversations/'.length));
+        return Promise.resolve(response({ id, title: `Session ${id}`, generations: [] }));
+      }
+      if (url.pathname === '/api/v1/metrics/tokens') {
+        return Promise.resolve(response({ points: [], interval_seconds: 3600 }));
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('EventSource', FakeEventSource);
+    return { fetchMock, state };
+  }
+
+  const firstPageRequests = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls
+      .map((call) => new URL(String(call[0]), 'http://localhost'))
+      .filter((url) => url.pathname === '/api/v1/conversations' && !url.searchParams.has('cursor')).length;
+
+  it('refetches the newest page on a live event before older rows load', async () => {
+    const { fetchMock, state } = stubLiveSessions();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    const before = firstPageRequests(fetchMock);
+
+    state.grown = true;
+    live('s0');
+    await waitFor(() => expect(rowIDs()).toEqual(['s0', 's1', 's2']));
+    expect(firstPageRequests(fetchMock)).toBe(before + 1);
+    expect(screen.queryByText('New session activity')).toBeNull();
+  });
+
+  it('holds loaded rows on a live event and restarts at the newest page on request', async () => {
+    const { fetchMock, state } = stubLiveSessions();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+    const before = firstPageRequests(fetchMock);
+    const metricsBefore = fetchMock.mock.calls.filter(([input]) =>
+      String(input).startsWith('/api/v1/metrics/conversations?'),
+    ).length;
+
+    state.grown = true;
+    live('s0');
+    await screen.findByText('New session activity');
+    expect(rowIDs()).toEqual(['s1', 's2', 's3']);
+    expect(firstPageRequests(fetchMock)).toBe(before);
+    // The totals keep refreshing while the rows are held.
+    expect(
+      fetchMock.mock.calls.filter(([input]) => String(input).startsWith('/api/v1/metrics/conversations?')).length,
+    ).toBeGreaterThan(metricsBefore);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show newest sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s0', 's1', 's2']));
+    expect(screen.queryByText('New session activity')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Load older sessions' })).toBeTruthy();
+  });
+
+  it('keeps live refresh after the first older page fails', async () => {
+    const { fetchMock, state } = stubLiveSessions();
+    state.olderFails = true;
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await screen.findByText('Failed to load older sessions');
+    const before = firstPageRequests(fetchMock);
+
+    state.grown = true;
+    live('s0');
+    await waitFor(() => expect(rowIDs()).toEqual(['s0', 's1', 's2']));
+    expect(firstPageRequests(fetchMock)).toBe(before + 1);
+    expect(screen.queryByText('New session activity')).toBeNull();
+  });
+
+  it('does not mark held rows out of date from the backstop alone', async () => {
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval');
+    try {
+      const { fetchMock } = stubLiveSessions();
+      render(<App />);
+      await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+      fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+      await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+      const before = firstPageRequests(fetchMock);
+
+      const backstop = intervalSpy.mock.calls.filter((call) => call[1] === 60_000).at(-1)?.[0];
+      if (typeof backstop !== 'function') throw new Error('missing 60s backstop');
+      act(() => backstop());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(screen.queryByText('New session activity')).toBeNull();
+      expect(firstPageRequests(fetchMock)).toBe(before);
+      expect(rowIDs()).toEqual(['s1', 's2', 's3']);
+    } finally {
+      intervalSpy.mockRestore();
+    }
+  });
+
+  it('keeps loaded rows when the reader returns to Sessions', async () => {
+    const { fetchMock, state } = stubLiveSessions();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+    const before = firstPageRequests(fetchMock);
+    const metricsRequests = () =>
+      fetchMock.mock.calls.filter(([input]) => String(input).startsWith('/api/v1/metrics/conversations?')).length;
+
+    const link = document.querySelector<HTMLAnchorElement>('a[href="/conversations/s3"]');
+    if (!link) throw new Error('missing older session link');
+    fireEvent.click(link, { button: 0 });
+    const metricsBefore = metricsRequests();
+    fireEvent.click(await screen.findByRole('link', { name: 'Back to Sessions' }));
+    await waitFor(() => expect(metricsRequests()).toBeGreaterThan(metricsBefore));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+    expect(rowIDs()).toEqual(['s1', 's2', 's3']);
+    expect(firstPageRequests(fetchMock)).toBe(before);
+    expect(screen.queryByText('New session activity')).toBeNull();
+
+    // An event seen on another screen marks the kept rows out of date.
+    fireEvent.click(screen.getByRole('link', { name: 'Analytics' }));
+    await screen.findByRole('heading', { name: 'Analytics' });
+    const calls = fetchMock.mock.calls.length;
+    state.grown = true;
+    live('s0');
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(calls));
+    fireEvent.click(screen.getByRole('link', { name: 'Sessions' }));
+    await screen.findByText('New session activity');
+    expect(rowIDs()).toEqual(['s1', 's2', 's3']);
+    expect(firstPageRequests(fetchMock)).toBe(before);
+  });
+
+  it('still refreshes an open session from live events after older rows load', async () => {
+    const { fetchMock } = stubLiveSessions();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+
+    const link = document.querySelector<HTMLAnchorElement>('a[href="/conversations/s3"]');
+    if (!link) throw new Error('missing older session link');
+    fireEvent.click(link, { button: 0 });
+    const detailRequests = () =>
+      fetchMock.mock.calls.filter(([input]) => String(input) === '/api/v1/conversations/s3').length;
+    await waitFor(() => expect(detailRequests()).toBe(1));
+
+    live('s3');
+    await waitFor(() => expect(detailRequests()).toBe(2));
+  });
+});
+
+describe('Sessions chart buckets', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const recentAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const midAt = new Date(Date.now() - 30 * DAY).toISOString();
+  const oldAt = new Date(Date.now() - 60 * DAY).toISOString();
+
+  function rowIDs(): string[] {
+    return [...document.querySelectorAll('a[href^="/conversations/"]')].map(
+      (row) => row.getAttribute('href')?.replace('/conversations/', '') ?? '',
+    );
+  }
+
+  function requests(fetchMock: ReturnType<typeof vi.fn>, pathname: string): URL[] {
+    return fetchMock.mock.calls
+      .map((call) => new URL(String(call[0]), 'http://localhost'))
+      .filter((url) => url.pathname === pathname);
+  }
+
+  function width(url: URL): number {
+    return Date.parse(url.searchParams.get('before') ?? '') - Date.parse(url.searchParams.get('since') ?? '');
+  }
+
+  // The parent range is 90 days. A narrower list request is a bucket request.
+  const isBucket = (url: URL) => width(url) < 89 * DAY;
+
+  // The parent's first page holds the recent and mid sessions and reports more
+  // rows. The old session, in its own workspace, is reachable through its
+  // bucket or the parent's next page. Once `complete` is set, the first page
+  // holds only the recent session and reports no more rows.
+  function stubBuckets(state = { complete: false }) {
+    stubLocalStorage();
+    const recent = conversation({
+      id: 'recent',
+      title: 'Recent session',
+      started_at: recentAt,
+      last_activity: recentAt,
+    });
+    const mid = conversation({ id: 'mid', title: 'Mid session', started_at: midAt, last_activity: midAt });
+    const old = conversation({
+      id: 'old',
+      title: 'Old session',
+      started_at: oldAt,
+      last_activity: oldAt,
+      workspace: '/archive',
+    });
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname === '/api/v1/metrics/conversations') {
+        return Promise.resolve(response(metricsResponse({ matched_conversations: 201 })));
+      }
+      if (url.pathname === '/api/v1/conversations') {
+        if (isBucket(url)) {
+          const since = Date.parse(url.searchParams.get('since') ?? '');
+          const before = Date.parse(url.searchParams.get('before') ?? '');
+          const rows = [recent, mid, old].filter((c) => {
+            const t = Date.parse(c.last_activity);
+            return t >= since && t < before;
+          });
+          return Promise.resolve(response({ conversations: rows, total_conversations: 201, paged: true }));
+        }
+        if (url.searchParams.get('cursor') === 'c1') {
+          return Promise.resolve(response({ conversations: [old], total_conversations: 201, paged: true }));
+        }
+        if (state.complete) {
+          return Promise.resolve(response({ conversations: [recent], total_conversations: 201, paged: true }));
+        }
+        return Promise.resolve(
+          response({ conversations: [recent, mid], total_conversations: 201, paged: true, next_cursor: 'c1' }),
+        );
+      }
+      if (url.pathname === '/api/v1/metrics/tokens') {
+        return Promise.resolve(
+          response({
+            points: [
+              { t: recentAt, model: 'costly-model', calls: 1, ...EMPTY_BUCKETS, fresh_input: 100_000 },
+              { t: oldAt, model: 'costly-model', calls: 1, ...EMPTY_BUCKETS, fresh_input: 700_000 },
+            ],
+            interval_seconds: 3600,
+          }),
+        );
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  it('asks the receiver for a token bucket whose session is past the first page', async () => {
+    const fetchMock = stubBuckets();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
+    const metricsBefore = requests(fetchMock, '/api/v1/metrics/conversations').length;
+    const tokensBefore = requests(fetchMock, '/api/v1/metrics/tokens').length;
+
+    fireEvent.click(screen.getByRole('button', { name: /700k tokens\. Filter to this time bucket/ }));
+    await waitFor(() => expect(rowIDs()).toEqual(['old']));
+    expect(screen.getByText('1 session loaded')).toBeTruthy();
+
+    const bucket = requests(fetchMock, '/api/v1/conversations').filter(isBucket);
+    expect(bucket).toHaveLength(1);
+    const since = Date.parse(bucket[0]?.searchParams.get('since') ?? '');
+    const before = Date.parse(bucket[0]?.searchParams.get('before') ?? '');
+    expect(since).toBeLessThanOrEqual(Date.parse(oldAt));
+    expect(before).toBeGreaterThan(Date.parse(oldAt));
+    expect(bucket[0]?.searchParams.get('paged')).toBe('1');
+    expect(requests(fetchMock, '/api/v1/conversations').some((url) => url.searchParams.has('cursor'))).toBe(false);
+    // The totals and the token chart stay on the parent range.
+    expect(requests(fetchMock, '/api/v1/metrics/conversations')).toHaveLength(metricsBefore);
+    expect(requests(fetchMock, '/api/v1/metrics/tokens')).toHaveLength(tokensBefore);
+    expect(kpiCard('Sessions').textContent).toContain('201');
+    expect(screen.getByRole('button', { name: /100k tokens\. Filter to this time bucket/ })).toBeTruthy();
+    expect(screen.queryByText('Session row and total counts differ')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Load older sessions' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '✕ clear' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
+    expect(screen.getByText('2 of 201 sessions loaded')).toBeTruthy();
+    const last = requests(fetchMock, '/api/v1/conversations').at(-1);
+    expect(last && isBucket(last)).toBe(false);
+    expect(last?.searchParams.has('cursor')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Load older sessions' })).toBeTruthy();
+  });
+
+  it('asks the receiver for an activity bucket and keeps the chart on the parent range', async () => {
+    const fetchMock = stubBuckets();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions', pressed: false }));
+
+    const sessionBars = () => screen.getAllByRole('button', { name: /: 1 session\. Filter to this time bucket/ });
+    expect(sessionBars()).toHaveLength(2);
+    fireEvent.click(sessionBars().at(-1) as HTMLElement);
+    await waitFor(() => expect(requests(fetchMock, '/api/v1/conversations').filter(isBucket)).toHaveLength(1));
+    const bucket = requests(fetchMock, '/api/v1/conversations').filter(isBucket)[0];
+    expect(Date.parse(bucket?.searchParams.get('since') ?? '')).toBeLessThanOrEqual(Date.parse(recentAt));
+    expect(Date.parse(bucket?.searchParams.get('before') ?? '')).toBeGreaterThan(Date.parse(recentAt));
+    await waitFor(() => expect(rowIDs()).toEqual(['recent']));
+    // The bars still count the parent range's rows after the list narrows.
+    expect(sessionBars()).toHaveLength(2);
+  });
+
+  it.each([
+    { name: 'keeps older loaded rows while the parent page reports more', complete: false, bars: 3 },
+    { name: 'drops loaded rows that a complete parent page no longer holds', complete: true, bars: 1 },
+  ])('$name under a bucket', async ({ complete, bars }) => {
+    const state = { complete: false };
+    const fetchMock = stubBuckets(state);
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toContain('old'));
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions', pressed: false }));
+
+    const sessionBars = () => screen.getAllByRole('button', { name: /: 1 session\. Filter to this time bucket/ });
+    expect(sessionBars()).toHaveLength(3);
+    state.complete = complete;
+    const firstPages = () =>
+      requests(fetchMock, '/api/v1/conversations').filter((url) => !isBucket(url) && !url.searchParams.has('cursor'));
+    const sent = firstPages().length;
+    fireEvent.click(sessionBars().at(-1) as HTMLElement);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent']));
+    // The bucket's parent request answers with the first page alone.
+    await waitFor(() => expect(firstPages()).toHaveLength(sent + 1));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+
+    expect(sessionBars()).toHaveLength(bars);
+    fireEvent.click(screen.getByTitle('Filter by workspace'));
+    await screen.findByRole('option', { name: /repo/ });
+    expect(screen.queryByRole('option', { name: /archive/ }) != null).toBe(!complete);
+  });
+
+  it('names the bucket when it holds no sessions', async () => {
+    stubBuckets();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
+    const empty = screen
+      .getAllByRole('button', { name: /: 0 tokens\. Filter to this time bucket/ })
+      .at(-2) as HTMLElement;
+    fireEvent.click(empty);
+    await screen.findByText('No sessions in the selected bucket.');
+    expect(rowIDs()).toEqual([]);
+    expect(screen.queryByText(/No sessions in .*Last/)).toBeNull();
+  });
+
+  it('sends an empty window once the rolling range passes the bucket', async () => {
+    const fetchMock = stubBuckets();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
+    fireEvent.click(screen.getByRole('button', { name: /700k tokens\. Filter to this time bucket/ }));
+    await waitFor(() => expect(rowIDs()).toEqual(['old']));
+
+    const later = Date.now() + 40 * DAY;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      const sent = requests(fetchMock, '/api/v1/conversations').length;
+      fireEvent.click(screen.getByTitle('Refresh'));
+      await waitFor(() => expect(requests(fetchMock, '/api/v1/conversations').length).toBeGreaterThan(sent));
+      const refreshed = requests(fetchMock, '/api/v1/conversations').slice(sent).filter(isBucket);
+      expect(refreshed).toHaveLength(1);
+      expect(Date.parse(refreshed[0]?.searchParams.get('since') ?? '')).toBe(later - 90 * DAY);
+      expect(width(refreshed[0] as URL)).toBe(0);
+      await screen.findByText('No sessions in the selected bucket.');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
 const SESSION_ENDPOINTS = ['/api/v1/conversations', '/api/v1/metrics/conversations', '/api/v1/metrics/tokens'];
 const DAY_MS = 24 * 60 * 60 * 1000;
 

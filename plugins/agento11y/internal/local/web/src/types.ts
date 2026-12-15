@@ -47,6 +47,10 @@ export interface ConversationListResponse {
   applied_skill?: string;
   conversations: ConversationSummary[];
   total_conversations: number;
+  /** Set when the receiver honoured ?paged=1; an older receiver omits it. */
+  paged?: boolean;
+  /** Present while another matching row exists past this page. */
+  next_cursor?: string;
 }
 
 export interface WorkspaceMetricsAggregate {

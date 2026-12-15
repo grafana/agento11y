@@ -2932,3 +2932,87 @@ func TestTokenUsagePointsFollowAppends(t *testing.T) {
 	assert.Equal(t, TokenBuckets{FreshInput: 21, Output: 4}, after[0].TokenBuckets)
 	assert.Equal(t, []string{"conv-A"}, *decoded, "the untouched conversation stays cached")
 }
+
+// seedPagedConversations writes n one-generation conversations named
+// conv-000, conv-001, ... Every tie consecutive conversations share one file
+// modification time, and every matchEvery-th one runs agent "pi" in /repo
+// while the rest run "claude-code" in /other.
+func seedPagedConversations(t *testing.T, s *Storage, base time.Time, n, tie, matchEvery int) {
+	t.Helper()
+	for i := range n {
+		id := "conv-" + strconv.Itoa(1000 + i)[1:]
+		agent, cwd := "claude-code", "/other"
+		if i%matchEvery == 0 {
+			agent, cwd = "pi", "/repo"
+		}
+		at := base.Add(time.Duration(i) * time.Second)
+		writeGen(t, s, id, "g-"+id, agento11y.Generation{
+			AgentName:   agent,
+			Model:       agento11y.ModelRef{Name: "m"},
+			StartedAt:   at,
+			CompletedAt: at,
+			Tags:        map[string]string{"cwd": cwd},
+		}, at.Format(time.RFC3339Nano))
+		setConversationModTime(t, s, id, base.Add(time.Duration(i/tie)*time.Minute))
+	}
+}
+
+func TestListConversationsPage(t *testing.T) {
+	base := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	repo := "/repo"
+	for _, tc := range []struct {
+		name       string
+		sessions   int
+		tie        int
+		matchEvery int
+		opts       ConversationListOptions
+		wantPages  []int
+	}{
+		{name: "empty store", opts: ConversationListOptions{Limit: 200}, wantPages: []int{0}},
+		{name: "one full page", sessions: 200, opts: ConversationListOptions{Limit: 200}, wantPages: []int{200}},
+		{name: "one row past a page", sessions: 201, opts: ConversationListOptions{Limit: 200}, wantPages: []int{200, 1}},
+		{name: "three pages", sessions: 401, opts: ConversationListOptions{Limit: 200}, wantPages: []int{200, 200, 1}},
+		{
+			name: "tied modification times break on id", sessions: 7, tie: 3,
+			opts: ConversationListOptions{Limit: 2}, wantPages: []int{2, 2, 2, 1},
+		},
+		{
+			name: "sparse facet counts only matches", sessions: 30, tie: 2, matchEvery: 7,
+			opts: ConversationListOptions{Limit: 2, Agent: "pi"}, wantPages: []int{2, 2, 1},
+		},
+		{
+			name: "sparse exact workspace and period", sessions: 30, matchEvery: 7,
+			opts: ConversationListOptions{
+				Limit: 2, Exact: true, Workspace: &repo,
+				Since: base.Add(7 * time.Second), Before: base.Add(time.Minute),
+			},
+			wantPages: []int{2, 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			seedPagedConversations(t, s, base, tc.sessions, max(tc.tie, 1), max(tc.matchEvery, 1))
+			unpaged := tc.opts
+			unpaged.Limit = 0
+			want, _, err := s.ListConversations(context.Background(), unpaged)
+			require.NoError(t, err)
+
+			var got []string
+			var sizes []int
+			opts := tc.opts
+			for range len(tc.wantPages) + 1 {
+				page, next, total, err := s.ListConversationsPage(context.Background(), opts)
+				require.NoError(t, err)
+				assert.Equal(t, tc.sessions, total)
+				sizes = append(sizes, len(page))
+				got = append(got, summaryIDs(page)...)
+				if next == nil {
+					break
+				}
+				opts.After = next
+			}
+			assert.Equal(t, tc.wantPages, sizes)
+			assert.Equal(t, summaryIDs(want), got, "pages return every match once, in list order")
+		})
+	}
+}

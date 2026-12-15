@@ -388,9 +388,26 @@ describe('App analytics loading', () => {
   });
 
   it.each([
-    ['workspace row', () => document.querySelector<HTMLElement>('a[href="/?workspace=%2Fworktrees%2Fcostly"]')],
-    ['chart bucket', () => screen.queryAllByRole('button', { name: /Open this time bucket/ })[0] ?? null],
-  ])('carries the Analytics agent into the Sessions drill-down from a %s', async (_name, findTarget) => {
+    [
+      'workspace row',
+      () => document.querySelector<HTMLElement>('a[href="/?workspace=%2Fworktrees%2Fcostly"]'),
+      (urls: URL[]) => urls.filter((url) => url.searchParams.get('paged') === '1').at(-1),
+    ],
+    // A bucket narrows the list to its own bounds. The parent-range request,
+    // the widest one, is the one that shares the totals' scope.
+    [
+      'chart bucket',
+      () => screen.queryAllByRole('button', { name: /Open this time bucket/ })[0] ?? null,
+      (urls: URL[]) => {
+        const width = (url: URL) =>
+          Date.parse(url.searchParams.get('before') ?? '') - Date.parse(url.searchParams.get('since') ?? '');
+        return urls.reduce<URL | undefined>(
+          (widest, url) => (!widest || width(url) >= width(widest) ? url : widest),
+          undefined,
+        );
+      },
+    ],
+  ])('carries the Analytics agent into the Sessions drill-down from a %s', async (_name, findTarget, scopedList) => {
     window.history.replaceState({}, '', '/analytics');
     const stored = new Map([['sigil.local.analyticsAgent', 'pi']]);
     vi.stubGlobal('localStorage', {
@@ -446,14 +463,13 @@ describe('App analytics loading', () => {
         '/api/v1/conversations',
         '/api/v1/metrics/conversations',
         '/api/v1/metrics/tokens',
-      ].map(
-        (pathname) =>
-          fetchMock.mock.calls
-            .slice(before)
-            .map(([input]) => new URL(String(input), 'http://local'))
-            .filter((url) => url.pathname === pathname)
-            .at(-1)?.searchParams,
-      );
+      ].map((pathname) => {
+        const urls = fetchMock.mock.calls
+          .slice(before)
+          .map(([input]) => new URL(String(input), 'http://local'))
+          .filter((url) => url.pathname === pathname);
+        return (pathname === '/api/v1/conversations' ? scopedList(urls) : urls.at(-1))?.searchParams;
+      });
       expect(list && totals && tokens).toBeTruthy();
       for (const key of ['since', 'before', 'workspace', 'agent']) {
         expect(totals?.get(key), key).toBe(list?.get(key));
@@ -461,6 +477,89 @@ describe('App analytics loading', () => {
       }
       expect(tokens?.get('agent')).toBe('pi');
     });
+  });
+
+  it('opens a Cost over time bucket whose only session is past the first Sessions page', async () => {
+    window.history.replaceState({}, '', '/analytics');
+    // The tokens unit names each bucket's tokens, which do not depend on the
+    // price catalog that an earlier test may have cached.
+    const stored = new Map<string, string>([['sigil.local.analyticsUnit', 'tokens']]);
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const response = (body: unknown): Response =>
+      ({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(body),
+        text: () => Promise.resolve(''),
+      }) as Response;
+    const HOUR = 60 * 60 * 1000;
+    const recentAt = new Date(Date.now() - HOUR).toISOString();
+    const oldAt = new Date(Date.now() - 6 * HOUR).toISOString();
+    const recent = conversation({ id: 'recent', started_at: recentAt, last_activity: recentAt });
+    const old = conversation({ id: 'old', title: 'Old bucket session', started_at: oldAt, last_activity: oldAt });
+    const width = (url: URL) =>
+      Date.parse(url.searchParams.get('before') ?? '') - Date.parse(url.searchParams.get('since') ?? '');
+    // The parent range is 24 hours. A narrower list request is a bucket request.
+    const isBucket = (url: URL) => width(url) < 23 * HOUR;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://local');
+      if (url.pathname === '/api/v1/metrics/conversations') {
+        return Promise.resolve(response({ conversations: [recent], matched_conversations: 201 }));
+      }
+      if (url.pathname === '/api/v1/metrics/tokens') {
+        return Promise.resolve(
+          response({
+            points: [
+              point({ t: recentAt, fresh_input: 100_000, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }),
+              point({ t: oldAt, fresh_input: 700_000, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }),
+            ],
+            interval_seconds: 3600,
+          }),
+        );
+      }
+      if (url.pathname === '/api/v1/conversations') {
+        if (isBucket(url)) {
+          const since = Date.parse(url.searchParams.get('since') ?? '');
+          const before = Date.parse(url.searchParams.get('before') ?? '');
+          const rows = [recent, old].filter((c) => {
+            const t = Date.parse(c.last_activity);
+            return t >= since && t < before;
+          });
+          return Promise.resolve(response({ conversations: rows, total_conversations: 201, paged: true }));
+        }
+        return Promise.resolve(
+          response({ conversations: [recent], total_conversations: 201, paged: true, next_cursor: 'c1' }),
+        );
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+
+    // The overview remounts once model prices load, so a target found earlier
+    // can be detached by the time it is clicked.
+    await waitFor(() => {
+      const target = screen.queryByRole('button', { name: /700k tokens.*Open this time bucket/ });
+      if (!target) throw new Error('missing Cost over time bucket');
+      fireEvent.click(target, { button: 0 });
+      expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull();
+    });
+
+    await waitFor(() => expect(document.querySelector('a[href="/conversations/old"]')).toBeTruthy());
+    const lists = fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), 'http://local'))
+      .filter((url) => url.pathname === '/api/v1/conversations');
+    const bucket = lists.filter(isBucket);
+    expect(bucket.length).toBeGreaterThan(0);
+    expect(Date.parse(bucket[0]?.searchParams.get('since') ?? '')).toBeLessThanOrEqual(Date.parse(oldAt));
+    expect(Date.parse(bucket[0]?.searchParams.get('before') ?? '')).toBeGreaterThan(Date.parse(oldAt));
+    expect(lists.some((url) => url.searchParams.has('cursor'))).toBe(false);
+    expect(document.querySelector('a[href="/conversations/recent"]')).toBeNull();
   });
 
   it('renders overview before git merge status returns', async () => {

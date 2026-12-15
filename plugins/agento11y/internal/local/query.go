@@ -222,6 +222,24 @@ type ConversationListOptions struct {
 	// MinSubagents keeps conversations with at least this many subagent steps.
 	// Zero means no filter.
 	MinSubagents int
+	// After resumes the list strictly after this row in file order. Nil starts
+	// at the newest file. Only ListConversationsPage reads it.
+	After *ConversationCursor
+}
+
+// ConversationCursor is the last row of a list page: its file modification
+// time and conversation ID, the pair the list orders by.
+type ConversationCursor struct {
+	ModTime time.Time `json:"t"`
+	ID      string    `json:"id"`
+}
+
+// precedes reports whether f sorts at or before the cursor row.
+func (c ConversationCursor) precedes(f conversationFile) bool {
+	if !f.modTime.Equal(c.ModTime) {
+		return f.modTime.After(c.ModTime)
+	}
+	return f.id <= c.ID
 }
 
 func (opts ConversationListOptions) matchesFacets(sum ConversationSummary) bool {
@@ -300,25 +318,62 @@ type ConversationToolUsage struct {
 // request instead filters generation or reconciled tool observations before
 // Limit; it still returns each matching conversation's lifetime summary.
 func (s *Storage) ListConversations(ctx context.Context, opts ConversationListOptions) (page []ConversationSummary, total int, err error) {
+	opts.After = nil
+	page, _, total, err = s.listConversations(ctx, opts, opts.Limit)
+	return page, total, err
+}
+
+// ListConversationsPage is ListConversations resumed after opts.After. It
+// reads one matching row past Limit, so next is nil exactly when no further
+// row matches. Rows changed between pages can move ahead of the cursor: the
+// pages are not a snapshot.
+func (s *Storage) ListConversationsPage(ctx context.Context, opts ConversationListOptions) (page []ConversationSummary, next *ConversationCursor, total int, err error) {
+	want := opts.Limit
+	if want > 0 {
+		want++
+	}
+	page, files, total, err := s.listConversations(ctx, opts, want)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if opts.Limit > 0 && len(page) > opts.Limit {
+		page = page[:opts.Limit]
+		last := files[opts.Limit-1]
+		next = &ConversationCursor{ModTime: last.modTime, ID: last.id}
+	}
+	return page, next, total, nil
+}
+
+// listConversations returns up to limit matching rows and the file each came
+// from. limit ≤ 0 is unbounded.
+func (s *Storage) listConversations(ctx context.Context, opts ConversationListOptions, limit int) ([]ConversationSummary, []conversationFile, int, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	capacity := len(files)
-	if opts.Limit > 0 && opts.Limit < capacity {
-		capacity = opts.Limit
+	total := len(files)
+	defer s.summaries.prune(files)
+	candidates := files
+	if opts.After != nil {
+		cursor := *opts.After
+		candidates = files[sort.Search(len(files), func(i int) bool { return !cursor.precedes(files[i]) }):]
+	}
+	capacity := len(candidates)
+	if limit > 0 && limit < capacity {
+		capacity = limit
 	}
 	out := make([]ConversationSummary, 0, capacity)
+	sources := make([]conversationFile, 0, capacity)
 	var toolMatches map[string]toolMatch
 	if opts.Exact && (opts.Tool != nil || opts.Skill != nil) {
 		toolMatches, err = s.conversationExecutionMatches(ctx, opts)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 	}
 	var skipped int
 	defer func() { s.logSkipped("list conversations", skipped) }()
-	for _, f := range files {
+	for _, f := range candidates {
 		// A generation-side lower bound can stop on file activity. A tool
 		// sidecar can be newer than its conversation file, so tool/skill-filtered
 		// walks must inspect every conversation candidate before limiting.
@@ -326,11 +381,11 @@ func (s *Storage) ListConversations(ctx context.Context, opts ConversationListOp
 			break
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		skipped += entry.skipped
 		if !entry.ok {
@@ -355,12 +410,12 @@ func (s *Storage) ListConversations(ctx context.Context, opts ConversationListOp
 			continue
 		}
 		out = append(out, entry.summary)
-		if opts.Limit > 0 && len(out) == opts.Limit {
+		sources = append(sources, f)
+		if limit > 0 && len(out) == limit {
 			break
 		}
 	}
-	s.summaries.prune(files)
-	return out, len(files), nil
+	return out, sources, total, nil
 }
 
 func entryHasGenerationInPeriod(entry *fileSummary, since, before time.Time) bool {
