@@ -697,20 +697,26 @@ export function App() {
       // so a bucket costs one more first-page request for them.
       const listIsWorkspaceOptions = !listBucket && !parentParams.has('workspace');
       if (listBucket) {
-        void fetch(`/api/v1/conversations?${parentParams}`)
+        const parentPageParams = new URLSearchParams(parentParams);
+        parentPageParams.set('paged', '1');
+        void fetch(`/api/v1/conversations?${parentPageParams}`)
           .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
           .then((body: ConversationListResponse) => {
             if (listScopeSeqRef.current !== scopeSeq || !confirmsAppliedSkill(body, parentParams)) return;
-            // Older rows already loaded for this range stay after the fresh
-            // first page, so a bucket does not drop them from the chart or
-            // the workspace options.
+            // While the receiver reports more rows, older rows already loaded
+            // for this range stay after the fresh first page, so a bucket does
+            // not drop them from the chart or the workspace options. A
+            // complete first page holds every match and replaces them.
             const rows = body.conversations || [];
+            const more = body.paged === true && !!body.next_cursor;
             setParentRows((prev) => ({
               scope: sessionScopeKey,
-              rows: prev?.scope === sessionScopeKey ? appendNewConversations(rows, prev.rows) : rows,
+              rows: more && prev?.scope === sessionScopeKey ? appendNewConversations(rows, prev.rows) : rows,
             }));
             if (!parentParams.has('workspace')) {
-              setWorkspaceFacetConversations((prev) => (optionsKept ? appendNewConversations(rows, prev) : rows));
+              setWorkspaceFacetConversations((prev) =>
+                more && optionsKept ? appendNewConversations(rows, prev) : rows,
+              );
               setWorkspaceFacetScope(sessionScopeKey);
             }
           })

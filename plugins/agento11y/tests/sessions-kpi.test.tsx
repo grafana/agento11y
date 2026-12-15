@@ -819,8 +819,9 @@ describe('Sessions chart buckets', () => {
 
   // The parent's first page holds the recent and mid sessions and reports more
   // rows. The old session, in its own workspace, is reachable through its
-  // bucket or the parent's next page.
-  function stubBuckets() {
+  // bucket or the parent's next page. Once `complete` is set, the first page
+  // holds only the recent session and reports no more rows.
+  function stubBuckets(state = { complete: false }) {
     stubLocalStorage();
     const recent = conversation({
       id: 'recent',
@@ -853,6 +854,9 @@ describe('Sessions chart buckets', () => {
         }
         if (url.searchParams.get('cursor') === 'c1') {
           return Promise.resolve(response({ conversations: [old], total_conversations: 201, paged: true }));
+        }
+        if (state.complete) {
+          return Promise.resolve(response({ conversations: [recent], total_conversations: 201, paged: true }));
         }
         return Promise.resolve(
           response({ conversations: [recent, mid], total_conversations: 201, paged: true, next_cursor: 'c1' }),
@@ -929,8 +933,12 @@ describe('Sessions chart buckets', () => {
     expect(sessionBars()).toHaveLength(2);
   });
 
-  it('keeps older loaded rows in the chart and the workspace options under a bucket', async () => {
-    const fetchMock = stubBuckets();
+  it.each([
+    { name: 'keeps older loaded rows while the parent page reports more', complete: false, bars: 3 },
+    { name: 'drops loaded rows that a complete parent page no longer holds', complete: true, bars: 1 },
+  ])('$name under a bucket', async ({ complete, bars }) => {
+    const state = { complete: false };
+    const fetchMock = stubBuckets(state);
     render(<App />);
     await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
     fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
@@ -939,17 +947,20 @@ describe('Sessions chart buckets', () => {
 
     const sessionBars = () => screen.getAllByRole('button', { name: /: 1 session\. Filter to this time bucket/ });
     expect(sessionBars()).toHaveLength(3);
+    state.complete = complete;
+    const firstPages = () =>
+      requests(fetchMock, '/api/v1/conversations').filter((url) => !isBucket(url) && !url.searchParams.has('cursor'));
+    const sent = firstPages().length;
     fireEvent.click(sessionBars().at(-1) as HTMLElement);
     await waitFor(() => expect(rowIDs()).toEqual(['recent']));
     // The bucket's parent request answers with the first page alone.
-    const parent = () =>
-      requests(fetchMock, '/api/v1/conversations').filter((url) => !isBucket(url) && !url.searchParams.has('paged'));
-    await waitFor(() => expect(parent()).toHaveLength(1));
+    await waitFor(() => expect(firstPages()).toHaveLength(sent + 1));
     await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
 
-    expect(sessionBars()).toHaveLength(3);
+    expect(sessionBars()).toHaveLength(bars);
     fireEvent.click(screen.getByTitle('Filter by workspace'));
-    await screen.findByRole('option', { name: /archive/ });
+    await screen.findByRole('option', { name: /repo/ });
+    expect(screen.queryByRole('option', { name: /archive/ }) != null).toBe(!complete);
   });
 
   it('names the bucket when it holds no sessions', async () => {

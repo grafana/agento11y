@@ -391,14 +391,21 @@ describe('App analytics loading', () => {
     [
       'workspace row',
       () => document.querySelector<HTMLElement>('a[href="/?workspace=%2Fworktrees%2Fcostly"]'),
-      (url: URL) => url.searchParams.get('paged') === '1',
+      (urls: URL[]) => urls.filter((url) => url.searchParams.get('paged') === '1').at(-1),
     ],
-    // A bucket narrows the paged list to its own bounds. The unpaged
-    // parent-range request is the one that shares the totals' scope.
+    // A bucket narrows the list to its own bounds. The parent-range request,
+    // the widest one, is the one that shares the totals' scope.
     [
       'chart bucket',
       () => screen.queryAllByRole('button', { name: /Open this time bucket/ })[0] ?? null,
-      (url: URL) => !url.searchParams.has('paged'),
+      (urls: URL[]) => {
+        const width = (url: URL) =>
+          Date.parse(url.searchParams.get('before') ?? '') - Date.parse(url.searchParams.get('since') ?? '');
+        return urls.reduce<URL | undefined>(
+          (widest, url) => (!widest || width(url) >= width(widest) ? url : widest),
+          undefined,
+        );
+      },
     ],
   ])('carries the Analytics agent into the Sessions drill-down from a %s', async (_name, findTarget, scopedList) => {
     window.history.replaceState({}, '', '/analytics');
@@ -456,15 +463,13 @@ describe('App analytics loading', () => {
         '/api/v1/conversations',
         '/api/v1/metrics/conversations',
         '/api/v1/metrics/tokens',
-      ].map(
-        (pathname) =>
-          fetchMock.mock.calls
-            .slice(before)
-            .map(([input]) => new URL(String(input), 'http://local'))
-            .filter((url) => url.pathname === pathname)
-            .filter((url) => pathname !== '/api/v1/conversations' || scopedList(url))
-            .at(-1)?.searchParams,
-      );
+      ].map((pathname) => {
+        const urls = fetchMock.mock.calls
+          .slice(before)
+          .map(([input]) => new URL(String(input), 'http://local'))
+          .filter((url) => url.pathname === pathname);
+        return (pathname === '/api/v1/conversations' ? scopedList(urls) : urls.at(-1))?.searchParams;
+      });
       expect(list && totals && tokens).toBeTruthy();
       for (const key of ['since', 'before', 'workspace', 'agent']) {
         expect(totals?.get(key), key).toBe(list?.get(key));
