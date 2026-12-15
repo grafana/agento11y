@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"log"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/grafana/agento11y/go/agento11y"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 )
 
 // In metadata_only / no_tool_content mode tool input/output gets stripped at
@@ -146,5 +149,95 @@ func TestPostToolUse_MissingIDsSilent(t *testing.T) {
 	PostToolUse(Payload{HookEventName: "postToolUse"}, cfg, logger, false)
 	if !bytes.Contains(buf.Bytes(), []byte("missing")) {
 		t.Errorf("expected 'missing' log; got %q", buf.String())
+	}
+}
+
+// TestPostToolUse_RecordsPushes runs postToolUse for Shell calls that pushed,
+// in the default metadata_only mode, and checks the fragment keeps the pushed
+// branch only with repo and branch tagging on, drops the commit of a call that
+// went to the background, and never reads the workspace root for a call
+// without a cwd.
+func TestPostToolUse_RecordsPushes(t *testing.T) {
+	const sha = "8f0063b6a1c3e5d7f9b1a3c5e7d9f1b3a5c7e9d1"
+	finished, err := json.Marshal(`{"output":"","exitCode":0}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	background, err := json.Marshal(`{"shell_id":7,"pid":42}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushOutput, err := json.Marshal(`{"output":"To https://github.com/fixture/other.git\n   a24c433d..db64c0ac  HEAD -> fix\n","exitCode":0}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	on := map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true"}
+	tests := []struct {
+		name     string
+		env      map[string]string
+		tool     string
+		inputCwd bool
+		output   json.RawMessage
+		want     string
+	}{
+		{name: "tagging off", tool: "Shell", output: finished},
+		{name: "input cwd", env: on, tool: "Shell", inputCwd: true, output: finished, want: "fixture/deploy:feat@" + sha},
+		{name: "no cwd", env: on, tool: "Shell", output: finished},
+		{name: "background", env: on, tool: "Shell", inputCwd: true, output: background, want: "fixture/deploy:feat@"},
+		{name: "push output only", env: on, tool: "Shell", output: pushOutput, want: "fixture/other:fix@db64c0ac"},
+		{name: "not a shell call", env: on, tool: "Write", inputCwd: true, output: finished},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			checkout := filepath.Join(dir, "deploy")
+			for path, content := range map[string]string{
+				".git/HEAD":                     "ref: refs/heads/feat\n",
+				".git/config":                   "[remote \"origin\"]\n\turl = git@github.com:fixture/deploy.git\n",
+				".git/refs/heads/feat":          sha + "\n",
+				".git/refs/remotes/origin/feat": sha + "\n",
+			} {
+				full := filepath.Join(checkout, filepath.FromSlash(path))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+			envconfig.PinAliasEnvBlank(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			input := map[string]string{"command": "git push origin HEAD", "cwd": ""}
+			if tt.inputCwd {
+				input["cwd"] = checkout
+			}
+			rawInput, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logger := log.New(&bytes.Buffer{}, "", 0)
+
+			PostToolUse(Payload{
+				HookEventName:  "postToolUse",
+				ConversationID: "conv",
+				GenerationID:   "gen",
+				WorkspaceRoots: []string{checkout},
+				ToolName:       tt.tool,
+				ToolUseID:      "tu_1",
+				ToolInput:      rawInput,
+				ToolOutput:     tt.output,
+			}, config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}, logger, false)
+
+			got := fragment.LoadTolerant("conv", "gen", logger)
+			if got == nil {
+				t.Fatal("no fragment")
+			}
+			if got.Pushes != tt.want {
+				t.Fatalf("Pushes = %q; want %q", got.Pushes, tt.want)
+			}
+		})
 	}
 }

@@ -79,6 +79,10 @@ type Fragment struct {
 	LastEventAt     string             `json:"lastEventAt,omitempty"`
 	Model           string             `json:"model,omitempty"`
 	Provider        string             `json:"provider,omitempty"`
+	// Pushes is the autotag.KeyPushes value for the branches this turn's
+	// Shell calls pushed. postToolUse works it out as each call ends, because
+	// tool input and output are kept only in full mode.
+	Pushes string `json:"pushes,omitempty"`
 
 	// PendingStop is set by handleStop before it tries to emit. If emission
 	// fails the fragment stays on disk with this set so sessionEnd can replay
