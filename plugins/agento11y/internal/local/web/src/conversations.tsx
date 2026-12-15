@@ -3083,7 +3083,7 @@ export function ConversationsView({
       ? `${loadedCount} ${loadedCount === 1 ? 'session' : 'sessions'} loaded`
       : `${loadedCount} of ${matchedForRows} ${matchedForRows === 1 ? 'session' : 'sessions'} loaded`;
   const rowsPartial = !listUnavailable && (hasMoreSessions || sampledRows);
-  // Under a bucket the chart draws the parent range's first page, which the
+  // Under a bucket the chart draws the parent range's loaded rows, which the
   // parent totals can outnumber.
   const chartPartial = bucketSel
     ? !listUnavailable && matchedConversations != null && matchedConversations > chartRows.length

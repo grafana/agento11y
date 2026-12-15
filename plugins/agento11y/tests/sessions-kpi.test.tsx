@@ -739,6 +739,40 @@ describe('Sessions live refresh with older pages', () => {
     }
   });
 
+  it('keeps loaded rows when the reader returns to Sessions', async () => {
+    const { fetchMock, state } = stubLiveSessions();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toEqual(['s1', 's2', 's3']));
+    const before = firstPageRequests(fetchMock);
+    const metricsRequests = () =>
+      fetchMock.mock.calls.filter(([input]) => String(input).startsWith('/api/v1/metrics/conversations?')).length;
+
+    const link = document.querySelector<HTMLAnchorElement>('a[href="/conversations/s3"]');
+    if (!link) throw new Error('missing older session link');
+    fireEvent.click(link, { button: 0 });
+    const metricsBefore = metricsRequests();
+    fireEvent.click(await screen.findByRole('link', { name: 'Back to Sessions' }));
+    await waitFor(() => expect(metricsRequests()).toBeGreaterThan(metricsBefore));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+    expect(rowIDs()).toEqual(['s1', 's2', 's3']);
+    expect(firstPageRequests(fetchMock)).toBe(before);
+    expect(screen.queryByText('New session activity')).toBeNull();
+
+    // An event seen on another screen marks the kept rows out of date.
+    fireEvent.click(screen.getByRole('link', { name: 'Analytics' }));
+    await screen.findByRole('heading', { name: 'Analytics' });
+    const calls = fetchMock.mock.calls.length;
+    state.grown = true;
+    live('s0');
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(calls));
+    fireEvent.click(screen.getByRole('link', { name: 'Sessions' }));
+    await screen.findByText('New session activity');
+    expect(rowIDs()).toEqual(['s1', 's2', 's3']);
+    expect(firstPageRequests(fetchMock)).toBe(before);
+  });
+
   it('still refreshes an open session from live events after older rows load', async () => {
     const { fetchMock } = stubLiveSessions();
     render(<App />);
@@ -784,7 +818,8 @@ describe('Sessions chart buckets', () => {
   const isBucket = (url: URL) => width(url) < 89 * DAY;
 
   // The parent's first page holds the recent and mid sessions and reports more
-  // rows. The old session is reachable only through its bucket.
+  // rows. The old session, in its own workspace, is reachable through its
+  // bucket or the parent's next page.
   function stubBuckets() {
     stubLocalStorage();
     const recent = conversation({
@@ -794,7 +829,13 @@ describe('Sessions chart buckets', () => {
       last_activity: recentAt,
     });
     const mid = conversation({ id: 'mid', title: 'Mid session', started_at: midAt, last_activity: midAt });
-    const old = conversation({ id: 'old', title: 'Old session', started_at: oldAt, last_activity: oldAt });
+    const old = conversation({
+      id: 'old',
+      title: 'Old session',
+      started_at: oldAt,
+      last_activity: oldAt,
+      workspace: '/archive',
+    });
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = new URL(String(input), 'http://localhost');
       if (url.pathname === '/api/v1/metrics/conversations') {
@@ -809,6 +850,9 @@ describe('Sessions chart buckets', () => {
             return t >= since && t < before;
           });
           return Promise.resolve(response({ conversations: rows, total_conversations: 201, paged: true }));
+        }
+        if (url.searchParams.get('cursor') === 'c1') {
+          return Promise.resolve(response({ conversations: [old], total_conversations: 201, paged: true }));
         }
         return Promise.resolve(
           response({ conversations: [recent, mid], total_conversations: 201, paged: true, next_cursor: 'c1' }),
@@ -883,6 +927,29 @@ describe('Sessions chart buckets', () => {
     await waitFor(() => expect(rowIDs()).toEqual(['recent']));
     // The bars still count the parent range's rows after the list narrows.
     expect(sessionBars()).toHaveLength(2);
+  });
+
+  it('keeps older loaded rows in the chart and the workspace options under a bucket', async () => {
+    const fetchMock = stubBuckets();
+    render(<App />);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent', 'mid']));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older sessions' }));
+    await waitFor(() => expect(rowIDs()).toContain('old'));
+    fireEvent.click(screen.getByRole('button', { name: 'Sessions', pressed: false }));
+
+    const sessionBars = () => screen.getAllByRole('button', { name: /: 1 session\. Filter to this time bucket/ });
+    expect(sessionBars()).toHaveLength(3);
+    fireEvent.click(sessionBars().at(-1) as HTMLElement);
+    await waitFor(() => expect(rowIDs()).toEqual(['recent']));
+    // The bucket's parent request answers with the first page alone.
+    const parent = () =>
+      requests(fetchMock, '/api/v1/conversations').filter((url) => !isBucket(url) && !url.searchParams.has('paged'));
+    await waitFor(() => expect(parent()).toHaveLength(1));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+
+    expect(sessionBars()).toHaveLength(3);
+    fireEvent.click(screen.getByTitle('Filter by workspace'));
+    await screen.findByRole('option', { name: /archive/ });
   });
 
   it('names the bucket when it holds no sessions', async () => {
