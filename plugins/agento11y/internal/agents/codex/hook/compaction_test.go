@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +43,8 @@ type exportedGeneration struct {
 type generationSink struct {
 	mu   sync.Mutex
 	gens []exportedGeneration
+	// failing makes every export fail with a 503 while it is set.
+	failing atomic.Bool
 }
 
 func (s *generationSink) take() []exportedGeneration {
@@ -78,6 +81,10 @@ func newGenerationSink(t *testing.T) *generationSink {
 	t.Setenv("AGENTO11Y_AUTH_TOKEN", "token")
 	sink := &generationSink{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sink.failing.Load() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "read body", http.StatusBadRequest)
@@ -987,6 +994,39 @@ func TestRepeatedStopKeepsTurnParentAndExportsNewCompactionOnce(t *testing.T) {
 	require.Len(t, next, 1)
 	assert.Empty(t, next[0].Parents)
 	assert.Empty(t, repeated)
+}
+
+// A Stop hook continuation whose export fails is sent again by the next
+// turn's Stop. The retry keeps the compaction parent the turn was first
+// exported with, as the continuation itself would have.
+func TestRetriedContinuationKeepsCompactionParent(t *testing.T) {
+	s := newSession(t, "", turnLines("birke")...)
+	s.appendLines(manualCompactionLines("lumen", "resp_lumen", "")...)
+	s.appendLines(turnLines("nordwind")...)
+	s.turn("nordwind")
+	first, compact := s.take()
+	require.Len(t, compact, 1)
+	require.Len(t, first, 1)
+	require.Equal(t, []string{compact[0].ID}, first[0].Parents)
+
+	s.sink.failing.Store(true)
+	s.continueTurn("nordwind")
+	s.sink.failing.Store(false)
+	pending := fragment.LoadTolerant("acme", "nordwind", s.logger)
+	require.NotNil(t, pending, "a failed continuation keeps its fragment")
+	require.True(t, pending.PendingRetry)
+	s.sink.take()
+
+	s.turn("birke-next")
+	var retried *exportedGeneration
+	for _, g := range s.sink.take() {
+		if g.ID == first[0].ID {
+			retried = &g
+		}
+	}
+	require.NotNil(t, retried, "the next Stop sends the failed continuation again")
+	assert.Equal(t, first[0].Parents, retried.Parents)
+	assert.Nil(t, fragment.LoadTolerant("acme", "nordwind", s.logger))
 }
 
 func TestResumeDoesNotParentToUninstrumentedTurn(t *testing.T) {

@@ -455,6 +455,7 @@ func markPendingRetry(sessionID, turnID string, logger *log.Logger) {
 func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Client, providers *otel.Providers, cfg config.Config, sessionID, currentTurnID, userID string, compactions []codexlog.Compaction, logger *log.Logger) map[string][]string {
 	currentPath := fragment.FragmentFilePath(sessionID, currentTurnID)
 	paths := fragment.ListTurnFiles(sessionID, logger)
+	sess := fragment.LoadSessionTolerant(sessionID, logger)
 	enqueued := make(map[string][]string)
 	for _, path := range paths {
 		if path == currentPath {
@@ -481,6 +482,12 @@ func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Clie
 		}
 		subagentLink := resolveSubagentLinkForStop(retryPayload, f, logger)
 		tokenSnapshot := tokenSnapshotForStop(retryPayload, f, logger)
+		parentID := mapper.FollowingCompaction(f.SessionID, f.TurnID, compactions)
+		if sess != nil && sess.LastExportedTurn == f.TurnID {
+			// A failed Stop hook continuation of a turn already exported:
+			// keep the parent it went out with, as Stop does.
+			parentID = sess.LastTurnCompactionParentID
+		}
 		mapped := mapper.Map(mapper.Inputs{
 			Fragment:            f,
 			SubagentLink:        subagentLink,
@@ -494,7 +501,7 @@ func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Clie
 			AgentName:          cfg.Agent(),
 			UserID:             userID,
 			Originator:         originatorForStop(retryPayload, f, logger),
-			CompactionParentID: mapper.FollowingCompaction(f.SessionID, f.TurnID, compactions),
+			CompactionParentID: parentID,
 		})
 		logger.Printf("stop: retry id=%s session=%s turn=%s", mapped.Generation.ID, f.SessionID, f.TurnID)
 		if err := emitGeneration(ctx, client, f, mapped, cfg.ContentCapture, logger); err != nil {
