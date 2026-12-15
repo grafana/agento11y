@@ -244,7 +244,7 @@ using (var run = client.StartAgentRun(new AgentRunStart { AgentName = "support-a
 }
 ```
 
-Call `run.SetCallError(exception)` when the run fails. See [agent runs](https://github.com/grafana/agento11y/blob/main/docs/concepts/agent-runs.md).
+If the run waits for a person, such as for an approval, record the wait with `run.SetPausedDuration(timeSpan)`; Agent Observability then also reports the run without the wait. Call `run.SetCallError(exception)` when the run fails. See [agent runs](https://github.com/grafana/agento11y/blob/main/docs/concepts/agent-runs.md).
 
 ## Tool execution instrumentation
 

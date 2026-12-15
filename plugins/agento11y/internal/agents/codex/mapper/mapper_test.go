@@ -12,6 +12,7 @@ import (
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 )
 
@@ -340,6 +341,20 @@ func TestMapAddsOriginatorTag(t *testing.T) {
 	got = Map(Inputs{Fragment: f, ContentCapture: agento11y.ContentCaptureModeMetadataOnly, Now: time.Unix(1, 0)})
 	if _, ok := got.Generation.Tags["codex.originator"]; ok {
 		t.Fatalf("originator tag set without an originator: %q", got.Generation.Tags["codex.originator"])
+	}
+}
+
+func TestMapAddsPushesTag(t *testing.T) {
+	f := &fragment.Fragment{SessionID: "sess", TurnID: "turn", Model: "gpt-5.5", Pushes: "fixture/deploy:feat@abc"}
+	got := Map(Inputs{Fragment: f, ContentCapture: agento11y.ContentCaptureModeMetadataOnly, Now: time.Unix(1, 0)})
+	if got.Generation.Tags[autotag.KeyPushes] != "fixture/deploy:feat@abc" {
+		t.Fatalf("%s = %q, want the fragment's pushes", autotag.KeyPushes, got.Generation.Tags[autotag.KeyPushes])
+	}
+
+	f.Pushes = ""
+	got = Map(Inputs{Fragment: f, ContentCapture: agento11y.ContentCaptureModeMetadataOnly, Now: time.Unix(1, 0)})
+	if _, ok := got.Generation.Tags[autotag.KeyPushes]; ok {
+		t.Fatalf("%s set without pushes: %q", autotag.KeyPushes, got.Generation.Tags[autotag.KeyPushes])
 	}
 }
 

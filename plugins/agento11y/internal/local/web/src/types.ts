@@ -26,6 +26,8 @@ export interface ConversationSummary {
   title?: string;
   started_at: string;
   last_activity: string;
+  /** Latest start or completion time of a captured model call. History imports do not count. */
+  last_capture_at?: string;
   calls: number;
   input_tokens: number;
   output_tokens: number;
@@ -192,6 +194,11 @@ export interface ConversationDetail {
   generations: Generation[];
   /** Absent for unsupported agents and from an older daemon. */
   resume?: ResumeInfo;
+  /**
+   * Generations recorded as subagent runs, including those only a tag marks.
+   * Not part of the JSON export.
+   */
+  child_generation_ids?: string[];
 }
 
 export type ResumeUnavailableReason =
@@ -223,9 +230,14 @@ export interface TokenUsagePoint extends TokenBuckets {
   calls: number;
 }
 
+/** Whether the Sessions token chart holds data for the active filters. */
+export type TokenChartStatus = 'loading' | 'ready' | 'unsupported' | 'error';
+
 export interface TokenUsageResponse {
   points: TokenUsagePoint[];
   interval_seconds: number;
+  /** Set by receivers that filter points by agent, model, status and subagents. */
+  session_facets_applied?: boolean;
 }
 
 export interface ToolAnalyticsTotals {

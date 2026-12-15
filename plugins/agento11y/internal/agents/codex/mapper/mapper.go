@@ -10,6 +10,7 @@ import (
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
@@ -93,6 +94,9 @@ func Map(in Inputs) Mapped {
 	}
 	if frag.Source != "" {
 		tags["hook.source"] = frag.Source
+	}
+	if frag.Pushes != "" {
+		tags[autotag.KeyPushes] = frag.Pushes
 	}
 	tags["codex.stop_hook_active"] = strconv.FormatBool(frag.StopHookActive)
 	if o := strings.TrimSpace(in.Originator); o != "" {

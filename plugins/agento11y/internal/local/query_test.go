@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -566,6 +567,7 @@ func TestConversationFacetFilters(t *testing.T) {
 			assert.Equal(t, tc.want, summaryIDs(rows), "metrics")
 			assert.Equal(t, len(tc.want), matched, "matched count")
 			assert.Equal(t, len(tc.want), aggregate.Calls, "aggregate covers the matched set only")
+			assertTokenPointsMatchMetrics(t, s, opts)
 		})
 	}
 
@@ -618,6 +620,11 @@ func TestConversationFacetsSelectOneSetAcrossQueries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, summaryIDs(rows))
 	assert.Equal(t, 0, matched)
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+		Since: opts.Since, Before: opts.Before, Status: opts.Status, Interval: time.Hour,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, points, "the chart excludes the session the list and totals exclude")
 
 	opts.Status = ""
 	listed, _, err = s.ListConversations(context.Background(), opts)
@@ -627,6 +634,90 @@ func TestConversationFacetsSelectOneSetAcrossQueries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-err-old"}, summaryIDs(rows))
 	assert.Equal(t, 1, matched)
+	assertTokenPointsMatchMetrics(t, s, opts)
+}
+
+// assertTokenPointsMatchMetrics checks that the token chart sums to the
+// Sessions totals for the same filters. The metrics request has a row limit
+// of one, because the totals and the chart must both cover every match.
+func assertTokenPointsMatchMetrics(t *testing.T, s *Storage, opts ConversationListOptions) {
+	t.Helper()
+	opts.Limit = 1
+	_, _, aggregate, err := s.ConversationMetrics(context.Background(), opts)
+	require.NoError(t, err)
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+		Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace,
+		Agent: opts.Agent, Model: opts.Model, Status: opts.Status, MinSubagents: opts.MinSubagents,
+		Interval: time.Minute,
+	})
+	require.NoError(t, err)
+	var total TokenBuckets
+	byModel := map[string]TokenBuckets{}
+	calls := 0
+	for _, p := range points {
+		total = total.plus(p.TokenBuckets)
+		byModel[p.Model] = byModel[p.Model].plus(p.TokenBuckets)
+		calls += p.Calls
+	}
+	assert.Equal(t, aggregate.TokenBuckets, total, "chart total")
+	assert.Equal(t, aggregate.TokenBucketsByModel, byModel, "chart series per model")
+	assert.Equal(t, aggregate.Calls, calls, "chart calls")
+}
+
+// A model or subagent filter selects sessions, and the chart then counts all
+// of their in-period usage, as the totals do. Counting only the selected
+// model's calls would leave the chart below the totals beside it.
+func TestTokenUsagePointsCountWholeSessions(t *testing.T) {
+	s := newStorage(t)
+	for _, seed := range []struct {
+		conv, gen, agent, model, when, callError string
+		tokens                                   int64
+	}{
+		{conv: "mixed", gen: "g1", agent: "pi", model: "claude-opus-5", when: "2026-08-21T10:00:00Z", tokens: 100},
+		{conv: "mixed", gen: "g2", agent: "pi/explore", model: "claude-haiku-4-5", when: "2026-08-21T10:05:00Z", tokens: 20},
+		{conv: "mixed", gen: "g0", agent: "pi", model: "claude-opus-5", when: "2026-08-21T08:00:00Z", tokens: 5000, callError: "old failure"},
+		{conv: "haiku", gen: "g1", agent: "codex", model: "claude-haiku-4-5", when: "2026-08-21T10:10:00Z", tokens: 7, callError: "boom"},
+		{conv: "opus", gen: "g1", agent: "claude-code", model: "claude-opus-5", when: "2026-08-21T10:20:00Z", tokens: 3},
+		{conv: "late", gen: "g1", agent: "pi", model: "claude-opus-5", when: "2026-08-21T11:00:00Z", tokens: 900},
+	} {
+		writeGen(t, s, seed.conv, seed.gen, agento11y.Generation{
+			AgentName: seed.agent,
+			Model:     agento11y.ModelRef{Name: seed.model},
+			StartedAt: mustParse(t, seed.when),
+			Usage:     agento11y.TokenUsage{InputTokens: seed.tokens},
+			CallError: seed.callError,
+		}, seed.when)
+	}
+	since := mustParse(t, "2026-08-21T10:00:00Z")
+	before := mustParse(t, "2026-08-21T11:00:00Z")
+	for _, tc := range []struct {
+		name string
+		opts ConversationListOptions
+		want int64
+	}{
+		{name: "no filter", want: 130},
+		{name: "model keeps the other model in a matching session", opts: ConversationListOptions{Model: "claude-opus-5"}, want: 123},
+		{name: "subagents keep the parent agent's usage", opts: ConversationListOptions{MinSubagents: 1}, want: 120},
+		{name: "an error outside the period does not select the session", opts: ConversationListOptions{Status: "err"}, want: 7},
+		{name: "combined filters", opts: ConversationListOptions{Agent: "pi", Model: "claude-haiku-4-5", Status: "ok"}, want: 120},
+		{name: "no match", opts: ConversationListOptions{Agent: "codex", Status: "ok"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts
+			opts.Since, opts.Before, opts.Exact = since, before, true
+			assertTokenPointsMatchMetrics(t, s, opts)
+			points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+				Since: since, Before: before, Agent: opts.Agent, Model: opts.Model,
+				Status: opts.Status, MinSubagents: opts.MinSubagents, Interval: time.Hour,
+			})
+			require.NoError(t, err)
+			var total int64
+			for _, p := range points {
+				total += p.FreshInput
+			}
+			assert.Equal(t, tc.want, total)
+		})
+	}
 }
 
 // A skills-and-tools drill-down can select a reconciled tool call inside the
@@ -905,6 +996,121 @@ func TestConversationQueriesUseLatestGenerationRecord(t *testing.T) {
 	require.Len(t, detail.Generations, 1)
 	assert.Equal(t, "g1", detail.Generations[0].GenerationID)
 	assert.Equal(t, int64(20), detail.Generations[0].TotalTokens)
+}
+
+func TestListConversationsLastCaptureAt(t *testing.T) {
+	type record struct {
+		id         string
+		started    string
+		completed  string
+		receivedAt string
+		imported   bool
+	}
+	cases := []struct {
+		name         string
+		records      []record
+		wantCapture  string // empty: omitted
+		wantActivity string
+	}{
+		{
+			name:         "captured call",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"}},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+		{
+			name:         "imports only",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z", imported: true}},
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+		{
+			name: "history arrives after a captured call",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g2", started: "2026-05-21T11:00:00Z", completed: "2026-05-21T11:00:05Z", receivedAt: "2026-05-21T11:00:06Z", imported: true},
+			},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T11:00:05Z",
+		},
+		{
+			name: "out of order appends take the latest call",
+			records: []record{
+				{id: "g2", started: "2026-05-21T10:01:00Z", completed: "2026-05-21T10:01:05Z", receivedAt: "2026-05-21T10:01:06Z"},
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:02:00Z"},
+			},
+			wantCapture:  "2026-05-21T10:01:05Z",
+			wantActivity: "2026-05-21T10:01:05Z",
+		},
+		{
+			name:         "started after completed",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:09Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantCapture:  "2026-05-21T10:00:09Z",
+			wantActivity: "2026-05-21T10:00:09Z",
+		},
+		{
+			name:         "only a start time",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantCapture:  "2026-05-21T10:00:00Z",
+			wantActivity: "2026-05-21T10:00:00Z",
+		},
+		{
+			name:         "untimed call ignores the receipt time",
+			records:      []record{{id: "g1", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantActivity: "2026-05-21T10:00:10Z",
+		},
+		{
+			name: "untimed call after a timed one",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g2", receivedAt: "2026-05-21T10:05:00Z"},
+			},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T10:05:00Z",
+		},
+		{
+			name: "a later import record replaces the captured one",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:10:00Z", imported: true},
+			},
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			for _, r := range tc.records {
+				gen := agento11y.Generation{AgentName: "pi", Model: agento11y.ModelRef{Provider: "anthropic", Name: "claude-opus-4-7"}}
+				if r.started != "" {
+					gen.StartedAt = mustParse(t, r.started)
+				}
+				if r.completed != "" {
+					gen.CompletedAt = mustParse(t, r.completed)
+				}
+				if r.imported {
+					gen.Metadata = map[string]any{history.MetaBackfill: true}
+				}
+				writeGen(t, s, "conv", r.id, gen, r.receivedAt)
+			}
+
+			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, mustParse(t, tc.wantActivity), got[0].LastActivity.UTC())
+
+			var wire map[string]any
+			raw, err := json.Marshal(got[0])
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(raw, &wire))
+			if tc.wantCapture == "" {
+				assert.True(t, got[0].LastCaptureAt.IsZero(), "last_capture_at = %v", got[0].LastCaptureAt)
+				assert.NotContains(t, wire, "last_capture_at")
+				return
+			}
+			assert.Equal(t, mustParse(t, tc.wantCapture), got[0].LastCaptureAt.UTC())
+			assert.Equal(t, tc.wantCapture, wire["last_capture_at"])
+		})
+	}
 }
 
 // TestListConversations_LimitAndEmpty covers the limit knob and the
@@ -2271,6 +2477,58 @@ func TestConversationDetail_SubagentTreeAndThinking(t *testing.T) {
 	child := byID["child-1"]
 	assert.False(t, child.ThinkingEnabled)
 	assert.Equal(t, []string{"parent-1"}, child.ParentGenerationIDs, "child links back to its spawning generation")
+	assert.Equal(t, []string{"child-1"}, got.ChildGenerationIDs)
+}
+
+// TestConversationDetail_ChildGenerationIDs covers the children the viewer
+// cannot see in a generation: a sidechain that only the subagent tag marks.
+// Records are written out of order; the list follows display order.
+func TestConversationDetail_ChildGenerationIDs(t *testing.T) {
+	type rec struct {
+		id, agent, started string
+		tags               map[string]string
+	}
+	cases := []struct {
+		name string
+		gens []rec
+		want []string
+	}{
+		{
+			name: "tag-only and suffixed children in display order",
+			gens: []rec{
+				{id: "tagged", agent: "claude-code", started: "2026-05-21T10:00:04Z", tags: map[string]string{"subagent": "true"}},
+				{id: "root", agent: "claude-code", started: "2026-05-21T10:00:00Z"},
+				{id: "suffixed", agent: "claude-code/Explore", started: "2026-05-21T10:00:02Z"},
+				{id: "not-a-child", agent: "claude-code", started: "2026-05-21T10:00:06Z", tags: map[string]string{"subagent": "false"}},
+			},
+			want: []string{"suffixed", "tagged"},
+		},
+		{
+			name: "no children",
+			gens: []rec{
+				{id: "root", agent: "pi", started: "2026-05-21T10:00:00Z"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			for _, g := range tc.gens {
+				writeGen(t, s, "conv-C", g.id, agento11y.Generation{
+					AgentName: g.agent,
+					StartedAt: mustParse(t, g.started),
+					Tags:      g.tags,
+				}, g.started)
+			}
+			got, err := s.ConversationDetail("conv-C")
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got.ChildGenerationIDs)
+			body, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want != nil, strings.Contains(string(body), `"child_generation_ids"`))
+		})
+	}
 }
 
 // TestConversationDetail_Resume covers which recorded identity and directory

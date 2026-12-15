@@ -27,6 +27,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/guardeval"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/localhealth"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -238,6 +239,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	mux.HandleFunc("GET /api/v1/metrics/conversations", s.handleConversationMetrics)
 	mux.HandleFunc("POST /api/v1/metrics/branch-merges", s.handleBranchMerges)
+	mux.HandleFunc("POST /api/v1/transcripts:redact", s.handleRedactTranscript)
 	mux.HandleFunc("GET /api/v1/metrics/tokens", s.handleTokenMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/tools", s.handleToolMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/skills-tools", s.handleSkillsToolsMetrics)
@@ -1462,10 +1464,15 @@ func (s *Server) handleSearchCapabilities(w http.ResponseWriter, _ *http.Request
 // range and ?interval= sets the bucket width in seconds; when the client
 // omits the interval the server derives one from the span it found and
 // reports it as interval_seconds, which the viewer widens its bars to so a
-// server bucket never straddles two of them. An empty store returns an
-// empty array, never null.
+// server bucket never straddles two of them. ?agent=, ?model=, ?status= and
+// ?subagents= select sessions as the conversation endpoints do. An empty
+// store returns an empty array, never null.
 func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	since, before, workspace, ok := metricsPeriodParams(w, r)
+	if !ok {
+		return
+	}
+	facets, ok := conversationFacetParams(w, r)
 	if !ok {
 		return
 	}
@@ -1480,7 +1487,7 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	points, used, err := s.storage.TokenUsagePoints(r.Context(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: workspace, Interval: interval,
-		Agent: r.URL.Query().Get("agent"),
+		Agent: facets.Agent, Model: facets.Model, Status: facets.Status, MinSubagents: facets.MinSubagents,
 	})
 	if err != nil {
 		s.logger.Printf("local: token metrics: %v", err)
@@ -1490,9 +1497,13 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	if points == nil {
 		points = []TokenUsagePoint{}
 	}
+	// session_facets_applied tells the viewer this receiver filtered the
+	// points by agent, model, status and subagents. An older receiver
+	// ignores those parameters and omits the field.
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"points":           points,
-		"interval_seconds": int64(used.Seconds()),
+		"points":                 points,
+		"interval_seconds":       int64(used.Seconds()),
+		"session_facets_applied": true,
 	})
 	s.warmSummariesInBackground()
 }
@@ -1551,6 +1562,50 @@ type branchMergeRow struct {
 	Name        string `json:"name"`
 	Workspace   string `json:"workspace,omitempty"`
 	MergeStatus string `json:"merge_status,omitempty"`
+}
+
+// transcriptRedactor matches email addresses too, because a shared
+// transcript names people more often than a tool call does. The cost is
+// that it can replace text in prose that only looks like an address.
+var transcriptRedactor = redact.NewWithOptions(redact.Options{RedactEmailAddresses: true})
+
+type transcriptMessages struct {
+	Messages []string `json:"messages"`
+}
+
+// handleRedactTranscript returns the viewer's transcript messages with known
+// secrets and email addresses replaced, in request order. The text is only
+// held for the request: it is not logged, stored, cached or forwarded, and
+// errors never echo it.
+func (s *Server) handleRedactTranscript(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	body, ok := s.readHookSizedBody(w, r)
+	if !ok {
+		return
+	}
+	var req transcriptMessages
+	dec := json.NewDecoder(bytes.NewReader(body))
+	// The request holds only the text, so session identifiers cannot ride
+	// along with it.
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&req)
+	if err == nil {
+		_, err = dec.Token()
+		if errors.Is(err, io.EOF) {
+			err = nil
+		} else if err == nil {
+			err = errors.New("trailing data")
+		}
+	}
+	if err != nil || req.Messages == nil {
+		http.Error(w, `invalid request: want {"messages": [string, ...]}`, http.StatusBadRequest)
+		return
+	}
+	out := transcriptMessages{Messages: make([]string, len(req.Messages))}
+	for i, message := range req.Messages {
+		out.Messages[i] = transcriptRedactor.Redact(message)
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 // handleBranchMerges fills git merge status for branch rows the overview

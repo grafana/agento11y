@@ -388,9 +388,19 @@ describe('App analytics loading', () => {
   });
 
   it.each([
-    ['workspace row', () => document.querySelector<HTMLElement>('a[href="/?workspace=%2Fworktrees%2Fcostly"]')],
-    ['chart bucket', () => screen.queryAllByRole('button', { name: /Open this time bucket/ })[0] ?? null],
-  ])('carries the Analytics agent into the Sessions drill-down from a %s', async (_name, findTarget) => {
+    [
+      'workspace row',
+      () => document.querySelector<HTMLElement>('a[href="/?workspace=%2Fworktrees%2Fcostly"]'),
+      (url: URL) => url.searchParams.get('paged') === '1',
+    ],
+    // A bucket narrows the paged list to its own bounds. The unpaged
+    // parent-range request is the one that shares the totals' scope.
+    [
+      'chart bucket',
+      () => screen.queryAllByRole('button', { name: /Open this time bucket/ })[0] ?? null,
+      (url: URL) => !url.searchParams.has('paged'),
+    ],
+  ])('carries the Analytics agent into the Sessions drill-down from a %s', async (_name, findTarget, scopedList) => {
     window.history.replaceState({}, '', '/analytics');
     const stored = new Map([['sigil.local.analyticsAgent', 'pi']]);
     vi.stubGlobal('localStorage', {
@@ -440,6 +450,27 @@ describe('App analytics loading', () => {
         .filter((url) => url.pathname === '/api/v1/conversations');
       expect(listRequests.length).toBeGreaterThan(0);
       expect(listRequests.map((url) => url.searchParams.get('agent'))).toEqual(listRequests.map(() => 'pi'));
+    });
+    await waitFor(() => {
+      const [list, totals, tokens] = [
+        '/api/v1/conversations',
+        '/api/v1/metrics/conversations',
+        '/api/v1/metrics/tokens',
+      ].map(
+        (pathname) =>
+          fetchMock.mock.calls
+            .slice(before)
+            .map(([input]) => new URL(String(input), 'http://local'))
+            .filter((url) => url.pathname === pathname)
+            .filter((url) => pathname !== '/api/v1/conversations' || scopedList(url))
+            .at(-1)?.searchParams,
+      );
+      expect(list && totals && tokens).toBeTruthy();
+      for (const key of ['since', 'before', 'workspace', 'agent']) {
+        expect(totals?.get(key), key).toBe(list?.get(key));
+        expect(tokens?.get(key), key).toBe(list?.get(key));
+      }
+      expect(tokens?.get('agent')).toBe('pi');
     });
   });
 

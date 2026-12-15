@@ -35,12 +35,13 @@ import type { ExecutionSessionFilters } from './routing';
 import { conversationPath, isPlainLeftClick } from './routing';
 import { ConversationSearchPanel, useSearchResults } from './search';
 import { HistoryImportBanner } from './settings-screen';
-import { AgentCell, agentHosts, Icon, iconBtn, ModelCell } from './shell';
+import { AgentCell, agentHosts, Badge, Icon, iconBtn, ModelCell } from './shell';
 import type {
   ConversationMetricsAggregate,
   ConversationSummary,
   ModelPrices,
   TokenBucketKey,
+  TokenChartStatus,
   TokenUsagePoint,
 } from './types';
 
@@ -436,6 +437,17 @@ interface TokenChartProps {
   switcher: React.ReactNode;
   selection?: TimeSpan | null;
   onBucketClick?: (bucket: TokenChartBucket) => void;
+  status?: TokenChartStatus;
+}
+
+function tokenChartMessage(status: TokenChartStatus, empty: boolean, model: string): string | null {
+  if (status === 'loading') return 'Loading token usage…';
+  if (status === 'error') return 'Token usage failed to load. Session rows and totals are unaffected.';
+  if (status === 'unsupported') {
+    return 'This receiver does not apply session filters to token usage. Update agento11y to chart these filters.';
+  }
+  if (!empty) return null;
+  return `No token usage ${model !== 'all' ? `for ${model} ` : ''}in this range`;
 }
 
 export function TokenChart({
@@ -450,6 +462,7 @@ export function TokenChart({
   switcher,
   selection,
   onBucketClick,
+  status = 'ready',
 }: TokenChartProps) {
   const W = 100,
     H = 32;
@@ -469,7 +482,8 @@ export function TokenChart({
   const visible = TOKEN_SERIES.filter((s) => !hidden.has(s.key));
   const visibleTotal = (d: TokenChartBucket) => visible.reduce((acc, s) => acc + (d[s.key] || 0), 0);
   const max = Math.max(1, ...data.map(visibleTotal));
-  const empty = grandTotal === 0;
+  const empty = grandTotal === 0 || status !== 'ready';
+  const message = tokenChartMessage(status, grandTotal === 0, model);
 
   return (
     <SurfaceCard
@@ -540,7 +554,8 @@ export function TokenChart({
             <Select
               value={model}
               onChange={onModelChange}
-              title="Filter by model"
+              title="Chart model (chart only; session rows and totals keep the toolbar filters)"
+              prefix="Chart only"
               options={[{ value: 'all', label: 'All models' }, ...models.map((m) => ({ value: m, label: m }))]}
               trigger={{
                 height: 24,
@@ -586,7 +601,7 @@ export function TokenChart({
               const barOpacity = isHover || isSel ? 1 : dim ? 0.3 : 0.85;
               let yTop = H;
               const segs: React.ReactElement[] = [];
-              for (const s of visible) {
+              for (const s of status === 'ready' ? visible : []) {
                 const v = d[s.key] || 0;
                 if (v <= 0) continue;
                 const h = (v / max) * H;
@@ -622,8 +637,9 @@ export function TokenChart({
               onActivate: onBucketClick ? () => onBucketClick(d) : undefined,
             }))}
           />
-          {empty && (
+          {message && (
             <div
+              role={status === 'error' ? 'alert' : 'status'}
               style={{
                 position: 'absolute',
                 top: 0,
@@ -639,7 +655,7 @@ export function TokenChart({
                 pointerEvents: 'none',
               }}
             >
-              No token usage {model !== 'all' ? `for ${model} ` : ''}in this range
+              {message}
             </div>
           )}
           {hover !== null && hovered && visibleTotal(hovered) > 0 && (
@@ -1594,6 +1610,36 @@ function FilterBar({
   );
 }
 
+/** A session counts as recently active for this long after its last captured model call. */
+export const RECENT_ACTIVITY_MS = 2 * 60 * 1000;
+const RECENT_ACTIVITY_TITLE = 'Model call recorded in the last 2 minutes';
+
+/**
+ * The epoch milliseconds at which the session stops counting as recently
+ * active, or null when it does not count at `now`. A future capture time is
+ * treated as unusable rather than as fresh.
+ */
+function recentActivityDeadline(c: ConversationSummary, now: number): number | null {
+  if (!c.last_capture_at) return null;
+  const at = Date.parse(c.last_capture_at);
+  if (!Number.isFinite(at) || at > now) return null;
+  const deadline = at + RECENT_ACTIVITY_MS;
+  return now < deadline ? deadline : null;
+}
+
+export function isRecentlyActive(c: ConversationSummary, now: number): boolean {
+  return recentActivityDeadline(c, now) != null;
+}
+
+function nextRecentActivityDeadline(rows: ConversationSummary[], now: number): number | null {
+  let next: number | null = null;
+  for (const c of rows) {
+    const deadline = recentActivityDeadline(c, now);
+    if (deadline != null && (next == null || deadline < next)) next = deadline;
+  }
+  return next;
+}
+
 interface ConvRowProps {
   c: ConversationSummary;
   now: number;
@@ -1679,6 +1725,13 @@ export function ConvRow({ c, now, onOpen, prices, grouped = false, hideWorkspace
               ⊂ {c.subagents}
             </span>
           )}
+          {isRecentlyActive(c, now) && (
+            <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+              <Badge tone="info" title={RECENT_ACTIVITY_TITLE}>
+                Recently active
+              </Badge>
+            </span>
+          )}
         </span>
         {!hideWorkspace && (
           <span
@@ -1760,6 +1813,8 @@ interface SessionGroupHeaderProps {
   open?: boolean;
   onToggle: () => void;
   count: number;
+  /** Recently active sessions among the group's rows. Shown only while the group is collapsed. */
+  recent: number;
   cost: number | null;
   tokens: number;
   /** Last activity, in epoch milliseconds. */
@@ -1774,6 +1829,7 @@ function SessionGroupHeader({
   open,
   onToggle,
   count,
+  recent,
   cost,
   tokens,
   last,
@@ -1915,6 +1971,14 @@ function SessionGroupHeader({
           whiteSpace: 'nowrap',
         }}
       >
+        {!open && recent > 0 && (
+          <Badge
+            tone="info"
+            title={`${recent} ${recent === 1 ? 'session has' : 'sessions have'} a model call in the last 2 minutes`}
+          >
+            {recent} recent
+          </Badge>
+        )}
         <span style={{ color: 'var(--fg2)' }}>
           {count} {count === 1 ? 'session' : 'sessions'}
         </span>
@@ -2417,6 +2481,9 @@ interface ConversationsViewBaseProps {
   unsupported?: boolean;
   tokenPoints: TokenUsagePoint[] | null;
   tokenIntervalMs: number;
+  /** When the request behind tokenPoints was built; the chart grid is anchored to it. */
+  tokenRequestedAt?: number | null;
+  tokenStatus?: TokenChartStatus;
   loading: boolean;
   error: string | null;
   query: string;
@@ -2485,6 +2552,8 @@ export function ConversationsView({
   unsupported = false,
   tokenPoints,
   tokenIntervalMs,
+  tokenRequestedAt = null,
+  tokenStatus = 'ready',
   loading,
   error,
   query,
@@ -2756,11 +2825,12 @@ export function ConversationsView({
       </span>
     );
 
-  // Token chart has its own model filter and is driven only by the
-  // time range, not the text query (token points carry model, not the
-  // searchable conversation fields). The selection lives in App so it
-  // survives navigating into a conversation and back; a model that
-  // disappears from the store falls back to "all" by derivation.
+  // Token chart has its own model filter and follows the toolbar scope,
+  // not the text query (token points carry model, not the searchable
+  // conversation fields). The selection lives in App so it survives
+  // navigating into a conversation and back; App resets it when the
+  // scope changes, and a model missing from the points falls back to
+  // "all" by derivation.
   const points = tokenPoints || [];
   const tokenUsagePoints = useMemo(
     () => points.filter((point) => TOKEN_SERIES.some((series) => point[series.key] > 0)),
@@ -2798,9 +2868,13 @@ export function ConversationsView({
   // derives it from the whole store while the bars follow the visible
   // window, which a model facet can narrow.
   const serverIntervalMs = executionSessionFilters || range.ms == null ? tokenIntervalMs : 0;
+  // The server counted [since, before) as of the request, so the grid ends
+  // there too. Rendering against the current clock would shift a rolling
+  // window past a bucket boundary and drop the first bar.
+  const chartNow = tokenRequestedAt ?? now;
   const chartWindow = useMemo(() => {
     const times = chartRows.map(conversationTime).concat(tokenFiltered.map(tokenPointTime));
-    if (!executionSessionFilters || !exactWindow) return chartGrid(times, timeRange, now, serverIntervalMs);
+    if (!executionSessionFilters || !exactWindow) return chartGrid(times, timeRange, chartNow, serverIntervalMs);
     let start = exactWindow.start;
     if (start == null) {
       for (const value of times) {
@@ -2817,24 +2891,24 @@ export function ConversationsView({
       bucketMs,
       count: Math.round((gridEnd - gridStart) / bucketMs),
     };
-  }, [chartRows, tokenFiltered, timeRange, now, serverIntervalMs, executionSessionFilters, exactWindow]);
+  }, [chartRows, tokenFiltered, timeRange, chartNow, serverIntervalMs, executionSessionFilters, exactWindow]);
   const activity = useMemo(
     () =>
       executionSessionFilters
         ? { buckets: [], bucketLabel: '' }
-        : bucketActivity(chartRows, timeRange, now, {
+        : bucketActivity(chartRows, timeRange, chartNow, {
             window: chartWindow,
             count: chartWindow.count,
           }),
-    [chartRows, timeRange, now, chartWindow, executionSessionFilters],
+    [chartRows, timeRange, chartNow, chartWindow, executionSessionFilters],
   );
   const tokenUsage = useMemo(
     () =>
-      bucketTokenUsage(tokenFiltered, timeRange, now, {
+      bucketTokenUsage(tokenFiltered, timeRange, chartNow, {
         window: chartWindow,
         count: chartWindow.count,
       }),
-    [tokenFiltered, timeRange, now, chartWindow],
+    [tokenFiltered, timeRange, chartNow, chartWindow],
   );
   const effectiveChartMetric = executionSessionFilters ? 'tokens' : chartMetric;
   // Bucket drill-down from a chart bar click: the list request narrows to
@@ -2923,6 +2997,25 @@ export function ConversationsView({
     }
     return priced ? cost : null;
   }, [grouped]);
+  // Badges expire on the render clock. One timer re-renders at the next
+  // deadline, and a tab coming back into view re-renders at once because
+  // browsers delay timers in hidden tabs.
+  const [clockTick, setClockTick] = useState(0);
+  const nextRecentDeadline = nextRecentActivityDeadline(sorted, now);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each tick re-arms the timer in case it fired early
+  useEffect(() => {
+    if (nextRecentDeadline == null) return;
+    const timer = setTimeout(() => setClockTick((tick) => tick + 1), Math.max(0, nextRecentDeadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextRecentDeadline, clockTick]);
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') setClockTick((tick) => tick + 1);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   const collapsed = useMemo<CollapsedGroups>(() => {
     if (groupBy === 'none' || (groupBy === 'workspace' && activeWorkspace != null)) return { groups: 0, sessions: 0 };
     let groups = 0;
@@ -3095,8 +3188,9 @@ export function ConversationsView({
           </span>
           <span>
             Summary tiles show in-period generation usage for matched sessions. List summaries show each session's
-            lifetime cost, tokens, and duration. The token chart shows all generation usage in the exact time range and
-            workspace, not usage attributed to the selected {executionSessionFilters.kind}.
+            lifetime cost, tokens, and duration. The token chart shows generation usage in the exact time range and
+            workspace for sessions matching the toolbar filters, not usage attributed to the selected{' '}
+            {executionSessionFilters.kind}.
           </span>
           <button type="button" onClick={onClearExecutionFilter}>
             Clear {executionSessionFilters.kind} filter
@@ -3163,9 +3257,16 @@ export function ConversationsView({
               onToggleSeries={toggleSeries}
               selection={executionSessionFilters ? null : bucketSel}
               onBucketClick={executionSessionFilters ? undefined : onBucketClick}
+              status={tokenStatus}
               switcher={
                 executionSessionFilters ? (
-                  <span style={{ color: 'var(--fg2)', fontSize: 12 }}>Tokens in exact range</span>
+                  <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ color: 'var(--fg2)', fontSize: 12 }}>Tokens in exact range</span>
+                    <span style={{ color: 'var(--fg3)', fontSize: 11 }}>
+                      Sessions in this range and workspace that match the toolbar filters, not only sessions matching
+                      the {executionSessionFilters.kind}
+                    </span>
+                  </span>
                 ) : (
                   <ChartSwitch value={chartMetric} onChange={setChartMetric} />
                 )
@@ -3429,6 +3530,7 @@ export function ConversationsView({
                           open={open}
                           onToggle={() => toggleGroup(group.key, open)}
                           count={group.count}
+                          recent={group.rows.filter((c) => isRecentlyActive(c, now)).length}
                           cost={group.cost}
                           tokens={group.tokens}
                           last={group.last}

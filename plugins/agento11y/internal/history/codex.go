@@ -17,6 +17,8 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/userid"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
 
@@ -334,7 +336,9 @@ func (c *codexImporter) Turns(ctx context.Context, sess SessionPreview) iter.Seq
 			// AGENTO11Y_USER_ID or ~/.codex/auth.json to every generation.
 			userID:    userid.Resolve(),
 			toolNames: map[string]string{},
-			yield:     yield,
+			// The checkouts have moved on, so pushes come from recorded output.
+			pushes: autotag.PushesEnabled(nil, nil),
+			yield:  yield,
 		}
 		if link != nil && link.ParentGenerationID != "" {
 			if parentPath, ok := c.findSessionPath(ctx, link.ParentSessionID); ok {
@@ -382,7 +386,10 @@ type codexReplay struct {
 	activeModel   string
 	// toolNames remembers each tool call's name for the whole rollout, so a
 	// tool output that arrives after its segment closed is still attributable.
-	toolNames     map[string]string
+	toolNames map[string]string
+	// pushes is whether finished commands' output is read for the branches
+	// they pushed, behind the same opt-in as live capture.
+	pushes        bool
 	lastTotal     codexlog.TokenUsage
 	haveLastTotal bool
 
@@ -473,6 +480,11 @@ func (r *codexReplay) applyEvent(rec codexlog.Record, act codexSegmentAction) {
 	r.touch(rec.Timestamp)
 	if msg.Type == "task_complete" {
 		r.current.frag.CompletedAt = rec.Timestamp
+	}
+	if msg.Type == "item_completed" && r.pushes {
+		if exec, ok := codexlog.ParseCommandExecution(rec.Payload); ok && strings.Contains(exec.Command, "push") {
+			r.current.frag.Pushes = autotag.AppendPushes(r.current.frag.Pushes, gitbranch.PushOutputRefs(exec.Command, exec.Output))
+		}
 	}
 	if msg.Type != "token_count" {
 		return

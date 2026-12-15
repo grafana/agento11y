@@ -2,11 +2,14 @@ package local
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -626,6 +629,30 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 					assert.Equal(t, len(tc.want), got.MatchedConversations, path)
 				}
 			}
+
+			period := "since=2026-08-21T09:00:00Z&before=2026-08-21T11:00:00Z&" + tc.query
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/conversations?limit=1&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var metrics struct {
+				Aggregate ConversationMetricsAggregate `json:"aggregate"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &metrics)
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens?interval=60&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var tokens struct {
+				Points  []TokenUsagePoint `json:"points"`
+				Applied *bool             `json:"session_facets_applied"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &tokens)
+			require.NotNil(t, tokens.Applied, "the receiver confirms it applied the session filters")
+			assert.True(t, *tokens.Applied)
+			var total TokenBuckets
+			for _, p := range tokens.Points {
+				total = total.plus(p.TokenBuckets)
+			}
+			assert.Equal(t, metrics.Aggregate.TokenBuckets, total, "the chart sums to the totals for the same filters")
 		})
 	}
 
@@ -655,6 +682,9 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 			"/api/v1/conversations?subagents=-1",
 			"/api/v1/metrics/conversations?status=maybe",
 			"/api/v1/metrics/conversations?subagents=many",
+			"/api/v1/metrics/tokens?status=maybe",
+			"/api/v1/metrics/tokens?subagents=many",
+			"/api/v1/metrics/tokens?subagents=-1",
 		} {
 			rr := httptest.NewRecorder()
 			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, path, nil))
@@ -1756,7 +1786,7 @@ func TestServer_APITokenMetrics_EmptyStorage(t *testing.T) {
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, `{"interval_seconds":10,"points":[]}`, strings.TrimSpace(rr.Body.String()))
+	assert.Equal(t, `{"interval_seconds":10,"points":[],"session_facets_applied":true}`, strings.TrimSpace(rr.Body.String()))
 }
 
 // configPathFor returns the dotenv path newTestServer wired into the server,
@@ -4602,5 +4632,131 @@ func TestServer_ListConversationsPaged(t *testing.T) {
 			code, _, _ := getConversationList(t, srv, query)
 			assert.Equal(t, http.StatusBadRequest, code)
 		})
+	}
+}
+
+// The values below are synthetic: the AWS documentation example key and an
+// alphabet-only GitHub token shape.
+const (
+	transcriptAWSKey   = "AKIAIOSFODNN7EXAMPLE"
+	transcriptGitHubPA = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"
+	transcriptEmail    = "dev.person@example.test"
+)
+
+func TestServer_RedactTranscript(t *testing.T) {
+	s, _ := newTestServer(t)
+	in := []string{
+		"Use key " + transcriptAWSKey + " and mail " + transcriptEmail,
+		"No secrets here.",
+		"",
+		"token=" + transcriptGitHubPA,
+	}
+	body, err := json.Marshal(map[string]any{"messages": in})
+	require.NoError(t, err)
+	resp := postBytes(t, s, "/api/v1/transcripts:redact", "application/json", body)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	var got struct {
+		Messages []string `json:"messages"`
+	}
+	decodeJSON(t, resp.Body, &got)
+	require.Len(t, got.Messages, len(in))
+	assert.Equal(t, "Use key [REDACTED:aws-access-token] and mail [REDACTED:email]", got.Messages[0])
+	assert.Equal(t, "No secrets here.", got.Messages[1])
+	assert.Equal(t, "", got.Messages[2])
+	assert.NotContains(t, got.Messages[3], transcriptGitHubPA)
+	assert.Contains(t, got.Messages[3], "[REDACTED:")
+
+	empty := post(t, s, "/api/v1/transcripts:redact", "application/json", `{"messages":[]}`)
+	defer empty.Body.Close()
+	require.Equal(t, http.StatusOK, empty.StatusCode)
+	raw, err := io.ReadAll(empty.Body)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"messages":[]}`, string(raw))
+}
+
+func TestServer_RedactTranscriptRejects(t *testing.T) {
+	secret := "mail " + transcriptEmail
+	oversized := `{"messages":["` + strings.Repeat("a", maxHookBodyBytes) + `"]}`
+	for _, tc := range []struct {
+		name, method, contentType, origin, body string
+		status                                  int
+	}{
+		{name: "not JSON", body: `{"messages":["` + secret + `"`, status: http.StatusBadRequest},
+		{name: "missing messages", body: `{}`, status: http.StatusBadRequest},
+		{name: "null messages", body: `{"messages":null}`, status: http.StatusBadRequest},
+		{name: "non-string message", body: `{"messages":["` + secret + `",42]}`, status: http.StatusBadRequest},
+		{name: "session context attached", body: `{"messages":["` + secret + `"],"conversation_id":"conv-A"}`, status: http.StatusBadRequest},
+		{name: "trailing value", body: `{"messages":["` + secret + `"]}{"messages":[]}`, status: http.StatusBadRequest},
+		{name: "array body", body: `["` + secret + `"]`, status: http.StatusBadRequest},
+		{name: "over 4 MiB", body: oversized, status: http.StatusRequestEntityTooLarge},
+		{name: "form content type", contentType: "application/x-www-form-urlencoded", body: `{"messages":["` + secret + `"]}`, status: http.StatusUnsupportedMediaType},
+		{name: "cross-origin page", origin: "https://example.test", body: `{"messages":["` + secret + `"]}`, status: http.StatusForbidden},
+		{name: "GET", method: http.MethodGet, status: http.StatusMethodNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newTestServer(t)
+			method := cmp.Or(tc.method, http.MethodPost)
+			req := newLocalRequest(method, "/api/v1/transcripts:redact", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, req)
+			assert.Equal(t, tc.status, rr.Code)
+			assert.NotContains(t, rr.Body.String(), transcriptEmail, "an error must not echo the text")
+		})
+	}
+}
+
+// TestServer_RedactTranscriptKeepsNoCopy sends text through a daemon that
+// forwards to Cloud and logs everything, then checks that the text reached
+// neither Cloud, the log, nor any file under the store or config directory.
+func TestServer_RedactTranscriptKeepsNoCopy(t *testing.T) {
+	hits := make(chan string, 8)
+	cloud := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cloud.Close()
+	clearForwardEnv(t)
+	dir := filepath.Join(t.TempDir(), "local")
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	configPath := writeConfigEnvFile(t, map[string]string{
+		"AGENTO11Y_LOCAL_FORWARD": "true", "AGENTO11Y_ENDPOINT": cloud.URL,
+		"AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k", "AGENTO11Y_DEBUG": "true",
+	})
+	s := NewServer(storage, log.New(&logs, "", 0), configPath)
+	s.forward.client = cloud.Client()
+
+	marker := "transcript-marker-7f3a"
+	for _, body := range []string{
+		`{"messages":["` + marker + ` ` + transcriptAWSKey + `","` + marker + ` ` + transcriptEmail + `"]}`,
+		`{"messages":["` + marker + `"],"conversation_id":"conv-A"}`,
+	} {
+		resp := post(t, s, "/api/v1/transcripts:redact", "application/json", body)
+		resp.Body.Close()
+	}
+	s.forward.wait()
+
+	assert.Empty(t, hits, "redaction must not contact Cloud")
+	for _, leaked := range []string{marker, transcriptAWSKey, transcriptEmail} {
+		assert.NotContains(t, logs.String(), leaked)
+	}
+	for _, root := range []string{dir, filepath.Dir(configPath)} {
+		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), marker, path)
+			return nil
+		}))
 	}
 }

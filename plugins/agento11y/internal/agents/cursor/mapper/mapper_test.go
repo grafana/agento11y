@@ -10,6 +10,7 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 )
@@ -917,6 +918,20 @@ func TestMapFragment_EntrypointTag(t *testing.T) {
 	}
 	if got.Start.Tags["entrypoint"] != "grok-build" {
 		t.Fatalf("Start.Tags[entrypoint] = %q; want grok-build", got.Start.Tags["entrypoint"])
+	}
+}
+
+func TestMapFragment_PushesTag(t *testing.T) {
+	frag := basicFragment(t)
+	frag.Pushes = "fixture/deploy:feat@abc"
+	got := MapFragment(Inputs{Fragment: frag, ContentCapture: agento11y.ContentCaptureModeMetadataOnly, Now: fixedTime})
+	if got.Generation.Tags[autotag.KeyPushes] != "fixture/deploy:feat@abc" {
+		t.Fatalf("Generation.Tags[%s] = %q; want the fragment's pushes", autotag.KeyPushes, got.Generation.Tags[autotag.KeyPushes])
+	}
+
+	got = MapFragment(Inputs{Fragment: basicFragment(t), ContentCapture: agento11y.ContentCaptureModeMetadataOnly, Now: fixedTime})
+	if _, ok := got.Generation.Tags[autotag.KeyPushes]; ok {
+		t.Fatalf("Generation.Tags[%s] set without pushes", autotag.KeyPushes)
 	}
 }
 

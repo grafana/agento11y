@@ -217,7 +217,7 @@ function Wordmark() {
   );
 }
 
-export type BadgeTone = 'error' | 'warning' | 'neutral';
+export type BadgeTone = 'error' | 'warning' | 'info' | 'neutral';
 
 interface BadgeProps {
   tone: BadgeTone;
@@ -229,6 +229,7 @@ interface BadgeProps {
 const BADGE_TONES: Record<BadgeTone, { color: string; background: string }> = {
   error: { color: 'var(--error-text)', background: 'var(--error-transparent)' },
   warning: { color: 'var(--warning-text)', background: 'var(--warning-transparent)' },
+  info: { color: 'var(--info-text)', background: 'var(--info-transparent)' },
   neutral: { color: 'var(--fg2)', background: 'transparent' },
 };
 
