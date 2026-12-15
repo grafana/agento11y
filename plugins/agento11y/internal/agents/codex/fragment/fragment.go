@@ -84,10 +84,14 @@ type Fragment struct {
 	TranscriptPath       string       `json:"transcriptPath,omitempty"`
 	LastAssistantMessage string       `json:"lastAssistantMessage,omitempty"`
 	Tools                []ToolRecord `json:"tools,omitempty"`
-	StopHookActive       bool         `json:"stopHookActive,omitempty"`
-	StartedAt            string       `json:"startedAt,omitempty"`
-	CompletedAt          string       `json:"completedAt,omitempty"`
-	LastEventAt          string       `json:"lastEventAt,omitempty"`
+	// Pushes is the autotag.KeyPushes value for the branches this turn's
+	// shell commands pushed. PostToolUse works it out as each command ends,
+	// because metadata_only drops the commands and their output before Stop.
+	Pushes         string `json:"pushes,omitempty"`
+	StopHookActive bool   `json:"stopHookActive,omitempty"`
+	StartedAt      string `json:"startedAt,omitempty"`
+	CompletedAt    string `json:"completedAt,omitempty"`
+	LastEventAt    string `json:"lastEventAt,omitempty"`
 	// PendingRetry is set when a Stop attempt completed the read-side work
 	// (mapping, etc.) but failed to export via agento11y. The next Stop event for
 	// the same session sweeps these and tries again so a transient ingest

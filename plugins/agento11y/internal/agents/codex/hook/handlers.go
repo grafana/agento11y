@@ -19,6 +19,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -162,11 +163,13 @@ func PostToolUse(p Payload, cfg config.Config, logger *log.Logger) {
 		logger.Print("postToolUse: missing session_id or turn_id")
 		return
 	}
+	resp := p.ToolResponse
+	if len(resp) == 0 {
+		resp = p.ToolOutput
+	}
+	pushes := pushedRefs(p, resp, logger)
 	if err := updateCommon(p, logger, func(f *fragment.Fragment) {
-		resp := p.ToolResponse
-		if len(resp) == 0 {
-			resp = p.ToolOutput
-		}
+		f.Pushes = autotag.AppendPushes(f.Pushes, pushes)
 		status := normalizeStatus(p, resp)
 		errMsg := errorMessageForMode(p.Error, cfg.ContentCapture)
 		if cfg.ContentCapture != agento11y.ContentCaptureModeFull {
@@ -191,6 +194,41 @@ func PostToolUse(p Payload, cfg config.Config, logger *log.Logger) {
 	}); err != nil {
 		logger.Printf("postToolUse: %v", err)
 	}
+}
+
+// pushedRefs reports the branches a Bash call pushed. Codex fires PostToolUse
+// once the command has exited, even when exec_command yielded first and a
+// later write_stdin poll saw it finish, and cwd is the call's own workdir, so
+// the checkouts already show the push. It returns nil without the repo and
+// branch opt-in.
+func pushedRefs(p Payload, resp json.RawMessage, logger *log.Logger) []gitbranch.Ref {
+	if p.ToolName != "Bash" {
+		return nil
+	}
+	var input struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(p.ToolInput, &input) != nil || !strings.Contains(input.Command, "push") {
+		return nil
+	}
+	if !autotag.PushesEnabled(nil, logger) {
+		return nil
+	}
+	return gitbranch.PushedRefsOrOutput(p.CWD, input.Command, toolOutputText(resp))
+}
+
+// toolOutputText is the command output in a Bash tool_response: Codex sends a
+// JSON string, and an object's "output" field is read too.
+func toolOutputText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var obj struct {
+		Output string `json:"output"`
+	}
+	_ = json.Unmarshal(raw, &obj)
+	return obj.Output
 }
 
 func Stop(p Payload, cfg config.Config, logger *log.Logger) {

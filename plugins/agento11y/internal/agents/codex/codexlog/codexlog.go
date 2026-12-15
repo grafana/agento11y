@@ -577,6 +577,41 @@ func ParseEventMsg(raw json.RawMessage) EventMsg {
 	return p
 }
 
+// CommandExecution is a shell command Codex finished, from an item_completed
+// event_msg.
+type CommandExecution struct {
+	// Command is the script the shell ran: the argument after `-c` or `-lc`
+	// when Codex wrapped it in a shell, else the words joined with spaces.
+	Command string
+	Output  string
+}
+
+// ParseCommandExecution decodes an item_completed event_msg payload for a
+// completed CommandExecution item. ok is false for any other payload.
+func ParseCommandExecution(raw json.RawMessage) (CommandExecution, bool) {
+	var p struct {
+		Type string `json:"type"`
+		Item struct {
+			Type             string   `json:"type"`
+			Command          []string `json:"command"`
+			Status           string   `json:"status"`
+			AggregatedOutput string   `json:"aggregated_output"`
+		} `json:"item"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Type != "item_completed" || p.Item.Type != "CommandExecution" || p.Item.Status != "completed" {
+		return CommandExecution{}, false
+	}
+	return CommandExecution{Command: shellScript(p.Item.Command), Output: p.Item.AggregatedOutput}, true
+}
+
+// shellScript is the script in a command like ["/bin/zsh", "-lc", "git push"].
+func shellScript(words []string) string {
+	if len(words) == 3 && (words[1] == "-c" || words[1] == "-lc") {
+		return words[2]
+	}
+	return strings.Join(words, " ")
+}
+
 // ParseTokenUsageInfo decodes a token_count event_msg payload. ok is false for
 // any other event.
 func ParseTokenUsageInfo(raw json.RawMessage) (TokenUsageInfo, bool) {
