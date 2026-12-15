@@ -1089,7 +1089,9 @@ func TestSessionEndOutOfTimeLeavesScanResumable(t *testing.T) {
 	offset := s.scanOffset()
 	s.appendLines(fillerLines(2)...)
 	saved := sessionEndTimeout
-	sessionEndTimeout = time.Nanosecond
+	// Already out of time when SessionEnd starts. A 1 ns timeout is not
+	// enough: on Windows the timer can fire only after the scan is done.
+	sessionEndTimeout = -time.Second
 	t.Cleanup(func() { sessionEndTimeout = saved })
 	s.end()
 	assert.Equal(t, offset, s.scanOffset())
