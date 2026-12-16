@@ -4,7 +4,11 @@ import {
   conversationCost,
   conversationCostByModel,
   conversationCostEstimateByModel,
+  formatCostEstimate,
   liveModelCost,
+  modelTokenRates,
+  sumTokenBuckets,
+  tokenBucketCosts,
   tokenPointCost,
 } from '../internal/local/web/src/formatters';
 import type { ModelPrices, TokenBuckets, TokenUsagePoint } from '../internal/local/web/src/types';
@@ -174,6 +178,23 @@ describe('per-model conversation cost', () => {
   });
 });
 
+describe('formatCostEstimate', () => {
+  it.each([
+    [{ value: 0.003, complete: true }, '<$0.01'],
+    [{ value: 1.5, complete: false }, '≥$1.50'],
+    [{ value: 0.0003, complete: false }, '≥$0.0003'],
+    [{ value: 0.00003, complete: false }, '≥$0'],
+    [{ value: 0, complete: false }, '≥$0'],
+    [{ value: 0.00996, complete: false }, '≥$0.0099'],
+    [{ value: 0.016, complete: false }, '≥$0.01'],
+    [{ value: 0.29, complete: false }, '≥$0.29'],
+    [{ value: 1.666, complete: false }, '≥$1.66'],
+    [{ value: 1999.96, complete: false }, '≥$1.9k'],
+  ])('formats %o as %s', (estimate, expected) => {
+    expect(formatCostEstimate(estimate)).toBe(expected);
+  });
+});
+
 describe('tokenPointCost', () => {
   const point: TokenUsagePoint = { t: '2026-08-20T12:00:00Z', model: 'grok-4.6', calls: 1, ...buckets };
 
@@ -184,5 +205,58 @@ describe('tokenPointCost', () => {
   it('reports no cost when the point has no model', () => {
     const { model: _, ...withoutModel } = point;
     expect(tokenPointCost(withoutModel, prices)).toBeNull();
+  });
+});
+
+describe('per-bucket rates', () => {
+  const all: TokenBuckets = { fresh_input: 1e6, cache_read: 1e6, cache_write: 1e6, output: 1e6, reasoning: 1e6 };
+
+  it('takes catalog rates and prices reasoning at the output rate', () => {
+    const rates = modelTokenRates('costly', { costly: { input: 10, output: 20, cache_read: 1, cache_write: 12.5 } });
+    expect(rates).toEqual({ fresh_input: 10, cache_read: 1, cache_write: 12.5, output: 20, reasoning: 20 });
+    expect(tokenBucketCosts(all, rates as TokenBuckets)).toEqual(rates);
+  });
+
+  it('derives missing catalog cache and output rates from the input rate', () => {
+    expect(modelTokenRates('cursor-grok-4.6-high-fast', { 'grok-4.6': { input: 2 } })).toEqual({
+      fresh_input: 2,
+      cache_read: 0.2,
+      cache_write: 2.5,
+      output: 2,
+      reasoning: 2,
+    });
+  });
+
+  it('falls back to the bundled table without a catalog and finds nothing for unknown models', () => {
+    const rates = modelTokenRates('claude-sonnet-4-5', null);
+    expect(rates).toMatchObject({ fresh_input: 3, cache_write: 3.75, output: 15, reasoning: 15 });
+    expect(rates?.cache_read).toBeCloseTo(0.3);
+    expect(modelTokenRates('mystery-model', null)).toBeNull();
+    expect(modelTokenRates(undefined, {})).toBeNull();
+  });
+
+  it('prices a catalog entry without an input rate to NaN', () => {
+    const rates = modelTokenRates('broken', { broken: { output: 3 } });
+    expect(rates && Number.isNaN(rates.fresh_input)).toBe(true);
+  });
+
+  it('keeps conversationCost equal to the sum of its bucket costs', () => {
+    const catalog: ModelPrices = { costly: { input: 10, output: 20, cache_read: 1, cache_write: 12.5 } };
+    const usage: TokenBuckets = {
+      fresh_input: 1000,
+      cache_read: 20_000,
+      cache_write: 3000,
+      output: 400,
+      reasoning: 50,
+    };
+    const costs = tokenBucketCosts(usage, modelTokenRates('costly', catalog) as TokenBuckets);
+    expect(costs).toEqual({
+      fresh_input: 0.01,
+      cache_read: 0.02,
+      cache_write: 0.0375,
+      output: 0.008,
+      reasoning: 0.001,
+    });
+    expect(conversationCost({ models: ['costly'], token_buckets: usage }, catalog)).toBe(sumTokenBuckets(costs));
   });
 });

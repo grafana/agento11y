@@ -2,6 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
 import { chartBucketMs, ESTIMATED_COST_TOOLTIP } from '../internal/local/web/src/formatters';
+import {
+  type BranchSessionFilters,
+  branchSessionFiltersFromLocation,
+  branchSessionsPath,
+} from '../internal/local/web/src/routing';
 import type { ConversationSummary, ModelPrices, TokenBuckets } from '../internal/local/web/src/types';
 import { aggregate, EMPTY_BUCKETS, metricsResponse, response } from './fixtures';
 
@@ -365,6 +370,332 @@ describe('Sessions per-model cost', () => {
     fireEvent.click(screen.getByTitle('Filter by workspace'));
     expect(screen.getByRole('option', { name: /All workspaces/ }).textContent).toContain('$151');
     expect(screen.getByRole('option', { name: /repo/ }).textContent).toContain('$101');
+  });
+});
+
+describe('Sessions branch drill-down', () => {
+  const FIX: BranchSessionFilters = {
+    kind: 'branch',
+    name: 'fix/queue',
+    workspace: '/repo',
+    agent: 'pi',
+    since: '2026-04-11T12:00:00.000Z',
+    before: '2026-04-12T12:00:00.000Z',
+  };
+  const SEARCH = 'Search prompts, responses, tool output, title, agent, model…';
+
+  function stubBranchSessions() {
+    stubLocalStorage([['sigil.local.groupBy', 'none']]);
+    const listed = conversation({ id: 'session-fix', title: 'Queue fix session', branch: 'fix/queue' });
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      const echo = url.searchParams.has('branch') ? { applied_branch: url.searchParams.get('branch') } : {};
+      if (url.pathname === '/api/v1/conversations')
+        return Promise.resolve(response({ conversations: [listed], total_conversations: 1, ...echo }));
+      if (url.pathname === '/api/v1/metrics/conversations')
+        return Promise.resolve(
+          response({
+            ...metricsResponse({
+              matched_conversations: 1,
+              aggregate: aggregate({ agent_hosts: ['pi', 'codex'], models: ['costly-model', 'other-model'] }),
+            }),
+            ...echo,
+          }),
+        );
+      if (url.pathname === '/api/v1/metrics/tokens')
+        return Promise.resolve(response({ points: [], interval_seconds: 3600, session_facets_applied: true, ...echo }));
+      if (url.pathname === '/api/v1/conversations/session-fix')
+        return Promise.resolve(response({ id: listed.id, generations: [] }));
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  async function expectScope(
+    fetchMock: ReturnType<typeof stubBranchSessions>,
+    scope: { branch: string | null; workspace: string | null; agent: string | null; since?: string; before?: string },
+  ) {
+    await waitFor(() => {
+      for (const endpoint of SESSION_ENDPOINTS) {
+        const request = lastRequest(fetchMock, endpoint);
+        expect(request?.searchParams.get('branch') ?? null, endpoint).toBe(scope.branch);
+        expect(request?.searchParams.get('workspace') ?? null, endpoint).toBe(scope.workspace);
+        expect(request?.searchParams.get('agent') ?? null, endpoint).toBe(scope.agent);
+        if (scope.since) expect(request?.searchParams.get('since'), endpoint).toBe(scope.since);
+        if (scope.before) expect(request?.searchParams.get('before'), endpoint).toBe(scope.before);
+      }
+    });
+  }
+
+  const fixScope = { branch: 'fix/queue', workspace: '/repo', agent: 'pi', since: FIX.since, before: FIX.before };
+
+  function banner() {
+    const clear = screen.getByRole('button', { name: 'Clear branch filter' });
+    return clear.closest('.session-entity-filter')?.textContent ?? '';
+  }
+
+  it('shows the branch scope and restores it after a session, a reload, and history navigation', async () => {
+    const path = branchSessionsPath(FIX);
+    window.history.replaceState({}, '', path);
+    const fetchMock = stubBranchSessions();
+    render(<App />);
+    expect(await screen.findByRole('link', { name: /Queue fix session/ })).toBeTruthy();
+    expect(banner()).toContain('Branch fix/queue');
+    expect(banner()).toContain('workspace /repo');
+    expect(banner()).toContain('agent pi');
+    expect(banner()).toContain(`from ${FIX.since}`);
+    expect(banner()).toContain(`before ${FIX.before}`);
+    expect(screen.getByText(/token chart show in-period generation usage for sessions on this branch/)).toBeTruthy();
+    await expectScope(fetchMock, fixScope);
+
+    fireEvent.click(screen.getByRole('link', { name: /Queue fix session/ }));
+    const back = await screen.findByRole('link', { name: 'Back to Sessions' });
+    expect(back.getAttribute('href')).toBe(path);
+    fetchMock.mockClear();
+    fireEvent.click(back);
+    expect(branchSessionFiltersFromLocation()).toEqual(FIX);
+    expect(await screen.findByRole('link', { name: /Queue fix session/ })).toBeTruthy();
+    expect(banner()).toContain('Branch fix/queue');
+    await expectScope(fetchMock, fixScope);
+
+    cleanup();
+    fetchMock.mockClear();
+    render(<App />);
+    expect(await screen.findByRole('link', { name: /Queue fix session/ })).toBeTruthy();
+    await expectScope(fetchMock, fixScope);
+
+    act(() => {
+      window.history.pushState({}, '', '/');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.queryByRole('button', { name: 'Clear branch filter' })).toBeNull();
+    fireEvent.click(await screen.findByTitle('Filter by model'));
+    fireEvent.click(screen.getByRole('option', { name: 'other-model' }));
+    await waitFor(() =>
+      expect(lastRequest(fetchMock, '/api/v1/conversations')?.searchParams.get('model')).toBe('other-model'),
+    );
+    fireEvent.change(screen.getByPlaceholderText(SEARCH), { target: { value: 'stale search' } });
+    act(() => {
+      window.history.back();
+    });
+    await waitFor(() => expect(window.location.search).toBe(new URL(path, 'http://localhost').search));
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect((screen.getByPlaceholderText(SEARCH) as HTMLInputElement).value).toBe('');
+    expect(banner()).toContain('Branch fix/queue');
+    await expectScope(fetchMock, fixScope);
+    expect(lastRequest(fetchMock, '/api/v1/conversations')?.searchParams.has('model')).toBe(false);
+  });
+
+  it('keeps the agent in the route when the agent facet changes', async () => {
+    window.history.replaceState({}, '', branchSessionsPath(FIX));
+    const fetchMock = stubBranchSessions();
+    render(<App />);
+    await screen.findByRole('link', { name: /Queue fix session/ });
+    fireEvent.click(screen.getByTitle('Filter by agent'));
+    fireEvent.click(screen.getByRole('option', { name: 'codex' }));
+    expect(branchSessionFiltersFromLocation()).toEqual({ ...FIX, agent: 'codex' });
+    await expectScope(fetchMock, { ...fixScope, agent: 'codex' });
+    expect(banner()).toContain('agent codex');
+  });
+
+  it('clears the branch but keeps the workspace and agent', async () => {
+    window.history.replaceState({}, '', branchSessionsPath(FIX));
+    const fetchMock = stubBranchSessions();
+    render(<App />);
+    await screen.findByRole('link', { name: /Queue fix session/ });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear branch filter' }));
+    expect(`${window.location.pathname}${window.location.search}`).toBe('/?workspace=%2Frepo');
+    expect(screen.queryByRole('button', { name: 'Clear branch filter' })).toBeNull();
+    await expectScope(fetchMock, { branch: null, workspace: '/repo', agent: 'pi' });
+  });
+
+  it('drops the branch when another workspace is selected', async () => {
+    window.history.replaceState({}, '', branchSessionsPath(FIX));
+    const fetchMock = stubBranchSessions();
+    render(<App />);
+    await screen.findByRole('link', { name: /Queue fix session/ });
+    fireEvent.click(screen.getByTitle('Filter by workspace'));
+    fireEvent.click(screen.getByRole('option', { name: /All workspaces/ }));
+    expect(`${window.location.pathname}${window.location.search}`).toBe('/');
+    expect(branchSessionFiltersFromLocation()).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Clear branch filter' })).toBeNull();
+    await expectScope(fetchMock, { branch: null, workspace: null, agent: 'pi' });
+  });
+
+  it('leaves the branch when the session filters are cleared', async () => {
+    window.history.replaceState({}, '', branchSessionsPath(FIX));
+    const fetchMock = stubBranchSessions();
+    render(<App />);
+    await screen.findByRole('link', { name: /Queue fix session/ });
+    fireEvent.click(screen.getByTitle('Clear session filters'));
+    expect(`${window.location.pathname}${window.location.search}`).toBe('/');
+    expect(screen.queryByRole('button', { name: 'Clear branch filter' })).toBeNull();
+    await expectScope(fetchMock, { branch: null, workspace: null, agent: null });
+  });
+});
+
+describe('Sessions branch confirmation', () => {
+  const FIX: BranchSessionFilters = {
+    kind: 'branch',
+    name: 'fix/queue',
+    workspace: '/repo',
+    agent: 'pi',
+    since: '2026-04-11T12:00:00.000Z',
+    before: '2026-04-12T12:00:00.000Z',
+  };
+  const ROW = conversation({ id: 'session-fix', title: 'Queue fix session', branch: 'fix/queue' });
+  const TOKENS_AT = '2026-04-12T11:00:00.000Z';
+
+  type Pending = { url: URL; resolve: (body: unknown) => void; reject: (reason: Error) => void };
+
+  // Holds every Sessions request until the test answers it.
+  function deferBranchSessions(filters: BranchSessionFilters = FIX) {
+    window.history.replaceState({}, '', branchSessionsPath(filters));
+    stubLocalStorage([['sigil.local.groupBy', 'none']]);
+    const pending: Pending[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = new URL(String(input), 'http://localhost');
+        if (url.pathname.startsWith('/api/v1/conversations') || url.pathname.startsWith('/api/v1/metrics/')) {
+          return new Promise<Response>((resolve, reject) =>
+            pending.push({ url, resolve: (body) => resolve(response(body)), reject }),
+          );
+        }
+        return Promise.resolve(response({}));
+      }),
+    );
+    render(<App />);
+    return pending;
+  }
+
+  function bodyFor(url: URL, rows: ConversationSummary[], echo: Record<string, unknown>) {
+    if (url.pathname === '/api/v1/conversations') return { conversations: rows, total_conversations: 3, ...echo };
+    if (url.pathname === '/api/v1/metrics/conversations')
+      return {
+        ...metricsResponse({ matched_conversations: rows.length, aggregate: aggregate({ calls: 98765 }) }),
+        ...echo,
+      };
+    return {
+      points: [{ t: TOKENS_AT, model: 'costly-model', buckets: { ...EMPTY_BUCKETS, fresh_input: 4321 } }],
+      interval_seconds: 3600,
+      session_facets_applied: true,
+      ...echo,
+    };
+  }
+
+  async function answer(
+    requests: Pending[],
+    rows: ConversationSummary[],
+    echo: (url: URL) => Record<string, unknown> = (url) => ({ applied_branch: url.searchParams.get('branch') }),
+  ) {
+    await act(async () => {
+      for (const request of requests.splice(0)) request.resolve(bodyFor(request.url, rows, echo(request.url)));
+    });
+  }
+
+  function expectHidden() {
+    expect(screen.queryByRole('link', { name: /Queue fix session/ })).toBeNull();
+    expect(screen.queryByText('98765')).toBeNull();
+    expect(screen.queryByText(/No sessions match this exact/)).toBeNull();
+  }
+
+  it('shows rows and totals once all three endpoints confirm the branch', async () => {
+    const pending = deferBranchSessions();
+    await waitFor(() => expect(pending.length).toBeGreaterThanOrEqual(3));
+    // The workspace option list is the one request without a workspace, and it
+    // spans all branches because picking another workspace leaves the branch.
+    for (const request of pending)
+      expect(request.url.searchParams.get('branch')).toBe(
+        request.url.searchParams.has('workspace') ? 'fix/queue' : null,
+      );
+    await answer(pending, [ROW]);
+    expect(screen.getByRole('link', { name: /Queue fix session/ })).toBeTruthy();
+    expect(screen.getByText('98765')).toBeTruthy();
+    expect(screen.queryByText('Branch filtering unavailable')).toBeNull();
+  });
+
+  it.each(
+    [
+      ['missing', {}],
+      ['null', { applied_branch: null }],
+      ['wrong case', { applied_branch: 'Fix/Queue' }],
+      ['other branch', { applied_branch: 'main' }],
+    ].flatMap(([label, echo]) =>
+      ['/api/v1/conversations', '/api/v1/metrics/conversations', '/api/v1/metrics/tokens'].map((endpoint) => ({
+        label,
+        echo: echo as Record<string, unknown>,
+        endpoint,
+      })),
+    ),
+  )('reports branch filtering unavailable for a $label echo from $endpoint', async ({ echo, endpoint }) => {
+    const pending = deferBranchSessions();
+    await waitFor(() => expect(pending.length).toBeGreaterThanOrEqual(3));
+    await answer(pending, [ROW], (url) =>
+      url.pathname === endpoint && url.searchParams.has('branch')
+        ? echo
+        : { applied_branch: url.searchParams.get('branch') },
+    );
+    expect(screen.getByText('Branch filtering unavailable')).toBeTruthy();
+    expect(screen.getByText('A newer daemon is required.')).toBeTruthy();
+    expectHidden();
+    expect(screen.queryByText(/Failed to load session/)).toBeNull();
+  });
+
+  it('shows a filtered empty state with a way out when the branch matches nothing', async () => {
+    const pending = deferBranchSessions();
+    await waitFor(() => expect(pending.length).toBeGreaterThanOrEqual(3));
+    await answer(pending, []);
+    expect(screen.getByText(/No sessions match this exact branch/)).toBeTruthy();
+    expect(screen.queryByText('Branch filtering unavailable')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Show all branches' }));
+    expect(`${window.location.pathname}${window.location.search}`).toBe('/?workspace=%2Frepo');
+    expect(screen.queryByRole('button', { name: 'Clear branch filter' })).toBeNull();
+  });
+
+  it('keeps a request error distinct from no matches', async () => {
+    const pending = deferBranchSessions();
+    await waitFor(() => expect(pending.length).toBeGreaterThanOrEqual(3));
+    await act(async () => {
+      for (const request of pending.splice(0)) {
+        if (request.url.pathname === '/api/v1/conversations' && request.url.searchParams.has('workspace'))
+          request.reject(new Error('offline'));
+        else request.resolve(bodyFor(request.url, [], { applied_branch: request.url.searchParams.get('branch') }));
+      }
+    });
+    expect(screen.getByText('Failed to load sessions')).toBeTruthy();
+    expect(screen.getByText('offline')).toBeTruthy();
+    expect(screen.queryByText(/No sessions match this exact/)).toBeNull();
+    expect(screen.queryByText('Branch filtering unavailable')).toBeNull();
+  });
+
+  it('keeps the current branch results when a previous branch answers late', async () => {
+    const pending = deferBranchSessions({ ...FIX, name: 'main' });
+    await waitFor(() => expect(pending.length).toBeGreaterThanOrEqual(3));
+    const stale = pending.splice(0);
+    act(() => {
+      window.history.pushState({}, '', branchSessionsPath(FIX));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await waitFor(() =>
+      expect(
+        pending.filter((request) => request.url.searchParams.get('branch') === 'fix/queue').length,
+      ).toBeGreaterThanOrEqual(3),
+    );
+    await answer(pending, [ROW]);
+    expect(screen.getByRole('link', { name: /Queue fix session/ })).toBeTruthy();
+    const mainRow = conversation({ id: 'session-main', title: 'Main branch session', branch: 'main' });
+    await answer(stale, [mainRow]);
+    expect(screen.getByRole('link', { name: /Queue fix session/ })).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Main branch session/ })).toBeNull();
+    expect(screen.getByText('98765')).toBeTruthy();
+    expect(screen.queryByText('Branch filtering unavailable')).toBeNull();
+    expect(
+      screen.getByRole('button', { name: 'Clear branch filter' }).closest('.session-entity-filter')?.textContent,
+    ).toContain('Branch fix/queue');
   });
 });
 

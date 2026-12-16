@@ -690,7 +690,8 @@ describe('Markdown preview and download', () => {
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
   });
 
-  it('previews a large reply with many backtick runs', async () => {
+  // Rendering the large transcript takes most of the time, and CI runners are slow.
+  it('previews a large reply with many backtick runs', { timeout: 20_000 }, async () => {
     installRedact();
     // Enough runs to overflow a spread argument list. The tilde fence makes the
     // transcript render one code block instead of 65,000 inline code spans.

@@ -2381,6 +2381,93 @@ func TestTokenUsagePoints_EmptyStore(t *testing.T) {
 	assert.Equal(t, 10*time.Second, interval, "an empty range derives the finest bucket")
 }
 
+// TestConversationBranchFilter pins the branch match that opens an Analytics
+// branch row: exact workspace and case-sensitive branch, applied before the row
+// limit, with agent and half-open time bounds, across all three queries.
+func TestConversationBranchFilter(t *testing.T) {
+	s := newStorage(t)
+	since := mustParse(t, "2026-05-21T10:00:00Z")
+	before := mustParse(t, "2026-05-21T11:00:00Z")
+	write := func(conv, agent, workspace, branch string, at time.Time, tokens int64) {
+		tags := map[string]string{"cwd": workspace}
+		if branch != "" {
+			tags["git.branch"] = branch
+		}
+		writeGen(t, s, conv, "g-"+at.Format("150405"), agento11y.Generation{
+			AgentName: agent, StartedAt: at, Tags: tags,
+			Usage: agento11y.TokenUsage{InputTokens: tokens},
+		}, at.Format(time.RFC3339Nano))
+	}
+	write("match", "claude-code", "/repo", "fix/queue", since.Add(-24*time.Hour), 1000)
+	write("match", "claude-code", "/repo", "fix/queue", since.Add(5*time.Minute), 10)
+	require.NoError(t, os.Chtimes(filepath.Join(s.dir, ConversationsDir, "match.jsonl"), since.Add(6*time.Minute), since.Add(6*time.Minute)))
+	write("match-pi", "pi", "/repo", "fix/queue", since.Add(10*time.Minute), 20)
+	write("late", "claude-code", "/repo", "fix/queue", before, 30)
+	write("cased", "claude-code", "/repo", "Fix/Queue", since.Add(15*time.Minute), 40)
+	write("other", "claude-code", "/other", "fix/queue", since.Add(20*time.Minute), 50)
+	write("unknown", "claude-code", "/repo", "", since.Add(25*time.Minute), 7)
+	const newer = 205
+	for i := range newer {
+		write("main-"+strconv.Itoa(i), "claude-code", "/repo", "main", since.Add(30*time.Minute+time.Duration(i)*time.Second), 1)
+	}
+
+	repo, branch, unknown := "/repo", "fix/queue", ""
+	opts := ConversationListOptions{
+		Limit: 200, Since: since, Before: before, Workspace: &repo, Branch: &branch,
+		Agent: "claude-code", Exact: true,
+	}
+	listed, _, err := s.ListConversations(context.Background(), opts)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"match"}, summaryIDs(listed), "an older match follows a full page of other branches")
+	rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), opts)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"match"}, summaryIDs(rows))
+	assert.Equal(t, 1, matched)
+	assert.Equal(t, int64(10), aggregate.TokenBuckets.FreshInput, "only in-period usage counts")
+	require.Len(t, aggregate.BranchRows, 1)
+	assert.Equal(t, BranchAggregate{
+		Name: "fix/queue", Workspace: "/repo", Sessions: 1,
+		TokenBuckets: aggregate.BranchRows[0].TokenBuckets, TokenBucketsByModel: aggregate.BranchRows[0].TokenBucketsByModel,
+		LastActivity: aggregate.BranchRows[0].LastActivity,
+	}, aggregate.BranchRows[0])
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+		Since: since, Before: before, Workspace: &repo, Branch: &branch, Agent: "claude-code",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), sumFreshInput(points))
+
+	opts.Branch = &unknown
+	listed, _, err = s.ListConversations(context.Background(), opts)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"unknown"}, summaryIDs(listed), "a present blank branch selects sessions without one")
+	_, matched, _, err = s.ConversationMetrics(context.Background(), opts)
+	require.NoError(t, err)
+	assert.Equal(t, 1, matched)
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+		Since: since, Before: before, Workspace: &repo, Branch: &unknown, Agent: "claude-code",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), sumFreshInput(points))
+
+	opts.Branch, opts.Limit = nil, 0
+	_, matched, _, err = s.ConversationMetrics(context.Background(), opts)
+	require.NoError(t, err)
+	assert.Equal(t, newer+3, matched, "omitting the branch keeps known and unknown branches")
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+		Since: since, Before: before, Workspace: &repo, Agent: "claude-code",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(10+40+7+newer), sumFreshInput(points))
+}
+
+func sumFreshInput(points []TokenUsagePoint) int64 {
+	var total int64
+	for _, point := range points {
+		total += point.FreshInput
+	}
+	return total
+}
+
 // TestListConversations_WorkspaceFacets checks that the list summary
 // derives the workspace and branch from the generation's cwd/git.branch
 // tags (first non-empty across the conversation) and counts subagent
