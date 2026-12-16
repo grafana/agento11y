@@ -58,6 +58,55 @@ export function executionSessionFiltersFromLocation(): ExecutionSessionFilters |
   };
 }
 
+// BranchSessionFilters opens the sessions behind one Analytics branch row. The
+// agent and window are those of the Analytics request that produced the row,
+// so a link opened later still names the same set. An empty name is the
+// unknown branch.
+export interface BranchSessionFilters {
+  kind: 'branch';
+  name: string;
+  workspace: string | null;
+  agent: string | null;
+  since?: string;
+  before?: string;
+}
+
+export type AnalyticsResultScope = Pick<BranchSessionFilters, 'agent' | 'since' | 'before'>;
+
+export type SessionDrilldown = ExecutionSessionFilters | BranchSessionFilters;
+
+export function branchSessionsPath(filters: BranchSessionFilters) {
+  const params = new URLSearchParams();
+  if (filters.workspace != null) params.set('workspace', filters.workspace);
+  params.set('branch', filters.name);
+  if (filters.agent) params.set('agent', filters.agent);
+  if (filters.since) params.set('since', filters.since);
+  if (filters.before) params.set('before', filters.before);
+  return `/?${params}`;
+}
+
+export function branchSessionFiltersFromLocation(): BranchSessionFilters | null {
+  if (typeof window === 'undefined' || window.location.pathname.replace(/\/$/, '') !== '') return null;
+  const params = new URLSearchParams(window.location.search);
+  if (!params.has('branch') || params.has('tool') || params.has('skill')) return null;
+  return {
+    kind: 'branch',
+    name: params.get('branch') ?? '',
+    workspace: params.has('workspace') ? (params.get('workspace') ?? '') : null,
+    agent: params.get('agent') || null,
+    since: params.get('since') || undefined,
+    before: params.get('before') || undefined,
+  };
+}
+
+export function sessionDrilldownPath(drilldown: SessionDrilldown) {
+  return drilldown.kind === 'branch' ? branchSessionsPath(drilldown) : executionSessionsPath(drilldown);
+}
+
+export function sessionDrilldownFromLocation(): SessionDrilldown | null {
+  return executionSessionFiltersFromLocation() ?? branchSessionFiltersFromLocation();
+}
+
 export function workspaceFromLocation() {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);

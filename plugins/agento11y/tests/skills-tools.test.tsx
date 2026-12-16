@@ -699,14 +699,14 @@ describe('Execution analytics integration', () => {
         onRefresh={vi.fn()}
         refreshing={false}
         onOpenSettings={vi.fn()}
-        executionSessionFilters={{
+        drilldown={{
           kind,
           name: 'org:Review',
           workspace: '/repo',
           since: '2026-08-21T10:02:00Z',
           before: '2026-08-21T10:03:00Z',
         }}
-        onClearExecutionFilter={vi.fn()}
+        onClearDrilldown={vi.fn()}
       />,
     );
     expect(screen.getByRole('link', { name: /Lifetime outside the bucket/ })).toBeTruthy();
