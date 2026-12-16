@@ -222,9 +222,13 @@ func (s *Server) handleHistoryGaps(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// localModeSetting reads LOCAL the way the hooks do, config.env first, and
-// reports it as "on", "off", or "unset". The file is read on each call
-// because Settings can change it while the daemon runs.
+// localModeSetting reads LOCAL and reports it as "on", "off", or "unset". It
+// reads config.env on each call, so an edit made while the daemon runs shows
+// up at once, and falls back to the daemon's environment. Hooks resolve the
+// other way round, a shell export before config.env, but the daemon cannot
+// tell the two apart: `agento11y local` merges config.env into its environment
+// at startup. A shell export that disagrees with the file is reported as the
+// file says; doctor, which sees the shell, names it.
 func (s *Server) localModeSetting() string {
 	value, ok := "", false
 	if s.configPath != "" {

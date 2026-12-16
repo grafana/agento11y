@@ -389,8 +389,8 @@ const HISTORY_GAP_DISMISSED_KEY = 'sigil.local.historyGapDismissed';
 
 // historyGapCause says why live capture most likely missed the sessions and
 // what to do about it. It names no source: local_mode comes from config.env
-// or, when the file does not set it, the daemon's environment. Setting the key
-// in config.env wins either way, because the hooks read the file first.
+// or, when the file does not set it, the daemon's environment. config.env is
+// where login and Settings keep the key, so that is where the fix goes.
 function historyGapCause(localMode: HistoryGapReport['local_mode']): string {
   switch (localMode) {
     case 'off':
