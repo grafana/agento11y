@@ -424,7 +424,12 @@ func writeSummary(b *reportBody, p palette, r *Report) {
 		warned = true
 	}
 	if r.LocalHistory != nil && r.LocalHistory.Health == HealthWarn {
-		b.textf("%s local history has sessions capture missed; see Local history above\n", p.glyph(HealthWarn))
+		// A scan that failed found no gaps, so it must not claim any.
+		if len(r.LocalHistory.Gaps) > 0 {
+			b.textf("%s local history has sessions capture missed; see Local history above\n", p.glyph(HealthWarn))
+		} else {
+			b.textf("%s local history could not be checked; see Local history above\n", p.glyph(HealthWarn))
+		}
 		warned = true
 	}
 	if !warned && len(broken) == 0 {

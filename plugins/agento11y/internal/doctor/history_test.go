@@ -168,4 +168,17 @@ func TestCollectReportsLocalHistory(t *testing.T) {
 	if want := "local history has sessions capture missed; see Local history above"; !strings.Contains(out.String(), want) {
 		t.Errorf("summary missing %q:\n%s", want, out.String())
 	}
+
+	findHistoryGaps = func(context.Context, time.Time) (history.GapReport, bool, error) {
+		return history.GapReport{}, true, context.DeadlineExceeded
+	}
+	r = Collect(context.Background(), Options{}, Params{OSEnv: map[string]string{}})
+	out.Reset()
+	renderHuman(&out, r, false)
+	if want := "local history could not be checked; see Local history above"; !strings.Contains(out.String(), want) {
+		t.Errorf("summary missing %q:\n%s", want, out.String())
+	}
+	if strings.Contains(out.String(), "capture missed") {
+		t.Errorf("a failed scan claimed missed sessions:\n%s", out.String())
+	}
 }
