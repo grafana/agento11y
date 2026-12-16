@@ -1267,7 +1267,9 @@ func TestDropFailedSlashCandidatesFollowsRelink(t *testing.T) {
 	st := &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
 		"repl-1": {
 			SessionID: session, Path: "transcript.jsonl", Scope: "transcript.jsonl", Name: "REPL",
-			Result:          &state.ToolResult{ToolSource: state.ToolSource{End: 100}},
+			Call:            &state.ToolSource{At: time.Date(2025, 6, 1, 12, 0, 1, 0, time.UTC)},
+			Result:          &state.ToolResult{ToolSource: state.ToolSource{End: 100, At: time.Date(2025, 6, 1, 12, 0, 2, 0, time.UTC)}},
+			Parent:          state.ToolParent{ID: "gen-repl", Ready: true},
 			AttributedSkill: "keybindings-help", PreemptedBy: "slash:cmd-1", AttributedAt: 300,
 		},
 		"slash:cmd-1": cmd1,
@@ -1280,5 +1282,56 @@ func TestDropFailedSlashCandidatesFollowsRelink(t *testing.T) {
 	}
 	if len(st.Tools.Pending) != 1 {
 		t.Errorf("pending = %v, want only the REPL record", st.Tools.Pending)
+	}
+}
+
+// TestDropFailedSlashCandidatesKeepsCandidateWhenREPLCannotEmit checks
+// that a failed parent does not drop the slash candidate when the linked
+// REPL span cannot emit yet: dropping it would lose the load entirely.
+// The candidate stays so a later generation can parent it, or SessionEnd
+// release can still free an emittable REPL span.
+func TestDropFailedSlashCandidatesKeepsCandidateWhenREPLCannotEmit(t *testing.T) {
+	at := time.Date(2025, 6, 1, 12, 0, 1, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		repl *state.PendingTool
+	}{
+		{"parent not ready", &state.PendingTool{
+			Name: "REPL", Call: &state.ToolSource{At: at},
+			Result: &state.ToolResult{ToolSource: state.ToolSource{At: at}},
+			Parent: state.ToolParent{ID: "gen-repl"},
+		}},
+		{"ambiguous", &state.PendingTool{
+			Name: "REPL", Ambiguous: true, Call: &state.ToolSource{At: at},
+			Result: &state.ToolResult{ToolSource: state.ToolSource{At: at}},
+			Parent: state.ToolParent{ID: "gen-repl", Ready: true},
+		}},
+		{"missing timestamps", &state.PendingTool{
+			Name: "REPL", Call: &state.ToolSource{},
+			Result: &state.ToolResult{},
+			Parent: state.ToolParent{ID: "gen-repl", Ready: true},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := &state.PendingTool{
+				Slash: true, SkillName: "keybindings-help",
+				Call:   &state.ToolSource{Start: 110, End: 120},
+				Result: &state.ToolResult{ToolSource: state.ToolSource{End: 200}},
+				Parent: state.ToolParent{ID: "gen-failed"},
+			}
+			tc.repl.AttributedSkill = "keybindings-help"
+			tc.repl.PreemptedBy = "slash:cmd-1"
+			st := &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
+				"repl-1":      tc.repl,
+				"slash:cmd-1": cmd,
+			}}}
+			dropFailedSlashCandidates(st, []*state.PendingTool{cmd})
+			if _, ok := st.Tools.Pending["slash:cmd-1"]; !ok {
+				t.Error("candidate dropped although linked REPL span cannot emit")
+			}
+			if tc.repl.PreemptedBy != "slash:cmd-1" || tc.repl.AttributedSkill != "keybindings-help" {
+				t.Errorf("mark = %q/%q, want link and skill intact", tc.repl.AttributedSkill, tc.repl.PreemptedBy)
+			}
+		})
 	}
 }

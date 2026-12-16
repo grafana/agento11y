@@ -428,9 +428,10 @@ func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.P
 // While the linked candidate is still unready the REPL span is held from
 // emission entirely, so it cannot report the load before the candidate
 // resolves and then have the candidate report it again. A candidate
-// holding the mark whose parent generation's HTTP record failed, or
-// that is still unready when the session ends, is dropped instead, so
-// the held span emits with its skill rather than being discarded. A script
+// holding the mark whose parent generation's HTTP record failed is
+// dropped instead when the held span can emit, so it carries the skill
+// rather than being discarded; one still unready when the session ends
+// is dropped at SessionEnd either way. A script
 // that loads two skills changes the attribution twice for one call:
 // that call already carries the first skill and its span cannot carry
 // the second, but the second change must not mark another call whose
@@ -692,14 +693,16 @@ func dropSlashCandidate(st *state.Session, key string) {
 }
 
 // dropFailedSlashCandidates drops the slash candidates parented on a
-// generation whose HTTP record failed, when they hold a REPL mark. The
+// generation whose HTTP record failed, when a REPL span they hold can
+// emit and carry the load. The
 // offset advances past that generation without a retry. The candidate
 // could still be parented on a later generation, but that would credit
 // the load to the wrong turn and hold the completed REPL span meanwhile
 // — until SessionEnd discarded it, if no later turn came. Dropping the
 // candidate lets the REPL span carry the load now. A candidate holding
-// no mark stays: a later generation can still parent it and its span is
-// the only record of that load. The OTel path keeps the offset and
+// no mark, or only marks on REPL spans that cannot emit, stays: a later
+// generation can still parent it and its span is the only record of
+// that load. The OTel path keeps the offset and
 // retries the generation itself, so it must not call this.
 func dropFailedSlashCandidates(st *state.Session, parents []*state.PendingTool) {
 	if len(parents) == 0 {
@@ -710,16 +713,23 @@ func dropFailedSlashCandidates(st *state.Session, parents []*state.PendingTool) 
 	// candidate remains among the failed parents. Each pass drops at
 	// least one candidate.
 	for {
-		held := map[string]bool{}
+		// Only drop a candidate when at least one REPL span it
+		// holds can emit in the pass that follows; dropping it
+		// when none can would lose the load entirely. A REPL
+		// span that cannot emit by now never will (its parent
+		// failed or is ambiguous, or its timestamps are zero),
+		// so a candidate held only by such spans stays, like an
+		// unmarked one, for a later generation to parent.
+		carried := map[string]bool{}
 		for _, p := range st.Tools.Pending {
-			if p.PreemptedBy != "" {
-				held[p.PreemptedBy] = true
+			if p.PreemptedBy != "" && toolCanEmit(p) {
+				carried[p.PreemptedBy] = true
 			}
 		}
 		key := ""
 		for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
 			p := st.Tools.Pending[k]
-			if held[k] && p.Slash && !p.Parent.Ready && slices.Contains(parents, p) {
+			if carried[k] && p.Slash && !p.Parent.Ready && slices.Contains(parents, p) {
 				key = k
 				break
 			}
@@ -1052,6 +1062,13 @@ func toolSpanWindow(callAt, resultAt time.Time) (time.Time, time.Time) {
 	return callAt, resultAt
 }
 
+// toolCanEmit reports whether emitPendingTools would emit p now,
+// ignoring any PreemptedBy hold.
+func toolCanEmit(p *state.PendingTool) bool {
+	return !p.Emitted && p.Call != nil && p.Result != nil && p.Parent.ID != "" &&
+		p.Parent.Ready && !p.Ambiguous && !p.Call.At.IsZero() && !p.Result.At.IsZero()
+}
+
 func emitPendingTools(ctx context.Context, clients *recordClients, st *state.Session, mode agento11y.ContentCaptureMode, r *redact.Redactor) {
 	// Stand down marks whose slash candidate confirmed before any span
 	// emits: a candidate that emits first in key order is deleted, and a
@@ -1061,7 +1078,7 @@ func emitPendingTools(ctx context.Context, clients *recordClients, st *state.Ses
 	// Stable order also makes adjacent tools deterministic for local consumers.
 	for _, key := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
 		p := st.Tools.Pending[key]
-		if p.Emitted || p.Call == nil || p.Result == nil || p.Parent.ID == "" || !p.Parent.Ready || p.Ambiguous || p.Call.At.IsZero() || p.Result.At.IsZero() {
+		if !toolCanEmit(p) {
 			continue
 		}
 		if p.PreemptedBy != "" {

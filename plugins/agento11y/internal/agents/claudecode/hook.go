@@ -360,8 +360,8 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 				}
 				// HTTP moves on: the offset advances past this
 				// generation without a retry, so slash candidates
-				// parented on it are dropped below when they hold a
-				// REPL span, freeing it to carry the load now.
+				// parented on it are dropped below when a REPL span
+				// they hold can emit and carry the load now.
 				failedParents = append(failedParents, parents[i]...)
 				continue
 			}
