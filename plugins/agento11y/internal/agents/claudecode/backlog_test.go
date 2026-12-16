@@ -172,100 +172,122 @@ func TestHook_SessionEndExportsWholeBacklog(t *testing.T) {
 
 // A subagent spawned by a turn in a later chunk waits for that chunk. Mapped
 // earlier, its first generation would be exported without the parent link and
-// never sent again.
+// never sent again. A subagent turn that reuses the request ID of a parent turn
+// in a later chunk takes a suffixed ID, as it does when one read maps both;
+// taking the plain ID first would make Sigil drop the parent turn as a repeat.
 func TestHook_ChunkedBacklogKeepsSubagentParent(t *testing.T) {
-	envconfig.PinAliasEnvBlank(t)
-	url, exports := startGenerationExportServer(t)
-	setHookExportEnv(t, url)
-	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "metadata_only")
+	for _, tc := range []struct {
+		name            string
+		subagentRequest string
+	}{
+		{name: "own request ID", subagentRequest: "req-side"},
+		{name: "request ID of a later parent turn", subagentRequest: "req-done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			envconfig.PinAliasEnvBlank(t)
+			url, exports := startGenerationExportServer(t)
+			setHookExportEnv(t, url)
+			t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "metadata_only")
 
-	const sessionID = "084e2f13-b8e9-4971-801e-4b2d6334ceec"
-	const agentID = "a18f9a9d9f1f3d28e"
-	dir := t.TempDir()
-	transcriptPath := filepath.Join(dir, sessionID+".jsonl")
-	subDir := filepath.Join(dir, sessionID, "subagents")
-	if err := os.MkdirAll(subDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	parent := strings.Join([]string{
-		buildHookUserJSONL(sessionID, "first"),
-		buildHookAssistantJSONL(sessionID, "req-a", "end_turn", "a", 5),
-		buildHookUserJSONL(sessionID, "second"),
-		buildHookAssistantJSONL(sessionID, "req-b", "end_turn", "b", 5),
-		buildHookUserJSONL(sessionID, "investigate"),
-		buildHookAssistantLineAt(sessionID, "req-parent", "tool_use", hookFixtureTimestamp, []any{map[string]any{
-			"type": "tool_use", "id": "agent_1", "name": "Agent",
-			"input": map[string]any{"subagent_type": "general-purpose", "description": "look around"},
-		}}, 7),
-		buildHookToolResultJSONL(sessionID, "agent_1", "agentId: "+agentID+"\nTranscript dir: "+subDir+"\nfound it"),
-		buildHookAssistantJSONL(sessionID, "req-done", "end_turn", "done", 5),
-	}, "\n") + "\n"
-	if err := os.WriteFile(transcriptPath, []byte(parent), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	sub := strings.Join([]string{
-		buildHookUserJSONL(sessionID, "look around"),
-		buildHookSidechainAssistantJSONL(sessionID, "req-side", agentID, "general-purpose", "found it", 40),
-	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(subDir, "agent-"+agentID+".jsonl"), []byte(sub), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	input := hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: transcriptPath}
-
-	subagentParents := func() map[string][]string {
-		out := map[string][]string{}
-		for _, batch := range *exports {
-			for _, gen := range subagentExports(batch) {
-				out[gen.ID] = append(out[gen.ID], strings.Join(gen.ParentGenerationIDs, ","))
+			const sessionID = "084e2f13-b8e9-4971-801e-4b2d6334ceec"
+			const agentID = "a18f9a9d9f1f3d28e"
+			dir := t.TempDir()
+			transcriptPath := filepath.Join(dir, sessionID+".jsonl")
+			subDir := filepath.Join(dir, sessionID, "subagents")
+			if err := os.MkdirAll(subDir, 0o755); err != nil {
+				t.Fatal(err)
 			}
-		}
-		return out
-	}
+			parent := strings.Join([]string{
+				buildHookUserJSONL(sessionID, "first"),
+				buildHookAssistantJSONL(sessionID, "req-a", "end_turn", "a", 5),
+				buildHookUserJSONL(sessionID, "second"),
+				buildHookAssistantJSONL(sessionID, "req-b", "end_turn", "b", 5),
+				buildHookUserJSONL(sessionID, "investigate"),
+				buildHookAssistantLineAt(sessionID, "req-parent", "tool_use", hookFixtureTimestamp, []any{map[string]any{
+					"type": "tool_use", "id": "agent_1", "name": "Agent",
+					"input": map[string]any{"subagent_type": "general-purpose", "description": "look around"},
+				}}, 7),
+				buildHookToolResultJSONL(sessionID, "agent_1", "agentId: "+agentID+"\nTranscript dir: "+subDir+"\nfound it"),
+				buildHookAssistantJSONL(sessionID, "req-done", "end_turn", "done", 5),
+			}, "\n") + "\n"
+			if err := os.WriteFile(transcriptPath, []byte(parent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			sub := strings.Join([]string{
+				buildHookUserJSONL(sessionID, "look around"),
+				buildHookSidechainAssistantJSONL(sessionID, tc.subagentRequest, agentID, "general-purpose", "found it", 40),
+			}, "\n") + "\n"
+			if err := os.WriteFile(filepath.Join(subDir, "agent-"+agentID+".jsonl"), []byte(sub), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			input := hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: transcriptPath}
 
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	drainHooks(t, input, exports)
-	want := subagentParents()
-	if len(want) != 1 {
-		t.Fatalf("single read exported subagent generations %v, want one", want)
-	}
-	for id, parents := range want {
-		if len(parents) != 1 || parents[0] == "" {
-			t.Fatalf("single read exported subagent %s with parents %v, want one link", id, parents)
-		}
-	}
+			subagentParents := func() map[string][]string {
+				out := map[string][]string{}
+				for _, batch := range *exports {
+					for _, gen := range subagentExports(batch) {
+						out[gen.ID] = append(out[gen.ID], strings.Join(gen.ParentGenerationIDs, ","))
+					}
+				}
+				return out
+			}
 
-	setMaxTurnsPerHook(t, 1)
-	oneChunkPerHook(t)
-	*exports = nil
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	drainHooks(t, input, exports)
-	if got := subagentParents(); !maps.EqualFunc(got, want, slices.Equal) {
-		t.Fatalf("chunked export sent subagent generations %v, want %v", got, want)
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			drainHooks(t, input, exports)
+			want := subagentParents()
+			wantIDs := exportedIDs(*exports)
+			if len(want) != 1 {
+				t.Fatalf("single read exported subagent generations %v, want one", want)
+			}
+			for id, parents := range want {
+				if len(parents) != 1 || parents[0] == "" {
+					t.Fatalf("single read exported subagent %s with parents %v, want one link", id, parents)
+				}
+			}
+			if len(slices.Compact(slices.Clone(wantIDs))) != len(wantIDs) {
+				t.Fatalf("single read exported a generation ID twice: %v", wantIDs)
+			}
+
+			setMaxTurnsPerHook(t, 1)
+			oneChunkPerHook(t)
+			*exports = nil
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			drainHooks(t, input, exports)
+			if got := subagentParents(); !maps.EqualFunc(got, want, slices.Equal) {
+				t.Fatalf("chunked export sent subagent generations %v, want %v", got, want)
+			}
+			// Equal sorted lists also rule out an ID sent twice.
+			if got := exportedIDs(*exports); !slices.Equal(got, wantIDs) {
+				t.Fatalf("chunked export sent generation IDs %v, want the single read's %v", got, wantIDs)
+			}
+		})
 	}
 }
 
-// A backlog larger than one hook drains over several Stops, and each turn's
-// tokens reach gen_ai.client.token.usage once. Before chunking, a backlog too
-// big for one hook never saved its offset, so every Stop re-counted all of it.
-func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
-	envconfig.PinAliasEnvBlank(t)
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
+// tokenCollector stands in for Sigil and the OTLP collector. It stores
+// generations, and keeps the latest sum of each gen_ai.client.token.usage
+// series: each hook process starts new cumulative series, so their sum is
+// what Prometheus increase() reports.
+type tokenCollector struct {
+	mu     sync.Mutex
+	stored map[string]int
+	series map[string]float64
+	// failing answers every generation export with 503, as a hook that cannot
+	// finish its export sees. Metrics are still accepted.
+	failing bool
+	// perGeneration is how long accepting each generation takes.
+	perGeneration time.Duration
+}
 
-	var (
-		mu     sync.Mutex
-		stored = map[string]int{}
-		// Each hook process starts new cumulative series, so keep the
-		// latest sum per series and add the series up.
-		tokenSeries = map[string]float64{}
-	)
+func startTokenCollector(t *testing.T) *tokenCollector {
+	t.Helper()
+	c := &tokenCollector{stored: map[string]int{}, series: map[string]float64{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
 		switch r.URL.Path {
 		case "/api/v1/generations:export":
 			var request struct {
@@ -276,17 +298,23 @@ func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
 			if err := json.Unmarshal(body, &request); err != nil {
 				t.Error(err)
 			}
-			mu.Unlock()
-			select {
-			case <-time.After(time.Duration(len(request.Generations)) * 100 * time.Millisecond):
-			case <-r.Context().Done():
-				mu.Lock()
+			c.mu.Lock()
+			failing, delay := c.failing, time.Duration(len(request.Generations))*c.perGeneration
+			c.mu.Unlock()
+			if failing {
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			mu.Lock()
-			for _, generation := range request.Generations {
-				stored[generation.ID]++
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
 			}
+			c.mu.Lock()
+			for _, generation := range request.Generations {
+				c.stored[generation.ID]++
+			}
+			c.mu.Unlock()
 			r.Body = io.NopCloser(strings.NewReader(string(body)))
 			acceptGenerationExport(w, r)
 		case "/v1/metrics":
@@ -294,6 +322,7 @@ func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
 			if err := proto.Unmarshal(body, &request); err != nil {
 				t.Error(err)
 			}
+			c.mu.Lock()
 			for _, resource := range request.ResourceMetrics {
 				for _, scope := range resource.ScopeMetrics {
 					for _, metric := range scope.Metrics {
@@ -305,24 +334,71 @@ func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
 							for _, attribute := range point.Attributes {
 								key += "," + attribute.Key + "=" + attribute.Value.GetStringValue()
 							}
-							tokenSeries[key] = point.GetSum()
+							c.series[key] = point.GetSum()
 						}
 					}
 				}
 			}
+			c.mu.Unlock()
 			w.Header().Set("Content-Type", "application/x-protobuf")
 		default:
 			w.Header().Set("Content-Type", "application/x-protobuf")
 		}
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	setHookExportEnv(t, server.URL)
 	t.Setenv("AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES", "false")
 	t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", server.URL)
+	return c
+}
 
+func (c *tokenCollector) setFailing(failing bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failing = failing
+}
+
+// expectOnce checks that every generation was stored once and that the token
+// metric counted want tokens in all.
+func (c *tokenCollector) expectOnce(t *testing.T, generations int, want float64) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.stored) != generations {
+		t.Fatalf("stored %d generations, want %d: %v", len(c.stored), generations, c.stored)
+	}
+	for id, count := range c.stored {
+		if count != 1 {
+			t.Fatalf("generation %s exported %d times, want once: %v", id, count, c.stored)
+		}
+	}
+	var tokens float64
+	for _, sum := range c.series {
+		tokens += sum
+	}
+	if tokens != want {
+		t.Fatalf("gen_ai.client.token.usage counted %v tokens, want %v", tokens, want)
+	}
+}
+
+// writeBacklogTranscript's 8-turn backlog: 8 answers plus 4 tool calls, each
+// with 3 input tokens; answers have 10 output tokens and tool calls 7.
+const (
+	backlogGenerations = 12
+	backlogTokens      = 12*3 + 8*10 + 4*7
+)
+
+// A backlog larger than one hook drains over several Stops, and each turn's
+// tokens reach gen_ai.client.token.usage once. Before chunking, a backlog too
+// big for one hook never saved its offset, so every Stop re-counted all of it.
+func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	collector := startTokenCollector(t)
 	// Exporting the whole backlog in one hook takes longer than the hook's
 	// budget, as it does for a session thousands of turns behind. Each chunk
 	// fits.
+	collector.perGeneration = 100 * time.Millisecond
 	setMaxTurnsPerHook(t, 3)
 	oldTimeout := hookExportTimeout
 	hookExportTimeout = time.Second
@@ -341,27 +417,47 @@ func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
 	for range 4 {
 		runHookForTest(t, input)
 	}
+	collector.expectOnce(t, backlogGenerations, backlogTokens)
+}
 
-	mu.Lock()
-	defer mu.Unlock()
-	// 8 answers plus 4 tool calls.
-	if len(stored) != 12 {
-		t.Fatalf("stored %d generations, want 12: %v", len(stored), stored)
+// A hook from before chunking failed with the whole backlog mapped, after its
+// metrics were delivered, and remembered every turn's key. The backlog then
+// drains over several hooks, and none of them counts those turns again: a
+// chunk drops only the keys it sent.
+func TestHook_BacklogDrainKeepsEarlierMetricKeys(t *testing.T) {
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	collector := startTokenCollector(t)
+
+	const sessionID = "backlog-retry-session"
+	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
+	writeBacklogTranscript(t, path, sessionID, 8)
+	input := hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path}
+
+	collector.setFailing(true)
+	if logs := runHookForTest(t, input); !strings.Contains(logs, "flush:") {
+		t.Fatalf("the first hook's export did not fail:\n%s", logs)
 	}
-	for id, count := range stored {
-		if count != 1 {
-			t.Fatalf("generation %s exported %d times, want once: %v", id, count, stored)
+	failed := state.Load(sessionID)
+	var generationKeys int
+	for _, key := range failed.MetricsRecorded {
+		if strings.HasPrefix(key, "generation:") {
+			generationKeys++
 		}
 	}
-	var tokens float64
-	for _, sum := range tokenSeries {
-		tokens += sum
+	if failed.Offset != 0 || generationKeys != backlogGenerations {
+		t.Fatalf("failed hook state: offset %d, %d generation keys, want 0 and %d", failed.Offset, generationKeys, backlogGenerations)
 	}
-	// Every generation has 3 input tokens. Answers have 10 output tokens and
-	// tool calls 7.
-	const want = 12*3 + 8*10 + 4*7
-	if tokens != want {
-		t.Fatalf("gen_ai.client.token.usage counted %v tokens, want %d", tokens, want)
+
+	collector.setFailing(false)
+	setMaxTurnsPerHook(t, 3)
+	oneChunkPerHook(t)
+	for range 5 {
+		runHookForTest(t, input)
+	}
+	collector.expectOnce(t, backlogGenerations, backlogTokens)
+	if remembered := state.Load(sessionID).MetricsRecorded; len(remembered) != 0 {
+		t.Fatalf("metrics_recorded = %v after the backlog drained, want it cleared", remembered)
 	}
 }
 

@@ -1145,6 +1145,12 @@ func truncateJSON(raw json.RawMessage, maxLen int, r *redact.Redactor) json.RawM
 	return mapperutil.BoundJSON(raw, maxLen)
 }
 
+// GenerationID is the ID the mapper gives the generation of an assistant line,
+// so a caller can reserve the IDs of turns it has not mapped yet.
+func GenerationID(line transcript.Line) string {
+	return generationID(line)
+}
+
 // generationID produces a deterministic UUID v5 from transcript data.
 // Uses RequestID when available (shared across streaming fragments),
 // falling back to UUID for backward compatibility.
