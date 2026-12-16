@@ -96,8 +96,27 @@ func LookupMap(env map[string]string, suffix string) (value, key string, ok bool
 // dotenv.ApplyEnv; a program that hosts the receiver passes a lookup over
 // dotenv.Resolve, so both make the same decision.
 func LocalMode(look Lookup) bool {
-	value, _, _ := look("LOCAL")
-	return ParseBool(value)
+	on, _ := LocalModeSetting(look)
+	return on
+}
+
+// LocalModeSetting reports whether the LOCAL family turns local mode on and
+// whether a value was set at all. Local mode is on by default: an unset or
+// blank family means on, a recognised boolean means what it says, and any
+// other value means off, as it did before the default changed. Callers use
+// explicit to tell a user's choice from the default, for instance to fall back
+// to the configured endpoint when the receiver cannot start.
+func LocalModeSetting(look Lookup) (on, explicit bool) {
+	value, _, ok := look("LOCAL")
+	return LocalModeValue(value), ok && strings.TrimSpace(value) != ""
+}
+
+// LocalModeValue parses a LOCAL value with the default applied: blank means on.
+func LocalModeValue(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return true
+	}
+	return ParseBool(raw)
 }
 
 // Getenv returns the resolved branded value, or "" when neither spelling is

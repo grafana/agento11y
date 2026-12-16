@@ -74,14 +74,32 @@ func otlpEndpoint(osEnv, fileEnv map[string]string) resolved {
 }
 
 // localHooksUseDaemon reports whether local-mode hooks send to the daemon.
-// They do with LOCAL_FORWARD on too; the daemon then relays to Cloud.
+// They do with LOCAL_FORWARD on too; the daemon then relays to Cloud. Local
+// mode is on unless LOCAL turns it off.
 func localHooksUseDaemon(osEnv, fileEnv map[string]string) bool {
-	return receiverSupported() && envconfig.ParseBool(resolveFamily("LOCAL", osEnv, fileEnv).value)
+	return receiverSupported() && envconfig.LocalModeValue(resolveFamily("LOCAL", osEnv, fileEnv).value)
 }
 
 func managedLocalOnly(osEnv, fileEnv map[string]string) bool {
-	return localHooksUseDaemon(osEnv, fileEnv) &&
-		!envconfig.ParseBool(daemonFamily("LOCAL_FORWARD", osEnv, fileEnv).value)
+	return localHooksUseDaemon(osEnv, fileEnv) && !localForwardOn(daemonFamily, osEnv, fileEnv)
+}
+
+// localForwardOn resolves LOCAL_FORWARD with resolve's precedence and the
+// daemon's default for an unset key, local.DefaultLocalForward.
+func localForwardOn(resolve func(suffix string, osEnv, fileEnv map[string]string) resolved, osEnv, fileEnv map[string]string) bool {
+	return envconfig.ParseBoolDefault(resolve("LOCAL_FORWARD", osEnv, fileEnv).value, local.DefaultLocalForward(func(suffix string) string {
+		return resolve(suffix, osEnv, fileEnv).value
+	}, func(name string) string {
+		return daemonKey(name, osEnv, fileEnv)
+	}))
+}
+
+// localReceiverRecorded reports whether a local receiver recorded its status
+// in the state directory the hooks use. It reads the file daemonOTLPEndpoint
+// reads, so the two agree on which receiver doctor checks.
+func localReceiverRecorded() bool {
+	status, err := local.LoadStatus(local.StateDir())
+	return err == nil && status != nil && status.Endpoint != ""
 }
 
 func daemonOTLPEndpoint() string {
@@ -190,8 +208,17 @@ func runGenerationOTelProbe(ctx context.Context, r *Report, osEnv, fileEnv map[s
 		daemon = daemonOTLPEndpoint()
 	}
 	if localhealth.IsDaemonEndpoint(daemon) {
-		// The capability check must not inherit exporter authorization headers.
-		err := localhealth.RequireGenerationIngest(ctx, daemon)
+		// A receiver records its status when it starts, so a missing record
+		// means none is running for these hooks. Probing the default port
+		// then would ask whatever else answers there. Local mode is on by
+		// default, so that is the usual case on a machine that never ran one.
+		var err error
+		if managed && !localReceiverRecorded() {
+			err = &url.Error{Op: "Get", URL: daemon, Err: errors.New("no local receiver is recorded")}
+		} else {
+			// The capability check must not inherit exporter authorization headers.
+			err = localhealth.RequireGenerationIngest(ctx, daemon)
+		}
 		var unreachable *url.Error
 		switch {
 		case managed && errors.As(err, &unreachable):

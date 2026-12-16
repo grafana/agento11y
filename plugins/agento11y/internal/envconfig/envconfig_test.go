@@ -35,13 +35,36 @@ func TestParseBool(t *testing.T) {
 	}
 }
 
+func TestLocalModeSettingTellsTheDefaultFromAChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		env              map[string]string
+		wantOn, explicit bool
+	}{
+		{name: "unset", wantOn: true},
+		{name: "blank", env: map[string]string{"SIGIL_LOCAL": " "}, wantOn: true},
+		{name: "true", env: map[string]string{"AGENTO11Y_LOCAL": "true"}, wantOn: true, explicit: true},
+		{name: "false", env: map[string]string{"AGENTO11Y_LOCAL": "0"}, explicit: true},
+		{name: "typo", env: map[string]string{"AGENTO11Y_LOCAL": "ture"}, explicit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			on, explicit := LocalModeSetting(func(suffix string) (string, string, bool) { return LookupMap(tc.env, suffix) })
+			if on != tc.wantOn || explicit != tc.explicit {
+				t.Errorf("LocalModeSetting() = %v, %v; want %v, %v", on, explicit, tc.wantOn, tc.explicit)
+			}
+		})
+	}
+}
+
 func TestLocalMode(t *testing.T) {
 	cases := []struct {
 		name string
 		env  map[string]string
 		want bool
 	}{
-		{name: "unset", want: false},
+		{name: "unset is on by default", want: true},
+		{name: "blank is on by default", env: map[string]string{"AGENTO11Y_LOCAL": "  "}, want: true},
+		{name: "false", env: map[string]string{"AGENTO11Y_LOCAL": "false"}, want: false},
 		{name: "yes", env: map[string]string{"AGENTO11Y_LOCAL": "yes"}, want: true},
 		{name: "on under the legacy spelling", env: map[string]string{"SIGIL_LOCAL": "on"}, want: true},
 		{name: "preferred false beats legacy true", env: map[string]string{"AGENTO11Y_LOCAL": "false", "SIGIL_LOCAL": "true"}, want: false},

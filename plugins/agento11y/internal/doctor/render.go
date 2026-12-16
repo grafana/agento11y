@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/clihelp"
@@ -221,14 +222,17 @@ func renderHuman(w io.Writer, r *Report, color bool) {
 	}
 	if r.Config.Local.Set {
 		b.kv("local mode", describeLocal(p, r.Config.Local, r.Config.LocalInvalid))
+	} else {
+		b.kv("local mode", withTrailer("true", describeSource(p, "default")))
 	}
 	if r.Config.LocalForward.Set {
 		b.kv("local forwarding", describeEnv(p, r.Config.LocalForward))
+	} else if r.Config.LocalOn {
+		b.kv("local forwarding", withTrailer(strconv.FormatBool(r.Config.LocalForwardOn), describeSource(p, "default")))
 	}
-	// Only worth a line once the user has opted into forwarding: with
-	// LOCAL_FORWARD unset chaining is always off, and that is already what the
-	// absent line above says.
-	if r.Config.LocalForward.Set {
+	// Only worth a line once forwarding is set or on by default: with it off
+	// chaining is always off, and that is already what the line above says.
+	if r.Config.LocalForward.Set || r.Config.LocalForwardOn {
 		b.kv("local guard checks", describeLocalHookForward(p, r.Config.LocalHookForward))
 	}
 	writeMessages(&b, p, r.Config.Messages)

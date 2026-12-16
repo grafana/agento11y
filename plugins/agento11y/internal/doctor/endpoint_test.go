@@ -60,7 +60,8 @@ func TestGenerationEffectiveLocalNotCloud(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	env := map[string]string{"AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT": strings.Replace(srv.URL, "http://", "https://", 1) + "/otlp", "AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE": "true", "AGENTO11Y_AUTH_TENANT_ID": "tenant", "AGENTO11Y_OTEL_AUTH_TOKEN": "test-token"}
+	// Local mode off: the user points OTLP at a local daemon themselves.
+	env := map[string]string{"AGENTO11Y_LOCAL": "false", "AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT": strings.Replace(srv.URL, "http://", "https://", 1) + "/otlp", "AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE": "true", "AGENTO11Y_AUTH_TENANT_ID": "tenant", "AGENTO11Y_OTEL_AUTH_TOKEN": "test-token"}
 	r := Collect(t.Context(), Options{}, Params{OSEnv: env})
 	if r.Conversations.Health != HealthOK || r.Conversations.LocalCapability == nil || !r.Conversations.LocalCapability.OK {
 		t.Fatalf("conversations=%+v", r.Conversations)
@@ -214,5 +215,29 @@ func TestGenerationForwardingChecksDaemon(t *testing.T) {
 				t.Fatalf("stopped daemon not reported: %s", messages)
 			}
 		})
+	}
+}
+
+// Local mode is on by default, so an unconfigured machine captures locally.
+// With no receiver recorded, doctor says the next launch starts one and makes
+// no request: probing the default port would ask whatever else answers there.
+func TestGenerationDefaultLocalWithoutAReceiver(t *testing.T) {
+	isolateEnv(t)
+	stubSeams(t)
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = forwardingTransport(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("doctor sent %s %s with no receiver recorded", req.Method, req.URL.Path)
+		return nil, fmt.Errorf("unexpected request")
+	})
+	r := Collect(t.Context(), Options{}, Params{OSEnv: map[string]string{}})
+	messages := strings.Join(r.Conversations.Messages, " ")
+	for _, want := range []string{"local daemon is not running", "run `agento11y login` to send them to Grafana Cloud too"} {
+		if !strings.Contains(messages, want) {
+			t.Errorf("conversations messages %q missing %q", messages, want)
+		}
+	}
+	if r.Conversations.Health != HealthOK || !r.Config.LocalOn || r.Config.LocalForwardOn || r.exitCode() != 0 {
+		t.Fatalf("conversations=%+v local=%v forward=%v exit=%d", r.Conversations, r.Config.LocalOn, r.Config.LocalForwardOn, r.exitCode())
 	}
 }

@@ -2387,8 +2387,9 @@ func newForwardingTestServer(t *testing.T, cloud *httptest.Server, env map[strin
 	return s, dir
 }
 
-// TestServer_Forwarding_OffByDefault covers the opt-in guarantee: without the
-// LOCAL_FORWARD toggle the daemon stores locally and never contacts Cloud.
+// TestServer_Forwarding_OffByDefault covers the opt-in guarantee: once the
+// user turns local mode on, the daemon stores locally and never contacts Cloud
+// without the LOCAL_FORWARD toggle.
 func TestServer_Forwarding_OffByDefault(t *testing.T) {
 	hits := make(chan struct{}, 8)
 	cloud := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -2398,6 +2399,7 @@ func TestServer_Forwarding_OffByDefault(t *testing.T) {
 	defer cloud.Close()
 
 	s, dir := newForwardingTestServer(t, cloud, map[string]string{
+		"AGENTO11Y_LOCAL":    "true",
 		"AGENTO11Y_ENDPOINT": cloud.URL, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
 	})
 
@@ -2665,7 +2667,7 @@ func TestServer_HookEvaluate_Gates(t *testing.T) {
 	}{
 		{
 			name:     "forwarding_off",
-			override: map[string]string{"AGENTO11Y_LOCAL_FORWARD": ""},
+			override: map[string]string{"AGENTO11Y_LOCAL_FORWARD": "false"},
 			// Forwarding off at all is not a paused state, so no leg has
 			// anything to explain.
 			wantWhy: "",

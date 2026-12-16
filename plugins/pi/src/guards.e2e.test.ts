@@ -148,6 +148,9 @@ describe("pi guards: real-SDK over HTTP", () => {
     });
     nextHook = () => ALLOW;
     savedEnv = snapshotAndClearTestEnv();
+    // The fake Cloud server listens on loopback. Local mode, on by default,
+    // would take it for a receiver or ask the installed binary for one.
+    process.env.AGENTO11Y_LOCAL = "false";
 
     process.env.HOME = "/nonexistent-guards-home";
     process.env.USERPROFILE = process.env.HOME;

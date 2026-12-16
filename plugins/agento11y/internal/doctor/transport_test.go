@@ -38,6 +38,7 @@ func TestGenerationTransportDefaults(t *testing.T) {
 				t.Setenv("AGENTO11Y_PROTOCOL", "http")
 				t.Setenv("AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES", "true")
 				env := map[string]string{
+					"AGENTO11Y_LOCAL":                        "false",
 					"AGENTO11Y_PROTOCOL":                     tc.protocol,
 					"AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": tc.experimental,
 					"OTEL_EXPORTER_OTLP_ENDPOINT":            "https://collector.example.test/otlp",
@@ -155,6 +156,7 @@ func TestGenerationTransportInvalidNeverFallsBack(t *testing.T) {
 				t.Fatal("invalid generation transport fell back to HTTP")
 				return nil
 			}
+			tc.env["AGENTO11Y_LOCAL"] = "false"
 			tc.env["AGENTO11Y_ENDPOINT"] = "http://127.0.0.1:9000"
 			tc.env["AGENTO11Y_AUTH_TENANT_ID"] = "tenant"
 			tc.env["AGENTO11Y_AUTH_TOKEN"] = "secret"
@@ -238,6 +240,7 @@ func TestGenerationOTelProbe(t *testing.T) {
 			}))
 			defer srv.Close()
 			env := map[string]string{
+				"AGENTO11Y_LOCAL":                       "false",
 				"AGENTO11Y_PROTOCOL":                    "otel",
 				"AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT": srv.URL + "/otlp",
 				"AGENTO11Y_ENDPOINT":                    ":invalid unrelated API endpoint",
@@ -331,7 +334,7 @@ func TestGenerationOTelLocalCapability(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer srv.Close()
-			env := map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": srv.URL + "/otlp", "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer cloud-secret"}
+			env := map[string]string{"AGENTO11Y_LOCAL": "false", "OTEL_EXPORTER_OTLP_ENDPOINT": srv.URL + "/otlp", "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer cloud-secret"}
 			r := Collect(context.Background(), Options{}, Params{OSEnv: env})
 			if traces != 0 || r.Conversations.LocalCapability == nil || r.Conversations.Health != HealthError || r.Conversations.Probe != nil || r.Conversations.LocalCapability.OK || !strings.Contains(strings.Join(r.Conversations.Messages, " "), tc.want) {
 				t.Fatalf("conversations = %+v", r.Conversations)
@@ -353,6 +356,8 @@ func TestGenerationProbeTarget(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateEnv(t)
+			// These are direct collectors; local mode would probe the daemon.
+			tc.env["AGENTO11Y_LOCAL"] = "false"
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}

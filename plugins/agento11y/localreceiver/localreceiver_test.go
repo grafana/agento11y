@@ -163,7 +163,8 @@ func TestLocalMode(t *testing.T) {
 		file []string
 		want bool
 	}{
-		{name: "nothing set", want: false},
+		{name: "nothing set is on by default", want: true},
+		{name: "false in config.env", file: []string{"AGENTO11Y_LOCAL=false"}, want: false},
 		{name: "yes in config.env", file: []string{"AGENTO11Y_LOCAL=yes"}, want: true},
 		{name: "legacy spelling in config.env", file: []string{"SIGIL_LOCAL=on"}, want: true},
 		{name: "process env wins", env: map[string]string{"AGENTO11Y_LOCAL": "false"}, file: []string{"AGENTO11Y_LOCAL=true"}, want: false},

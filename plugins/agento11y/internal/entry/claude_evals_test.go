@@ -131,3 +131,29 @@ func TestClaudeEvalHelpFlagsAreFreshAndSilent(t *testing.T) {
 		t.Fatalf("help parse: err=%v output=%q", err, out.String())
 	}
 }
+
+// Only local mode the user set refuses an eval upload. Local mode on by
+// default would otherwise make every import need --no-local.
+func TestClaudeEvalImportLocalModeGate(t *testing.T) {
+	const fixture = "../claudeevals/testdata/claude-2.1.269.json"
+	for _, tc := range []struct {
+		name, local, want string
+	}{
+		{name: "local mode set", local: "true", want: "eval imports require Cloud"},
+		// The gate passes, so the next check, the tenant, decides.
+		{name: "local mode on by default", want: "does not match --expect-tenant"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateDotenvHome(t)
+			t.Setenv("AGENTO11Y_LOCAL", tc.local)
+			t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "tenant")
+			var stdout, stderr bytes.Buffer
+			gotExit := withExit(t, func() {
+				runClaudeEvalCommand([]string{"import", fixture, "--expect-tenant", "other"}, &stdout, &stderr)
+			})
+			if gotExit == nil || *gotExit != 1 || !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("exit=%v stderr=%q, want %q", gotExit, stderr.String(), tc.want)
+			}
+		})
+	}
+}

@@ -130,9 +130,11 @@ func ParseSettings(env map[string]string) Settings {
 		Debug:          envconfig.ParseBoolDefault(fam("DEBUG"), false),
 		// AUTO_UPDATE is opt-out: unset means enabled. This matches
 		// updatecheck.Disabled (only explicit falsey values disable updates).
-		AutoUpdate:   envconfig.ParseBoolDefault(fam("AUTO_UPDATE"), true),
-		UserID:       fam("USER_ID"),
-		LocalForward: envconfig.ParseBoolDefault(fam("LOCAL_FORWARD"), false),
+		AutoUpdate: envconfig.ParseBoolDefault(fam("AUTO_UPDATE"), true),
+		UserID:     fam("USER_ID"),
+		// An unset key shows what the daemon does with it, so saving the page
+		// without touching the toggle keeps forwarding as it is.
+		LocalForward: envconfig.ParseBoolDefault(fam("LOCAL_FORWARD"), DefaultLocalForward(fam, func(name string) string { return env[name] })),
 	}
 }
 

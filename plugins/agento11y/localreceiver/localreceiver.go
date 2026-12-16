@@ -56,11 +56,12 @@ func Paths() (stateDir, configPath string) {
 	return local.StateDir(), dotenv.FilePath()
 }
 
-// LocalMode reports whether AGENTO11Y_LOCAL (or the legacy SIGIL_LOCAL) turns
-// local mode on, so that agento11y's hooks send to the local receiver. It makes
-// the same decision as the hooks: the process environment wins over the
-// config.env file at configPath, and the value is parsed as the hooks parse it.
-// An empty configPath means the file that Paths returns, as in Options.
+// LocalMode reports whether local mode is on, so that agento11y's hooks send
+// to the local receiver. Local mode is on unless AGENTO11Y_LOCAL (or the
+// legacy SIGIL_LOCAL) turns it off. It makes the same decision as the hooks:
+// the process environment wins over the config.env file at configPath, and
+// the value is parsed as the hooks parse it. An empty configPath means the
+// file that Paths returns, as in Options.
 func LocalMode(configPath string) bool {
 	if configPath == "" {
 		configPath = dotenv.FilePath()

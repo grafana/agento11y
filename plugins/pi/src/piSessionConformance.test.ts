@@ -416,6 +416,9 @@ describe("pi session conformance", () => {
     serverEnv = await startExportCaptureServer();
     const homeDir = mkdtempSync(join(tmpdir(), "agento11y-pi-conformance-"));
     savedEnv = snapshotAndClearTestEnv();
+    // The fake Cloud server listens on loopback. Local mode, on by default,
+    // would take it for a receiver or ask the installed binary for one.
+    process.env.AGENTO11Y_LOCAL = "false";
 
     process.env.HOME = homeDir;
     process.env.USERPROFILE = homeDir;

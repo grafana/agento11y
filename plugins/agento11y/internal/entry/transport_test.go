@@ -58,6 +58,7 @@ func TestRun_LauncherGenerationTransport(t *testing.T) {
 			}
 			t.Run(agent+"/"+tt.name, func(t *testing.T) {
 				isolateDotenvHome(t)
+				cloudLaunch(t)
 				t.Setenv("AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES", tt.optIn)
 				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tt.rawCollector)
 				key := envconfig.PreferredKey("PROTOCOL")
@@ -161,6 +162,7 @@ func TestRun_LauncherCollectorAliases(t *testing.T) {
 		} {
 			t.Run(key+"/"+tt.name, func(t *testing.T) {
 				isolateDotenvHome(t)
+				cloudLaunch(t)
 				t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 				t.Setenv(key, tt.collector)
 				withStubPreflights(t, nil)
@@ -230,6 +232,7 @@ func TestRun_LauncherSetupKeepsHostLaunch(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			isolateDotenvHome(t)
+			cloudLaunch(t)
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tt.rawCollector)
 			t.Setenv("AGENTO11Y_ENDPOINT", "https://api.example.com")
 			t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "tenant")
@@ -344,6 +347,7 @@ func TestRun_CursorMalformedTransportBeforeInstall(t *testing.T) {
 	} {
 		t.Run(tt.protocol+tt.collector, func(t *testing.T) {
 			isolateDotenvHome(t)
+			cloudLaunch(t)
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 			t.Setenv("AGENTO11Y_PROTOCOL", tt.protocol)
 			t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", tt.collector)
@@ -440,4 +444,11 @@ func TestRun_LocalLauncherRequiresGenerationCapability(t *testing.T) {
 			})
 		}
 	}
+}
+
+// cloudLaunch turns local mode off, which is on by default, so a test of the
+// Cloud transport and its setup launches against Cloud.
+func cloudLaunch(t *testing.T) {
+	t.Helper()
+	t.Setenv("AGENTO11Y_LOCAL", "false")
 }

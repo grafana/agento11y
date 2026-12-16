@@ -638,6 +638,11 @@ describe("loadConfig reads ~/.config/agento11y/config.env", () => {
 
   beforeEach(() => {
     clearAgento11yEnv();
+    // Local mode is on by default. No receiver runs here, so the config
+    // comes from the file, which is what this block reads.
+    resolveLocalReceiverMock.mockRejectedValue(
+      new LocalReceiverError("no local receiver is running"),
+    );
     dir = mkdtempSync(join(tmpdir(), "sigil-opencode-loadconfig-"));
     process.env.XDG_CONFIG_HOME = dir;
     homeBackup = process.env.HOME;
@@ -901,6 +906,30 @@ describe("loadConfig in local mode", () => {
       expect.stringContaining("AGENTO11Y_LOCAL"),
     );
     warn.mockRestore();
+  });
+
+  it("records locally by default when a receiver is running", async () => {
+    writeConfigEnv(...cloudLines);
+
+    const cfg = await loadConfig();
+
+    expect(resolveLocalReceiverMock).toHaveBeenCalledOnce();
+    expect(cfg?.endpoint).toBe("http://127.0.0.1:8768");
+    expect(cfg?.local).toBe(true);
+  });
+
+  it("uses the configured endpoint by default when no receiver is running", async () => {
+    // Nobody asked for this session to stay on the machine, so a missing
+    // receiver must not stop capture.
+    writeConfigEnv(...cloudLines);
+    resolveLocalReceiverMock.mockRejectedValue(
+      new LocalReceiverError("no local receiver is running"),
+    );
+
+    const cfg = await loadConfig();
+
+    expect(cfg?.endpoint).toBe("https://cloud.example.com");
+    expect(cfg?.local).toBeUndefined();
   });
 
   it("fails instead of falling back to Cloud when no receiver is available", async () => {

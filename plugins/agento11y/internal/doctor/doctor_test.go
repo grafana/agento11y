@@ -510,7 +510,7 @@ func TestCollectConversations(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			osEnv := tc.osEnv
+			osEnv := maps.Clone(tc.osEnv)
 			if tc.endpoint != "" {
 				osEnv = map[string]string{
 					"AGENTO11Y_PROTOCOL":       "http",
@@ -519,6 +519,12 @@ func TestCollectConversations(t *testing.T) {
 					"AGENTO11Y_AUTH_TOKEN":     "glc_t",
 				}
 			}
+			// These cases judge the Cloud configuration. Local mode, on by
+			// default, would send every session past it to the daemon.
+			if osEnv == nil {
+				osEnv = map[string]string{}
+			}
+			osEnv["AGENTO11Y_LOCAL"] = "false"
 			sec := collectConversations(osEnv, nil)
 			if sec.Health != tc.wantHealth {
 				t.Fatalf("health = %q, want %q (messages %v)", sec.Health, tc.wantHealth, sec.Messages)
@@ -2154,9 +2160,11 @@ func TestCollectConfig_Local(t *testing.T) {
 		wantNotRendered []string
 	}{
 		{
-			name:            "unset",
-			wantHealth:      HealthOK,
-			wantNotRendered: []string{"local mode"},
+			// Local mode is on unless LOCAL turns it off.
+			name:         "unset",
+			wantHealth:   HealthOK,
+			wantScopeMsg: true,
+			wantRendered: []string{"local mode", "true (default)"},
 		},
 		{
 			name:         "from config.env",
@@ -2396,7 +2404,9 @@ func TestCollectConfig_LocalForward(t *testing.T) {
 			}
 			joined := strings.Join(sec.Messages, " ")
 			if tc.wantMsg == "" {
-				if strings.Contains(joined, "LOCAL_FORWARD") {
+				// Local mode is on by default, so its scope note, which names
+				// LOCAL_FORWARD, is always there; only the conflict note is not.
+				if strings.Contains(joined, "the local daemon uses the config.env value") {
 					t.Fatalf("unexpected LOCAL_FORWARD message: %v", sec.Messages)
 				}
 				return
@@ -2445,6 +2455,26 @@ func TestCollectConfig_LocalHookForward(t *testing.T) {
 		{
 			name: "forwarding off",
 			env: map[string]string{
+				"AGENTO11Y_LOCAL_FORWARD":  "false",
+				"AGENTO11Y_GUARDS_ENABLED": "true",
+				"AGENTO11Y_ENDPOINT":       cloud, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
+			},
+			wantReason: "LOCAL_FORWARD",
+		},
+		{
+			// Local mode on by default forwards what went to Cloud before,
+			// guard checks included.
+			name: "forwarding on by default with credentials",
+			env: map[string]string{
+				"AGENTO11Y_GUARDS_ENABLED": "true",
+				"AGENTO11Y_ENDPOINT":       cloud, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
+			},
+			wantEnabled: true,
+		},
+		{
+			name: "forwarding off by default once local mode is chosen",
+			env: map[string]string{
+				"AGENTO11Y_LOCAL":          "true",
 				"AGENTO11Y_GUARDS_ENABLED": "true",
 				"AGENTO11Y_ENDPOINT":       cloud, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
 			},
@@ -2664,8 +2694,10 @@ func TestRun(t *testing.T) {
 				if err := json.Unmarshal([]byte(stdout), &report); err != nil {
 					t.Fatalf("invalid JSON: %v", err)
 				}
-				if report.Conversations.Health != HealthWarn || !strings.Contains(strings.Join(report.Conversations.Messages, " "), "agento11y login") {
-					t.Fatalf("conversations = %+v, want a warning that names agento11y login", report.Conversations)
+				// Local mode is on by default, so an unconfigured machine
+				// captures locally and doctor points at login for Cloud.
+				if report.Conversations.Health != HealthOK || !strings.Contains(strings.Join(report.Conversations.Messages, " "), "agento11y login") {
+					t.Fatalf("conversations = %+v, want local capture that names agento11y login", report.Conversations)
 				}
 				if report.Config.Health != HealthOK {
 					t.Fatalf("config = %+v, want ok", report.Config)

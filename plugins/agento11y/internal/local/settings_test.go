@@ -83,6 +83,23 @@ func TestParseSettings(t *testing.T) {
 			want: Settings{Theme: themeDark, Capture: "", Tags: []Tag{}, Guards: guardsOff, AutoUpdate: true, LocalForward: true},
 		},
 		{
+			// An unset toggle shows the daemon's default, so saving the page
+			// unchanged keeps forwarding to the Cloud destination on.
+			name: "unset local forward follows the default for a Cloud destination",
+			env: map[string]string{
+				"AGENTO11Y_ENDPOINT": "https://cloud.example.test", "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
+			},
+			want: Settings{Theme: themeDark, Endpoint: "https://cloud.example.test", TenantID: "t", TokenSet: true, Capture: "", Tags: []Tag{}, Guards: guardsOff, AutoUpdate: true, LocalForward: true},
+		},
+		{
+			name: "unset local forward stays off once local mode is chosen",
+			env: map[string]string{
+				"AGENTO11Y_LOCAL":    "true",
+				"AGENTO11Y_ENDPOINT": "https://cloud.example.test", "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
+			},
+			want: Settings{Theme: themeDark, Endpoint: "https://cloud.example.test", TenantID: "t", TokenSet: true, Capture: "", Tags: []Tag{}, Guards: guardsOff, AutoUpdate: true},
+		},
+		{
 			name: "advanced capture mode is preserved",
 			env:  map[string]string{"SIGIL_CONTENT_CAPTURE_MODE": "no_tool_content"},
 			want: Settings{Theme: themeDark, Capture: "no_tool_content", Tags: []Tag{}, Guards: guardsOff, AutoUpdate: true},

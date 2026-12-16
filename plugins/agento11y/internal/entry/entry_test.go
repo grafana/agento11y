@@ -287,6 +287,20 @@ func TestRun_HookLocalRewritesEndpoint(t *testing.T) {
 			wantStart:   true,
 			wantRewrite: true,
 		},
+		{
+			name:        "LOCAL unset rewrites cloud endpoint, local mode being on by default",
+			setup:       func(*testing.T) {},
+			wantStart:   true,
+			wantRewrite: true,
+		},
+		{
+			// Nobody asked to keep these turns off Cloud, so a receiver that
+			// cannot start must not lose them.
+			name:      "LOCAL unset and a daemon start failure keeps the cloud endpoint",
+			setup:     func(*testing.T) {},
+			startErr:  errors.New("bind failed"),
+			wantStart: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -642,6 +656,10 @@ func TestRun_LauncherDispatch(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateDotenvHome(t)
+			// Dispatch is the subject here, so the baseline is a Cloud launch.
+			// Local mode on by default is covered by
+			// TestRun_LauncherDefaultLocalAsksFirst.
+			t.Setenv("AGENTO11Y_LOCAL", "false")
 			for key, value := range tc.env {
 				t.Setenv(key, value)
 			}
@@ -2176,10 +2194,23 @@ func TestRun_LauncherLocalFromEnv(t *testing.T) {
 		wantOfferLocal bool
 		wantKeepLocal  bool
 		wantSource     string // variable the banner names, or "" for no source line
+		// wantAsked is a local session that asked where sessions go first:
+		// local mode on only by default, with no destination saved.
+		wantAsked bool
 	}{
 		{
+			// Local mode is on by default, but a first launch still asks where
+			// sessions go. Unanswered, the session is local.
 			name:           "no destination",
+			wantLocal:      true,
+			wantAsked:      true,
 			wantOfferLocal: true,
+		},
+		{
+			name:           "local mode off and no destination",
+			shellEnv:       map[string]string{"AGENTO11Y_LOCAL": "false"},
+			wantOfferLocal: false,
+			wantKeepLocal:  true,
 		},
 		{
 			name:          "no-local names Cloud as the destination",
@@ -2324,6 +2355,11 @@ func TestRun_LauncherLocalFromEnv(t *testing.T) {
 			assert.Equal(t, daemonURL, gotEnv.Endpoint)
 			assert.Equal(t, daemonURL+"/otlp", gotEnv.OTLPEndpoint)
 			assert.Contains(t, stderr.String(), "agento11y local mode")
+			if tc.wantAsked {
+				assert.Equal(t, 1, loginCalls, "a first launch asks where sessions go")
+				assert.Equal(t, tc.wantOfferLocal, offerLocal, "OfferLocal")
+				return
+			}
 			assert.Equal(t, 0, loginCalls, "local mode injects placeholder credentials instead of prompting")
 			if tc.wantSource != "" {
 				assert.Contains(t, stderr.String(), "(enabled by "+tc.wantSource+")")
@@ -2975,4 +3011,101 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// TestRun_LauncherDefaultLocalAsksFirst covers local mode on by default. A
+// first launch with no destination still asks where sessions go and is local
+// only when the question goes unanswered. A launch that has a Cloud
+// destination is local without asking, and the daemon forwards to Cloud. A
+// receiver that will not start falls back to that destination instead of
+// stopping the launch, because nobody asked for the session to stay local.
+func TestRun_LauncherDefaultLocalAsksFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		credentials  bool
+		loginResult  login.Result
+		loginErr     error
+		startErr     error
+		wantLogins   int
+		wantLocal    bool
+		wantFallback bool
+	}{
+		{name: "unanswered setup goes local", loginErr: login.ErrNotInteractive, wantLogins: 1, wantLocal: true},
+		{name: "aborted setup goes local", loginErr: login.ErrAborted, wantLogins: 1, wantLocal: true},
+		{name: "setup that picks Cloud stays Cloud", wantLogins: 1},
+		{name: "Cloud destination goes local without asking", credentials: true, wantLocal: true},
+		{name: "receiver failure falls back to the Cloud destination", credentials: true, startErr: errors.New("bind failed"), wantFallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateDotenvHome(t)
+			withStubPreflights(t, nil)
+			if tc.credentials {
+				t.Setenv("AGENTO11Y_PROTOCOL", "http")
+				t.Setenv("AGENTO11Y_ENDPOINT", "https://cloud.example.test")
+				t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "tenant")
+				t.Setenv("AGENTO11Y_AUTH_TOKEN", "token")
+			}
+			_, daemonURL, starts := inProcessDaemonWithStartCount(t)
+			if tc.startErr != nil {
+				t.Cleanup(local.SetStartDaemonForTesting(func(context.Context, string, *log.Logger) (*local.Status, error) {
+					*starts++
+					return nil, tc.startErr
+				}))
+			}
+			logins := 0
+			withStubLoginRun(t, func(_ context.Context, opts login.RunOpts) (login.Result, error) {
+				logins++
+				assert.True(t, opts.OfferLocal, "the first launch offers local mode")
+				return tc.loginResult, tc.loginErr
+			})
+			var gotEnv *local.LaunchEnv
+			called := false
+			withStubLauncher(t, "claude", func(_ context.Context, _ []string, env *local.LaunchEnv, _ io.Reader, _, _ io.Writer, _ *log.Logger, _ string) error {
+				called = true
+				gotEnv = env
+				return nil
+			})
+
+			var stdout, stderr bytes.Buffer
+			gotExit := withExit(t, func() {
+				run([]string{"claude"}, strings.NewReader(""), &stdout, &stderr)
+			})
+			require.Nil(t, gotExit, "stderr=%q", stderr.String())
+			require.True(t, called, "launcher was not called")
+			assert.Equal(t, tc.wantLogins, logins, "setup prompts")
+			if tc.wantLocal {
+				require.NotNil(t, gotEnv, "stderr=%q", stderr.String())
+				assert.Equal(t, daemonURL, gotEnv.Endpoint)
+				return
+			}
+			assert.Nil(t, gotEnv)
+			if tc.wantFallback {
+				assert.Equal(t, 1, *starts)
+				assert.Contains(t, stderr.String(), "running this session against the configured endpoint instead")
+			} else {
+				assert.Zero(t, *starts, "a Cloud session must not start the receiver")
+			}
+		})
+	}
+}
+
+// Local mode on only by default does not replace the configured collector in
+// validation: the daemon forwards to it, so a malformed one is still refused
+// before Grok Build's hooks are installed.
+func TestRun_CursorDefaultLocalStillChecksTheCollector(t *testing.T) {
+	isolateDotenvHome(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", "https://example.com#")
+	withStubCursorInstall(t, func(io.Writer, io.Writer, *log.Logger) error {
+		t.Fatal("malformed collector must not install hooks")
+		return nil
+	})
+	withStubLoginRun(t, func(context.Context, login.RunOpts) (login.Result, error) {
+		t.Fatal("malformed collector must not prompt")
+		return login.Result{}, nil
+	})
+	var stdout, stderr bytes.Buffer
+	code := withExit(t, func() { run([]string{"cursor", "install"}, strings.NewReader(""), &stdout, &stderr) })
+	require.NotNil(t, code, "stderr=%q", stderr.String())
+	assert.Equal(t, 1, *code)
 }

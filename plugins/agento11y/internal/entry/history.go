@@ -291,13 +291,19 @@ func historyIsInteractive(stdin io.Reader) bool {
 	return ok && term.IsTerminal(int(f.Fd()))
 }
 
+// historyResolveDestination picks the store an import writes to. Local mode
+// set in the environment or config.env selects the local store. Local mode
+// that is on only by default does not: the local store never relays an import
+// to Cloud, so the default would quietly stop imports reaching it, and a Cloud
+// setup that is half done would land in the local store instead of saying
+// what is missing. --local imports there.
 func historyResolveDestination(ctx context.Context, opts *historyImportOptions, envLocal localEnvRequest, interactive bool, stderr io.Writer, logger *log.Logger) error {
 	switch {
 	case opts.NoLocal:
 		opts.Local = false
 	case opts.Local:
 		return nil
-	case envLocal.on:
+	case envLocal.on && !envLocal.implicit:
 		opts.Local = true
 		opts.LocalEnvKey = envLocal.key
 		return nil
@@ -363,7 +369,7 @@ func historyImport(opts historyImportOptions, interactive bool, stdout, stderr i
 	if !inShell {
 		localValue, localKey, _ = envconfig.LookupMap(fileEnv, "LOCAL")
 	}
-	envLocal := localEnvRequest{on: envconfig.ParseBool(localValue), key: localKey}
+	envLocal := localEnvRequest{on: envconfig.LocalModeValue(localValue), key: localKey, implicit: localKey == ""}
 	logger, closeLog := cli.InitLogger("history")
 	defer closeLog()
 
@@ -493,7 +499,7 @@ func historyImportAuto(opts historyImportOptions, interactive bool, stdout, stde
 	if !inShell {
 		localValue, localKey, _ = envconfig.LookupMap(fileEnv, "LOCAL")
 	}
-	envLocal := localEnvRequest{on: envconfig.ParseBool(localValue), key: localKey}
+	envLocal := localEnvRequest{on: envconfig.LocalModeValue(localValue), key: localKey, implicit: localKey == ""}
 	logger, closeLog := cli.InitLogger("history")
 	defer closeLog()
 

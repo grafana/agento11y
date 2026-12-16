@@ -161,8 +161,25 @@ func TestForwardLoader_Resolve(t *testing.T) {
 			wantHookReason:   guardsOffHookReason,
 		},
 		{
-			name:           "disabled_when_toggle_unset",
+			// Local mode on by default sends sessions to the daemon that
+			// went to Cloud before, so the daemon passes them on.
+			name:           "enabled_when_both_toggles_unset_and_cloud_is_configured",
 			lines:          map[string]string{"AGENTO11Y_PROTOCOL": "http", "AGENTO11Y_ENDPOINT": cloud, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k"},
+			wantEnabled:    true,
+			wantStrip:      true,
+			wantStatusMode: forwardModeMetadataOnly,
+			wantHookReason: "GUARDS_ENABLED is off",
+		},
+		{
+			// Local mode the user chose keeps forwarding opt-in.
+			name:           "disabled_when_toggle_unset_and_local_mode_chosen",
+			lines:          map[string]string{"AGENTO11Y_PROTOCOL": "http", "AGENTO11Y_LOCAL": "true", "AGENTO11Y_ENDPOINT": cloud, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k"},
+			wantEnabled:    false,
+			wantStatusMode: forwardModeOff,
+		},
+		{
+			name:           "disabled_when_toggle_unset_and_no_cloud_destination",
+			lines:          map[string]string{"AGENTO11Y_PROTOCOL": "http"},
 			wantEnabled:    false,
 			wantStatusMode: forwardModeOff,
 		},
@@ -693,7 +710,8 @@ func TestForwardLoader_ReloadsOnConfigChange(t *testing.T) {
 	clearForwardEnv(t)
 	const cloud = "https://cloud.example.test/"
 	path := writeConfigEnvFile(t, map[string]string{
-		"AGENTO11Y_ENDPOINT": cloud, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
+		"AGENTO11Y_LOCAL_FORWARD": "false",
+		"AGENTO11Y_ENDPOINT":      cloud, "AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k",
 	})
 	l := newForwardLoader(path, nil)
 	require.False(t, l.load().enabled)
@@ -1760,4 +1778,35 @@ func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {
 	s, err := structpb.NewStruct(m)
 	require.NoError(t, err)
 	return s
+}
+
+// TestDefaultLocalForward covers what an unset LOCAL_FORWARD means. Local mode
+// on by default forwards to the Cloud destination the machine already had;
+// local mode the user chose keeps forwarding opt-in.
+func TestDefaultLocalForward(t *testing.T) {
+	const cloud = "https://cloud.example.test"
+	creds := map[string]string{"ENDPOINT": cloud, "AUTH_TENANT_ID": "t", "AUTH_TOKEN": "k"}
+	for _, tc := range []struct {
+		name   string
+		family map[string]string
+		key    map[string]string
+		want   bool
+	}{
+		{name: "nothing configured"},
+		{name: "generation endpoint with credentials", family: creds, want: true},
+		{name: "local mode chosen", family: map[string]string{"LOCAL": "true", "ENDPOINT": cloud, "AUTH_TENANT_ID": "t", "AUTH_TOKEN": "k"}},
+		{name: "local mode off", family: map[string]string{"LOCAL": "false", "ENDPOINT": cloud, "AUTH_TENANT_ID": "t", "AUTH_TOKEN": "k"}},
+		{name: "endpoint without a token", family: map[string]string{"ENDPOINT": cloud, "AUTH_TENANT_ID": "t"}},
+		{name: "placeholder credentials", family: map[string]string{"ENDPOINT": cloud, "AUTH_TENANT_ID": "t", "AUTH_TOKEN": envconfig.LocalAuthPlaceholder}},
+		{name: "local generation endpoint", family: map[string]string{"ENDPOINT": "http://127.0.0.1:8765", "AUTH_TENANT_ID": "t", "AUTH_TOKEN": "k"}},
+		{name: "branded OTLP endpoint", family: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp.example.test/otlp"}, want: true},
+		{name: "standard OTLP endpoint", key: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "https://otlp.example.test/otlp"}, want: true},
+		{name: "scheme-less OTLP endpoint", key: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "otlp.example.test:4318"}, want: true},
+		{name: "local OTLP endpoint", key: map[string]string{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:4318"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DefaultLocalForward(func(suffix string) string { return tc.family[suffix] }, func(name string) string { return tc.key[name] })
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }

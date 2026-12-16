@@ -1,6 +1,7 @@
 package local
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -476,7 +477,10 @@ func resolveForwardConfig(logger *log.Logger, get envReader) forwardConfig {
 	// no caller can read a half-built config as an explicit "fail closed".
 	off := forwardConfig{failOpen: true, timeoutMs: envconfig.DefaultGuardsTimeoutMs}
 	routes := resolvePrimaryForwardRoutes(get)
-	if !boolFamily(logger, get, "LOCAL_FORWARD", false) {
+	if !boolFamily(logger, get, "LOCAL_FORWARD", DefaultLocalForward(func(suffix string) string {
+		value, _ := get.family(suffix)
+		return value
+	}, get.key)) {
 		if routes.genURL != "" || routes.otlpEndpoint != "" {
 			off.destinations = []forwardDestination{{name: "primary", config: routes}}
 		}
@@ -541,6 +545,32 @@ func resolvePrimaryForwardRoutes(get envReader) forwardConfig {
 		cfg.otlpHeaders = otlpForwardHeaders(get, tenant)
 	}
 	return cfg
+}
+
+// DefaultLocalForward reports what an unset AGENTO11Y_LOCAL_FORWARD means.
+// Local mode is on by default, so a machine that never chose a destination
+// sends its sessions to the daemon. When that machine also has a Cloud
+// destination, its sessions went there before the default changed, so the
+// daemon forwards them on. A local mode the user turned on keeps the old
+// default, off: they chose to keep sessions on the machine. family resolves a
+// branded family (AGENTO11Y_ then SIGIL_) and key an exact unbranded key, each
+// to its value or "" when unset.
+//
+// A Cloud destination is a generation endpoint with real credentials or an
+// OTLP endpoint, branded or the standard OTEL_EXPORTER_OTLP_ENDPOINT, which
+// the daemon also forwards to (see otlpForwardTarget). Neither may point at a
+// local receiver, which would only send the daemon its own traffic.
+func DefaultLocalForward(family func(suffix string) string, key func(name string) string) bool {
+	if strings.TrimSpace(family("LOCAL")) != "" {
+		return false
+	}
+	endpoint := strings.TrimSpace(family("ENDPOINT"))
+	if endpoint != "" && !envconfig.IsLocalEndpoint(endpoint) &&
+		forwardDisabledReason(endpoint, strings.TrimSpace(family("AUTH_TENANT_ID")), strings.TrimSpace(family("AUTH_TOKEN"))) == "" {
+		return true
+	}
+	otlp := cmp.Or(strings.TrimSpace(family("OTEL_EXPORTER_OTLP_ENDPOINT")), strings.TrimSpace(key("OTEL_EXPORTER_OTLP_ENDPOINT")))
+	return otlp != "" && !envconfig.IsLocalEndpoint(ensureEndpointScheme(otlp))
 }
 
 // hookForwardDisabledReason refuses hook relay when Cloud evaluation cannot

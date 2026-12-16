@@ -261,8 +261,10 @@ type ConfigSection struct {
 	AutoTagNamesKey    string `json:"auto_tag_names_key,omitempty"`
 	AutoTagNamesSource string `json:"auto_tag_names_source,omitempty"`
 	// Local is the resolved LOCAL family: whether `agento11y <agent>` starts in
-	// local mode without --local, and where the value came from.
-	Local envValue `json:"local"`
+	// local mode without --local, and where the value came from. LocalOn is
+	// the effective answer: local mode is on unless LOCAL turns it off.
+	Local   envValue `json:"local"`
+	LocalOn bool     `json:"local_on"`
 	// LocalInvalid reports that the LOCAL value is set to something outside the
 	// boolean whitelist. The launcher ignores such a value, so the report has to
 	// say the setting is not in effect.
@@ -274,6 +276,10 @@ type ConfigSection struct {
 	// of the shell-first precedence reported here; a conflict is called out in
 	// Messages.
 	LocalForward envValue `json:"local_forward"`
+	// LocalForwardOn is the daemon's effective answer, with its default for
+	// an unset key: on when local mode is on by default and a Cloud
+	// destination is configured.
+	LocalForwardOn bool `json:"local_forward_on"`
 	// LocalHookForward is the combination users cannot infer from the two
 	// settings above: whether a `--local` session's guard checks are relayed to
 	// Cloud, which sends the content being evaluated whatever the capture mode
@@ -613,14 +619,18 @@ func Collect(ctx context.Context, opts Options, p Params) *Report {
 	if r.Conversations.Protocol == "otel" && managedLocalOnly(osEnv, fileEnv) {
 		r.Analytics = AnalyticsSection{Health: HealthOK, Messages: []string{"local capture is enabled; metrics and traces use the local daemon"}}
 	}
-	forward := daemonFamily("LOCAL_FORWARD", osEnv, fileEnv)
 	r.localCaptureConfigured = r.Conversations.Health != HealthError && receiverSupported() &&
-		r.Config.Local.Set && envconfig.ParseBool(r.Config.Local.Value) &&
-		!envconfig.ParseBool(forward.value) &&
+		r.Config.LocalOn && !localForwardOn(daemonFamily, osEnv, fileEnv) &&
 		!resolveFamily("ENDPOINT", osEnv, fileEnv).set && !r.Conversations.TenantID.Set && !r.Conversations.Token.Set
 	if r.localCaptureConfigured {
 		r.Conversations.Health = HealthOK
 		r.Conversations.Messages = []string{"local capture is enabled; Grafana Cloud credentials are not required"}
+		if !r.Config.Local.Set {
+			// Local mode is on only by default, so the user may not know their
+			// sessions stay on this machine, or how to send them to Cloud.
+			r.Conversations.Messages = append(r.Conversations.Messages,
+				"sessions stay on this machine; run `agento11y login` to send them to Grafana Cloud too")
+		}
 		if !r.Analytics.Endpoint.Set {
 			r.Analytics.Health = HealthOK
 			r.Analytics.Messages = []string{"local capture is enabled; a Cloud OTLP endpoint is not required"}
@@ -1212,14 +1222,17 @@ func collectConfig(osEnv, fileEnv map[string]string) ConfigSection {
 	// LOCAL turns every launcher run into a local session, so report the
 	// effective value and where it came from.
 	localMode := resolveFamily("LOCAL", osEnv, fileEnv)
-	localOn, localValid := envconfig.ParseBoolValue(localMode.value)
+	_, localValid := envconfig.ParseBoolValue(localMode.value)
+	localOn := envconfig.LocalModeValue(localMode.value)
 	sec.Local = localMode.envValue()
+	sec.LocalOn = localOn
 	sec.LocalInvalid = localMode.set && !localValid
 
 	// LOCAL_FORWARD sends a copy of every --local session to Cloud, so make the
 	// effective value and its source visible.
 	forward := resolveFamily("LOCAL_FORWARD", osEnv, fileEnv)
 	sec.LocalForward = forward.envValue()
+	sec.LocalForwardOn = localForwardOn(daemonFamily, osEnv, fileEnv)
 
 	// Guard chaining needs the forwarding opt-in, guards, a Cloud endpoint,
 	// and real credentials. Each of those is reported separately above and in
@@ -1360,7 +1373,7 @@ func collectConfig(osEnv, fileEnv map[string]string) ConfigSection {
 		// copies local captures to Cloud, so "nothing leaves this machine" is
 		// still the wrong reading.
 		sec.Messages = append(sec.Messages,
-			"local mode sends `agento11y <agent>` launches and agento11y hooks to the local viewer; Cloud forwarding still requires AGENTO11Y_LOCAL_FORWARD")
+			"local mode sends `agento11y <agent>` launches and agento11y hooks to the local viewer; the daemon forwards to Cloud when AGENTO11Y_LOCAL_FORWARD is on, or when neither key is set and a Cloud destination is configured")
 	}
 	sec.GenerationProtocol = resolveFamily("PROTOCOL", osEnv, fileEnv).envValue()
 	sec.ExperimentalFeatures = resolveEnv("AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES", osEnv, fileEnv).envValue()
@@ -1421,10 +1434,9 @@ func invalidGuardKeys(enabled, timeout, failOpen resolved) []string {
 // precedence, so the same inputs can be read the daemon's way (config.env
 // first) and the shell's way and compared.
 func hookForwardReason(resolve func(suffix string, osEnv, fileEnv map[string]string) resolved, osEnv, fileEnv map[string]string) string {
-	forward := resolve("LOCAL_FORWARD", osEnv, fileEnv)
 	guards := resolve("GUARDS_ENABLED", osEnv, fileEnv)
 	return local.HookForwardReason(
-		forward.set && envconfig.ParseBool(forward.value),
+		localForwardOn(resolve, osEnv, fileEnv),
 		guards.set && envconfig.ParseBool(guards.value),
 		resolve("ENDPOINT", osEnv, fileEnv).value,
 		resolve("AUTH_TENANT_ID", osEnv, fileEnv).value,

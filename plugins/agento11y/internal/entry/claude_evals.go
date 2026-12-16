@@ -113,7 +113,9 @@ func runClaudeEvalCommand(args []string, stdout, stderr io.Writer) {
 		return
 	}
 	dotenv.ApplyEnv(nil)
-	if envconfig.ParseBool(envconfig.Getenv("LOCAL")) && !f.noLocal {
+	// Only local mode the user set blocks an upload: the default would
+	// otherwise make every eval import need --no-local.
+	if on, explicit := envconfig.LocalModeSetting(envconfig.LookupEnv); on && explicit && !f.noLocal {
 		fmt.Fprintln(stderr, "agento11y: eval imports require Cloud; use --no-local to explicitly override local mode")
 		exit(1)
 		return

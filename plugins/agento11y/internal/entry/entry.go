@@ -508,7 +508,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		if !inShell {
 			localValue, localKey, _ = envconfig.LookupMap(fileEnv, "LOCAL")
 		}
-		envLocal := localEnvRequest{on: envconfig.ParseBool(localValue), key: localKey}
+		envLocal := localEnvRequest{on: envconfig.LocalModeValue(localValue), key: localKey, implicit: localKey == ""}
 		shellLocal, shellLocalValid := envconfig.ParseBoolValue(localValue)
 		shellCloudOverride := inShell && shellLocalValid && !shellLocal
 
@@ -520,12 +520,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 			return
 		}
 
+		hasCredentials := dotenv.HasCredentials()
+		if args[0] == "codex" {
+			hasCredentials = codexconfig.HasCredentials()
+		}
+		envLocal, deferredLocal := deferDefaultLocal(args[0], envLocal, hasCredentials, fileEnv)
+
 		launcherArgs, localEnv, noLocalOverride, protocol, ok := parseLauncherArgs(args[0], args[1:], stderr, envLocal)
 		if !ok {
 			return
 		}
 		destinationSet := localDestinationSet()
 		keepLocalSetting := noLocalOverride || shellCloudOverride
+		deferredLocal = deferredLocal && localEnv == nil && !noLocalOverride
 
 		logger, closeLog := cli.InitLogger(args[0])
 		defer closeLog()
@@ -542,10 +549,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		// In --local mode we never prompt: the launcher will inject
 		// placeholder credentials so the SDK proceeds without contacting
 		// Grafana Cloud.
-		hasCredentials := dotenv.HasCredentials()
-		if args[0] == "codex" {
-			hasCredentials = codexconfig.HasCredentials()
-		}
 		if needsLauncherLogin(localEnv, protocol, hasCredentials, fileEnv) {
 			result, err := loginRun(context.Background(), login.RunOpts{
 				Stderr:             stderr,
@@ -555,11 +558,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 				KeepLocalSetting:   keepLocalSetting,
 				GenerationProtocol: protocol,
 			})
-			fallback := "continuing without capture"
-			if protocol == agento11y.GenerationExportProtocolOTel && otel.EndpointFromEnv() != "" {
-				// Hooks still fall back to a shell-only OTLP endpoint.
-				fallback = "sessions go to the collector in OTEL_EXPORTER_OTLP_ENDPOINT"
-			}
+			fallback := launcherSetupFallback(deferredLocal, protocol)
 			switch {
 			case err == nil, errors.Is(err, login.ErrNotInteractive):
 				// either succeeded or no TTY; continue.
@@ -572,7 +571,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 				logger.Printf("auto-login: %v", err)
 				_, _ = fmt.Fprintf(stderr, "agento11y: setup failed (%v); %s\n", err, fallback)
 			}
-			if err == nil && result.UsesLocalDaemon {
+			if (err == nil && result.UsesLocalDaemon) || (err != nil && deferredLocal) {
 				endpoint, otlp, localErr := setupLocalLaunch(stderr, "", protocol)
 				if localErr == nil {
 					localEnv = &local.LaunchEnv{Endpoint: endpoint, OTLPEndpoint: otlp}
@@ -672,22 +671,26 @@ var (
 	hookLocalReceiverSupported = local.ReceiverSupported
 )
 
-// applyLocalHookEnv rewrites the hook process so AGENTO11Y_LOCAL=true (or
-// SIGIL_LOCAL) sends generations to the local daemon instead of Grafana
-// Cloud. Launchers already do this for `agento11y <agent>`; Cursor, Copilot,
-// Vibe, and a plain `claude`/`codex` whose agento11y hooks are installed
-// have no launcher wrap, so the hook itself applies the same LaunchEnv
-// contract.
+// applyLocalHookEnv rewrites the hook process so local mode, which is on
+// unless AGENTO11Y_LOCAL (or SIGIL_LOCAL) turns it off, sends generations to
+// the local daemon instead of Grafana Cloud. Launchers already do this for
+// `agento11y <agent>`; Cursor, Copilot, Vibe, and a plain `claude`/`codex`
+// whose agento11y hooks are installed have no launcher wrap, so the hook
+// itself applies the same LaunchEnv contract.
 //
 // The rewrite is silent: hooks fire many times per turn and must not print
 // the local-mode banner to the host agent's stderr. A failure to start the
-// daemon is logged and the env still points at loopback so a down receiver
-// cannot leak the turn to Cloud. A later hook in this process, or a later
-// process within hookStartFailTTL, skips the start attempt unless a
-// receiver is already healthy. When local.ReceiverSupported reports false,
-// the configured endpoint is left in place.
+// daemon is logged. When the user set AGENTO11Y_LOCAL=true, the env still
+// points at loopback so a down receiver cannot leak the turn to Cloud. When
+// local mode is on only by default, the configured endpoint is left in place:
+// nobody asked to keep these turns off Cloud, and a down receiver must not
+// lose turns the user's Cloud setup would have kept. A later hook in this
+// process, or a later process within hookStartFailTTL, skips the start
+// attempt unless a receiver is already healthy. When local.ReceiverSupported
+// reports false, the configured endpoint is left in place.
 func applyLocalHookEnv(logger *log.Logger) {
-	if !envconfig.LocalMode(envconfig.LookupEnv) {
+	on, explicit := envconfig.LocalModeSetting(envconfig.LookupEnv)
+	if !on {
 		return
 	}
 	if !hookLocalReceiverSupported() {
@@ -696,8 +699,9 @@ func applyLocalHookEnv(logger *log.Logger) {
 	}
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d", local.DefaultPort)
 	dir := local.StateDir()
+	running := false
 	if status, err := local.IsRunning(dir); err == nil && status != nil && status.Endpoint != "" {
-		endpoint = status.Endpoint
+		endpoint, running = status.Endpoint, true
 		clearLocalHookStartFailure(dir)
 	} else if !skipLocalHookStart(dir) {
 		ctx, cancel := context.WithTimeout(context.Background(), hookLocalStartTimeout)
@@ -707,9 +711,13 @@ func applyLocalHookEnv(logger *log.Logger) {
 			logger.Printf("local hook: failed to start receiver: %v", err)
 			markLocalHookStartFailure(dir)
 		} else if status != nil && status.Endpoint != "" {
-			endpoint = status.Endpoint
+			endpoint, running = status.Endpoint, true
 			clearLocalHookStartFailure(dir)
 		}
+	}
+	if !running && !explicit {
+		logger.Printf("local hook: receiver not running and local mode is on by default; exporting to the configured endpoint")
+		return
 	}
 	local.LaunchEnv{Endpoint: endpoint, OTLPEndpoint: endpoint + "/otlp"}.ApplyOS()
 	logger.Printf("local hook: endpoint=%s", endpoint)
@@ -1000,10 +1008,11 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	}
 
 	protocol, err := selectLaunchTransport("grok-build")
-	localValue, _, _ := envconfig.LookupEnv("LOCAL")
-	localMode := envconfig.ParseBool(localValue)
+	localMode, explicitLocal := envconfig.LocalModeSetting(envconfig.LookupEnv)
 	localOTLP := ""
-	if localMode {
+	// As for a launch, local mode on only by default still checks the
+	// configured collector, which the daemon forwards to.
+	if localMode && explicitLocal {
 		localOTLP = fmt.Sprintf("http://127.0.0.1:%d/otlp", local.DefaultPort)
 	}
 	if err == nil {
@@ -1026,7 +1035,9 @@ func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	// Chain setup when it is missing. login.Run returns ErrNotInteractive when
 	// stdin is not a TTY (CI, piped input); in that case we leave setup for later.
 	// A failed or aborted login never fails the install: the hook is already wired.
-	if !localMode && needsLauncherLogin(nil, protocol, dotenv.HasCredentials(), fileEnv) {
+	// Local mode that is on only by default still gets the question, as a
+	// first launch does; the hook captures locally if it goes unanswered.
+	if !(localMode && explicitLocal) && needsLauncherLogin(nil, protocol, dotenv.HasCredentials(), fileEnv) {
 		result, err := loginRun(context.Background(), login.RunOpts{
 			Stderr:             stderr,
 			Logger:             logger,
@@ -1335,11 +1346,14 @@ func localDestinationSet() bool {
 }
 
 // localEnvRequest is the LOCAL family as the launcher acts on it: whether it
-// turns local mode on, and the spelling that set it so diagnostics can name a
-// variable the user actually set.
+// turns local mode on, the spelling that set it so diagnostics can name a
+// variable the user actually set, and whether local mode is on only because
+// nothing turned it off. A default session falls back to the configured
+// endpoint when the receiver cannot start; one the user asked for does not.
 type localEnvRequest struct {
-	on  bool
-	key string
+	on       bool
+	key      string
+	implicit bool
 }
 
 type launcherOptions struct {
@@ -1432,8 +1446,11 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 	forwarded, localFlag, noLocalFlag, flagTags := opts.forwarded, opts.local, opts.noLocal, opts.tags
 	localMode := !noLocalFlag && (localFlag || envLocal.on)
 	localOTLP := ""
-	if localMode {
+	if localMode && (localFlag || !envLocal.implicit) {
 		// Managed local launches replace the collector before capture starts.
+		// Local mode that is on only by default still checks the configured
+		// collector: the daemon forwards to it, and the launch falls back to it
+		// when the receiver cannot start.
 		localOTLP = fmt.Sprintf("http://127.0.0.1:%d/otlp", local.DefaultPort)
 	}
 	protocol, err := selectLaunchTransport(name)
@@ -1469,13 +1486,50 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 			sourceKey = ""
 		}
 		endpoint, otlp, err := setupLocalLaunch(stderr, sourceKey, protocol)
-		if err != nil {
+		switch {
+		case err == nil:
+			localEnv = &local.LaunchEnv{Endpoint: endpoint, OTLPEndpoint: otlp}
+		case envLocal.implicit && !localFlag:
+			// Nobody asked for this session to stay local, so a receiver that
+			// cannot start must not stop the launch.
+			_, _ = fmt.Fprintln(stderr, "agento11y: running this session against the configured endpoint instead")
+		default:
 			exit(1)
 			return nil, nil, false, "", false
 		}
-		localEnv = &local.LaunchEnv{Endpoint: endpoint, OTLPEndpoint: otlp}
 	}
 	return forwarded, localEnv, noLocalFlag, protocol, true
+}
+
+// launcherSetupFallback says where sessions go when first-run setup does not
+// finish.
+func launcherSetupFallback(deferredLocal bool, protocol agento11y.GenerationExportProtocol) string {
+	switch {
+	case deferredLocal:
+		return "sessions go to the local viewer"
+	case protocol == agento11y.GenerationExportProtocolOTel && otel.EndpointFromEnv() != "":
+		// Hooks still fall back to a shell-only OTLP endpoint.
+		return "sessions go to the collector in OTEL_EXPORTER_OTLP_ENDPOINT"
+	default:
+		return "continuing without capture"
+	}
+}
+
+// deferDefaultLocal holds back local mode that is on only by default while a
+// first launch with no saved destination still has to ask where sessions go,
+// as it did before the default changed. The default applies once that
+// question goes unanswered: no terminal, an aborted setup, or a failed one.
+// deferred reports that the caller owes the session that default.
+func deferDefaultLocal(name string, envLocal localEnvRequest, hasCredentials bool, fileEnv map[string]string) (_ localEnvRequest, deferred bool) {
+	if !envLocal.implicit || !envLocal.on {
+		return envLocal, false
+	}
+	protocol, err := selectLaunchTransport(name)
+	if err != nil || !needsLauncherLogin(nil, protocol, hasCredentials, fileEnv) {
+		return envLocal, false
+	}
+	envLocal.on = false
+	return envLocal, true
 }
 
 func needsLauncherLogin(localEnv *local.LaunchEnv, protocol agento11y.GenerationExportProtocol, hasCredentials bool, fileEnv map[string]string) bool {

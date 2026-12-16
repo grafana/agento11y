@@ -2,7 +2,11 @@ import { type ContentCaptureMode, configFromEnv } from "@grafana/agento11y";
 import { applyAgento11yDotenv } from "./agento11yDotenv.js";
 import { resolveAutoTags, selectAutoTags } from "./autotag.js";
 import { normalizeBaseEndpoint } from "./endpoint.js";
-import { type LocalReceiver, resolveLocalReceiver } from "./local.js";
+import {
+  type LocalReceiver,
+  LocalReceiverError,
+  resolveLocalReceiver,
+} from "./local.js";
 import { logger } from "./logger.js";
 
 export type Agento11yAuthConfig =
@@ -61,12 +65,29 @@ export async function loadConfig(
   cwd = process.cwd(),
   guards = loadGuardIntent(),
 ): Promise<Agento11yPiConfig | null> {
-  // A saved AGENTO11Y_LOCAL=true means this session records to the machine,
-  // whatever Cloud endpoint config.env also holds. Resolving the receiver can
-  // fail; the caller reports that and captures nothing rather than falling
-  // back to Cloud.
-  if (!envBoolOr("LOCAL", false)) return resolveConfig(cwd, guards);
-  return resolveLocalConfig(await resolveLocalReceiver(), cwd, guards);
+  // Local mode is on unless AGENTO11Y_LOCAL turns it off. A saved
+  // AGENTO11Y_LOCAL=true means this session records to the machine, whatever
+  // Cloud endpoint config.env also holds. Resolving the receiver can fail; the
+  // caller reports that and captures nothing rather than falling back to
+  // Cloud. An invalid value is off, as in the Go binary.
+  if (brandedEnv("LOCAL") !== undefined) {
+    if (!envBoolOr("LOCAL", false)) return resolveConfig(cwd, guards);
+    return resolveLocalConfig(await resolveLocalReceiver(), cwd, guards);
+  }
+  // Local mode on only by default attaches to a running receiver and
+  // otherwise uses the configured destination: nobody asked for this session
+  // to stay on the machine, so a missing receiver must not stop capture.
+  let receiver: LocalReceiver;
+  try {
+    receiver = await resolveLocalReceiver();
+  } catch (err) {
+    if (!(err instanceof LocalReceiverError)) throw err;
+    logger.debug(
+      `no local receiver (${err.message}); using the configured endpoint`,
+    );
+    return resolveConfig(cwd, guards);
+  }
+  return resolveLocalConfig(receiver, cwd, guards);
 }
 
 // local.LaunchEnv fills a missing tenant or token with this stand-in. The

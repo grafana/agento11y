@@ -92,6 +92,9 @@ describe("pi skill executions: actual SDK telemetry", () => {
 
   beforeEach(async () => {
     savedEnv = snapshotAndClearTestEnv();
+    // The fake Cloud server listens on loopback. Local mode, on by default,
+    // would take it for a receiver or ask the installed binary for one.
+    process.env.AGENTO11Y_LOCAL = "false";
     cwd = mkdtempSync(join(tmpdir(), "pi-skill-otlp-"));
     generations = [];
     server = createServer((req, res) => {
@@ -1389,6 +1392,9 @@ describe("pi export loss: actual SDK", () => {
 
   beforeEach(() => {
     savedEnv = snapshotAndClearTestEnv();
+    // The fake Cloud server listens on loopback. Local mode, on by default,
+    // would take it for a receiver or ask the installed binary for one.
+    process.env.AGENTO11Y_LOCAL = "false";
     cwd = mkdtempSync(join(tmpdir(), "pi-export-loss-"));
     receiver = undefined;
     pi = new SyntheticPi();

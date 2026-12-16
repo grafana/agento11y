@@ -31,6 +31,7 @@ agento11y doctor v0.22.0
   prompt redaction:   enabled
   guards:             disabled (default)
   local rules:        missing (/home/u/.config/agento11y/guards.toml)
+  local mode:         false (AGENTO11Y_LOCAL, env)
 
 ✓ Local forwarding
   extra destinations: /home/u/.config/agento11y/forwarding.toml

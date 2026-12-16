@@ -63,6 +63,11 @@ func forwardingOutput(t *testing.T, sec *LocalForwardingSection) string {
 	return human.String()
 }
 
+// forwardingOnlyEnv turns local mode off, so the forwarding status is the
+// only request these tests let doctor make to the test daemon. Local mode on,
+// the default, would also check the daemon's generation ingest.
+var forwardingOnlyEnv = map[string]string{"AGENTO11Y_LOCAL": "false"}
+
 type forwardingTransport func(*http.Request) (*http.Response, error)
 
 func (f forwardingTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
@@ -342,7 +347,7 @@ func TestLocalForwardingRuntime(t *testing.T) {
 		t.Fatal("missing test daemon status")
 	}
 	guardForwardingRequests(t, status.Endpoint)
-	r := Collect(t.Context(), Options{}, Params{})
+	r := Collect(t.Context(), Options{}, Params{OSEnv: forwardingOnlyEnv})
 	sec := r.LocalForwarding
 	if requests.Load() != 1 || sec.Delivery != "available" || !reflect.DeepEqual(sec.ForwardStatus, &want) || sec.Health != HealthWarn {
 		t.Fatal("daemon forwarding snapshot was not preserved")
@@ -418,7 +423,7 @@ func TestLocalForwardingUnavailableStatus(t *testing.T) {
 				t.Fatal("missing test daemon status")
 			}
 			guardForwardingRequests(t, status.Endpoint)
-			r := Collect(t.Context(), Options{}, Params{})
+			r := Collect(t.Context(), Options{}, Params{OSEnv: forwardingOnlyEnv})
 			sec := r.LocalForwarding
 			if requests.Load() != 1 || sec.ForwardStatus != nil || sec.Delivery != "unavailable" || len(sec.Destinations) != 1 {
 				t.Fatal("unavailable status became a known forwarding posture or erased configuration")
@@ -468,7 +473,7 @@ func TestLocalForwardingRuntimeOffIsExplicit(t *testing.T) {
 	loadLocalStatus = local.LoadStatus
 	writeForwarding(t, extraForwarding)
 	serveForwardStatus(t, 200, `{"forwardStatus":{"enabled":false,"mode":"off","generations":false,"otlp":false,"hooks":false,"destinations":[]}}`)
-	r := Collect(t.Context(), Options{}, Params{})
+	r := Collect(t.Context(), Options{}, Params{OSEnv: forwardingOnlyEnv})
 	if r.LocalForwarding.Delivery != "available" || r.LocalForwarding.ForwardStatus == nil || r.LocalForwarding.ForwardStatus.Enabled {
 		t.Fatal("explicit off status is not available")
 	}

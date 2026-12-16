@@ -327,8 +327,8 @@ All hosts read the resolved config path. The default is `~/.config/agento11y/con
 | `AGENTO11Y_GUARDS_ENABLED` | Send supported preflight and tool calls for guard evaluation |
 | `AGENTO11Y_GUARDS_TIMEOUT_MS` | Guard evaluation timeout in milliseconds |
 | `AGENTO11Y_GUARDS_FAIL_OPEN` | Allow the operation when Cloud guard evaluation fails |
-| `AGENTO11Y_LOCAL` | A true value routes `agento11y <agent>` launches, agento11y hooks, and history imports to the local daemon |
-| `AGENTO11Y_LOCAL_FORWARD` | Forward local-mode captures to Grafana Cloud |
+| `AGENTO11Y_LOCAL` | On unless `false`: routes `agento11y <agent>` launches and agento11y hooks to the local daemon; a true value also routes history imports |
+| `AGENTO11Y_LOCAL_FORWARD` | Forward local-mode captures to Grafana Cloud; unset, it forwards to a configured Cloud destination while `AGENTO11Y_LOCAL` is unset too |
 | `AGENTO11Y_THEME` | Local viewer theme: `dark`, `light`, or `system`; defaults to `dark` |
 | `AGENTO11Y_AUTO_UPDATE` | A false value opts out of host-plugin refresh |
 | `AGENTO11Y_DEBUG` | A true value writes the debug log |

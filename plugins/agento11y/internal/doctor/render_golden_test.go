@@ -138,12 +138,15 @@ func goldenHealthyReport() *Report {
 
 func goldenOTelReport() *Report {
 	r := goldenMinimalReport()
+	// A collector on this machine, reached directly: local mode is off.
 	env := map[string]string{
+		"AGENTO11Y_LOCAL":             "false",
 		"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9000/otlp",
 		"AGENTO11Y_AUTH_TENANT_ID":    "12345",
 		"AGENTO11Y_OTEL_AUTH_TOKEN":   "glc_secret",
 	}
 	r.Conversations = collectConversations(env, nil)
+	r.Config.Local = envValue{Set: true, Value: "false", Source: sourceEnv, Key: "AGENTO11Y_LOCAL"}
 	r.Conversations.Probe = &ProbeResult{URL: "http://127.0.0.1:9000/otlp/v1/traces", StatusCode: 200, OK: true}
 	r.Conversations.LocalCapability = &ProbeResult{OK: true}
 	r.Conversations.Messages = append(r.Conversations.Messages, "OTLP transport/authentication verified; generation storage is not verified")

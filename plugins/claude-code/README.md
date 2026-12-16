@@ -155,7 +155,7 @@ When enabled, guards send every submitted message and tool argument to `AGENTO11
 | `AGENTO11Y_USER_ID` | selected local account | Override the user ID with any identifier, including a pseudonym. |
 | `AGENTO11Y_AGENT_NAME` | `claude-code` | Override the exported `agent_name`. Subagent turns become `<name>/<subagent type>`, or `<name>/subagent` when Claude Code names no type. Avoid a `/` in the name itself: a slash marks a subagent generation, so every turn of the run is counted as one. Guard rules and dashboards that filter on `claude-code` no longer match the generations this run exports. |
 | `AGENTO11Y_USER_ID_SOURCE` | `email` | Which field to read from the selected account file: `email` or `accountUuid`. |
-| `AGENTO11Y_LOCAL` | `false` | Send Claude Code captures (launches and installed hooks) to the local viewer at `http://127.0.0.1:8765` instead of Grafana Cloud. Local mode always stores full content. Cloud forwarding also requires `AGENTO11Y_LOCAL_FORWARD`. |
+| `AGENTO11Y_LOCAL` | `true` | Send Claude Code captures (launches and installed hooks) to the local viewer at `http://127.0.0.1:8765` instead of Grafana Cloud. Local mode is on unless this is `false`, and always stores full content. With this and `AGENTO11Y_LOCAL_FORWARD` both unset, the daemon forwards to a configured Cloud destination; set to `true`, forwarding needs `AGENTO11Y_LOCAL_FORWARD=true`. |
 | `AGENTO11Y_DEBUG` | `false` | Log to `~/.local/state/agento11y/logs/agento11y.log`. |
 | `AGENTO11Y_AUTO_UPDATE` | `true` | Refresh the `agento11y-claude-code` plugin automatically. Set `false` to pin the installed version. |
 | `AGENTO11Y_GUARDS_ENABLED` | `false` | See [Guards](#guards). |

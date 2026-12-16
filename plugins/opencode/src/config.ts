@@ -2,7 +2,11 @@ import type { ContentCaptureMode } from "@grafana/agento11y";
 import { applyAgento11yDotenv } from "./agento11yDotenv.js";
 import { parseTagPairs, resolveAutoTags, selectAutoTags } from "./autotag.js";
 import { normalizeBaseEndpoint } from "./endpoint.js";
-import { type LocalReceiver, resolveLocalReceiver } from "./local.js";
+import {
+  type LocalReceiver,
+  LocalReceiverError,
+  resolveLocalReceiver,
+} from "./local.js";
 
 export type Agento11yAuthConfig =
   | {
@@ -61,12 +65,26 @@ export async function loadConfig(): Promise<Agento11yOpencodeConfig | null> {
   // over file values for each alias family, and the winner is materialized
   // under both spellings; see applyAgento11yDotenv.
   applyAgento11yDotenv();
-  // A saved AGENTO11Y_LOCAL=true means this session records to the machine,
-  // whatever Cloud endpoint config.env also holds. Resolving the receiver can
-  // fail; the caller reports that and captures nothing rather than falling
-  // back to Cloud.
-  if (!(brandedBool("LOCAL") ?? false)) return resolveConfig();
-  return resolveLocalConfig(await resolveLocalReceiver());
+  // Local mode is on unless AGENTO11Y_LOCAL turns it off. A saved
+  // AGENTO11Y_LOCAL=true means this session records to the machine, whatever
+  // Cloud endpoint config.env also holds. Resolving the receiver can fail; the
+  // caller reports that and captures nothing rather than falling back to
+  // Cloud. An invalid value is off, as in the Go binary.
+  if (lookupBrandedEnv("LOCAL") !== undefined) {
+    if (!(brandedBool("LOCAL") ?? false)) return resolveConfig();
+    return resolveLocalConfig(await resolveLocalReceiver());
+  }
+  // Local mode on only by default attaches to a running receiver and
+  // otherwise uses the configured destination: nobody asked for this session
+  // to stay on the machine, so a missing receiver must not stop capture.
+  let receiver: LocalReceiver;
+  try {
+    receiver = await resolveLocalReceiver();
+  } catch (err) {
+    if (!(err instanceof LocalReceiverError)) throw err;
+    return resolveConfig();
+  }
+  return resolveLocalConfig(receiver);
 }
 
 // local.LaunchEnv fills a missing tenant or token with this stand-in. The
