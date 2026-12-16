@@ -13,12 +13,13 @@ import (
 // "name"}) — rather than a structured input field like the Skill tool's.
 // Only the call's own argument list counts: a name the script mentions
 // elsewhere, for example as a later command's argument, is not a load.
-// Strings and comments are skipped, so a Skill call quoted as text and a
-// parenthesis inside a string do not count. The name itself is still a
-// substring search over the call's argument list, so a quoted name inside
-// a comment or another string in the arguments can count. Regular
-// expression literals are not skipped: a Skill( inside one can still
-// misread.
+// Strings, comments and template literal text are skipped, so a Skill call
+// quoted as text and a parenthesis inside a string do not count; a
+// ${...} interpolation inside a template literal is code, so a Skill call
+// there does count. The name itself is still a substring search over the
+// call's argument list, so a quoted name inside a comment or another string
+// in the arguments can count. Regular expression literals are not skipped:
+// a Skill( inside one can still misread.
 func ScriptLoad(input json.RawMessage, name string) bool {
 	if name == "" || !utf8.Valid(input) {
 		return false
@@ -32,13 +33,13 @@ func ScriptLoad(input json.RawMessage, name string) bool {
 		return false
 	}
 	quoted := []string{`"` + name + `"`, "'" + name + "'", "`" + name + "`"}
-	for i := 0; i < len(script); {
-		// A Skill token inside a string or a comment is text, not a call.
-		if next := skipStringOrComment(script, i); next != i {
-			i = next
-			continue
-		}
-		if !strings.HasPrefix(script[i:], "Skill") {
+	// Scan the code mask, where string, comment and template text is
+	// blanked but interpolation code is kept, so only a Skill token the
+	// script would execute is seen. The mask is the same length as the
+	// script, so offsets still index the original for the name search.
+	code := maskNonCode(script)
+	for i := 0; i < len(code); {
+		if !strings.HasPrefix(code[i:], "Skill") {
 			i++
 			continue
 		}
@@ -47,39 +48,34 @@ func ScriptLoad(input json.RawMessage, name string) bool {
 		// The match must be its own identifier, not the tail of a longer
 		// one such as mySkill.
 		if j > 0 {
-			if c := rune(script[j-1]); c == '_' || c == '$' || unicode.IsLetter(c) || unicode.IsDigit(c) {
+			if c := rune(code[j-1]); c == '_' || c == '$' || unicode.IsLetter(c) || unicode.IsDigit(c) {
 				continue
 			}
 		}
 		k := i
-		for k < len(script) && (script[k] == ' ' || script[k] == '\t' || script[k] == '\n') {
+		for k < len(code) && (code[k] == ' ' || code[k] == '\t' || code[k] == '\n') {
 			k++
 		}
-		if k >= len(script) || script[k] != '(' {
+		if k >= len(code) || code[k] != '(' {
 			continue
 		}
 		// Scan the call's argument list, balancing parentheses so a name
 		// after the closing paren does not count. Parentheses inside
-		// strings and comments do not balance.
+		// strings, comments and template text are blank in the mask and
+		// do not balance.
 		depth := 0
-		end := len(script)
-		for m := k; m < len(script); {
-			if next := skipStringOrComment(script, m); next != m {
-				m = next
-				continue
-			}
-			switch script[m] {
+		end := len(code)
+		for m := k; m < len(code); m++ {
+			switch code[m] {
 			case '(':
 				depth++
 			case ')':
 				depth--
 				if depth == 0 {
 					end = m
-					m = len(script)
-					continue
+					m = len(code)
 				}
 			}
-			m++
 		}
 		for _, q := range quoted {
 			if strings.Contains(script[k:end], q) {
@@ -90,70 +86,113 @@ func ScriptLoad(input json.RawMessage, name string) bool {
 	return false
 }
 
-// skipStringOrComment returns the index just past the string literal or
-// comment starting at i, or i when script[i] starts neither. An
-// unterminated literal or comment runs to the end of the script.
-func skipStringOrComment(script string, i int) int {
-	if i >= len(script) {
-		return i
+// maskNonCode returns script with every byte that is not executable code
+// replaced by a space, at the same length and offsets: string literals,
+// comments and template literal text are blanked, while code inside a
+// template literal's ${...} interpolations is kept, nested templates
+// included. An unterminated literal or comment runs to the end of the
+// script.
+func maskNonCode(script string) string {
+	out := []byte(script)
+	blank := func(i int) {
+		if out[i] != '\n' {
+			out[i] = ' '
+		}
 	}
-	switch script[i] {
-	case '"', '\'', '`':
-		quote := script[i]
-		for j := i + 1; j < len(script); j++ {
-			switch script[j] {
-			case '\\':
-				j++
-			case quote:
-				return j + 1
-			case '$':
-				// A ${...} interpolation inside a template literal is
-				// code, not string text: skip the block, then resume
-				// the literal after its closing brace.
-				if quote == '`' && j+1 < len(script) && script[j+1] == '{' {
-					j = skipBraces(script, j+1) - 1
+	// interpolations holds the brace depth of each open ${...}, innermost
+	// last, so an interpolation's closing brace can be told from an object
+	// or block brace inside it. inTemplate reports whether the scan is in
+	// template literal text rather than code; a nested template inside an
+	// interpolation flips it and flips it back at its closing backtick.
+	var interpolations []int
+	inTemplate := false
+	for i := 0; i < len(script); {
+		c := script[i]
+		if inTemplate {
+			switch {
+			case c == '\\':
+				blank(i)
+				i++
+				if i < len(script) {
+					blank(i)
+					i++
+				}
+			case c == '$' && i+1 < len(script) && script[i+1] == '{':
+				blank(i)
+				blank(i + 1)
+				i += 2
+				interpolations = append(interpolations, 1)
+				inTemplate = false
+			default:
+				blank(i)
+				i++
+				if c == '`' {
+					inTemplate = false
 				}
 			}
-		}
-		return len(script)
-	case '/':
-		if i+1 < len(script) && script[i+1] == '/' {
-			j := strings.IndexByte(script[i:], '\n')
-			if j < 0 {
-				return len(script)
-			}
-			return i + j + 1
-		}
-		if i+1 < len(script) && script[i+1] == '*' {
-			j := strings.Index(script[i+2:], "*/")
-			if j < 0 {
-				return len(script)
-			}
-			return i + 2 + j + 2
-		}
-	}
-	return i
-}
-
-// skipBraces returns the index just past the brace block starting at the
-// '{' at i, skipping nested braces and string literals inside it.
-func skipBraces(script string, i int) int {
-	depth := 0
-	for j := i; j < len(script); {
-		if next := skipStringOrComment(script, j); next != j {
-			j = next
 			continue
 		}
-		switch script[j] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return j + 1
+		switch c {
+		case '"', '\'':
+			quote := c
+			blank(i)
+			i++
+			for i < len(script) {
+				c = script[i]
+				blank(i)
+				i++
+				if c == '\\' && i < len(script) {
+					blank(i)
+					i++
+				} else if c == quote {
+					break
+				}
 			}
+		case '`':
+			blank(i)
+			i++
+			inTemplate = true
+		case '/':
+			if i+1 < len(script) && script[i+1] == '/' {
+				for i < len(script) && script[i] != '\n' {
+					blank(i)
+					i++
+				}
+			} else if i+1 < len(script) && script[i+1] == '*' {
+				blank(i)
+				blank(i + 1)
+				i += 2
+				for i < len(script) {
+					if script[i] == '*' && i+1 < len(script) && script[i+1] == '/' {
+						blank(i)
+						blank(i + 1)
+						i += 2
+						break
+					}
+					blank(i)
+					i++
+				}
+			} else {
+				i++
+			}
+		case '{':
+			if len(interpolations) > 0 {
+				interpolations[len(interpolations)-1]++
+			}
+			i++
+		case '}':
+			if len(interpolations) > 0 {
+				interpolations[len(interpolations)-1]--
+				if interpolations[len(interpolations)-1] == 0 {
+					interpolations = interpolations[:len(interpolations)-1]
+					blank(i)
+					inTemplate = true
+				}
+			}
+			i++
+		default:
+			i++
 		}
-		j++
 	}
-	return len(script)
+	return string(out)
 }

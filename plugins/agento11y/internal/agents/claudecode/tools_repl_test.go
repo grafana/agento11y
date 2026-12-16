@@ -2,6 +2,7 @@ package claudecode
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
@@ -936,4 +938,134 @@ func TestHook_REPLSkillCases(t *testing.T) {
 			checkToolSpans(t, session, tools, gens, tt.want)
 		})
 	}
+}
+
+// TestHook_REPLSecondSkillInOneScriptDoesNotMarkEarlierCall checks the
+// Cursor Bugbot finding on #1205: one script loads two skills, so the
+// attribution changes twice for the same REPL call. That call already
+// carries the first skill and cannot carry the second, but the second
+// change must not mark an earlier unmarked REPL call that loaded neither.
+func TestHook_REPLSecondSkillInOneScriptDoesNotMarkEarlierCall(t *testing.T) {
+	const session = "repl-skill-two-in-one-script"
+	lines := []string{
+		buildHookUserJSONLAt(session, "list files, then load review and keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Bash({command: "ls"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "file list", "2025-06-01T12:00:02Z"),
+		replCallLine(session, "req_b", "repl-2", `tools.Skill({skill: "review"}); tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:03Z"),
+		buildHookToolResultJSONLAt(session, "repl-2", "skills loaded", "2025-06-01T12:00:04Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_c", "end_turn", "answer", 5, "2025-06-01T12:00:05Z"), "review"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_d", "end_turn", "answer", 5, "2025-06-01T12:00:06Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL"},
+		{callID: "repl-2", name: "execute_tool REPL review", skill: "review"},
+	})
+}
+
+// TestHook_REPLSecondSkillMarksUnmarkedCallThatLoadsIt pins the other
+// side: when a later unmarked REPL call's own script loads the second
+// skill, that call is the load and is marked, even though an earlier
+// marked call's script mentions the skill too.
+func TestHook_REPLSecondSkillMarksUnmarkedCallThatLoadsIt(t *testing.T) {
+	const session = "repl-skill-second-unmarked-loader"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load review and keybindings-help, then keybindings-help again", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "review"}); tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skills loaded", "2025-06-01T12:00:02Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "review"),
+		replCallLine(session, "req_c", "repl-2", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:04Z"),
+		buildHookToolResultJSONLAt(session, "repl-2", "skill loaded", "2025-06-01T12:00:05Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_d", "end_turn", "answer", 5, "2025-06-01T12:00:06Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL review", skill: "review"},
+		{callID: "repl-2", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+	})
+}
+
+// TestEmitPendingToolsHoldsLinkedREPLMarkUntilSlashResolves checks the
+// Cursor Bugbot finding on #1205: a REPL span linked through PreemptedBy
+// must not be emitted while its slash candidate is still unready, because
+// emitting deletes the record and a candidate that later confirms would
+// report the same load a second time. Once the candidate is ready, the
+// mark stands down and both spans emit, the load counted once. The keys
+// are the production toolKey form, under which the slash candidate sorts
+// before the REPL call and emits first.
+func TestEmitPendingToolsHoldsLinkedREPLMarkUntilSlashResolves(t *testing.T) {
+	client, recorder := newSpanRecordingClient(t, agento11y.ContentCaptureModeMetadataOnly)
+	ts := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	replKey := toolKey("repl-linked-emit", "transcript.jsonl", "toolu_1")
+	slashKey := toolKey("repl-linked-emit", "transcript.jsonl", "slash:cmd-1")
+	st := &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
+		replKey: {
+			SessionID: "repl-linked-emit", Name: "REPL", ID: "toolu_1",
+			Call:            &state.ToolSource{Start: 10, End: 20, At: ts},
+			Result:          &state.ToolResult{ToolSource: state.ToolSource{Start: 30, End: 100, At: ts.Add(time.Second)}},
+			Parent:          state.ToolParent{ID: "gen-1", Ready: true},
+			AttributedSkill: "keybindings-help", PreemptedBy: slashKey,
+		},
+		slashKey: {
+			SessionID: "repl-linked-emit", Name: "Skill", ID: "slash:cmd-1", Slash: true,
+			SkillName: "keybindings-help",
+			Call:      &state.ToolSource{Start: 110, End: 120, At: ts.Add(2 * time.Second)},
+			Result:    &state.ToolResult{ToolSource: state.ToolSource{Start: 130, End: 200, At: ts.Add(3 * time.Second)}},
+			Parent:    state.ToolParent{ID: "gen-2"},
+		},
+	}}}
+	clients := newRecordClients(client, agento11y.Config{}, nil)
+	emitPendingTools(context.Background(), clients, st, agento11y.ContentCaptureModeMetadataOnly, nil)
+	if spans := spansByName(recorder.Ended(), "execute_tool"); len(spans) != 0 {
+		t.Fatalf("emitted %d tool spans while the slash candidate was unready, want 0", len(spans))
+	}
+	repl := st.Tools.Pending[replKey]
+	if repl == nil || repl.AttributedSkill != "keybindings-help" || repl.PreemptedBy != slashKey {
+		t.Fatalf("held REPL record = %+v, want it pending with its mark and link", repl)
+	}
+	// The candidate's parent generation records: the mark stands down and
+	// both spans emit, with the skill only on the slash span.
+	st.Tools.Pending[slashKey].Parent.Ready = true
+	emitPendingTools(context.Background(), clients, st, agento11y.ContentCaptureModeMetadataOnly, nil)
+	spans := spansByName(recorder.Ended(), "execute_tool")
+	if len(spans) != 2 {
+		t.Fatalf("emitted %d tool spans after the candidate resolved, want 2", len(spans))
+	}
+	for _, span := range spans {
+		want := ""
+		if spanAttr(span, "gen_ai.tool.call.id") == "slash:cmd-1" {
+			want = "keybindings-help"
+		}
+		if got := spanAttr(span, "gen_ai.skill.name"); got != want {
+			t.Errorf("span %s gen_ai.skill.name = %q, want %q", spanAttr(span, "gen_ai.tool.call.id"), got, want)
+		}
+	}
+	if len(st.Tools.Pending) != 0 {
+		t.Errorf("pending tools left after emission: %v", st.Tools.Pending)
+	}
+}
+
+// TestHook_REPLSecondSkillDoesNotHideLaterTurnReload pins the boundary of
+// the second-skill suppression: a marked call from an earlier turn whose
+// script loaded the skill must not hide a later turn's reload of the same
+// skill through a script that does not name it textually. The later call
+// ran after the marked one, so the recency pick still marks it.
+func TestHook_REPLSecondSkillDoesNotHideLaterTurnReload(t *testing.T) {
+	const session = "repl-skill-later-turn-reload"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load review and keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "review"}); tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skills loaded", "2025-06-01T12:00:02Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "review"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_c", "end_turn", "answer", 5, "2025-06-01T12:00:04Z"), "keybindings-help"),
+		buildHookUserJSONLAt(session, "load keybindings-help again", "2025-06-01T12:00:05Z"),
+		replCallLine(session, "req_d", "repl-2", `const s = "keybindings-help"; tools.Skill({skill: s})`, "2025-06-01T12:00:06Z"),
+		buildHookToolResultJSONLAt(session, "repl-2", "skill loaded", "2025-06-01T12:00:07Z"),
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_e", "end_turn", "answer", 5, "2025-06-01T12:00:08Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL review", skill: "review"},
+		{callID: "repl-2", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+	})
 }

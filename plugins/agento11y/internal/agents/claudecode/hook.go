@@ -342,7 +342,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 			if err != nil {
 				logger.Printf("enqueue: %v", err)
 				if protocol == agento11y.GenerationExportProtocolOTel {
-					withdrawReadyLinkedMarks(&st)
 					emitPendingTools(hookCtx, clients, &st, contentMode, r)
 					exportFailed()
 					return nil
@@ -353,7 +352,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 			// make their pending tools ready, even if a span context was captured.
 			captureToolParent(parents[i], parentContext)
 		}
-		withdrawReadyLinkedMarks(&st)
 		emitPendingTools(hookCtx, clients, &st, contentMode, r)
 
 		if err := clients.flush(hookCtx); err != nil {

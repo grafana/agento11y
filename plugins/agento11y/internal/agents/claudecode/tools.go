@@ -425,6 +425,13 @@ func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.P
 // that candidate's parent is Ready the linked mark is withdrawn by
 // withdrawReadyLinkedMarks before emission; when it is dropped the mark is
 // re-linked to the next candidate that could still account for the load.
+// While the linked candidate is still unready the REPL span is held from
+// emission entirely, so it cannot report the load before the candidate
+// resolves and then have the candidate report it again. A script that
+// loads two skills changes the attribution twice for one call: that call
+// already carries the first skill and its span cannot carry the second,
+// but the second change must not mark another call whose script does not
+// load it.
 // The link goes only to a candidate whose expansion came after this REPL
 // call's result (or has no result yet): a candidate from an earlier turn
 // is a separate load and keeps the mark. The same after-the-REPL rule
@@ -453,6 +460,8 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 	}
 	var candidate *state.PendingTool
 	candidateLoads := false
+	markedLoads := false
+	var markedLoadsStart int64
 	var native *state.PendingTool
 	var slashKeys []string
 	var slashCands []*state.PendingTool
@@ -472,10 +481,21 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 			}
 			continue
 		}
-		if p.Name != "REPL" || p.AttributedSkill != "" || p.Result == nil || p.Result.End > line.StartOffset {
+		if p.Name != "REPL" || p.Result == nil || p.Result.End > line.StartOffset {
 			continue
 		}
 		loads := replCallLoadsSkill(p, name)
+		if p.AttributedSkill != "" {
+			// Already marked: this call's span carries an earlier skill
+			// and cannot take this one, but if its script loads this
+			// skill too, the load is this call's second skill, not a
+			// different call's.
+			if loads && (!markedLoads || p.Call.Start > markedLoadsStart) {
+				markedLoads = true
+				markedLoadsStart = p.Call.Start
+			}
+			continue
+		}
 		if candidate == nil || loads && !candidateLoads ||
 			loads == candidateLoads && p.Call.Start > candidate.Call.Start {
 			candidate, candidateLoads = p, loads
@@ -489,6 +509,16 @@ func markREPLSkillLoad(st *state.Session, path, scope string, line transcript.Li
 	// separate load and must not block this one. A call still waiting for
 	// its result has no end yet, so it defers as before.
 	if native != nil && (native.Result == nil || native.Result.End > candidate.Result.End) {
+		return
+	}
+	// A marked call whose script loads this skill accounts for the change
+	// as its second skill: marking a call whose script does not load it
+	// would attribute the load to the wrong span. An unmarked call whose
+	// script does load it still wins above, as a load of its own, and so
+	// does one that ran after the marked call: a later turn can reload
+	// the same skill through a script that does not name it textually,
+	// and the recency pick is the only evidence for that load.
+	if !candidateLoads && markedLoads && markedLoadsStart >= candidate.Call.Start {
 		return
 	}
 	candidate.AttributedSkill = name
@@ -628,8 +658,9 @@ func associateSlashSkills(st *state.Session, path string, sources map[int]transc
 // linked to a candidate whose parent is only set, not ready, stays:
 // that candidate can still be dropped, and a failed record leaves the
 // mark linked so a later drop re-links it instead of losing the skill.
-// Call this right before emitting pending tools, after the record loop
-// has set Parent.Ready on the recorded generations.
+// emitPendingTools calls this first, after the record loop has set
+// Parent.Ready on the recorded generations, so the withdrawal cannot be
+// defeated by the order spans happen to emit in.
 func withdrawReadyLinkedMarks(st *state.Session) {
 	for _, other := range st.Tools.Pending {
 		if other.PreemptedBy == "" {
@@ -928,11 +959,28 @@ func toolSpanWindow(callAt, resultAt time.Time) (time.Time, time.Time) {
 }
 
 func emitPendingTools(ctx context.Context, clients *recordClients, st *state.Session, mode agento11y.ContentCaptureMode, r *redact.Redactor) {
+	// Stand down marks whose slash candidate confirmed before any span
+	// emits: a candidate that emits first in key order is deleted, and a
+	// linked REPL record checked only when its own turn came would find
+	// no candidate and report the load a second time.
+	withdrawReadyLinkedMarks(st)
 	// Stable order also makes adjacent tools deterministic for local consumers.
 	for _, key := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
 		p := st.Tools.Pending[key]
 		if p.Emitted || p.Call == nil || p.Result == nil || p.Parent.ID == "" || !p.Parent.Ready || p.Ambiguous || p.Call.At.IsZero() || p.Result.At.IsZero() {
 			continue
+		}
+		if p.PreemptedBy != "" {
+			if cand := st.Tools.Pending[p.PreemptedBy]; cand != nil && !cand.Parent.Ready {
+				// The linked slash candidate has not resolved:
+				// emitting now would delete this record with the
+				// skill on it, and a candidate that later confirms
+				// would report the same load again, because
+				// withdrawReadyLinkedMarks could no longer clear
+				// the mark. Hold the span until the candidate
+				// confirms or drops.
+				continue
+			}
 		}
 		startAt, endAt := toolSpanWindow(p.Call.At, p.Result.At)
 		start := agento11y.ToolExecutionStart{
