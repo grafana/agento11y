@@ -1813,6 +1813,97 @@ func TestServer_APITokenMetricsPeriodFilters(t *testing.T) {
 	}
 }
 
+// TestServer_BranchDrilldown checks that all three Sessions endpoints select
+// one workspace and branch before the default row limit.
+func TestServer_BranchDrilldown(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	since := mustParse(t, "2026-05-21T10:00:00Z")
+	write := func(conv, workspace, branch string, at time.Time, tokens int64) {
+		tags := map[string]string{"cwd": workspace}
+		if branch != "" {
+			tags["git.branch"] = branch
+		}
+		writeGen(t, storage, conv, "g", agento11y.Generation{
+			AgentName: "claude-code", StartedAt: at, Tags: tags,
+			Usage: agento11y.TokenUsage{InputTokens: tokens},
+		}, at.Format(time.RFC3339Nano))
+	}
+	write("match", "/repo", "fix/queue", since.Add(time.Minute), 10)
+	write("cased", "/repo", "Fix/Queue", since.Add(2*time.Minute), 20)
+	write("other", "/other", "fix/queue", since.Add(3*time.Minute), 40)
+	write("unknown", "/repo", "", since.Add(4*time.Minute), 7)
+	const newer = conversationListLimit + 1
+	for i := range newer {
+		write("main-"+strconv.Itoa(i), "/repo", "main", since.Add(10*time.Minute+time.Duration(i)*time.Second), 1)
+	}
+	period := "since=2026-05-21T10:00:00Z&before=2026-05-21T11:00:00Z&agent=claude-code&workspace=%2Frepo"
+
+	for _, tc := range []struct {
+		name, query string
+		applied     *string
+		want        []string
+		sessions    int
+		tokens      int64
+	}{
+		{name: "branch", query: "&branch=fix%2Fqueue", applied: new("fix/queue"), want: []string{"match"}, sessions: 1, tokens: 10},
+		{name: "other case", query: "&branch=Fix%2FQueue", applied: new("Fix/Queue"), want: []string{"cased"}, sessions: 1, tokens: 20},
+		{name: "unknown branch", query: "&branch=", applied: new(""), want: []string{"unknown"}, sessions: 1, tokens: 7},
+		{name: "no match", query: "&branch=gone", applied: new("gone"), sessions: 0, tokens: 0},
+		{name: "any branch", sessions: newer + 3, tokens: 10 + 20 + 7 + newer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every filtered response confirms the branch, empty ones included;
+			// an unfiltered one carries no confirmation.
+			assertApplied := func(endpoint string, body []byte) {
+				var payload map[string]any
+				require.NoError(t, json.Unmarshal(body, &payload))
+				got, echoed := payload["applied_branch"]
+				if tc.applied == nil {
+					assert.False(t, echoed, endpoint)
+					return
+				}
+				assert.Equal(t, *tc.applied, got, endpoint)
+			}
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/conversations?"+period+tc.query, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			assertApplied("conversations", rr.Body.Bytes())
+			var list struct {
+				Conversations []ConversationSummary `json:"conversations"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &list))
+			if tc.want != nil || tc.sessions == 0 {
+				assert.Equal(t, tc.want, summaryIDs(list.Conversations))
+			} else {
+				assert.Len(t, list.Conversations, conversationListLimit)
+			}
+
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/conversations?"+period+tc.query, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			assertApplied("metrics", rr.Body.Bytes())
+			var metrics struct {
+				Conversations        []ConversationSummary        `json:"conversations"`
+				MatchedConversations int                          `json:"matched_conversations"`
+				Aggregate            ConversationMetricsAggregate `json:"aggregate"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &metrics))
+			assert.Equal(t, tc.sessions, metrics.MatchedConversations)
+			assert.Equal(t, tc.tokens, metrics.Aggregate.TokenBuckets.FreshInput)
+
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens?"+period+tc.query, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			assertApplied("tokens", rr.Body.Bytes())
+			var tokens struct {
+				Points []TokenUsagePoint `json:"points"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &tokens))
+			assert.Equal(t, tc.tokens, sumFreshInput(tokens.Points))
+		})
+	}
+}
+
 func TestServer_APITokenMetrics_EmptyStorage(t *testing.T) {
 	srv, _ := newTestServer(t)
 	req := newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens", nil)

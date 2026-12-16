@@ -22,6 +22,7 @@ import {
   ESTIMATED_COST_TOOLTIP,
   formatBucketLabel,
   formatCost,
+  formatCostEstimate,
   formatDuration,
   formatInteger,
   formatTokens,
@@ -37,7 +38,14 @@ import {
   useModelPrices,
 } from './formatters';
 import { ACTIVE_PILL_BG, Notice, PANEL_BG, Select, SurfaceCard } from './notices';
-import { conversationPath, conversationsPath, isPlainLeftClick } from './routing';
+import {
+  type AnalyticsResultScope,
+  type BranchSessionFilters,
+  branchSessionsPath,
+  conversationPath,
+  conversationsPath,
+  isPlainLeftClick,
+} from './routing';
 import { agentHosts, Icon, iconBtn, ModelPill } from './shell';
 import type {
   BranchMetricsAggregate,
@@ -97,6 +105,9 @@ export interface AnalyticsViewProps {
   refreshing: boolean;
   onOpenConversation: (c: { id: string }) => void;
   onOpenWorkspace: (path: string) => void;
+  /** Agent and time window of the request that produced the displayed results. */
+  resultScope: AnalyticsResultScope | null;
+  onOpenBranch: (filters: BranchSessionFilters) => void;
   onOpenBucket: (span: TimeSpan) => void;
   now?: number;
   prices?: ModelPrices | null;
@@ -267,15 +278,6 @@ function sumCosts(conversations: readonly ModelUsageSource[], prices: ModelPrice
     priced++;
   }
   return { value: priced > 0 ? total : null, complete };
-}
-
-function formatCostEstimate(estimate: CostEstimate): string {
-  if (estimate.value == null) return '—';
-  if (estimate.complete) return formatCost(estimate.value);
-  if (estimate.value > 0 && estimate.value < 0.01) {
-    return `≥$${estimate.value.toFixed(4).replace(/0+$/, '')}`;
-  }
-  return `≥${formatCost(estimate.value)}`;
 }
 
 function costEstimateTitle(estimate: CostEstimate): string {
@@ -1602,13 +1604,15 @@ function WorkspacesPanel({
 function BranchesPanel({
   rows,
   unit,
+  scope,
   onOpen,
   empty,
   loading,
 }: {
   rows: BranchRow[];
   unit: AnalyticsUnit;
-  onOpen: (path: string) => void;
+  scope: AnalyticsResultScope | null;
+  onOpen: (filters: BranchSessionFilters) => void;
   empty: React.ReactNode;
   loading?: boolean;
 }) {
@@ -1652,19 +1656,24 @@ function BranchesPanel({
             const branchLabel = row.name || '(unknown)';
             const status = mergeStatusIcon(row.mergeStatus);
             const statusKey = loading ? 'loading' : row.mergeStatus || 'unknown';
-            // A pushed branch with no local checkout of its repo has no
-            // workspace to open.
-            const canOpen = !row.repo || row.workspace !== '';
+            const filters: BranchSessionFilters = {
+              kind: 'branch',
+              name: row.name,
+              workspace: row.workspace,
+              agent: scope?.agent ?? null,
+              ...(scope?.since ? { since: scope.since } : {}),
+              ...(scope?.before ? { before: scope.before } : {}),
+            };
             return (
               <a
                 key={branchKey(row.repo, row.workspace, row.name)}
                 data-branch-row={`${row.workspace}::${row.name}`}
                 data-branch-repo={row.repo || undefined}
-                href={canOpen ? conversationsPath(row.workspace) : undefined}
+                href={branchSessionsPath(filters)}
                 onClick={(event) => {
-                  if (!canOpen || !isPlainLeftClick(event)) return;
+                  if (!isPlainLeftClick(event)) return;
                   event.preventDefault();
-                  onOpen(row.workspace);
+                  onOpen(filters);
                 }}
                 style={{
                   display: 'grid',
@@ -2916,7 +2925,8 @@ function AnalyticsContent(props: ResolvedAnalyticsViewProps) {
         <BranchesPanel
           rows={branchRows}
           unit={props.unit}
-          onOpen={props.onOpenWorkspace}
+          scope={props.resultScope}
+          onOpen={props.onOpenBranch}
           empty={empty}
           loading={props.mergeLoading}
         />
