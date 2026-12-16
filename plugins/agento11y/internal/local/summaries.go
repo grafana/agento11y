@@ -435,7 +435,12 @@ type pushTouch struct {
 // latest push recorded without a commit, from a background push or push
 // output that named none, clears the commit: an earlier one can be the branch
 // point rather than what the pull request merged.
+//
+// The values of one tag share its generation's time but are in push order,
+// newest last (see autotag.AppendPushes), so within a tag a later value always
+// wins. laterPush only orders pushes from different records.
 func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
+	inThisTag := map[int]bool{}
 	for v := range strings.FieldsSeq(value) {
 		ref, ok := gitbranch.ParseRef(v)
 		if !ok {
@@ -446,18 +451,21 @@ func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
 		})
 		switch {
 		case i < 0:
+			inThisTag[len(refs)] = true
 			refs = append(refs, sessionPush{Ref: ref, At: at})
-		case laterPush(at, ref.SHA, refs[i].At, refs[i].SHA):
+		case inThisTag[i] || laterPush(at, ref.SHA, refs[i].At, refs[i].SHA):
+			inThisTag[i] = true
 			refs[i].SHA, refs[i].At = ref.SHA, at
 		}
 	}
 	return refs
 }
 
-// laterPush reports whether a push at `at` of commit sha replaces the one at
-// curAt of curSHA. The later push wins. Equal times do not say which came
-// later, so the tie goes to a known commit over none, and otherwise to the
-// greater hash, which keeps the result independent of record and row order.
+// laterPush reports whether a push at `at` of commit sha, from one record,
+// replaces the one at curAt of curSHA, from another. The later push wins.
+// Equal times across records do not say which came later, so the tie goes to
+// a known commit over none, and otherwise to the greater hash, which keeps the
+// result independent of record and row order.
 func laterPush(at time.Time, sha string, curAt time.Time, curSHA string) bool {
 	if !at.Equal(curAt) {
 		return at.After(curAt)

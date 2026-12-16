@@ -245,6 +245,23 @@ func TestAggregateBranchesLatestPushWithoutCommitClearsHead(t *testing.T) {
 	assert.Empty(t, got[0].Head, "the branch point is not what the pull request merged")
 }
 
+func TestAddPushesKeepsPushOrderWithinATag(t *testing.T) {
+	first := strings.Repeat("f", 40)
+	second := strings.Repeat("1", 40)
+	at := mustParse(t, "2026-12-01T10:00:00Z")
+	refs := addPushes(nil, "acme/app:feat@"+first+" acme/app:feat@"+second, at)
+	require.Len(t, refs, 1)
+	assert.Equal(t, second, refs[0].SHA, "the turn's later push wins, though its hash sorts lower")
+
+	refs = addPushes(nil, "acme/app:feat@"+first+" acme/app:feat@", at)
+	require.Len(t, refs, 1)
+	assert.Empty(t, refs[0].SHA, "a later push in the turn without a commit clears the earlier one")
+
+	refs = addPushes(addPushes(nil, "acme/app:feat@"+second, at), "acme/app:feat@"+first+" acme/app:feat@"+second, at)
+	require.Len(t, refs, 1)
+	assert.Equal(t, second, refs[0].SHA, "another record at the same time still keeps its tag's order")
+}
+
 func TestEqualPushTimesKeepACommitWhateverTheOrder(t *testing.T) {
 	sha := strings.Repeat("1", 40)
 	at := mustParse(t, "2026-12-01T10:00:00Z")
