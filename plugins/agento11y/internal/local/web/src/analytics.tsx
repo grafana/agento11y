@@ -22,6 +22,7 @@ import {
   ESTIMATED_COST_TOOLTIP,
   formatBucketLabel,
   formatCost,
+  formatCostEstimate,
   formatDuration,
   formatInteger,
   formatTokens,
@@ -274,15 +275,6 @@ function sumCosts(conversations: readonly ModelUsageSource[], prices: ModelPrice
     priced++;
   }
   return { value: priced > 0 ? total : null, complete };
-}
-
-function formatCostEstimate(estimate: CostEstimate): string {
-  if (estimate.value == null) return '—';
-  if (estimate.complete) return formatCost(estimate.value);
-  if (estimate.value > 0 && estimate.value < 0.01) {
-    return `≥$${estimate.value.toFixed(4).replace(/0+$/, '')}`;
-  }
-  return `≥${formatCost(estimate.value)}`;
 }
 
 function costEstimateTitle(estimate: CostEstimate): string {
