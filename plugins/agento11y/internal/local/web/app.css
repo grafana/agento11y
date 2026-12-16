@@ -107,6 +107,7 @@
       --agent-pill-bg: rgba(204,204,220,0.04);
       --subagent-chip-bg: rgba(204,204,220,0.06);
       --preamble-chip-bg: rgba(204,204,220,0.04);
+      --memory-row-bg: rgba(255,103,29,0.04);
       --settings-icon-bg: rgba(204,204,220,0.06);
       --settings-tab-bg: rgba(24,27,31,0.68);
       --settings-tab-shadow: 0 12px 28px rgba(0,0,0,0.20);
@@ -255,6 +256,7 @@
       --agent-pill-bg: rgba(36,41,46,0.03);
       --subagent-chip-bg: rgba(36,41,46,0.07);
       --preamble-chip-bg: rgba(36,41,46,0.04);
+      --memory-row-bg: rgba(255,103,29,0.05);
       --settings-icon-bg: rgba(36,41,46,0.06);
       --settings-tab-bg: #FFFFFF;
       --settings-tab-shadow: 0 2px 6px rgba(36,41,46,0.10);
@@ -338,6 +340,16 @@
     }
     *, *::before, *::after { box-sizing: border-box; }
     button { font-family: var(--fontFamily); }
+    .memory-count {
+      min-width: 18px;
+      margin-left: 6px;
+      padding: 0 5px;
+      border-radius: 9999px;
+      background: var(--brand-orange);
+      color: #111217;
+      font: 500 10.5px/16px var(--fontFamilyMonospace);
+      text-align: center;
+    }
     input::placeholder { color: var(--placeholder-fg); opacity: 1; }
 
     body {
@@ -1261,7 +1273,18 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .memory-result:has(.memory-save) { border-left: 2px solid var(--brand-orange); }
+    .memory-tool:has(+ .memory-result .memory-save) {
+      border-left-color: var(--brand-orange) !important;
+      background: var(--memory-row-bg) !important;
+    }
     @media (max-width: 760px) {
+      .session-layout { flex-direction: column; }
+      .session-layout > main { width: 100%; padding: 18px 12px !important; }
+      .session-layout > aside { width: 100% !important; max-height: none !important; position: static !important; }
+      .memory-tool { grid-template-columns: 14px minmax(0, 1fr) minmax(0, 2fr) !important; height: auto !important; min-height: 30px; }
+      .memory-tool > :last-child { grid-column: 2 / -1; flex-wrap: wrap; padding-bottom: 5px; }
+      .memory-result { padding-left: 10px !important; }
       .viewer-header {
         --viewer-header-padding: 8px;
         --viewer-header-gap: 8px;

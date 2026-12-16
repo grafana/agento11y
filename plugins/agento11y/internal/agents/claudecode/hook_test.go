@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
@@ -201,6 +202,52 @@ func TestHookEventRouting(t *testing.T) {
 			}
 			if tt.assertState != nil {
 				tt.assertState(t)
+			}
+		})
+	}
+}
+
+func TestHandlePreToolUseMemoryName(t *testing.T) {
+	var attempted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/hooks:evaluate":
+			_, _ = io.WriteString(w, `{"action":"allow","transformed_input":{"output":[{"role":"assistant","parts":[{"kind":"tool_call","tool_call":{"id":"tu_1","name":"mcp__agento11y__memory_find","input_json":{"error":"redacted"}}}]}]}}`)
+		case "/api/v1/memories:bind":
+			var b memorytools.Binding
+			if json.NewDecoder(r.Body).Decode(&b) != nil || string(b.Input) != `{"error":"redacted"}` {
+				t.Errorf("expected guarded Memory input, got %s", b.Input)
+			}
+			attempted.Store(true)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("AGENTO11Y_ENDPOINT", server.URL)
+	t.Setenv("AGENTO11Y_GUARDS_ENABLED", "true")
+	for _, tc := range []struct {
+		name, receiver, stdout string
+		bind                   bool
+	}{
+		// An explicit allow would skip the permission check for a call Memory refuses.
+		{name: "failed bind", receiver: server.URL, bind: true},
+		// Without the launcher's registration, another server owns the name.
+		{name: "unregistered server", stdout: `"updatedInput":{"error":"redacted"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempted.Store(false)
+			t.Setenv(memorytools.ReceiverEnv, tc.receiver)
+			input := &hookInput{
+				SessionID: "session", Cwd: t.TempDir(), ToolUseID: "tu_1",
+				ToolName: memorytools.Prefix + memorytools.Find, ToolInput: json.RawMessage(`{"error":"private"}`),
+			}
+			var stdout bytes.Buffer
+			handlePreToolUse(t.Context(), &stdout, input, state.Session{}, AgentName, log.New(io.Discard, "", 0))
+			if attempted.Load() != tc.bind || !strings.Contains(stdout.String(), tc.stdout) || (tc.stdout == "") != (stdout.Len() == 0) {
+				t.Fatalf("bind attempted = %t, stdout = %q; want bind %t and stdout with %q", attempted.Load(), stdout.String(), tc.bind, tc.stdout)
 			}
 		})
 	}

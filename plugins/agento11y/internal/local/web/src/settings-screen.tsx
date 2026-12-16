@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { markdownURL } from './detail';
 import { formatInteger } from './formatters';
 import { ReplayError, type ReplaySave } from './guard-replay-state';
@@ -530,15 +530,19 @@ interface ToggleProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   label?: string;
+  describedBy?: string;
+  disabled?: boolean;
 }
 
-function Toggle({ checked, onChange, label }: ToggleProps) {
+function Toggle({ checked, onChange, label, describedBy, disabled }: ToggleProps) {
   return (
     <button
       type="button"
       role="switch"
       aria-label={label}
+      aria-describedby={describedBy}
       aria-checked={checked}
+      disabled={disabled}
       onClick={() => onChange(!checked)}
       style={{
         position: 'relative',
@@ -546,7 +550,8 @@ function Toggle({ checked, onChange, label }: ToggleProps) {
         height: 22,
         borderRadius: 9999,
         border: 'none',
-        cursor: 'pointer',
+        cursor: disabled ? 'not-allowed' : 'pointer',
+        opacity: disabled ? 0.6 : 1,
         padding: 0,
         flexShrink: 0,
         background: checked ? 'var(--primary-main)' : 'var(--toggle-off-bg)',
@@ -645,22 +650,25 @@ function PrimaryButton({ onClick, children, disabled }: ButtonProps) {
   );
 }
 
-function GhostButton({ onClick, children }: ButtonProps) {
+function GhostButton({ onClick, children, disabled }: ButtonProps) {
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onClick}
-      onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--action-hover)')}
+      onMouseEnter={(e) => {
+        if (!disabled) e.currentTarget.style.background = 'var(--action-hover)';
+      }}
       onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
       style={{
         height: 32,
         padding: '0 14px',
         background: 'transparent',
         border: '1px solid var(--secondary-border)',
-        color: 'var(--fg1)',
+        color: disabled ? 'var(--fg3)' : 'var(--fg1)',
         borderRadius: 2,
         fontSize: 13,
-        cursor: 'pointer',
+        cursor: disabled ? 'not-allowed' : 'pointer',
       }}
     >
       {children}
@@ -727,13 +735,14 @@ function SectionLabel({ children }: SectionLabelProps) {
 interface SettingRowProps {
   label: ReactNode;
   help?: ReactNode;
+  helpWidth?: CSSProperties['maxWidth'];
   children?: ReactNode;
   full?: boolean;
 }
 
 // SettingRow is one label/help + control line inside a card. `full` stacks
 // the control under the label for wide controls (the tags editor).
-function SettingRow({ label, help, children, full }: SettingRowProps) {
+function SettingRow({ label, help, helpWidth = 460, children, full }: SettingRowProps) {
   const left = (
     <div style={{ minWidth: 0 }}>
       <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--fg1)' }}>{label}</div>
@@ -743,7 +752,7 @@ function SettingRow({ label, help, children, full }: SettingRowProps) {
             fontSize: 12,
             lineHeight: 1.5,
             color: 'var(--fg3)',
-            maxWidth: 460,
+            maxWidth: helpWidth,
             marginTop: 4,
           }}
         >
@@ -780,6 +789,17 @@ function SettingRow({ label, help, children, full }: SettingRowProps) {
       <div style={{ flexShrink: 0 }}>{children}</div>
     </div>
   );
+}
+
+// A PATCH or poll can change Memory while the preview shows unsaved edits.
+// Keep those lines until the debounced preview of the updated form arrives.
+function previewWithMemory(draft: string, saved: string): string {
+  for (const key of [/^AGENTO11Y_LABS_MEMORY=.*$/m, /^AGENTO11Y_LABS_MEMORY_AUTO_APPROVE=.*$/m]) {
+    const line = saved.match(key)?.[0];
+    if (!line || !key.test(draft)) return saved;
+    draft = draft.replace(key, line);
+  }
+  return draft;
 }
 
 interface PreviewBodyProps {
@@ -831,9 +851,10 @@ interface UnsavedBarProps {
   onReset: () => void;
   onSave: () => void;
   disabled: boolean;
+  saveBlocked: boolean;
 }
 
-function UnsavedBar({ onReset, onSave, disabled }: UnsavedBarProps) {
+function UnsavedBar({ onReset, onSave, disabled, saveBlocked }: UnsavedBarProps) {
   return (
     <div
       style={{
@@ -873,7 +894,7 @@ function UnsavedBar({ onReset, onSave, disabled }: UnsavedBarProps) {
         <GhostButton onClick={onReset} disabled={disabled}>
           Reset
         </GhostButton>
-        <PrimaryButton onClick={onSave} disabled={disabled}>
+        <PrimaryButton onClick={onSave} disabled={disabled || saveBlocked}>
           Save to config.env
         </PrimaryButton>
       </div>
@@ -1118,6 +1139,7 @@ interface ToastProps {
 function Toast({ message }: ToastProps) {
   return (
     <div
+      role="status"
       style={{
         position: 'fixed',
         top: 60,
@@ -1172,6 +1194,7 @@ const SETTINGS_TABS: SettingsTab[] = [
     icon: 'clock',
     desc: 'Import past sessions',
   },
+  { id: 'labs', label: 'Labs', icon: 'flask', desc: 'Experimental features' },
 ];
 export const SETTINGS_TAB_IDS = new Set(SETTINGS_TABS.map((t) => t.id));
 
@@ -3101,8 +3124,115 @@ function HistoryImportStatus({ run }: HistoryImportStatusProps) {
   );
 }
 
+type MemoryPatch = { memory: boolean } | { memoryAutoApprove: boolean };
+
+interface SettingsLabsTabProps {
+  enabled: boolean;
+  autoApprove: boolean;
+  counts?: { pending: number; saved: number } | null;
+  stale: boolean;
+  disabled: boolean;
+  onMemory: (enabled: boolean) => void;
+  onAutoApprove: (enabled: boolean) => void;
+}
+
+function SettingsLabsTab({
+  enabled,
+  autoApprove,
+  counts,
+  stale,
+  disabled,
+  onMemory,
+  onAutoApprove,
+}: SettingsLabsTabProps) {
+  const status = stale ? (
+    <span style={{ color: 'var(--warning-text)' }}>
+      Could not refresh config.env. Last known setting: {enabled ? 'On' : 'Off'}.
+    </span>
+  ) : enabled ? (
+    <>
+      <span style={{ color: 'var(--success-text)' }}>On</span>
+      {counts ? (
+        <>
+          <span>{formatInteger(counts.saved)} saved</span>
+          <span>{formatInteger(counts.pending)} pending review</span>
+        </>
+      ) : (
+        <span>Counts unavailable</span>
+      )}
+    </>
+  ) : (
+    <>
+      <span>Stored on this machine</span>
+      <span>Memories expire after 90 days</span>
+      <span>No setup for agents started with agento11y</span>
+    </>
+  );
+  return (
+    <>
+      <div style={{ marginBottom: 16, fontSize: 13, color: 'var(--fg2)' }}>
+        Experiments are early features that can change or go away between releases. Each one is off until you turn it
+        on.
+      </div>
+      <SettingsCard>
+        <SectionLabel>Experiments</SectionLabel>
+        <SettingRow
+          label="Memory"
+          helpWidth="none"
+          help={
+            <>
+              <div style={{ maxWidth: 520, color: 'var(--fg2)' }}>
+                Agents can retrieve saved fixes in the same directory or its subdirectories. Agents send retrieved fixes
+                to their model providers, even in Local only mode.
+              </div>
+              <div
+                aria-live="polite"
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '4px 14px',
+                  color: 'var(--fg2)',
+                  marginTop: 8,
+                  fontFamily: 'var(--fontFamilyMonospace)',
+                  fontSize: 11,
+                }}
+              >
+                {status}
+              </div>
+            </>
+          }
+        >
+          <Toggle label="Memory" checked={enabled} disabled={disabled} onChange={onMemory} />
+        </SettingRow>
+        {enabled && (
+          <SettingRow
+            label="Auto-approve suggestions"
+            helpWidth={520}
+            help={
+              <span id="memory-auto-approve-help" style={{ color: 'var(--fg2)' }}>
+                Save new suggestions without review in all local projects. Pending suggestions still need your approval.
+                Turning off Memory also turns off auto-approval.
+              </span>
+            }
+          >
+            <Toggle
+              label="Auto-approve suggestions"
+              describedBy="memory-auto-approve-help"
+              checked={autoApprove}
+              disabled={disabled || stale}
+              onChange={onAutoApprove}
+            />
+          </SettingRow>
+        )}
+      </SettingsCard>
+      <div style={{ fontSize: 12, color: 'var(--fg2)' }}>New experiments are added to this list as they ship.</div>
+    </>
+  );
+}
+
 interface SettingsTabPanelsProps {
   activeSettingsTab: string;
+  labs: SettingsLabsTabProps;
   form: Settings;
   set: (patch: Partial<Settings>) => void;
   savedEndpoint: string;
@@ -3126,6 +3256,7 @@ interface SettingsTabPanelsProps {
 
 function SettingsTabPanels({
   activeSettingsTab,
+  labs,
   form,
   set,
   savedEndpoint,
@@ -3177,8 +3308,31 @@ function SettingsTabPanels({
         />
       )}
       {activeSettingsTab === 'history' && <SettingsHistoryTab history={history} />}
+      {activeSettingsTab === 'labs' && <SettingsLabsTab {...labs} />}
     </>
   );
+}
+
+const connectionKeys = [
+  'endpoint',
+  'tenantId',
+  'otlpEndpoint',
+  'token',
+  'tokenCleared',
+  'tokenSet',
+  'otlpHeaders',
+  'otlpHeadersCleared',
+  'otlpHeadersSet',
+] as const;
+
+type ConnectionFields = Pick<Settings, (typeof connectionKeys)[number]>;
+
+function connectionFields(settings: Settings): ConnectionFields {
+  return Object.fromEntries(connectionKeys.map((key) => [key, settings[key]])) as ConnectionFields;
+}
+
+function editsConnection(patch: Partial<Settings>): boolean {
+  return connectionKeys.some((key) => Object.hasOwn(patch, key));
 }
 
 interface SettingsSecurityViewProps {
@@ -3190,6 +3344,7 @@ interface SettingsSecurityViewProps {
   history: HistoryImport;
   config: ConfigResponse | null;
   configError: string | null;
+  memoryCounts?: SettingsLabsTabProps['counts'];
   activeSettingsTab: string;
   onSelectTab: (tab: string) => void;
   onConfig: (config: ConfigResponse) => void;
@@ -3229,14 +3384,22 @@ function SettingsSecurityContent({
   history,
   config,
   configError,
+  memoryCounts,
   activeSettingsTab,
   onSelectTab,
   onConfig,
   onConfigWriteStart,
   onThemePreview,
 }: SettingsSecurityViewProps & { onReplaySave: (status: ReplaySave) => void }) {
-  const [form, setForm] = useState<Settings | null>(null);
+  const [fields, setFields] = useState<Settings | null>(null);
   const [saved, setSaved] = useState<Settings | null>(null);
+  // A refresh can replace the whole stack while a token edit is pending.
+  // Keep the credentials and their destination in one draft.
+  const [connection, setConnection] = useState<{ base: ConnectionFields; draft: ConnectionFields } | null>(null);
+  const form = useMemo(
+    () => (fields && connection ? { ...fields, ...connection.draft } : fields),
+    [fields, connection],
+  );
   const [preview, setPreview] = useState('');
   const [path, setPath] = useState('~/.config/agento11y/config.env');
   const [error, setError] = useState<string | null>(null);
@@ -3263,19 +3426,27 @@ function SettingsSecurityContent({
     finishConfigWrite.current = null;
     if (mounted.current) setWriting(false);
   }, []);
+  const adoptSettings = useCallback(
+    (settings: Settings, owned?: Partial<Settings>) => {
+      // A partial write must preserve edits made while the request was in flight.
+      setFields((draft) => ({
+        ...cloneSettings(settings),
+        ...(owned ? pendingEdits(draft, saved, owned) : null),
+      }));
+      setSaved(cloneSettings(settings));
+      if (!owned || editsConnection(owned)) setConnection(null);
+    },
+    [saved],
+  );
   const adoptGuardConfig = useCallback(
     (body: ConfigResponse, ownsGuards: boolean) => {
       seenConfig.current = body;
       guardsRefresh.current = null;
-      setForm((f) => ({
-        ...cloneSettings(body.settings),
-        ...pendingEdits(f, saved, ownsGuards ? { guards: body.settings.guards } : {}),
-      }));
-      setSaved(cloneSettings(body.settings));
+      adoptSettings(body.settings, ownsGuards ? { guards: body.settings.guards } : {});
       setGuardsEnabledPending(null);
       setGuardsError(null);
     },
-    [saved],
+    [adoptSettings],
   );
 
   useEffect(() => {
@@ -3325,8 +3496,8 @@ function SettingsSecurityContent({
   // `agento11y login`, a second tab or a hand edit can add a connection under
   // an open panel, and this view chooses between the connect flow and the
   // connected panel from `saved`. An unsaved edit wins over the poll, so
-  // typed input is never discarded. Untouched guards still track polls when
-  // other fields have pending edits.
+  // typed input is never discarded. Memory is never staged, so it always
+  // tracks polls, as do untouched guards.
   useEffect(() => {
     if (!config || seenConfig.current === config) return;
     const refresh = guardsRefresh.current;
@@ -3344,26 +3515,35 @@ function SettingsSecurityContent({
     if (writing) return;
     seenConfig.current = config;
     if (form && !sameSettings(form, saved)) {
-      if (form.guards === saved?.guards) {
-        setForm({ ...form, guards: config.settings.guards });
+      const { memory, memoryAutoApprove, guards, tokenSet, otlpHeadersSet } = config.settings;
+      const labs = { memory, memoryAutoApprove };
+      if ((form.memory !== memory || form.memoryAutoApprove !== memoryAutoApprove) && config.preview) {
+        setPreview((draft) => previewWithMemory(draft, config.preview));
       }
-      setSaved((s) => (s ? { ...s, guards: config.settings.guards } : s));
+      // A forwarding mode change keeps the credentials on disk. It must keep their destination too.
+      const storedConnection =
+        tokenSet || otlpHeadersSet || saved?.tokenSet || saved?.otlpHeadersSet
+          ? connectionFields(config.settings)
+          : null;
+      setFields((f) =>
+        f ? { ...f, ...storedConnection, ...labs, guards: f.guards === saved?.guards ? guards : f.guards } : f,
+      );
+      setSaved((s) => (s ? { ...s, ...storedConnection, ...labs, guards } : s));
     } else {
-      setForm(cloneSettings(config.settings));
-      setSaved(cloneSettings(config.settings));
+      adoptSettings(config.settings);
       setPreview(config.preview || '');
       if (config.path) setPath(config.path);
     }
     setGuardsEnabledPending(null);
     setGuardsError(null);
-  }, [config, form, saved, writing, adoptGuardConfig, finishWrite]);
+  }, [config, form, saved, writing, adoptGuardConfig, adoptSettings, finishWrite]);
 
   // Live preview: the daemon renders exactly what it would write, so the
   // panel never drifts from the file. Debounced to coalesce keystrokes.
   // Each run aborts the prior in-flight request and ignores its result, so
   // a slow older response can never overwrite a newer one.
   useEffect(() => {
-    if (!form || activeSection !== 'settings') return;
+    if (!form || activeSection !== 'settings' || writing) return;
     let ignore = false;
     const controller = new AbortController();
     const t = setTimeout(() => {
@@ -3384,7 +3564,7 @@ function SettingsSecurityContent({
       controller.abort();
       clearTimeout(t);
     };
-  }, [form, activeSection]);
+  }, [form, activeSection, writing]);
 
   const dirty = !!form && !sameSettings(form, saved);
   const previewTheme = dirty && form ? form.theme : null;
@@ -3427,8 +3607,29 @@ function SettingsSecurityContent({
 
   // Past the early return above `form` is set, and `saved` is set with it:
   // the two are only ever assigned together.
-  const set = (patch: Partial<Settings>) => setForm((f) => (f ? { ...f, ...patch } : f));
+  const set = (patch: Partial<Settings>) => {
+    if (editsConnection(patch)) {
+      setConnection((edit) => {
+        const base = edit?.base ?? connectionFields(form);
+        const draft = { ...(edit?.draft ?? base), ...patch };
+        return connectionKeys.some((key) => draft[key] !== base[key]) ? { base, draft } : null;
+      });
+    } else {
+      setFields((f) => (f ? { ...f, ...patch } : f));
+    }
+  };
   const writesBlocked = writing || guardsEnabledPending !== null;
+  const connectionConflict = !!(
+    connection &&
+    config &&
+    connectionKeys.some((key) => connection.base[key] !== config.settings[key])
+  );
+  const discardConnectionEdits = () => {
+    if (!config || writesBlocked) return;
+    adoptSettings(config.settings, connectionFields(config.settings));
+    setConfirmSaveFull(false);
+    onSelectTab('cloud');
+  };
   // The Local Guards switch writes AGENTO11Y_GUARDS_ENABLED immediately. Keep
   // the Cloud fail-mode field in step so a later Save does not overwrite it,
   // and so the form does not look dirty from this toggle alone.
@@ -3520,7 +3721,7 @@ function SettingsSecurityContent({
   // last good response.
   const liveConfig = configError ? null : config;
   const setTag = (i: number, patch: Partial<Tag>) =>
-    setForm((f) =>
+    setFields((f) =>
       f
         ? {
             ...f,
@@ -3528,31 +3729,32 @@ function SettingsSecurityContent({
           }
         : f,
     );
-  const addTag = () => setForm((f) => (f ? { ...f, tags: [...f.tags, { key: '', value: '' }] } : f));
-  const removeTag = (i: number) => setForm((f) => (f ? { ...f, tags: f.tags.filter((_, j) => j !== i) } : f));
+  const addTag = () => setFields((f) => (f ? { ...f, tags: [...f.tags, { key: '', value: '' }] } : f));
+  const removeTag = (i: number) => setFields((f) => (f ? { ...f, tags: f.tags.filter((_, j) => j !== i) } : f));
   const reset = () => {
     if (writingRef.current || guardsEnabledPending !== null) return;
     // A dirty form deliberately ignores hydration from config polls, but
     // Reset means "adopt what is saved now", not the snapshot from when the
     // edit began.
     const latest = config?.settings || (saved as Settings);
-    setForm(cloneSettings(latest));
-    setSaved(cloneSettings(latest));
+    adoptSettings(latest);
+    setConfirmSaveFull(false);
     if (config && typeof config.preview === 'string') setPreview(config.preview);
     if (config?.path) setPath(config.path);
   };
 
-  // persist writes a whole settings object and adopts the response as both
-  // the form and the saved snapshot, so the unsaved-changes bar stays down.
-  // Connect, Disconnect and the forwarding mode switch each write through it
-  // instead of raising that bar for a choice the user already made.
-  const persist = (next: Settings, msg: string) => {
+  // Memory shares the write lock and config poll sequencing with Save, but
+  // its PATCH never sends the rest of the form, even the saved snapshot.
+  const persist = (update: { settings: Settings } | MemoryPatch, msg: string, patch?: Partial<Settings>) => {
     if (writingRef.current || guardsEnabledPending !== null) return Promise.resolve();
-    // Every write path shares this check, including Save without a modal.
+    const next = 'settings' in update ? update.settings : null;
+    const owned = 'settings' in update ? patch : update;
+    if (connectionConflict && (!owned || editsConnection(owned))) return Promise.resolve();
+    // Every full write shares this check, including Save without a modal.
     // Compare with the latest managed keys, not the dirty form's saved snapshot:
     // a poll may reveal a key another client added while the form was dirty.
     // Keeping full capture while turning local forwarding off is narrowing.
-    if (next.capture === 'full' && (next.localForward || saved?.capture !== 'full')) {
+    if (next?.capture === 'full' && (next.localForward || saved?.capture !== 'full')) {
       const recipientError = fullContentRecipientError(
         next,
         liveConfig?.settings,
@@ -3566,13 +3768,14 @@ function SettingsSecurityContent({
     writingRef.current = true;
     setWriting(true);
     setError(null);
+    setToast(null);
     const controller = new AbortController();
     writeController.current = controller;
     finishConfigWrite.current = onConfigWriteStart?.() || null;
     return fetch('/api/v1/config', {
-      method: 'PUT',
+      method: next ? 'PUT' : 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ settings: next }),
+      body: JSON.stringify(update),
       signal: controller.signal,
     })
       .then((r) =>
@@ -3582,10 +3785,17 @@ function SettingsSecurityContent({
       )
       .then((body) => {
         if (!mounted.current || controller.signal.aborted) return;
+        if (
+          ('memory' in update && body?.settings?.memory !== update.memory) ||
+          ('memoryAutoApprove' in update && body?.settings?.memoryAutoApprove !== update.memoryAutoApprove)
+        ) {
+          throw new Error('Could not confirm the Memory setting. Try again.');
+        }
         seenConfig.current = body;
-        setForm(cloneSettings(body.settings));
-        setSaved(cloneSettings(body.settings));
-        if (typeof body.preview === 'string') setPreview(body.preview);
+        adoptSettings(body.settings, owned);
+        if (typeof body.preview === 'string') {
+          setPreview((draft) => (!next && dirty ? previewWithMemory(draft, body.preview) : body.preview));
+        }
         onConfig(body);
         showToast(msg);
       })
@@ -3614,7 +3824,7 @@ function SettingsSecurityContent({
       setConfirmSaveFull(true);
       return;
     }
-    persist(form, 'Settings saved to config.env.');
+    persist({ settings: form }, 'Settings saved to config.env.');
   };
 
   // oneClickWrite is how the Cloud controls write: the patch goes on top of
@@ -3625,13 +3835,8 @@ function SettingsSecurityContent({
   //
   // Whatever was being edited, minus the fields the patch owns, is put back
   // on top of the response, so it stays pending in the unsaved-changes bar.
-  const oneClickWrite = (patch: Partial<Settings>, msg: string) => {
-    if (writingRef.current || guardsEnabledPending !== null) return Promise.resolve();
-    const pending = pendingEdits(form, saved, patch);
-    return persist({ ...(saved as Settings), ...patch }, msg).then(() => {
-      if (mounted.current && pending) setForm((f) => (f ? { ...f, ...pending } : f));
-    });
-  };
+  const oneClickWrite = (patch: Partial<Settings>, msg: string) =>
+    persist({ settings: { ...(saved as Settings), ...patch } }, msg, patch);
 
   // connect writes every value the pasted block carried, plus the mode picked
   // in step 3, in one request. The pasted CONTENT_CAPTURE_MODE is not read:
@@ -3730,6 +3935,25 @@ function SettingsSecurityContent({
     <PageShell maxWidth={1400} style={pageStyle}>
       <SettingsHero dirty={dirty} path={path} />
 
+      {connectionConflict && config && (
+        <div role="alert" style={{ marginBottom: 16 }}>
+          <Notice kind="warning" title="The saved Cloud connection changed">
+            <div style={{ overflowWrap: 'anywhere' }}>
+              Saved endpoint: <Mono>{config.settings.endpoint || 'none'}</Mono>. Tenant:{' '}
+              <Mono>{config.settings.tenantId || 'none'}</Mono>. OTLP endpoint:{' '}
+              <Mono>{config.settings.otlpEndpoint || 'none'}</Mono>.
+            </div>
+            <p>
+              Save is paused to avoid sending credentials to the wrong stack. Using the saved connection discards only
+              your connection edits. Review the destination before entering credentials again.
+            </p>
+            <GhostButton onClick={discardConnectionEdits} disabled={writesBlocked}>
+              Use saved connection
+            </GhostButton>
+          </Notice>
+        </div>
+      )}
+
       {guardsEnabledPending !== null && guardsError && (
         <div style={{ marginBottom: 16 }}>
           <Notice kind="error" title="Couldn't refresh settings">
@@ -3739,7 +3963,7 @@ function SettingsSecurityContent({
       )}
 
       {error && (
-        <div style={{ marginBottom: 16 }}>
+        <div role="alert" style={{ marginBottom: 16 }}>
           <Notice kind="error" title="Couldn't save settings">
             {error}
           </Notice>
@@ -3755,9 +3979,26 @@ function SettingsSecurityContent({
         }}
       >
         <div style={{ flex: '999 1 560px', minWidth: 0 }}>
-          <SettingsTabRail tabs={SETTINGS_TABS} active={activeSettingsTab} onChange={onSelectTab} />
+          <SettingsTabRail
+            tabs={config?.labs ? SETTINGS_TABS : SETTINGS_TABS.filter((tab) => tab.id !== 'labs')}
+            active={activeSettingsTab}
+            onChange={onSelectTab}
+          />
           <SettingsTabPanels
             activeSettingsTab={activeSettingsTab}
+            labs={{
+              enabled: form.memory === true,
+              autoApprove: form.memoryAutoApprove === true,
+              counts: memoryCounts,
+              stale: !!configError,
+              disabled: writesBlocked,
+              onMemory: (memory) => persist({ memory }, `Memory turned ${memory ? 'on' : 'off'}. Saved to config.env.`),
+              onAutoApprove: (memoryAutoApprove) =>
+                persist(
+                  { memoryAutoApprove },
+                  `Auto-approval turned ${memoryAutoApprove ? 'on' : 'off'}. Saved to config.env.`,
+                ),
+            }}
             form={form}
             set={set}
             savedEndpoint={(saved as Settings).endpoint}
@@ -3783,7 +4024,7 @@ function SettingsSecurityContent({
         <SettingsPreviewPanel path={path} preview={preview} onCopy={copy} />
       </div>
 
-      {confirmSaveFull && (
+      {confirmSaveFull && !connectionConflict && (
         <ConfirmFullContentModal
           endpoint={form.endpoint}
           otlpEndpoint={form.otlpEndpoint}
@@ -3795,11 +4036,11 @@ function SettingsSecurityContent({
           onCancel={() => setConfirmSaveFull(false)}
           onConfirm={() => {
             setConfirmSaveFull(false);
-            persist(form, 'Settings saved to config.env.');
+            persist({ settings: form }, 'Settings saved to config.env.');
           }}
         />
       )}
-      {dirty && <UnsavedBar onReset={reset} onSave={save} disabled={writesBlocked} />}
+      {dirty && <UnsavedBar onReset={reset} onSave={save} disabled={writesBlocked} saveBlocked={connectionConflict} />}
       {toast && <Toast message={toast} />}
     </PageShell>
   );

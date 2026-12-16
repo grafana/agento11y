@@ -566,6 +566,7 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 	// spawned this daemon waits 5 seconds for that file, and stamping a large
 	// store takes longer. On the way out the pass stops at the next file, so
 	// waiting for it costs one file scan.
+	srv.background.Go(srv.scheduleMemoryCleanup)
 	srv.background.Go(func() {
 		storage.PruneGuardLog(time.Now().UTC(), guardLogRetention)
 		repairStoreOnStartup(srv.ctx, storage, srv.hub)

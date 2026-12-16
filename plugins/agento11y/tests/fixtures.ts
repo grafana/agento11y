@@ -1,3 +1,4 @@
+import type { MemoryList, MemoryNote, MemorySource } from '../internal/local/web/src/memory-api';
 import type {
   ConversationDetail,
   ConversationMetricsAggregate,
@@ -12,6 +13,7 @@ import type {
   GuardRuleRow,
   GuardSessionGroup,
   GuardTotals,
+  Tag,
   TokenBuckets,
 } from '../internal/local/web/src/types';
 
@@ -55,6 +57,199 @@ export function metricsResponse(overrides: Partial<ConversationMetricsResponse> 
     matched_conversations: 0,
     ...overrides,
   };
+}
+
+// ---------- Memory ----------
+
+function memoryList(notes: MemoryNote[]): MemoryList {
+  const pending = notes.filter((note) => note.status === 'pending').length;
+  return { notes, pending, saved: notes.length - pending, path: '/home/dev/.local/state/agento11y/memory.json' };
+}
+
+// The handover's six notes plus five more for Show all. Anchor the ages at
+// fixture creation so the GraphQL fix stays in its final week.
+export function memoryFixture(): MemoryList {
+  const now = Date.now();
+  const day = 86_400_000;
+  const billing = '/home/dev/projects/billing';
+  const storefront = '/home/dev/projects/storefront';
+  const api = '/home/dev/projects/api';
+  function source(agent: string, conversation: string, daysAgo: number, call = `call_${conversation}`): MemorySource {
+    return {
+      agent,
+      conversation_id: conversation,
+      generation_id: `gen_${conversation}`,
+      tool_call_id: call,
+      at: new Date(now - daysAgo * day).toISOString(),
+    };
+  }
+  function note(
+    id: string,
+    directory: string,
+    origin: MemorySource,
+    problem: string,
+    fix: string,
+    kind: 'pending' | 'approved' | 'manual' = 'manual',
+    retrievals?: MemorySource[],
+  ): MemoryNote {
+    return {
+      id,
+      directory,
+      problem,
+      fix,
+      source: origin,
+      kind: kind === 'manual' ? 'manual_save' : 'agent_proposal',
+      status: kind === 'pending' ? 'pending' : 'saved',
+      revision: kind === 'approved' ? 2 : 1,
+      created_at: origin.at,
+      updated_at: origin.at,
+      approved_at: kind === 'pending' ? undefined : origin.at,
+      expires_at: new Date(Date.parse(origin.at) + 90 * day).toISOString(),
+      retrievals,
+    };
+  }
+  return memoryList([
+    note(
+      'mem_01',
+      billing,
+      source('claude-code', 'conv_billing_itest', 2 / 24),
+      'Integration tests time out on port 5432',
+      'Stop the leftover Postgres container with `docker compose -p billing-test down`, then rerun `make itest`.',
+      'pending',
+    ),
+    note(
+      'mem_02',
+      storefront,
+      { ...source('codex', 'conv_storefront_pw', 1), generation_id: undefined },
+      'E2E tests fail: browser executable not found',
+      'After a Playwright version bump, run `pnpm exec playwright install chromium`, then rerun `pnpm test:e2e`.',
+      'pending',
+    ),
+    note(
+      'mem_03',
+      billing,
+      source('claude-code', 'conv_billing_seal', 3, 'call_reseal_01'),
+      'Build fails with E217 seal mismatch',
+      'Regenerate the fixture seal using `ACME_RESEAL=1 tools/acme-check`, then rerun the CI checks.',
+      'manual',
+      [source('codex', 'conv_billing_vat', 1, 'call_find_01')],
+    ),
+    note(
+      'mem_04',
+      storefront,
+      source('claude-code', 'conv_storefront_sb', 12),
+      'Storybook build runs out of memory',
+      'Set `NODE_OPTIONS=--max-old-space-size=4096` before running `pnpm build-storybook`.',
+      'approved',
+      [
+        source('claude-code', 'conv_sb_build', 8),
+        source('codex', 'conv_sb_test', 5),
+        source('claude-code', 'conv_sb_ci', 2),
+      ],
+    ),
+    note(
+      'mem_05',
+      billing,
+      source('codex', 'conv_billing_db', 21),
+      'Migrations fail: role "billing_app" does not exist',
+      'On a fresh database, run `make db-roles` once, then `make migrate`.',
+      'approved',
+    ),
+    note(
+      'mem_06',
+      storefront,
+      source('codex', 'conv_storefront_gql', 84, 'call_codegen_01'),
+      'Lint fails on generated GraphQL types',
+      'Run `pnpm codegen` before `pnpm lint`. The generated files are not committed.',
+      'manual',
+      [source('claude-code', 'conv_storefront_lint', 5)],
+    ),
+    note(
+      'mem_07',
+      billing,
+      source('codex', 'conv_billing_clock', 24),
+      'Invoice dates drift on CI',
+      'Run the suite with `TZ=UTC`.',
+    ),
+    note(
+      'mem_08',
+      storefront,
+      source('codex', 'conv_fonts', 35),
+      'Missing fonts in snapshots',
+      'Build the font assets first.',
+    ),
+    note('mem_09', api, source('claude-code', 'conv_openapi', 36), 'Client schema is stale', 'Run `make openapi`.'),
+    note('mem_10', api, source('codex', 'conv_rpc', 40), 'RPC stubs are missing', 'Run `make proto`.'),
+    note(
+      'mem_11',
+      api,
+      source('claude-code', 'conv_port', 45),
+      'Local port is busy',
+      'Use `PORT=8081` for the preview.',
+    ),
+  ]);
+}
+
+// Shared App endpoints. Tests can change the receiver between polls or
+// supply specific write, lookup and conversation responses via handle.
+export function memoryReceiver(handle?: (path: string, init: RequestInit) => Response | Promise<Response> | undefined) {
+  const receiver = {
+    labs: true,
+    enabled: true,
+    autoApprove: false,
+    notes: memoryFixture().notes,
+    tags: [{ key: 'team', value: 'billing' }],
+    handle,
+    async fetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+      const { pathname } = new URL(String(input), 'http://local');
+      const custom = receiver.handle?.(pathname, init);
+      if (custom) return custom;
+      const preview = (tags: Tag[]) =>
+        `AGENTO11Y_TAGS=${tags.map(({ key, value }) => `${key}=${value}`).join(',')}\nAGENTO11Y_LABS_MEMORY=${receiver.enabled}\nAGENTO11Y_LABS_MEMORY_AUTO_APPROVE=${receiver.autoApprove}\n`;
+      switch (pathname) {
+        case '/api/v1/config:preview':
+          return Response.json({ preview: preview(JSON.parse(String(init.body)).settings.tags) });
+        case '/api/v1/config':
+          if (init.method === 'PATCH') {
+            const { memory, memoryAutoApprove } = JSON.parse(String(init.body));
+            if (typeof memory === 'boolean') receiver.enabled = memory;
+            if (!receiver.enabled) receiver.autoApprove = false;
+            else if (typeof memoryAutoApprove === 'boolean') receiver.autoApprove = memoryAutoApprove;
+          }
+          if (init.method === 'PUT') receiver.tags = JSON.parse(String(init.body)).settings.tags;
+          return Response.json({
+            settings: {
+              theme: 'dark',
+              guards: 'off',
+              capture: 'metadata_only',
+              tags: receiver.tags,
+              memory: receiver.enabled,
+              memoryAutoApprove: receiver.autoApprove,
+            },
+            forwardStatus: { enabled: false, mode: 'off', generations: false, hooks: false, otlp: false },
+            preview: preview(receiver.tags),
+            path: '/tmp/config.env',
+            labs: receiver.labs,
+          });
+        case '/api/v1/memories':
+          if (!receiver.labs || !receiver.enabled) return new Response('memory unavailable', { status: 503 });
+          if (!init.method || init.method === 'GET') return Response.json(memoryList(receiver.notes));
+          break;
+        case '/api/v1/conversations':
+          return Response.json({ conversations: [], total_conversations: 0 });
+        case '/api/v1/metrics/conversations':
+          return Response.json(metricsResponse());
+        case '/api/v1/metrics/tokens':
+          return Response.json({ interval_seconds: 10, points: [] });
+        case '/api/v1/history/agents':
+          return Response.json({ agents: [] });
+        case '/api/v1/history/offer':
+          return Response.json({ offers: [] });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  };
+  return receiver;
 }
 
 // ---------- guard activity ----------

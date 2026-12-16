@@ -215,9 +215,7 @@ rules in the Reference.
 | Google Antigravity | `agento11y agy` (desktop only: `agento11y agy install`) | global hooks in `~/.gemini/config/hooks.json` for the CLI and desktop app; guards; CLI history import; reopen the app after install |
 | Kiro CLI 3 (experimental) | `agento11y kiro -- chat` | current workspace hooks; prompts/tools only, no assistant text, model usage, cost, or guards |
 
-After the first `agento11y codex` launch, open `/hooks` inside Codex and trust
-the agento11y hooks. Codex does not export turns until the user completes this
-manual step, and doctor cannot detect whether they did.
+After the first `agento11y codex` launch, ask the user to open `/hooks` and trust the agento11y hooks. Codex needs this step to export turns and access Memory. Doctor cannot check hook trust.
 Launch Vibe through `agento11y vibe` to enable experimental hooks in the child process.
 
 **Grok Build (formerly Cursor) is the exception.** It is a GUI application with
@@ -329,12 +327,13 @@ All hosts read the resolved config path. The default is `~/.config/agento11y/con
 | `AGENTO11Y_GUARDS_FAIL_OPEN` | Allow the operation when Cloud guard evaluation fails |
 | `AGENTO11Y_LOCAL` | A true value routes `agento11y <agent>` launches, agento11y hooks, and history imports to the local daemon |
 | `AGENTO11Y_LOCAL_FORWARD` | Forward local-mode captures to Grafana Cloud |
+| `AGENTO11Y_LABS_MEMORY`, `AGENTO11Y_LABS_MEMORY_AUTO_APPROVE` | Both default to off. Each requires `true` in the local receiver's `config.env`. Shell variables and shared login blocks can't enable either setting. Auto-approval requires Memory. Both also need `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true` in `config.env` or in the shell that started the receiver. That key shows **Settings > Labs** and also allows experimental SDK features. |
 | `AGENTO11Y_THEME` | Local viewer theme: `dark`, `light`, or `system`; defaults to `dark` |
 | `AGENTO11Y_AUTO_UPDATE` | A false value opts out of host-plugin refresh |
 | `AGENTO11Y_DEBUG` | A true value writes the debug log |
 | `AGENTO11Y_ANONYMOUS_USAGE_STATS` | `disabled` stops reporting usage statistics about the CLI itself; `log` prints them instead of sending |
 
-Branded keys have older `SIGIL_*` spellings except `AGENTO11Y_STACK_URL` and `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES`. `SIGIL_PROTOCOL` remains supported.
+Branded keys have older `SIGIL_*` spellings except `AGENTO11Y_STACK_URL`, `AGENTO11Y_LABS_MEMORY`, `AGENTO11Y_LABS_MEMORY_AUTO_APPROVE`, and `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES`. `SIGIL_PROTOCOL` remains supported.
 **Local only** writes `AGENTO11Y_LOCAL` and `SIGIL_LOCAL` as true, and both `LOCAL_FORWARD` spellings as false. **Local web UI = Yes** writes all four as true; **No** writes all four as false.
 An explicit `agento11y login` still runs Cloud setup. Doctor reports provenance only for settings in its report.
 
@@ -420,6 +419,13 @@ With `AGENTO11Y_GUARDS_ENABLED=true`, evaluate `guards.toml` next to `config.env
 
 Local **Analytics > Skills** counts all retained calls marked with a skill name, including loads, resource reads, commands, and failures. Case and namespace remain distinct. **Tools** and **Skills** overlap; never add their counts together.
 Duration coverage and p50/p95 describe tool calls, not skill effectiveness or cost. Skill row and chart links open **Sessions** filtered by the exact identifier, workspace, and time bounds. Summary tiles show matching sessions' in-period generation usage; session rows show lifetime totals. The token chart covers all generation usage in that range and workspace, not skill-attributed usage. Imports do not reconstruct missing skill metadata. See [Local skill analytics](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#local-skill-analytics) for timing and retention limits.
+
+#### Memory
+
+- Ask before enabling **Settings > Labs > Memory**. Labs appears only with `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true`. Only Claude Code and the Codex CLI get the tools. After enabling Memory, start or resume a local session through `agento11y claude --local` or `agento11y codex --local`. The launcher adds the tools for that run without changing permissions. Claude Code skips Memory with `--no-session-persistence`, a managed restriction on `--mcp-config`, or an unreadable or conflicting MCP configuration.
+- `memory_find(error)` takes one failure per call, with its error code or failing test name. It returns up to three numbered, approved fixes from the working directory or its ancestors, each with the problem it solved. **Search all directories** affects only the viewer. **Fix from memory** confirms retrieval, not whether the agent applied the fix.
+- `memory_propose(problem, fix)` submits a suggestion for review in **Memory > Pending review** by default. Omit secrets and personal information. Ask separately before enabling **Settings > Labs > Auto-approve suggestions**. It skips review for new suggestions in all local projects. Pending suggestions still need approval. Check retrieved fixes before using them. **Save fix** on a tool result counts as approval. Saved fixes expire 90 days after saving, approval, or renewal. Edits don't approve proposals or extend expiry. Turning Memory off disables auto-approval and immediately blocks lookups and proposals but keeps unexpired entries.
+- The receiver stores fixes locally in `memory.json` and doesn't forward the file. The agent sends retrieved text to its model provider even in **Local only** mode. Full capture can forward transcript copies to all enabled destinations. Cloud guards can send tool arguments even in `metadata_only` mode. Later history imports into Grafana Cloud can include the same text. Deleting a fix or letting it expire doesn't erase transcripts or those copies.
 
 #### Forward to extra destinations
 

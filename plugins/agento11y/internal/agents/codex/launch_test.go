@@ -6,13 +6,17 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,7 +235,49 @@ func TestLaunch_ExecFailureSurfacesError(t *testing.T) {
 	}
 }
 
+func TestLaunch_MemoryTools(t *testing.T) {
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"enabled":true}`)
+	}))
+	defer receiver.Close()
+	t.Setenv("AGENTO11Y_AUTO_UPDATE", "false")
+	t.Setenv(memorytools.ReceiverEnv, "stale")
+	withLookPath(t, func(string) (string, error) { return "codex", nil })
+	withPluginList(t, func(context.Context, string) ([]byte, error) {
+		return []byte("agento11y-codex@agento11y (installed, enabled)\n"), nil
+	})
+	withRunInstall(t, func(context.Context, string, io.Writer) error {
+		t.Fatal("unexpected plugin install")
+		return nil
+	})
+	var argv, env []string
+	withExecFn(t, func(_ string, a, e []string) error {
+		argv, env = a, e
+		return nil
+	})
+
+	args := []string{"exec", "--json", "-c", `mcp_servers.mine.command="mine"`, "resume", "abc", "check this"}
+	localEnv := &local.LaunchEnv{Endpoint: receiver.URL, OTLPEndpoint: receiver.URL + "/otlp"}
+	require.NoError(t, Launch(t.Context(), args, localEnv, nil, io.Discard, io.Discard, nopLogger(), "dev"))
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	require.Equal(t, slices.Concat([]string{"codex", "exec"}, memorytools.Args("codex", binary, receiver.URL), args[1:]), argv)
+	require.Equal(t, receiver.URL, envMap(env)[memorytools.ReceiverEnv])
+	require.Equal(t, "stale", os.Getenv(memorytools.ReceiverEnv))
+
+	args = []string{"--no-daemon", "resume", "--last"}
+	require.NoError(t, Launch(t.Context(), args, localEnv, nil, io.Discard, io.Discard, nopLogger(), "dev"))
+	require.Equal(t, slices.Concat([]string{"codex"}, memorytools.Args("codex", binary, receiver.URL), args), argv)
+	require.Equal(t, receiver.URL, envMap(env)[memorytools.ReceiverEnv])
+}
+
 func TestLaunch_LocalEnv(t *testing.T) {
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"enabled":false}`)
+	}))
+	defer receiver.Close()
+	t.Setenv("AGENTO11Y_AUTO_UPDATE", "false")
+	t.Setenv(memorytools.ReceiverEnv, "stale")
 	for _, tc := range []struct {
 		name       string
 		presetMode string
@@ -261,12 +307,14 @@ func TestLaunch_LocalEnv(t *testing.T) {
 				return nil
 			})
 
-			localEnv := &local.LaunchEnv{Endpoint: "http://127.0.0.1:9000", OTLPEndpoint: "http://127.0.0.1:9000/otlp"}
+			localEnv := &local.LaunchEnv{Endpoint: receiver.URL, OTLPEndpoint: receiver.URL + "/otlp"}
 			err := Launch(context.Background(), []string{"exec", "hi"}, localEnv, strings.NewReader(""), io.Discard, io.Discard, nopLogger(), "dev")
 			require.NoError(t, err)
 			got := envMap(execEnv)
-			assert.Equal(t, "http://127.0.0.1:9000", got["SIGIL_ENDPOINT"])
-			assert.Equal(t, "http://127.0.0.1:9000/otlp", got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"])
+			_, inherited := got[memorytools.ReceiverEnv]
+			assert.False(t, inherited)
+			assert.Equal(t, receiver.URL, got["SIGIL_ENDPOINT"])
+			assert.Equal(t, receiver.URL+"/otlp", got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"])
 			assert.Equal(t, "local", got["SIGIL_AUTH_TENANT_ID"])
 			assert.Equal(t, "local", got["SIGIL_AUTH_TOKEN"])
 			assert.Equal(t, tc.wantMode, got["SIGIL_CONTENT_CAPTURE_MODE"])
@@ -276,6 +324,7 @@ func TestLaunch_LocalEnv(t *testing.T) {
 
 func TestLaunch_ForwardsArgvUnchanged(t *testing.T) {
 	t.Setenv("SIGIL_AUTO_UPDATE", "false")
+	t.Setenv(memorytools.ReceiverEnv, "stale")
 	withLookPath(t, func(string) (string, error) { return "/usr/local/bin/codex", nil })
 	withPluginList(t, func(context.Context, string) ([]byte, error) {
 		return []byte("  sigil-codex@grafana-sigil (installed, enabled)\n"), nil
@@ -283,8 +332,10 @@ func TestLaunch_ForwardsArgvUnchanged(t *testing.T) {
 	withRunInstall(t, func(context.Context, string, io.Writer) error { return nil })
 
 	var execArgv []string
-	withExecFn(t, func(_ string, argv []string, _ []string) error {
+	withExecFn(t, func(_ string, argv []string, env []string) error {
 		execArgv = append([]string{}, argv...)
+		_, inherited := envMap(env)[memorytools.ReceiverEnv]
+		require.False(t, inherited)
 		return nil
 	})
 
