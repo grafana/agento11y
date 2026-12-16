@@ -123,12 +123,14 @@ describe('HistoryImportBanner missed sessions', () => {
     render(<HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport() })} />);
     const text = screen.getByText(/never captured/).textContent ?? '';
     expect(text).toContain('Codex and Claude Code wrote 3 sessions this viewer never captured');
-    expect(text).toContain('Local mode is off, so new sessions go past this viewer');
+    expect(text).toContain(
+      'Local mode is off: turn it on with AGENTO11Y_LOCAL=true in config.env, then import the missed ones.',
+    );
   });
 
   it.each([
-    ['unset', 'only sessions started with --local reach this viewer'],
-    ['on', 'Run agento11y doctor'],
+    ['unset', 'only sessions started with --local are captured: turn it on with AGENTO11Y_LOCAL=true'],
+    ['on', 'Run agento11y doctor to see why capture stopped'],
   ] as const)('names the cause when local mode is %s', (mode, want) => {
     render(<HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport({ local_mode: mode }) })} />);
     expect(screen.getByText(/never captured/).textContent).toContain(want);

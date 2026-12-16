@@ -387,17 +387,18 @@ export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBa
 // hides what the reader saw, not capture breaking again later.
 const HISTORY_GAP_DISMISSED_KEY = 'sigil.local.historyGapDismissed';
 
-// historyGapCause says why live capture most likely missed the sessions. It
-// names no source: local_mode comes from config.env or, when the file does not
-// set it, the daemon's environment.
+// historyGapCause says why live capture most likely missed the sessions and
+// what to do about it. It names no source: local_mode comes from config.env
+// or, when the file does not set it, the daemon's environment. Setting the key
+// in config.env wins either way, because the hooks read the file first.
 function historyGapCause(localMode: HistoryGapReport['local_mode']): string {
   switch (localMode) {
     case 'off':
-      return 'Local mode is off, so new sessions go past this viewer.';
+      return 'Local mode is off: turn it on with AGENTO11Y_LOCAL=true in config.env, then import the missed ones.';
     case 'unset':
-      return 'Local mode is not set, so only sessions started with --local reach this viewer.';
+      return 'Local mode is not set, so only sessions started with --local are captured: turn it on with AGENTO11Y_LOCAL=true in config.env, then import the missed ones.';
     default:
-      return 'Run agento11y doctor to check that the agent hooks are installed.';
+      return 'Run agento11y doctor to see why capture stopped, then import the missed ones.';
   }
 }
 
@@ -459,7 +460,7 @@ function HistoryGapNotice({ report, start, error }: HistoryGapNoticeProps) {
         }}
       >
         {names} wrote {sessions} session{sessions === 1 ? '' : 's'} this viewer never captured, the newest{' '}
-        {formatAgo(newest, Date.now())}. {historyGapCause(report.local_mode)} Importing adds them from their files.
+        {formatAgo(newest, Date.now())}. {historyGapCause(report.local_mode)}
       </span>
       {error && (
         <span
