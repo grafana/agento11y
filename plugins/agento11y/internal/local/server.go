@@ -257,6 +257,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/history/agents", s.handleHistoryAgents)
 	mux.HandleFunc("GET /api/v1/history/offer", s.handleHistoryOffer)
 	mux.HandleFunc("POST /api/v1/history/offer:dismiss", s.handleHistoryDismiss)
+	mux.HandleFunc("GET /api/v1/history/gaps", s.handleHistoryGaps)
 	mux.HandleFunc("GET /api/v1/history/plan", s.handleHistoryPlan)
 	mux.HandleFunc("POST /api/v1/history:import", s.handleHistoryImport)
 	mux.HandleFunc("GET /api/v1/history/runs/{runID}", s.handleHistoryRunStatus)

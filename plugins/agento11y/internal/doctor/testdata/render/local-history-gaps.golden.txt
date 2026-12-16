@@ -1,0 +1,42 @@
+agento11y doctor v0.22.0
+
+! Conversations (generation export)
+  transport:          http
+  endpoint:           not set
+  tenant id:          not set
+  auth token:         not set
+  ! not configured — run `agento11y login` or set AGENTO11Y_ENDPOINT and AGENTO11Y_AUTH_TENANT_ID (and AGENTO11Y_AUTH_TOKEN for agents that require it)
+
+! Analytics (OTLP metrics & traces)
+  endpoint:           not set
+  ! no OTLP endpoint set; analytics export is disabled
+
+✓ Config
+  file:               /home/u/.config/agento11y/config.env (missing)
+  generation:         http (AGENTO11Y_PROTOCOL, env)
+  experimental:       false (default)
+  content capture:    metadata_only (default)
+  prompt redaction:   enabled
+  guards:             disabled (default)
+  local rules:        missing (/home/u/.config/agento11y/guards.toml)
+  local mode:         false (AGENTO11Y_LOCAL, config.env)
+
+✓ Local forwarding
+  extra destinations: /home/u/.config/agento11y/forwarding.toml
+  configured targets: none
+  delivery:           not checked (local daemon unavailable)
+
+! Local history
+  claude-code:        3 sessions not captured, newest 2026-12-15 11:24 UTC (claude plugin not installed)
+  import:             agento11y history import claude-code --missed --since 7d
+  codex:              1 session not captured, newest 2026-12-14 09:05 UTC
+  import:             agento11y history import codex --missed --since 7d
+  ! local mode is off (AGENTO11Y_LOCAL=false in config.env), so new sessions are not stored locally
+
+Coding agents
+  claude:             plugin not installed
+
+! local history has sessions capture missed; see Local history above
+
+Need help? Paste this to your coding agent:
+Run `agento11y skills show setup-coding-agent` and follow it to set up Grafana Agent observability for my coding agent.

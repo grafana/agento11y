@@ -40,6 +40,9 @@ type historyImportOptions struct {
 	Force       bool
 	Local       bool
 	NoLocal     bool
+	// Missed leaves out sessions the local store already holds turns for.
+	// It imports into the local store, as only that store can be checked.
+	Missed bool
 	// LocalEnvKey names the LOCAL spelling that selected the local store.
 	// It stays empty when a flag or the first-run answer selected it.
 	LocalEnvKey string
@@ -118,6 +121,18 @@ var historyNewExporter = func(ctx context.Context, target history.Target, logger
 	return exporter, cleanup, nil
 }
 
+// historyLocalCaptured reports whether the local store holds a conversation,
+// for --missed. It opens the store read-only, so a machine without one has
+// nothing captured and creates nothing. It is a package var so tests can name
+// the captured conversations.
+var historyLocalCaptured = func() func(string) bool {
+	store, err := local.OpenStorageReadOnly(local.StateDir())
+	if err != nil {
+		return func(string) bool { return false }
+	}
+	return store.HasConversation
+}
+
 // historySelect and historyConfirm are package vars so tests can drive the
 // interactive path without a TTY.
 var (
@@ -131,6 +146,7 @@ type historyImportFlags struct {
 	since, until, workspace                    string
 	maxSessions, maxTurns                      int
 	all, yes, dryRun, force, useLocal, noLocal bool
+	missed                                     bool
 }
 
 func newHistoryImportFlags() (*flag.FlagSet, *historyImportFlags) {
@@ -149,6 +165,7 @@ func newHistoryImportFlags() (*flag.FlagSet, *historyImportFlags) {
 	fs.BoolVar(&f.force, "force", false, "re-export turns already recorded in the import ledger")
 	fs.BoolVar(&f.useLocal, "local", false, "import into the local daemon instead of Grafana Cloud")
 	fs.BoolVar(&f.noLocal, "no-local", false, "import into Grafana Cloud even when local mode is on")
+	fs.BoolVar(&f.missed, "missed", false, "only sessions the local store has no turns for, which live capture missed; implies --local")
 	fs.Var(&f.sources, "source", "restrict to this discovered path (repeatable); a path outside the agent's roots matches nothing")
 	return fs, f
 }
@@ -202,8 +219,14 @@ func runHistoryImport(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 		Yes:         f.yes,
 		DryRun:      f.dryRun,
 		Force:       f.force,
-		Local:       f.useLocal && !f.noLocal,
+		Local:       (f.useLocal || f.missed) && !f.noLocal,
 		NoLocal:     f.noLocal,
+		Missed:      f.missed,
+	}
+	if f.missed && f.noLocal {
+		usageError(stderr, "history import", "--missed checks the local store, so it cannot be combined with --no-local")
+		exit(2)
+		return
 	}
 
 	var err error
@@ -374,6 +397,9 @@ func historyImport(opts historyImportOptions, interactive bool, stdout, stderr i
 	filter.SourcePaths = opts.SourcePaths
 	filter.MaxSessions = opts.MaxSessions
 	filter.MaxTurns = opts.MaxTurns
+	if opts.Missed {
+		filter.Captured = historyLocalCaptured()
+	}
 
 	plan, err := history.BuildPlan(ctx, history.PlanOptions{Agent: opts.Agent, Filter: filter})
 	if err != nil {
@@ -504,6 +530,9 @@ func historyImportAuto(opts historyImportOptions, interactive bool, stdout, stde
 	filter.SourcePaths = opts.SourcePaths
 	filter.MaxSessions = opts.MaxSessions
 	filter.MaxTurns = opts.MaxTurns
+	if opts.Missed {
+		filter.Captured = historyLocalCaptured()
+	}
 
 	// One agent's discovery failure is a warning in its plan, so a broken
 	// source does not hide every other agent's history.

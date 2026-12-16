@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 )
 
@@ -177,6 +179,68 @@ func (s *Server) handleHistoryOffer(w http.ResponseWriter, r *http.Request) {
 		offers = append(offers, offer)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"offers": offers})
+}
+
+// historyGapJSON is one agent's recent sessions the store never captured.
+type historyGapJSON struct {
+	Agent       string `json:"agent"`
+	DisplayName string `json:"display_name"`
+	Sessions    int    `json:"sessions"`
+	NewestAt    string `json:"newest_at"`
+}
+
+// handleHistoryGaps reports, per agent, the recent sessions on disk that this
+// store has no turns for, which means live capture missed them. It reads
+// session metadata only, like the offer, and keeps no state; the viewer
+// remembers a dismissal in the browser. local_mode says whether config.env
+// turns local mode on, off, or leaves it unset, because a local mode that is
+// not on is the usual reason for a gap.
+func (s *Server) handleHistoryGaps(w http.ResponseWriter, r *http.Request) {
+	report, err := s.storage.historyGaps(r.Context(), s.now())
+	if err != nil {
+		s.logger.Printf("local: history gaps: %v", err)
+		http.Error(w, "history gaps: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	for _, warning := range report.Warnings {
+		s.logger.Printf("local: history gaps: %s", warning)
+	}
+	gaps := make([]historyGapJSON, 0, len(report.Gaps))
+	for _, gap := range report.Gaps {
+		spec, _ := history.Spec(gap.Agent)
+		gaps = append(gaps, historyGapJSON{
+			Agent:       string(gap.Agent),
+			DisplayName: spec.DisplayName,
+			Sessions:    gap.Sessions,
+			NewestAt:    formatHistoryTime(gap.Newest),
+		})
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"since":      formatHistoryTime(report.Since),
+		"local_mode": s.localModeSetting(),
+		"gaps":       gaps,
+	})
+}
+
+// localModeSetting reads LOCAL the way the hooks do, config.env first, and
+// reports it as "on", "off", or "unset". The file is read on each call
+// because Settings can change it while the daemon runs.
+func (s *Server) localModeSetting() string {
+	value, ok := "", false
+	if s.configPath != "" {
+		value, _, ok = envconfig.LookupMap(dotenv.LoadDotenv(s.configPath, s.logger), "LOCAL")
+	}
+	if !ok {
+		value, _, ok = s.lookupEnv("LOCAL")
+	}
+	switch {
+	case !ok:
+		return "unset"
+	case envconfig.ParseBool(value):
+		return "on"
+	default:
+		return "off"
+	}
 }
 
 // handleHistoryDismiss records that the user does not want the import offer.
@@ -353,6 +417,9 @@ func (s *Server) buildHistoryPlans(ctx context.Context, agents []history.AgentID
 //
 // Agent names one agent and Agents several. With neither, the run covers every
 // registered agent.
+//
+// Missed leaves out the sessions this store already holds turns for, so an
+// import of what live capture missed does not store a captured session twice.
 type historyImportRequest struct {
 	Agent       string   `json:"agent"`
 	Agents      []string `json:"agents"`
@@ -363,6 +430,7 @@ type historyImportRequest struct {
 	MaxSessions int      `json:"max_sessions"`
 	MaxTurns    int      `json:"max_turns"`
 	Force       bool     `json:"force"`
+	Missed      bool     `json:"missed"`
 }
 
 func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
@@ -394,6 +462,9 @@ func (s *Server) handleHistoryImport(w http.ResponseWriter, r *http.Request) {
 	filter.Workspace = strings.TrimSpace(body.Workspace)
 	filter.MaxSessions = body.MaxSessions
 	filter.MaxTurns = body.MaxTurns
+	if body.Missed {
+		filter.Captured = s.storage.HasConversation
+	}
 
 	run := ImportRun{
 		RunID:     uuid.NewString(),

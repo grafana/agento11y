@@ -137,6 +137,9 @@ type Report struct {
 	UsageStats      UsageStatsSection       `json:"cli_usage_statistics"`
 	Agents          []AgentStatus           `json:"agents"`
 	LocalForwarding *LocalForwardingSection `json:"local_forwarding,omitempty"`
+	// LocalHistory is nil when this machine has never stored a conversation
+	// locally, because a gap there means nothing.
+	LocalHistory *LocalHistorySection `json:"local_history,omitempty"`
 	// AutoUpdate is the resolved AUTO_UPDATE family. It carries provenance only:
 	// updatecheck.Disabled() owns the verdict below, so the rule that decides
 	// which values opt out stays in one place.
@@ -627,6 +630,7 @@ func Collect(ctx context.Context, opts Options, p Params) *Report {
 		}
 	}
 	r.Agents = collectAgents(ctx, r.Binary.Version)
+	r.LocalHistory = collectLocalHistory(ctx, r)
 	if r.Conversations.Protocol == "otel" {
 		r.HTTPAPIs = collectHTTPAPIs(osEnv, fileEnv)
 		diagnoseIndependentPlugins(r)

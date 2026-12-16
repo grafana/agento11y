@@ -291,6 +291,9 @@ func codexApplyPreviewRecord(p *SessionPreview, rec codexlog.Record) {
 		if p.Workspace == "" {
 			p.Workspace = meta.Cwd
 		}
+		if p.ParentSessionID == "" {
+			p.ParentSessionID = meta.ParentSessionID
+		}
 	case "turn_context":
 		if p.Workspace == "" {
 			p.Workspace = codexlog.ParseTurnContext(rec.Payload).Cwd

@@ -272,6 +272,7 @@ With HTTP capture, conversations can work while analytics stays empty. Check the
 - `file`: the config path and whether it exists.
 - `content capture`: the effective mode and its source. Invalid values fall back to `metadata_only`; the section message names the variable to fix.
 - `guards`: `disabled`, or `enabled` with timeout and Cloud fail-open/closed. **local rules** names `guards.toml`; **local guard checks** reports Cloud relay.
+- `Local history`: per agent, sessions from the last 7 days on disk that the local store never captured, the likely cause (local mode off, plugin or hooks missing), and a `history import <agent> --missed --since 7d` command. Shown only once something was stored locally; it never fails doctor. Fix the cause before importing.
 - Coding agents: one row per agent. `not found on PATH` means doctor cannot find that CLI. `on PATH, plugin not installed` can mean never installed, removed, or installed for another scope. `install state unknown` means the read-only probe could not determine the state. Grok Build has no install probe: the human row says `detected <version>` when present; only JSON reports unknown. Installation state does not confirm that the user trusted Codex hooks.
 
 ### Status codes
@@ -470,6 +471,7 @@ agento11y history import --local                 # every agent with history, int
 agento11y history import claude-code --dry-run   # plan only; no setup or export
 agento11y history import claude-code --local     # import into the local store
 agento11y history import claude-code --no-local  # import into Grafana Cloud
+agento11y history import claude-code --missed    # only sessions the local store has no turns for
 ```
 
 The import resolves the destination in this order: `--no-local`, `--local`, a true `AGENTO11Y_LOCAL` from shell or `config.env`, then saved Cloud credentials. With none set, an interactive run asks where sessions go; `--no-local` or any valid LOCAL value skips that question. Missing settings for the selected Cloud transport still start setup, without **Local web UI**, because local imports never forward.

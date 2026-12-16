@@ -15,9 +15,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/clihelp"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 )
 
@@ -61,9 +63,14 @@ func isolateEnv(t *testing.T) string {
 func stubSeams(t *testing.T) {
 	t.Helper()
 	prevAgents, prevConv, prevOTLP, prevReceiverSupported, prevStatus := collectAgents, probeConversationsFn, probeOTLPFn, receiverSupported, loadLocalStatus
+	prevGaps := findHistoryGaps
 	t.Cleanup(func() {
 		collectAgents, probeConversationsFn, probeOTLPFn, receiverSupported, loadLocalStatus = prevAgents, prevConv, prevOTLP, prevReceiverSupported, prevStatus
+		findHistoryGaps = prevGaps
 	})
+	findHistoryGaps = func(context.Context, time.Time) (history.GapReport, bool, error) {
+		return history.GapReport{}, false, nil
+	}
 	loadLocalStatus = func(string) (*local.Status, error) { return nil, nil }
 	collectAgents = func(context.Context, string) []AgentStatus { return nil }
 	probeConversationsFn = func(context.Context, string, envValue, string, bool, string) *ProbeResult {

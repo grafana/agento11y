@@ -30,6 +30,11 @@ type DiscoverOptions struct {
 	// Roots overrides the importer's roots. Tests set it; production leaves it
 	// empty so the importer decides.
 	Roots []string
+	// ModifiedSince skips a source file last written before it, without
+	// previewing it. A session cannot have been active after its file was
+	// last written, so a caller that only wants recent sessions pays one stat
+	// per old file instead of a preview. Zero previews every file.
+	ModifiedSince time.Time
 }
 
 // Discover walks the importer's roots, previews every matching file, and
@@ -75,6 +80,11 @@ func Discover(ctx context.Context, agent AgentID, imp Importer, opts DiscoverOpt
 				continue // overlapping roots must not double-import a session
 			}
 			seen[path] = true
+			if !opts.ModifiedSince.IsZero() {
+				if info, err := os.Stat(path); err == nil && info.ModTime().Before(opts.ModifiedSince) {
+					continue
+				}
+			}
 			paths = append(paths, path)
 		}
 	}

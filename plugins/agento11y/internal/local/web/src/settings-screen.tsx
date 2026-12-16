@@ -1,7 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { markdownURL } from './detail';
-import { formatInteger } from './formatters';
+import { formatAgo, formatInteger } from './formatters';
 import { HistoryDatePicker, localDateStartISO } from './history-date-picker';
 import type { NoticeKind } from './notices';
 import {
@@ -15,7 +15,7 @@ import {
   SURFACE_BG,
   SurfaceCard,
 } from './notices';
-import { fieldInput, isPlainLeftClick } from './routing';
+import { fieldInput, isPlainLeftClick, usePersistedState } from './routing';
 import { SecurityView } from './security-screen';
 import type { LocalGuardsUpdate } from './settings-local-guards';
 import {
@@ -36,6 +36,7 @@ import type {
   ForwardStatus,
   GuardsFile,
   HistoryAgent,
+  HistoryGapReport,
   HistoryOffer,
   HistoryPlan,
   ImportRun,
@@ -79,6 +80,8 @@ export interface HistoryImport {
   cancel: () => Promise<unknown>;
   dismiss: (agent: string) => Promise<void>;
   reloadOffers: () => Promise<void>;
+  /** Recent sessions live capture missed, or null before the first load. */
+  gaps?: HistoryGapReport | null;
 }
 
 export function importRunIsActive(run: { status?: string } | null | undefined): boolean {
@@ -92,6 +95,7 @@ export function importRunIsActive(run: { status?: string } | null | undefined): 
 export function useHistoryImport(liveRun: ImportRunView | null | undefined): HistoryImport {
   const [agents, setAgents] = useState<HistoryAgent[]>([]);
   const [offers, setOffers] = useState<HistoryOffer[]>([]);
+  const [gaps, setGaps] = useState<HistoryGapReport | null>(null);
   const [run, setRun] = useState<ImportRunView | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -117,10 +121,22 @@ export function useHistoryImport(liveRun: ImportRunView | null | undefined): His
       .catch(() => setOffers([]));
   }, []);
 
+  // A failed check hides the notice rather than raising an error. The notice
+  // is a hint about setup, and nothing else on the page depends on it.
+  const loadGaps = useCallback(() => {
+    return fetch('/api/v1/history/gaps')
+      .then((r) =>
+        r.ok ? (r.json() as Promise<HistoryGapReport | null>) : Promise.reject(new Error(`HTTP ${r.status}`)),
+      )
+      .then((b) => setGaps(b && Array.isArray(b.gaps) ? b : null))
+      .catch(() => setGaps(null));
+  }, []);
+
   useEffect(() => {
     loadAgents();
     loadOffers();
-  }, [loadAgents, loadOffers]);
+    loadGaps();
+  }, [loadAgents, loadOffers, loadGaps]);
 
   // A run event for the run this hook started replaces its state. An event
   // for another run (a second viewer tab, the CLI) is adopted too: there
@@ -132,8 +148,11 @@ export function useHistoryImport(liveRun: ImportRunView | null | undefined): His
   useEffect(() => {
     if (!liveRun) return;
     setRun(liveRun);
-    if (liveRun.status && !importRunIsActive(liveRun)) loadOffers();
-  }, [liveRun, loadOffers]);
+    if (liveRun.status && !importRunIsActive(liveRun)) {
+      loadOffers();
+      loadGaps();
+    }
+  }, [liveRun, loadOffers, loadGaps]);
 
   const start = useCallback((agent: string, body: Record<string, unknown> = {}) => {
     setError(null);
@@ -211,6 +230,7 @@ export function useHistoryImport(liveRun: ImportRunView | null | undefined): His
     cancel,
     dismiss,
     reloadOffers: loadOffers,
+    gaps,
   };
 }
 
@@ -242,7 +262,9 @@ export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBa
   if (run && importRunIsActive(run)) {
     return <HistoryImportProgress run={run} onCancel={history.cancel} />;
   }
-  if (offered.length === 0) return null;
+  if (offered.length === 0) {
+    return history.gaps ? <HistoryGapNotice report={history.gaps} start={history.start} error={history.error} /> : null;
+  }
   const offer = {
     names: formatAgentNames(offered.map((o) => o.display_name || o.agent)),
     sessions: offered.reduce((n, o) => n + (o.sessions || 0), 0),
@@ -355,6 +377,133 @@ export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBa
         }}
       >
         Not now
+      </button>
+    </div>
+  );
+}
+
+// HISTORY_GAP_DISMISSED_KEY holds the newest missed session the reader
+// dismissed. A session missed after it brings the notice back, so a dismissal
+// hides what the reader saw, not capture breaking again later.
+const HISTORY_GAP_DISMISSED_KEY = 'sigil.local.historyGapDismissed';
+
+// historyGapCause says why live capture most likely missed the sessions.
+function historyGapCause(localMode: HistoryGapReport['local_mode']): string {
+  switch (localMode) {
+    case 'off':
+      return 'Local mode is off in config.env, so new sessions go past this viewer.';
+    case 'unset':
+      return 'Local mode is not set in config.env, so only sessions started with --local reach this viewer.';
+    default:
+      return 'Run agento11y doctor to check that the agent hooks are installed.';
+  }
+}
+
+interface HistoryGapNoticeProps {
+  report: HistoryGapReport;
+  start: HistoryImport['start'];
+  error: string | null;
+}
+
+// HistoryGapNotice says that agents wrote recent sessions this store never
+// captured, which means live capture stopped. It names the likely cause and
+// offers the same import as the history banner, over the sessions it found.
+// Like that banner, its text is metadata only.
+function HistoryGapNotice({ report, start, error }: HistoryGapNoticeProps) {
+  const [dismissed, setDismissed] = usePersistedState(HISTORY_GAP_DISMISSED_KEY, '', (raw) =>
+    Number.isFinite(Date.parse(raw)),
+  );
+  const gaps = report.gaps.filter((g) => (g.sessions || 0) > 0);
+  const newest = gaps.reduce((latest, g) => (g.newest_at > latest ? g.newest_at : latest), '');
+  if (gaps.length === 0 || !newest) return null;
+  if (dismissed && Date.parse(newest) <= Date.parse(dismissed)) return null;
+  const names = formatAgentNames(gaps.map((g) => g.display_name || g.agent));
+  const sessions = gaps.reduce((n, g) => n + (g.sessions || 0), 0);
+  // missed leaves out the sessions live capture did store, which an import
+  // would otherwise store a second time.
+  const startImport = () => start('', { agents: gaps.map((g) => g.agent), since: report.since, missed: true });
+  return (
+    <div
+      role="status"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        padding: '10px 14px',
+        marginBottom: 14,
+        borderRadius: 2,
+        border: '1px solid var(--warning-border)',
+        background: 'var(--warning-transparent)',
+      }}
+    >
+      <Icon name="alert" size={15} style={{ color: 'var(--warning-text)', flex: 'none' }} />
+      <span
+        style={{
+          fontSize: 10.5,
+          textTransform: 'uppercase',
+          letterSpacing: 0.6,
+          color: 'var(--fg3)',
+          flex: 'none',
+        }}
+      >
+        Missed sessions
+      </span>
+      <span
+        style={{
+          fontSize: 12.5,
+          lineHeight: 1.4,
+          color: 'var(--fg2)',
+          minWidth: 0,
+        }}
+      >
+        {names} wrote {sessions} session{sessions === 1 ? '' : 's'} this viewer never captured, the newest{' '}
+        {formatAgo(newest, Date.now())}. {historyGapCause(report.local_mode)} Importing adds them from their files.
+      </span>
+      {error && (
+        <span
+          style={{
+            fontSize: 12,
+            color: 'var(--error-text)',
+            flex: 'none',
+          }}
+        >
+          {error}
+        </span>
+      )}
+      <span style={{ flex: 1 }} />
+      <button
+        type="button"
+        onClick={startImport}
+        style={{
+          flex: 'none',
+          background: 'var(--primary-main)',
+          border: '1px solid var(--primary-main)',
+          borderRadius: 2,
+          color: '#fff',
+          fontSize: 11.5,
+          fontFamily: 'var(--fontFamily)',
+          padding: '3px 9px',
+          cursor: 'pointer',
+        }}
+      >
+        Import
+      </button>
+      <button
+        type="button"
+        onClick={() => setDismissed(newest)}
+        style={{
+          flex: 'none',
+          background: 'transparent',
+          border: '1px solid transparent',
+          borderRadius: 2,
+          color: 'var(--fg3)',
+          fontSize: 11.5,
+          fontFamily: 'var(--fontFamily)',
+          padding: '3px 9px',
+          cursor: 'pointer',
+        }}
+      >
+        Dismiss
       </button>
     </div>
   );

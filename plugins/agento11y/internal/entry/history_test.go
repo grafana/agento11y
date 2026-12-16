@@ -332,6 +332,57 @@ func TestHistoryUnknownAgentListsTheRegisteredOnes(t *testing.T) {
 	}
 }
 
+// --missed leaves out the sessions the local store already holds, so the plan
+// covers only what live capture missed.
+func TestHistoryMissedSkipsCapturedSessions(t *testing.T) {
+	for _, agent := range []string{"claude-code", "auto"} {
+		t.Run(agent, func(t *testing.T) {
+			withHistoryNow(t)
+			isolateDotenvHome(t)
+			missed := writeClaudeHistory(t, "sess-missed", 24*time.Hour)
+			body, err := os.ReadFile(missed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live := filepath.Join(filepath.Dir(missed), "sess-live.jsonl")
+			if err := os.WriteFile(live, bytes.ReplaceAll(body, []byte("sess-missed"), []byte("sess-live")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			last := historyFixedNow.Add(-24 * time.Hour)
+			if err := os.Chtimes(live, last, last); err != nil {
+				t.Fatal(err)
+			}
+			prev := historyLocalCaptured
+			t.Cleanup(func() { historyLocalCaptured = prev })
+			historyLocalCaptured = func() func(string) bool {
+				return func(id string) bool { return id == "sess-live" }
+			}
+			forbidHistoryConnections(t)
+
+			stdout, stderr, code := runHistory(t, "history", "import", agent, "--missed", "--all", "--yes", "--dry-run")
+			if code != nil {
+				t.Fatalf("exit = %d, want no exit (stderr=%q)", *code, stderr)
+			}
+			for _, want := range []string{"planned: 1 sessions, 1 turns", "captured"} {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("stdout = %q, want it to contain %q", stdout, want)
+				}
+			}
+		})
+	}
+}
+
+func TestHistoryMissedRejectsNoLocal(t *testing.T) {
+	isolateDotenvHome(t)
+	_, stderr, code := runHistory(t, "history", "import", "claude-code", "--missed", "--no-local", "--dry-run")
+	if code == nil || *code != 2 {
+		t.Fatalf("exit = %v, want 2", code)
+	}
+	if want := "--missed checks the local store"; !strings.Contains(stderr, want) {
+		t.Errorf("stderr = %q, want %q", stderr, want)
+	}
+}
+
 func TestHistoryDryRunReportsThePlan(t *testing.T) {
 	for _, agent := range []string{"claude-code", "auto"} {
 		for _, protocol := range []string{"", "otel", "http", "unsupported"} {

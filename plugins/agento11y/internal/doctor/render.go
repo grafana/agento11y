@@ -6,8 +6,10 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/clihelp"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/skills"
 )
 
@@ -237,6 +239,9 @@ func renderHuman(w io.Writer, r *Report, color bool) {
 	if r.LocalForwarding != nil {
 		writeLocalForwarding(&b, p, r.LocalForwarding)
 	}
+	if r.LocalHistory != nil {
+		writeLocalHistory(&b, p, r.LocalHistory)
+	}
 
 	// Agents.
 	b.textf("%s\n", p.sectionTitle("Coding agents", HealthOK))
@@ -328,6 +333,43 @@ func writeLocalForwarding(b *reportBody, p palette, sec *LocalForwardingSection)
 	b.textf("\n")
 }
 
+// writeLocalHistory lists each agent's missed sessions with the command that
+// imports them, then why capture may have stopped.
+func writeLocalHistory(b *reportBody, p palette, sec *LocalHistorySection) {
+	writeSection(b, p, "Local history", sec.Health)
+	days := int(history.DefaultGapWindow / (24 * time.Hour))
+	if len(sec.Gaps) == 0 && len(sec.Messages) == 0 {
+		b.kv("missed sessions", fmt.Sprintf("none in the last %d days", days))
+		b.textf("\n")
+		return
+	}
+	for _, gap := range sec.Gaps {
+		sessions := fmt.Sprintf("%d session", gap.Sessions)
+		if gap.Sessions != 1 {
+			sessions += "s"
+		}
+		summary := fmt.Sprintf("%s not captured, newest %s", sessions, formatGapTime(gap.NewestAt))
+		if gap.Cause != "" {
+			summary = withTrailer(summary, describeSource(p, gap.Cause))
+		}
+		b.kv(gap.Agent, summary)
+		b.kv("import", gap.ImportCommand)
+	}
+	writeMessages(b, p, sec.Messages)
+	b.textf("\n")
+}
+
+// formatGapTime renders an RFC 3339 timestamp to the minute, which is as
+// precise as "when did capture stop" needs. It stays in UTC, so a report
+// pasted into a support thread reads the same everywhere.
+func formatGapTime(raw string) string {
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return raw
+	}
+	return t.UTC().Format("2006-01-02 15:04 UTC")
+}
+
 func writeForwardLegs(b *reportBody, legs map[string]ForwardLeg) {
 	labels := make([]string, 0, len(legs))
 	for label := range legs {
@@ -376,9 +418,16 @@ func writeSummary(b *reportBody, p palette, r *Report) {
 	if len(broken) > 0 {
 		b.textf("%s %d problem(s): %s misconfigured\n", p.glyph(HealthError), len(broken), strings.Join(broken, ", "))
 	}
+	warned := false
 	if r.LocalForwarding != nil && r.LocalForwarding.Health == HealthWarn {
 		b.textf("%s local forwarding has warnings; see Local forwarding above\n", p.glyph(HealthWarn))
-	} else if len(broken) == 0 {
+		warned = true
+	}
+	if r.LocalHistory != nil && r.LocalHistory.Health == HealthWarn {
+		b.textf("%s local history has sessions capture missed; see Local history above\n", p.glyph(HealthWarn))
+		warned = true
+	}
+	if !warned && len(broken) == 0 {
 		b.textf("%s %s\n", p.glyph(HealthOK), "no problems detected")
 	}
 }

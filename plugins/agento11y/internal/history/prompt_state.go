@@ -87,3 +87,18 @@ func MarkPrompt(agent AgentID, decision PromptDecision) error {
 	}
 	return os.WriteFile(promptStatePath(agent), data, 0o600)
 }
+
+// promptSkippedAt returns when the user declined the import offer for agent,
+// or the zero time when they have not. A session that ended before then is
+// history the user chose not to import, not one live capture missed.
+func promptSkippedAt(agent AgentID) time.Time {
+	data, err := os.ReadFile(promptStatePath(agent))
+	if err != nil {
+		return time.Time{}
+	}
+	var state promptState
+	if err := json.Unmarshal(data, &state); err != nil || state.Decision != PromptSkipped || state.UpdatedUnix <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(state.UpdatedUnix, 0)
+}

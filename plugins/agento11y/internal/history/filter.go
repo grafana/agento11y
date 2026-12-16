@@ -23,6 +23,7 @@ const (
 	SkipWorkspace     SkipReason = "workspace_filter"
 	SkipSourcePath    SkipReason = "source_filter"
 	SkipMaxSessions   SkipReason = "max_sessions"
+	SkipCaptured      SkipReason = "captured"
 )
 
 // SkippedSession pairs an excluded session with the reason, so the CLI can
@@ -43,6 +44,12 @@ type Filter struct {
 	MaxSessions int       // cap on selected sessions, most recent first; 0 means no cap
 	MaxTurns    int       // per-session turn cap applied while reading; 0 means no cap
 	SkipActive  bool      // exclude in-progress sessions
+	// Captured, when set, excludes sessions whose turns the destination store
+	// already holds, as reported for each conversation ID they could be stored
+	// under. Live capture and an import give a turn different generation IDs
+	// for most agents, so importing a captured session would store its turns
+	// twice. An import of the sessions live capture missed sets it.
+	Captured func(conversationID string) bool
 }
 
 // NewFilter returns a Filter that skips in-progress sessions.
@@ -76,6 +83,8 @@ func (f Filter) SelectSessions(in []SessionPreview) (selected []SessionPreview, 
 			skipped = append(skipped, SkippedSession{s, SkipWorkspace})
 		case len(src) > 0 && !matchesSourcePath(src, s.SourcePath):
 			skipped = append(skipped, SkippedSession{s, SkipSourcePath})
+		case f.Captured != nil && sessionCaptured(s, f.Captured):
+			skipped = append(skipped, SkippedSession{s, SkipCaptured})
 		case f.MaxSessions > 0 && len(selected) >= f.MaxSessions:
 			skipped = append(skipped, SkippedSession{s, SkipMaxSessions})
 		default:

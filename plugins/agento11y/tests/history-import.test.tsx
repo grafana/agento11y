@@ -8,7 +8,7 @@ import {
   SettingsHistoryTab,
   useHistoryImport,
 } from '../internal/local/web/src/settings-screen';
-import type { HistoryOffer, HistoryPlan } from '../internal/local/web/src/types';
+import type { HistoryGapReport, HistoryOffer, HistoryPlan } from '../internal/local/web/src/types';
 
 afterEach(() => {
   cleanup();
@@ -98,6 +98,84 @@ function settingsHistory(overrides: Partial<HistoryImport> = {}): HistoryImport 
 function historyDateTrigger() {
   return screen.getByRole('button', { name: /^History start date:/ });
 }
+
+function gapReport(overrides: Partial<HistoryGapReport> = {}): HistoryGapReport {
+  return {
+    since: '2026-12-08T12:00:00Z',
+    local_mode: 'off',
+    gaps: [
+      { agent: 'codex', display_name: 'Codex', sessions: 2, newest_at: '2026-12-15T10:00:00Z' },
+      { agent: 'claude-code', display_name: 'Claude Code', sessions: 1, newest_at: '2026-12-14T10:00:00Z' },
+    ],
+    ...overrides,
+  };
+}
+
+// The missed-sessions notice takes the banner's slot once no import offer is
+// open: it says live capture stopped, names the likely cause, and imports only
+// what was missed.
+describe('HistoryImportBanner missed sessions', () => {
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('reports the missed sessions and the likely cause', () => {
+    render(<HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport() })} />);
+    const text = screen.getByText(/never captured/).textContent ?? '';
+    expect(text).toContain('Codex and Claude Code wrote 3 sessions this viewer never captured');
+    expect(text).toContain('Local mode is off in config.env');
+  });
+
+  it.each([
+    ['unset', 'only sessions started with --local reach this viewer'],
+    ['on', 'Run agento11y doctor'],
+  ] as const)('names the cause when local mode is %s', (mode, want) => {
+    render(<HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport({ local_mode: mode }) })} />);
+    expect(screen.getByText(/never captured/).textContent).toContain(want);
+  });
+
+  it('imports only the missed sessions of the agents it names', () => {
+    const history = historyImport({ offers: [], gaps: gapReport() });
+    render(<HistoryImportBanner history={history} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(history.start).toHaveBeenCalledWith('', {
+      agents: ['codex', 'claude-code'],
+      since: '2026-12-08T12:00:00Z',
+      missed: true,
+    });
+  });
+
+  it('stays hidden while an import offer is open', () => {
+    render(<HistoryImportBanner history={historyImport({ gaps: gapReport() })} />);
+    expect(screen.queryByText(/never captured/)).toBeNull();
+    expect(screen.getByText(/wrote 12 sessions/)).toBeTruthy();
+  });
+
+  it('shows nothing without gaps', () => {
+    const { container } = render(
+      <HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport({ gaps: [] }) })} />,
+    );
+    expect(container.textContent).toBe('');
+  });
+
+  // A dismissal covers the sessions the reader saw. One missed after them
+  // means capture broke again, so the notice returns.
+  it('stays dismissed until a newer session is missed', () => {
+    const { rerender } = render(<HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport() })} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByText(/never captured/)).toBeNull();
+
+    rerender(<HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport() })} />);
+    expect(screen.queryByText(/never captured/)).toBeNull();
+
+    const newer = gapReport({
+      gaps: [{ agent: 'codex', display_name: 'Codex', sessions: 3, newest_at: '2026-12-15T12:00:00Z' }],
+    });
+    cleanup();
+    render(<HistoryImportBanner history={historyImport({ offers: [], gaps: newer })} />);
+    expect(screen.getByText(/never captured/).textContent).toContain('Codex wrote 3 sessions');
+  });
+});
 
 describe('HistoryImportBanner', () => {
   it('reports what was found in counts only', () => {
@@ -592,5 +670,44 @@ describe('useHistoryImport', () => {
 
     view.rerender({ live: run({ status }) });
     await waitFor(() => expect(offerCalls()).toBe(2));
+  });
+
+  // An import changes what the store holds, so the gaps are checked again
+  // once it stops.
+  it('loads the gaps and reloads them once a run stops', async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) =>
+      Promise.resolve(
+        response(
+          String(input).includes('/gaps') ? gapReport() : String(input).includes('/offer') ? { offers: [] } : {},
+        ),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const gapCalls = () => fetchMock.mock.calls.filter(([input]) => String(input).includes('/gaps')).length;
+
+    const view = renderHook(({ live }) => useHistoryImport(live), {
+      initialProps: { live: null as ImportRunView | null },
+    });
+    await waitFor(() => expect(view.result.current.gaps?.gaps).toHaveLength(2));
+    expect(gapCalls()).toBe(1);
+
+    view.rerender({ live: run({ status: 'completed' }) });
+    await waitFor(() => expect(gapCalls()).toBe(2));
+  });
+
+  it('hides the gaps when the check fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) =>
+        Promise.resolve(
+          String(input).includes('/gaps')
+            ? new Response('boom', { status: 500 })
+            : response(String(input).includes('/offer') ? { offers: [] } : { agents: [] }),
+        ),
+      ),
+    );
+    const view = renderHook(() => useHistoryImport(null));
+    await act(async () => {});
+    expect(view.result.current.gaps).toBeNull();
   });
 });

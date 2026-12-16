@@ -22,7 +22,9 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 )
 
@@ -41,6 +43,7 @@ func TestRenderHumanGolden(t *testing.T) {
 		{name: "forwarding-extra-only", report: goldenExtraOnlyForwardingReport()},
 		{name: "forwarding-unavailable", report: goldenUnavailableForwardingReport()},
 		{name: "forwarding-failures", report: goldenFailingForwardingReport()},
+		{name: "local-history-gaps", report: goldenLocalHistoryGapsReport()},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -359,6 +362,22 @@ func goldenFailingForwardingReport() *Report {
 
 // assertGoldenText compares got against the file at path, or rewrites the file
 // when UPDATE_GOLDENS=1.
+// goldenLocalHistoryGapsReport is a machine whose local mode was turned off in
+// config.env while Claude Code's plugin is missing too, so both causes print.
+func goldenLocalHistoryGapsReport() *Report {
+	r := goldenMinimalReport()
+	fileEnv := map[string]string{"AGENTO11Y_LOCAL": "false"}
+	r.Config.Local = resolveFamily("LOCAL", nil, fileEnv).envValue()
+	r.LocalHistory = localHistorySection(history.GapReport{
+		Since: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC),
+		Gaps: []history.AgentGap{
+			{Agent: history.AgentClaudeCode, Sessions: 3, Newest: time.Date(2026, 12, 15, 11, 24, 30, 0, time.UTC)},
+			{Agent: history.AgentCodex, Sessions: 1, Newest: time.Date(2026, 12, 14, 9, 5, 0, 0, time.UTC)},
+		},
+	}, nil, r.Config, r.Agents)
+	return r
+}
+
 func assertGoldenText(t *testing.T, path, got string) {
 	t.Helper()
 	if os.Getenv("UPDATE_GOLDENS") == "1" {

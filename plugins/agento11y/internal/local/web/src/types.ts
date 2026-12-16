@@ -460,6 +460,21 @@ export interface HistoryOffer {
   show: boolean;
 }
 
+/** historyGapJSON in history.go: an agent's recent sessions the store never captured. */
+export interface HistoryGap {
+  agent: string;
+  display_name: string;
+  sessions: number;
+  newest_at: string;
+}
+
+/** The reply to GET /api/v1/history/gaps. local_mode is LOCAL as config.env sets it. */
+export interface HistoryGapReport {
+  since: string;
+  local_mode: 'on' | 'off' | 'unset';
+  gaps: HistoryGap[];
+}
+
 /** historySessionJSON in history.go: one discovered session, with no text. */
 interface HistorySession {
   agent?: string;
