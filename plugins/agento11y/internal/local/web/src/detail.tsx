@@ -1,5 +1,5 @@
 import { Markdown } from 'markdown-to-jsx';
-import type { CSSProperties, MutableRefObject, ReactNode, TableHTMLAttributes } from 'react';
+import type { CSSProperties, MutableRefObject, ReactNode, RefObject, TableHTMLAttributes } from 'react';
 import { createContext, Fragment, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { CopyMessage, downloadFile, ExportAction } from './export-action';
 import {
@@ -20,7 +20,7 @@ import {
 import { Notice } from './notices';
 import { resumeCommand, resumeUnavailableMessage } from './resume';
 import { ResumeAction } from './resume-action';
-import { generationIDFromHash, isPlainLeftClick } from './routing';
+import { conversationTargetFromHash, isPlainLeftClick } from './routing';
 import { agentColor, agentHosts, agentShort, Badge, HEADER_H, Icon, isSubagent, ModelPill } from './shell';
 import type {
   ConversationDetail,
@@ -581,6 +581,10 @@ function argumentBody(input: ToolCallInput): string {
   }
 }
 
+function toolCallKey(generationID: string, ordinal: number, version?: string) {
+  return `${generationID}:${ordinal}:${version ?? ''}`;
+}
+
 /** One tool call and the result that answered it, as a transcript row. */
 interface ToolCallRow {
   key: string;
@@ -644,12 +648,11 @@ interface SubagentRunSummary {
   returned: string;
   durationSec: number;
   failedCount: number;
-  childCount: number;
+  subruns: SubagentRunSummary[];
 }
 
 function summarizeSubagentRun(
   run: SubagentRunNode,
-  forest: SubagentForest,
   nextByID: Map<string, Generation | null>,
   consumedResults: Set<ToolResult>,
 ): SubagentRunSummary {
@@ -664,9 +667,8 @@ function summarizeSubagentRun(
       if (block.kind === 'prose' && block.text.trim()) returned = block.text.trim();
     }
   }
-  const children = run.gens.flatMap((gen) => forest.spawnedBy.get(gen.generation_id) || []);
   return {
-    id: run.id,
+    id: `run-${run.id}`,
     agent: run.agent,
     gens: run.gens,
     calls,
@@ -675,7 +677,7 @@ function summarizeSubagentRun(
     returned,
     durationSec: Math.max(0, ((run.end ?? 0) - (run.start ?? 0)) / 1000),
     failedCount: calls.filter((call) => call.failed).length + errors.length,
-    childCount: children.length,
+    subruns: [],
   };
 }
 
@@ -719,7 +721,7 @@ function generationTranscriptBlocks(
         const call = part.tool_call;
         const result = resolveResult(gen, next, call, consumedResults);
         const row: ToolCallRow = {
-          key: `${gen.generation_id}:${callIndex++}`,
+          key: toolCallKey(gen.generation_id, callIndex++, gen.record_version),
           genId: gen.generation_id,
           id: call.id || '',
           name: call.name || 'tool',
@@ -852,10 +854,10 @@ export function buildTranscript(steps: Generation[] | null | undefined): Transcr
   const subrunSummary = new Map<string, SubagentRunSummary>();
   const summarizeRun = (run: SubagentRunNode): SubagentRunSummary => {
     if (subrunSummary.has(run.id)) return subrunSummary.get(run.id) as SubagentRunSummary;
-    const summary = summarizeSubagentRun(run, forest, nextByID, consumedResults);
+    const summary = summarizeSubagentRun(run, nextByID, consumedResults);
     subrunSummary.set(run.id, summary);
-    const children = run.gens.flatMap((gen) => forest.spawnedBy.get(gen.generation_id) || []);
-    summary.failedCount += children.reduce((sum, child) => sum + summarizeRun(child).failedCount, 0);
+    summary.subruns = run.gens.flatMap((gen) => forest.spawnedBy.get(gen.generation_id) || []).map(summarizeRun);
+    summary.failedCount += summary.subruns.reduce((sum, child) => sum + child.failedCount, 0);
     return summary;
   };
   for (const run of forest.runs.values()) {
@@ -1726,12 +1728,20 @@ function guardAccent(event: GuardEvent | undefined): string {
   return event.outcome === 'redact' ? 'var(--warning-main)' : 'var(--border-medium)';
 }
 
+const WorkExpansion = createContext<{
+  openGroups: ReadonlySet<string>;
+  toggleGroup: (id: string) => void;
+  target?: { key: string; ref: RefObject<HTMLButtonElement> };
+}>({ openGroups: new Set(), toggleGroup: () => {} });
+
 interface ToolRowProps {
   call: ToolCallRow;
   compact?: boolean;
 }
 
 function ToolRow({ call, compact = false }: ToolRowProps) {
+  const { target } = useContext(WorkExpansion);
+  const focused = target?.key === call.key;
   const verdicts = useContext(GuardVerdicts);
   const events = (call.id && verdicts.get(call.id)) || [];
   const verdict = rowVerdict(events);
@@ -1755,8 +1765,11 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
+        ref={focused ? target.ref : undefined}
         style={{
           width: '100%',
+          outlineOffset: -2,
+          boxShadow: focused ? 'inset 0 0 0 2px var(--step-flash-border)' : undefined,
           display: 'grid',
           gridTemplateColumns: compact ? '14px 84px 1fr auto' : '14px 92px 1fr auto',
           alignItems: 'center',
@@ -1905,14 +1918,15 @@ interface SubagentRunProps {
 }
 
 function SubagentRun({ run }: SubagentRunProps) {
-  const [open, setOpen] = useState(false);
+  const { openGroups, toggleGroup } = useContext(WorkExpansion);
+  const open = openGroups.has(run.id);
   const color = agentColor(run.agent);
   const summary = String(run.task || '').replace(/\s+/g, ' ');
   return (
     <div style={{ borderBottom: '1px solid var(--border-weak)' }}>
       <button
         type="button"
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => toggleGroup(run.id)}
         aria-expanded={open}
         style={{
           width: '100%',
@@ -1990,18 +2004,9 @@ function SubagentRun({ run }: SubagentRunProps) {
           {run.errors.map((error) => (
             <CallErrorBlock key={error.id} block={error} compact />
           ))}
-          {run.childCount > 0 && (
-            <div
-              style={{
-                padding: '8px 10px',
-                color: 'var(--fg3)',
-                fontFamily: 'var(--fontFamilyMonospace)',
-                fontSize: 10.5,
-              }}
-            >
-              {run.childCount} nested {run.childCount === 1 ? 'run' : 'runs'}
-            </div>
-          )}
+          {run.subruns.map((child) => (
+            <SubagentRun key={child.id} run={child} />
+          ))}
           {run.returned && (
             <div
               style={{
@@ -2024,11 +2029,11 @@ function SubagentRun({ run }: SubagentRunProps) {
 
 interface WorkGroupProps {
   block: TranscriptWorkBlock;
-  open: boolean;
-  onToggle: () => void;
 }
 
-function WorkGroup({ block, open, onToggle }: WorkGroupProps) {
+function WorkGroup({ block }: WorkGroupProps) {
+  const { openGroups, toggleGroup } = useContext(WorkExpansion);
+  const open = openGroups.has(block.id);
   const failedCount = block.calls.filter((call) => call.failed).length;
   const large = block.calls.length > 40;
   const subCount = block.subruns.length;
@@ -2043,7 +2048,7 @@ function WorkGroup({ block, open, onToggle }: WorkGroupProps) {
     >
       <button
         type="button"
-        onClick={onToggle}
+        onClick={() => toggleGroup(block.id)}
         aria-expanded={open}
         style={{
           width: '100%',
@@ -2136,13 +2141,11 @@ function WorkGroup({ block, open, onToggle }: WorkGroupProps) {
 
 interface AgentBlockProps {
   turn: TranscriptTurn;
-  openGroups: ReadonlySet<string>;
-  toggleGroup: (id: string) => void;
   openReasoning: ReadonlySet<string>;
   toggleReasoning: (id: string) => void;
 }
 
-function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReasoning }: AgentBlockProps) {
+function AgentBlock({ turn, openReasoning, toggleReasoning }: AgentBlockProps) {
   const messageEnds = useMemo(() => proseMessageEnds(turn.blocks), [turn.blocks]);
   return (
     <div style={{ marginTop: 10, paddingBottom: 2 }}>
@@ -2187,14 +2190,7 @@ function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReason
           );
         }
         if (block.kind === 'error') return <CallErrorBlock key={block.id} block={block} />;
-        return (
-          <WorkGroup
-            key={block.id}
-            block={block}
-            open={openGroups.has(block.id)}
-            onToggle={() => toggleGroup(block.id)}
-          />
-        );
+        return <WorkGroup key={block.id} block={block} />;
       })}
     </div>
   );
@@ -2280,6 +2276,15 @@ function TurnPager({ turns, activeTurn, onJump }: TurnPagerProps) {
   );
 }
 
+function callGroupPath(groups: Array<TranscriptWorkBlock | SubagentRunSummary>, key: string): string[] | null {
+  for (const group of groups) {
+    if (group.calls.some((call) => call.key === key)) return [group.id];
+    const child = callGroupPath(group.subruns, key);
+    if (child) return [group.id, ...child];
+  }
+  return null;
+}
+
 interface ConversationThreadProps {
   turns: TranscriptTurn[];
   jumpRef: MutableRefObject<(id: string) => void>;
@@ -2293,16 +2298,20 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
   );
   const [openReasoning, setOpenReasoning] = useState<Set<string>>(() => new Set());
   const [activeTurn, setActiveTurn] = useState(1);
-  const [flashID, setFlashID] = useState<string | null>(null);
-  const [hashGenID, setHashGenID] = useState(generationIDFromHash);
+  const [flash, setFlash] = useState<{ turnID: string; callKey: string | null } | null>(null);
+  const [hashTarget, setHashTarget] = useState(conversationTargetFromHash);
   const turnRefs = useRef<Record<string, HTMLElement | null>>({});
-  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const callRef = useRef<HTMLButtonElement>(null);
   const knownGroups = useRef(new Set(groups.map((group) => group.id)));
-  const handledHash = useRef('');
-  const pendingHash = useRef('');
+  const handledHash = useRef<typeof hashTarget | null>(null);
 
   useEffect(() => {
-    const valid = new Set(groups.map((group) => group.id));
+    const valid = new Set<string>();
+    const remember = (group: TranscriptWorkBlock | SubagentRunSummary) => {
+      valid.add(group.id);
+      group.subruns.forEach(remember);
+    };
+    groups.forEach(remember);
     const previousKnown = knownGroups.current;
     setOpenGroups((previous) => {
       const next = new Set([...previous].filter((id) => valid.has(id)));
@@ -2313,12 +2322,19 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
     });
     knownGroups.current = valid;
   }, [groups]);
-  useEffect(
-    () => () => {
-      if (flashTimer.current) clearTimeout(flashTimer.current);
-    },
-    [],
-  );
+  useEffect(() => {
+    if (!flash) return;
+    const row = callRef.current;
+    const node = row ?? turnRefs.current[flash.turnID];
+    if (node) {
+      row?.focus({ preventScroll: true });
+      const sticky = HEADER_H + toolbarH + (row ? TURN_RULE_H + SPEAKER_H : 0);
+      const top = window.scrollY + node.getBoundingClientRect().top - sticky - 24;
+      window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    }
+    const timer = setTimeout(() => setFlash(null), 1400);
+    return () => clearTimeout(timer);
+  }, [flash, toolbarH]);
 
   const turnByGen = useMemo(() => {
     const map = new Map<string, TranscriptTurn>();
@@ -2345,30 +2361,22 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
   }, [groups]);
 
   const jumpTo = useCallback(
-    (id: string) => {
+    (id: string, ordinal?: number, version?: string) => {
       const turn = turnByGen.get(id);
       if (!turn) return;
+      const key = ordinal == null ? null : toolCallKey(id, ordinal, version);
+      const work = turn.blocks.filter((block) => block.kind === 'work');
+      const path = key ? callGroupPath(work, key) : null;
       const groupID = groupByGen.get(id);
-      if (groupID) setOpenGroups((previous) => (previous.has(groupID) ? previous : new Set(previous).add(groupID)));
+      if (path) {
+        setOpenGroups((previous) => new Set([...previous, ...path]));
+      } else if (groupID) {
+        setOpenGroups((previous) => (previous.has(groupID) ? previous : new Set(previous).add(groupID)));
+      }
       setActiveTurn(turn.index);
-      setFlashID(null);
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          const node = turnRefs.current[turn.startGenId];
-          if (node) {
-            const top = window.scrollY + node.getBoundingClientRect().top - (HEADER_H + toolbarH + 24);
-            window.scrollTo({
-              top: Math.max(0, top),
-              behavior: 'smooth',
-            });
-          }
-          setFlashID(turn.startGenId);
-        }),
-      );
-      if (flashTimer.current) clearTimeout(flashTimer.current);
-      flashTimer.current = setTimeout(() => setFlashID(null), 1400);
+      setFlash({ turnID: turn.startGenId, callKey: path ? key : null });
     },
-    [groupByGen, turnByGen, toolbarH],
+    [groupByGen, turnByGen],
   );
   useEffect(() => {
     jumpRef.current = jumpTo;
@@ -2378,11 +2386,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
   }, [jumpRef, jumpTo]);
 
   useEffect(() => {
-    const syncHash = () => {
-      handledHash.current = '';
-      pendingHash.current = '';
-      setHashGenID(generationIDFromHash());
-    };
+    const syncHash = () => setHashTarget(conversationTargetFromHash());
     window.addEventListener('hashchange', syncHash);
     window.addEventListener('popstate', syncHash);
     return () => {
@@ -2391,18 +2395,14 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
     };
   }, []);
   useEffect(() => {
-    if (!hashGenID) {
-      handledHash.current = '';
-      return;
-    }
-    if (handledHash.current === hashGenID || pendingHash.current === hashGenID || !turnByGen.has(hashGenID)) return;
-    pendingHash.current = hashGenID;
-    setTimeout(() => {
-      pendingHash.current = '';
-      handledHash.current = hashGenID;
-      jumpTo(hashGenID);
+    const { generationID, ordinal, version } = hashTarget;
+    if (!generationID || handledHash.current === hashTarget || !turnByGen.has(generationID)) return;
+    const timer = setTimeout(() => {
+      handledHash.current = hashTarget;
+      jumpTo(generationID, ordinal, version);
     }, 0);
-  }, [hashGenID, turnByGen, jumpTo]);
+    return () => clearTimeout(timer);
+  }, [hashTarget, turnByGen, jumpTo]);
 
   // Track the turn under the session bar so the rail's previous/next
   // move relative to what the reader is looking at, not to the last jump.
@@ -2450,6 +2450,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       return next;
     });
 
+  const target = flash?.callKey ? { key: flash.callKey, ref: callRef } : undefined;
   if (turns.length === 0) {
     return (
       <div
@@ -2485,29 +2486,25 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
           gap: 8,
         }}
       >
-        {turns.map((turn, index) => (
-          <section
-            key={turn.startGenId}
-            ref={(node) => {
-              turnRefs.current[turn.startGenId] = node;
-            }}
-            className={flashID === turn.startGenId ? 'sigil-step-flash' : undefined}
-            style={{
-              borderRadius: 8,
-              outline: activeTurn === turn.index ? '1px solid transparent' : 'none',
-            }}
-          >
-            <TurnRule turn={turn} slowest={!!slowest && slowest.startGenId === turn.startGenId} first={index === 0} />
-            <UserMessage turn={turn} />
-            <AgentBlock
-              turn={turn}
-              openGroups={openGroups}
-              toggleGroup={toggleGroup}
-              openReasoning={openReasoning}
-              toggleReasoning={toggleReasoning}
-            />
-          </section>
-        ))}
+        <WorkExpansion.Provider value={{ openGroups, toggleGroup, target }}>
+          {turns.map((turn, index) => (
+            <section
+              key={turn.startGenId}
+              ref={(node) => {
+                turnRefs.current[turn.startGenId] = node;
+              }}
+              className={!target && flash?.turnID === turn.startGenId ? 'sigil-step-flash' : undefined}
+              style={{
+                borderRadius: 8,
+                outline: activeTurn === turn.index ? '1px solid transparent' : 'none',
+              }}
+            >
+              <TurnRule turn={turn} slowest={!!slowest && slowest.startGenId === turn.startGenId} first={index === 0} />
+              <UserMessage turn={turn} />
+              <AgentBlock turn={turn} openReasoning={openReasoning} toggleReasoning={toggleReasoning} />
+            </section>
+          ))}
+        </WorkExpansion.Provider>
       </div>
     </div>
   );

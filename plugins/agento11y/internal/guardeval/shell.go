@@ -42,11 +42,12 @@ type shellConfig struct {
 	commandKeys []string
 }
 
+func defaultShellConfig() shellConfig {
+	return shellConfig{toolNames: defaultShellToolNames, commandKeys: defaultShellCommandKeys}
+}
+
 func parseShellConfig(config map[string]any) (shellConfig, error) {
-	out := shellConfig{
-		toolNames:   append([]string(nil), defaultShellToolNames...),
-		commandKeys: append([]string(nil), defaultShellCommandKeys...),
-	}
+	out := defaultShellConfig()
 	if config == nil {
 		return out, nil
 	}
@@ -117,6 +118,16 @@ func (c shellConfig) matchesTool(name string) bool {
 		}
 	}
 	return false
+}
+
+// ReplayShellSubjects returns the unmasked text the stock shell packs judge,
+// including subjects for excluded commands. A length failure has no regex match.
+func ReplayShellSubjects(in agento11y.HookInput) []string {
+	cfg := defaultShellConfig()
+	if shellCommandTooLong(in, cfg, nil) {
+		return nil
+	}
+	return shellCommands(in, cfg)
 }
 
 // shellCommands projects the shell commands of the tool call under evaluation,
@@ -258,12 +269,16 @@ func joinArgv(list []any) string {
 
 // shellCommandTooLong reports whether a shell call in in.Output carries a
 // command longer than maxShellCommandBytes, which a rule fails closed.
-func shellCommandTooLong(in agento11y.HookInput, cfg shellConfig) bool {
+func shellCommandTooLong(in agento11y.HookInput, cfg shellConfig, evidence *ReplayEvidence) bool {
 	for _, m := range in.Output {
 		for i := range m.Parts {
 			if tc := m.Parts[i].ToolCall; tc != nil && cfg.matchesTool(tc.Name) {
 				commands, _ := shellCommandsOf(tc, cfg)
-				if slices.ContainsFunc(commands, func(c string) bool { return len(c) > maxShellCommandBytes }) {
+				tooLong := slices.ContainsFunc(commands, func(c string) bool { return len(c) > maxShellCommandBytes })
+				if evidence != nil && (tooLong || len(commands) == 0) {
+					evidence.Indeterminate = true
+				}
+				if tooLong {
 					return true
 				}
 			}

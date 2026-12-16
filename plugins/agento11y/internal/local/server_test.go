@@ -1273,7 +1273,7 @@ func TestServer_DocumentThemeStamping(t *testing.T) {
 			if tt.env != nil {
 				require.NoError(t, dotenv.WriteDotenv(srv.configPath, tt.env, nil))
 			}
-			for _, path := range []string{"/", "/conversations/conv-1", "/conversations/conv-1/", "/settings", "/settings/", "/security", "/security/", "/analytics", "/analytics/"} {
+			for _, path := range []string{"/", "/conversations/conv-1", "/conversations/conv-1/", "/settings", "/settings/", "/security", "/security/", "/security/replay", "/security/replay/", "/analytics", "/analytics/"} {
 				rr := httptest.NewRecorder()
 				srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, path, nil))
 				require.Equal(t, http.StatusOK, rr.Code, path)
@@ -4713,6 +4713,141 @@ func TestServer_Guards_UnknownPackRejected(t *testing.T) {
 	resp := doReq(t, s, http.MethodPut, "/api/v1/guards", `{"packs":{"nope":true}}`)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+const isolationReplayPath = "/api/v1/guards:replay"
+
+func TestServer_GuardReplayOriginAndMediaType(t *testing.T) {
+	s, _ := newTestServer(t)
+	t.Cleanup(s.Close)
+	for _, tc := range []struct {
+		name, origin, site, media string
+		status                    int
+	}{
+		{"foreign origin", "https://example.test", "", wire.ContentTypeJSON, http.StatusForbidden},
+		{"other local port", "http://127.0.0.1:8766", "", wire.ContentTypeJSON, http.StatusForbidden},
+		{"cross-site fetch", "", "cross-site", wire.ContentTypeJSON, http.StatusForbidden},
+		{"missing type", "", "", "", http.StatusUnsupportedMediaType},
+		{"plain text", "", "", "text/plain", http.StatusUnsupportedMediaType},
+		{"form", "", "", "application/x-www-form-urlencoded", http.StatusUnsupportedMediaType},
+		{"protobuf", "", "", wire.ContentTypeProto, http.StatusUnsupportedMediaType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newLocalRequest(http.MethodPost, isolationReplayPath, strings.NewReader(`{"op":"scope","scope":{"days":30}}`))
+			req.Header.Set("Origin", tc.origin)
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+			if tc.media != "" {
+				req.Header.Set("Content-Type", tc.media)
+			}
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, req)
+			assert.Equal(t, tc.status, rr.Code)
+			assertFixedSecurityHeaders(t, rr.Header())
+		})
+	}
+}
+
+func isolationPost(t *testing.T, s *Server, body map[string]any, out any) {
+	t.Helper()
+	data, err := json.Marshal(body)
+	require.NoError(t, err)
+	req := newLocalRequest(http.MethodPost, isolationReplayPath, bytes.NewReader(data))
+	req.Header.Set("Origin", "http://"+req.Host)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.NotContains(t, rr.Body.String(), replayTestSecret)
+	require.NotContains(t, rr.Body.String(), transcriptAWSKey)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	assert.Equal(t, "no-store", rr.Header().Get("Cache-Control"))
+	assert.Equal(t, wire.ContentTypeJSON, rr.Header().Get("Content-Type"))
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), out))
+}
+
+func isolationFiles(t *testing.T, roots ...string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	for _, root := range roots {
+		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			files[path] = string(data)
+			return err
+		}))
+	}
+	return files
+}
+
+func TestServer_GuardReplayIsolationAndPrivacy(t *testing.T) {
+	cloud := newHookCloud(t)
+	s, dir := newForwardingTestServer(t, cloud.srv, hookEnv(cloud.srv.URL, map[string]string{
+		"AGENTO11Y_AUTH_TOKEN": transcriptAWSKey, "AGENTO11Y_DEBUG": "true",
+	}))
+	t.Cleanup(s.Close)
+	var logs bytes.Buffer
+	s.logger.SetOutput(&logs)
+	require.True(t, s.forward.status().Hooks)
+
+	// A live denial seeds Guard activity without contacting Cloud. Change the file
+	// afterward so using the live cache would return stale rules or replace the engine.
+	git, err := packRule(packGit)
+	require.NoError(t, err)
+	require.NoError(t, guardeval.WriteRules(s.guards.RulesPath, []guardeval.Rule{git}))
+	status, verdict := postHook(t, s, hookToolJSON("Bash", `{"command":"git push --force"}`), nil)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "pack.git", verdict.RuleID)
+	require.NotEmpty(t, readGuardFiles(t, s))
+	live, digest := s.guardsEngine, s.guardsDigest
+	require.NotNil(t, live)
+	writeGuardsFileFor(t, s, blockRmRules)
+
+	marker := filepath.Join(t.TempDir(), "executed")
+	redirect := fmt.Sprintf(" > %q", filepath.ToSlash(marker))
+	replayFixture(t, s, s.now().Add(-time.Hour), "session", "generation",
+		"git push --force --dry-run . "+replayTestSecret+redirect, "echo ran"+redirect)
+	before := isolationFiles(t, dir, filepath.Dir(s.configPath))
+
+	var scope replayScopeResponse
+	isolationPost(t, s, map[string]any{"op": "scope", "scope": map[string]int{"days": 30}}, &scope)
+	require.Equal(t, 2, scope.Coverage.Calls)
+	run := replayRunResponse{replayRun: &replayRun{replayComparison: &replayComparison{}}}
+	isolationPost(t, s, map[string]any{
+		"op": "run", "scope": scope.Scope, "revision": scope.Revision,
+		"draft": guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}},
+	}, &run)
+	require.Equal(t, 2, run.Stats.Current[replayAllowed])
+	require.Equal(t, 1, run.Stats.Proposed[replayBlocked])
+	require.Len(t, run.Page.Rows, 1)
+	row := run.Page.Rows[0]
+	assert.Contains(t, row.Title, "[REDACTED:github-pat]")
+	require.NotEmpty(t, row.Attempt)
+	assert.Contains(t, row.Attempt[0].Text, "[REDACTED:github-pat]")
+
+	var detail replayDetail
+	isolationPost(t, s, map[string]any{"op": "detail", "runId": run.RunID, "key": row.Key}, &detail)
+	assert.Equal(t, row, detail.Row)
+	var visible, hidden replayPage
+	isolationPost(t, s, map[string]any{"op": "page", "runId": run.RunID, "search": "--dry-run"}, &visible)
+	assert.Equal(t, run.Page.Rows, visible.Rows)
+	isolationPost(t, s, map[string]any{"op": "page", "runId": run.RunID, "search": replayTestSecret}, &hidden)
+	assert.Zero(t, hidden.Total)
+	assert.Empty(t, hidden.Rows)
+	cached := s.replays.get(run.RunID, s.now())
+	require.NotNil(t, cached)
+	assert.Equal(t, run.Page.Rows, cached.rows)
+	assert.NotContains(t, fmt.Sprintf("%+v", cached.rows), replayTestSecret)
+
+	s.forward.wait()
+	assert.Zero(t, cloud.count())
+	assert.NoFileExists(t, marker)
+	assert.Same(t, live, s.guardsEngine)
+	assert.Equal(t, digest, s.guardsDigest)
+	assert.Equal(t, before, isolationFiles(t, dir, filepath.Dir(s.configPath)))
+	assert.NotContains(t, logs.String(), replayTestSecret)
+	assert.NotContains(t, logs.String(), transcriptAWSKey)
 }
 
 type pagedListResponse struct {

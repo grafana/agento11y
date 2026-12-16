@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -127,6 +131,7 @@ type BranchAggregate struct {
 // token counts and tool preview.
 type GenerationView struct {
 	GenerationID    string    `json:"generation_id"`
+	RecordVersion   string    `json:"record_version,omitempty"`
 	AgentName       string    `json:"agent_name,omitempty"`
 	Model           string    `json:"model,omitempty"`
 	Provider        string    `json:"provider,omitempty"`
@@ -949,7 +954,7 @@ func (s *Storage) ConversationDetail(id string) (*ConversationDetail, error) {
 	out := &ConversationDetail{ID: id}
 	resume := newResumeScan()
 	children := map[string]bool{}
-	skipped, err := scanLatestGenerationRecords(path, func(_ generationRecord, gen storedGeneration) {
+	skipped, err := scanLatestGenerationRecords(path, func(gen storedGeneration, version string) {
 		if out.Title == "" && gen.title() != "" {
 			out.Title = gen.title()
 		}
@@ -962,6 +967,7 @@ func (s *Storage) ConversationDetail(id string) (*ConversationDetail, error) {
 		output := gen.outputMessages()
 		view := GenerationView{
 			GenerationID:        gen.ID,
+			RecordVersion:       version,
 			AgentName:           gen.AgentName,
 			Model:               gen.modelName(),
 			Provider:            gen.Model.Provider,
@@ -1529,10 +1535,11 @@ func threadMessages(input, output []agento11y.Message) []agento11y.Message {
 // mid-append is the usual reason), so the caller can report a file the
 // viewer is only partly reading.
 func scanJSONL[T any](path string, decode func([]byte) (T, bool), visit func(T)) (skipped int, err error) {
-	return scanJSONLContext(context.Background(), path, decode, visit)
+	return scanJSONLBytes(context.Background(), path, -1, decode, visit)
 }
 
-func scanJSONLContext[T any](ctx context.Context, path string, decode func([]byte) (T, bool), visit func(T)) (skipped int, err error) {
+// A nonnegative size fixes the snapshot at the byte count from the directory listing.
+func scanJSONLBytes[T any](ctx context.Context, path string, size int64, decode func([]byte) (T, bool), visit func(T)) (skipped int, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -1544,7 +1551,12 @@ func scanJSONLContext[T any](ctx context.Context, path string, decode func([]byt
 		return 0, err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	var reader io.Reader = f
+	limit := &io.LimitedReader{R: f, N: size}
+	if size >= 0 {
+		reader = limit
+	}
+	sc := bufio.NewScanner(reader)
 	// JSONL lines can hold full transcripts; bump the buffer well above
 	// the default 64 KiB.
 	sc.Buffer(make([]byte, 64*1024), maxJSONLRecordBytes)
@@ -1563,6 +1575,9 @@ func scanJSONLContext[T any](ctx context.Context, path string, decode func([]byt
 		}
 		visit(value)
 	}
+	if sc.Err() == nil && limit.N > 0 {
+		return skipped, io.ErrUnexpectedEOF
+	}
 	return skipped, sc.Err()
 }
 
@@ -1574,9 +1589,13 @@ func scanLatestJSONL[T any](path string, decode func([]byte) (T, bool), keyOf fu
 }
 
 func scanLatestJSONLContext[T any](ctx context.Context, path string, decode func([]byte) (T, bool), keyOf func(T) string, visit func(T)) (int, error) {
+	return scanLatestJSONLBytes(ctx, path, -1, decode, keyOf, visit)
+}
+
+func scanLatestJSONLBytes[T any](ctx context.Context, path string, size int64, decode func([]byte) (T, bool), keyOf func(T) string, visit func(T)) (int, error) {
 	indexByKey := map[string]int{}
 	var values []T
-	skipped, err := scanJSONLContext(ctx, path, decode, func(value T) {
+	skipped, err := scanJSONLBytes(ctx, path, size, decode, func(value T) {
 		key := keyOf(value)
 		if key == "" {
 			values = append(values, value)
@@ -1602,8 +1621,9 @@ func scanLatestJSONLContext[T any](ctx context.Context, path string, decode func
 }
 
 type scannedGenerationRecord struct {
-	record generationRecord
-	gen    storedGeneration
+	record  generationRecord
+	gen     storedGeneration
+	version string
 }
 
 // decodeGenerationRecord decodes one JSONL line into the full stored
@@ -1638,14 +1658,26 @@ func decodeGenerationRecord(line []byte) (scannedGenerationRecord, bool) {
 	return scannedGenerationRecord{record: rec, gen: gen}, true
 }
 
+// A backfill can reuse both the generation ID and the call position. The
+// keyed digest lets links detect replacements without exposing the input.
+func recordVersion(line []byte) string {
+	h := hmac.New(sha256.New, []byte(replayKey))
+	h.Write(line)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 // scanLatestGenerationRecords walks one per-conversation JSONL file calling
-// visit for the newest copy of every decodable record. The detail view and
-// search need the full stored generation, message trees included.
-func scanLatestGenerationRecords(path string, visit func(generationRecord, storedGeneration)) (int, error) {
-	return scanLatestJSONLContext(context.Background(), path, decodeGenerationRecord, func(r scannedGenerationRecord) string {
-		return r.generationID()
-	}, func(r scannedGenerationRecord) {
-		visit(r.record, r.gen)
+// visit for the newest copy of every decodable record.
+func scanLatestGenerationRecords(path string, visit func(storedGeneration, string)) (int, error) {
+	decode := func(line []byte) (scannedGenerationRecord, bool) {
+		r, ok := decodeGenerationRecord(line)
+		if ok && len(r.gen.Output) > 0 {
+			r.version = recordVersion(line)
+		}
+		return r, ok
+	}
+	return scanLatestJSONL(path, decode, scannedGenerationRecord.generationID, func(r scannedGenerationRecord) {
+		visit(r.gen, r.version)
 	})
 }
 

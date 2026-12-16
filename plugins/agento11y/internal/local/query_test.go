@@ -315,6 +315,32 @@ func TestToolUsagePairsCallsAndResults(t *testing.T) {
 	}
 }
 
+func TestPeriodGenerationOutputCalls(t *testing.T) {
+	s := newStorage(t)
+	const received = "2026-05-21T10:00:00Z"
+	call := agento11y.ToolCallPart(agento11y.ToolCall{ID: "shared", Name: "Bash"})
+	orphan := agento11y.ToolResultPart(agento11y.ToolResult{ToolCallID: "other", Name: "Read"})
+	writeGen(t, s, "conv", "g1", agento11y.Generation{Tags: map[string]string{"cwd": "/replaced"}}, received)
+	writeGen(t, s, "conv", "g2", agento11y.Generation{
+		Tags:   map[string]string{"cwd": "/second"},
+		Input:  []agento11y.Message{{Parts: []agento11y.Part{call, call}}},
+		Output: []agento11y.Message{{Parts: []agento11y.Part{orphan}}},
+	}, received)
+	writeGen(t, s, "conv", "g1", agento11y.Generation{
+		Tags:   map[string]string{"cwd": "/first"},
+		Output: []agento11y.Message{{Parts: []agento11y.Part{call, call, agento11y.ToolCallPart(agento11y.ToolCall{Name: "Read"})}}},
+	}, received)
+	entry, err := s.summaries.get(conversationFileFor(t, s, "conv"))
+	require.NoError(t, err)
+	require.Len(t, entry.generations, 2)
+	assert.Equal(t, 2, entry.generations[0].record)
+	assert.Equal(t, 3, entry.generations[0].outputCalls)
+	assert.Equal(t, "/first", entry.generations[0].workspace)
+	assert.Zero(t, entry.generations[1].outputCalls)
+	assert.Equal(t, "/second", entry.generations[1].workspace)
+	assert.Len(t, entry.toolOccurrences, 4, "tool analytics also counts the orphan result")
+}
+
 func TestConversationMetricsPeriodClipping(t *testing.T) {
 	s := newStorage(t)
 	writeGen(t, s, "conv-span", "old", agento11y.Generation{

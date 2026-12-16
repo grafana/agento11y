@@ -4,7 +4,7 @@ description: >-
   Help choose, configure, and test local agento11y guard packs for coding-agent
   tool calls. Use when the user asks to enable safety packs, protect .env files,
   block dangerous commands, redact tool arguments, create custom local rules,
-  or diagnose local guards.
+  compare packs in Guard Replay, or diagnose local guards.
   Covers local packs, not Grafana Cloud rule management or application SDK setup.
 ---
 
@@ -21,7 +21,7 @@ For a question about existing behavior, stop after explaining it; do not change 
 - Never execute a dangerous command to test a guard. Pass quoted command text only to `agento11y guards test`.
 - Never test with real secrets or print `config.env`; it can contain credentials.
 - Explain that guards cover only tool calls submitted through the integration. They are not an operating-system sandbox.
-- Do not claim live protection from an offline dry run. A matching rule and a working host hook are separate checks.
+- Do not claim live protection from Guard Replay or an offline dry run. A matching rule and a working host hook are separate checks.
 
 ## 1. Inspect the installation
 
@@ -80,17 +80,54 @@ Local mode stores full session content locally.
 With Cloud forwarding, guard payloads can leave the machine even when generation capture is `metadata_only`.
 Never enable forwarding just to make local guards work.
 
-Ask which packs to enable or disable, then confirm the exact changes.
+Ask which packs and command exclusions the user wants to try.
 Do not select every pack by default.
 Before changing packs in a hand-edited file, offer a backup: pack updates remove TOML comments and formatting.
 
+### Compare packs before saving
+
+If the local app offers **Guard Replay**, ask whether the user wants to compare a draft against recorded calls.
+Replay runs no tools, contacts no Cloud service, changes no settings, and adds no events to Guard activity.
+Keep recorded arguments and session details out of your report.
+
+1. Open **Security** > **Guard Replay** or select **Try in Guard Replay** beside an inactive pack.
+1. Choose the time range, projects, and coding agents with the user.
+1. Select the packs in the draft. If guards are off, this previews enabling guards without changing the live switch.
+1. Select **Run replay**.
+1. Inspect newly blocked, redacted, and allowed calls with the user. Check which blocks would interrupt routine work.
+
+Explain that **Current** uses saved local settings, even for calls the host never checked.
+Replay skips Cloud rules and prompt checks, including **High-risk prompt triage**.
+Count **Could not evaluate** separately from allowed calls. Missing or truncated inputs can prevent a comparison.
+Do not treat zero changed decisions as proof of safety.
+
+Offer command exclusions for **Git safety**, **Destructive commands**, **Permissions**, and **Disk wipe**.
+Clear only the command checkboxes the user chooses in the draft.
+An exclusion affects all matching calls in that pack. Other rules can still block them.
+Clearing every command turns off the pack. Selecting all commands restores the shipped definition.
+Leave read-only packs intact. Run replay again after each edit.
+
 ## 3. Apply approved changes
 
-Configure bundled packs in the app or custom rules in `guards.toml`.
+Confirm the exact changes with the user. Do not repeat an applied draft with the live switches.
 
-### Bundled packs
+### Reviewed draft
 
-Use **Security** > **Guards** to enable guards and toggle only the approved packs.
+Select **Review and apply** and explain the pack changes, exclusions, and coverage gaps.
+Replay filters don't restrict future enforcement.
+Ask the user to confirm any untested prompt changes, guard enablement, existing rules that become active, and future Cloud forwarding.
+Leave **Apply and enforce** to the user. If they decline, cancel without changing the switches.
+
+- If results expire or the draft, scope, or recorded calls change, run the comparison again.
+- If saved settings change, reload and rebuild the draft before replaying.
+- If Replay evaluates no calls, widen the range or clear filters. Don't bypass review with the live switches.
+- If the daemon saves `guards.toml` but can't enable guards in `config.env`, stop. Never retry automatically.
+  Check the saved packs and **Enable guards** in **Security** > **Guards**.
+  After the user resolves the write error, replay the remaining change and ask for approval again.
+
+### Direct pack changes
+
+If the user chose immediate changes instead of Replay, use **Security** > **Guards** to toggle only the approved switches.
 If you cannot operate the app, give the user those steps and wait for confirmation.
 There is no `agento11y guards enable` or `agento11y guards install` command; do not invent one or reconstruct shipped pack regexes.
 
@@ -100,7 +137,11 @@ Turning it back on does not restore the selection; custom rules remain.
 Those custom rules still apply to requests from agents that have not picked up the disabled setting.
 A broken file stays unchanged when the main switch is disabled.
 
-Disabling a pack removes edits to that pack; re-enabling creates the shipped definition.
+Disabling a pack removes edits and saved exclusions. Re-enabling it creates the shipped definition.
+
+### Check the saved configuration
+
+After either method, verify the saved switches and exclusions in **Security** > **Guards**.
 Stop on save or compilation errors rather than claiming the pack is active.
 
 For launcher-based sessions, use `agento11y <agent> --local` after approval, replacing `<agent>` with the target launcher name.
@@ -166,6 +207,7 @@ Do not disable unrelated packs or broaden exceptions to make a test pass.
 List the resolved file path, selected packs, changes made, dry-run results, and any remaining errors.
 Separate these conclusions:
 
+- Guard Replay, if used: how many decisions changed, how many calls Replay couldn't evaluate, and whether the user applied the draft.
 - Saved policy: which examples the local evaluator allowed, denied, or redacted.
 - Host integration: whether the target session uses local routing with guards enabled, and what evidence confirms it.
 

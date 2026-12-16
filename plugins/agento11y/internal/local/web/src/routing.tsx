@@ -27,11 +27,19 @@ export interface OpenTarget {
   title?: string;
   /** The generation whose turn the detail view scrolls to. */
   generation_id?: string;
+  /** Tool IDs can repeat. Count output calls from zero within this generation. */
+  ordinal?: number;
+  record_version?: string;
 }
 
-export function conversationPath(id: string, generationID?: string) {
+const CALL_SEPARATOR = '?call=';
+
+export function conversationPath(id: string, generationID?: string, ordinal?: number, version?: string) {
   const path = `/conversations/${encodeURIComponent(id)}`;
-  return generationID ? `${path}#${encodeURIComponent(generationID)}` : path;
+  if (!generationID) return path;
+  const call = ordinal != null && Number.isSafeInteger(ordinal) && ordinal >= 0 ? `${CALL_SEPARATOR}${ordinal}` : '';
+  const record = call && version ? `&v=${encodeURIComponent(version)}` : '';
+  return `${path}#${encodeURIComponent(generationID)}${call}${record}`;
 }
 
 export function conversationsPath(workspace: string | null = null) {
@@ -129,14 +137,22 @@ export function workspaceFromLocation() {
   return params.has('workspace') ? (params.get('workspace') ?? '') : null;
 }
 
-export function generationIDFromHash() {
-  const raw = (window.location.hash || '').replace(/^#/, '');
-  if (!raw) return '';
+export function conversationTargetFromHash() {
+  const hash = window.location.hash.slice(1);
+  const separator = hash.indexOf(CALL_SEPARATOR);
+  const raw = separator < 0 ? hash : hash.slice(0, separator);
+  const call = separator < 0 ? '' : hash.slice(separator + CALL_SEPARATOR.length);
+  const match = /^(\d+)(?:&v=([a-f0-9]{64}))?$/.exec(call);
+  const ordinal = match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : undefined;
+  let generationID = raw;
   try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+    generationID = decodeURIComponent(raw);
+  } catch {}
+  return { generationID, ordinal, version: match?.[2] };
+}
+
+export function generationIDFromHash() {
+  return conversationTargetFromHash().generationID;
 }
 
 // settingsRouteActive reports whether the URL is the Settings tab.
@@ -148,6 +164,11 @@ export function settingsRouteActive() {
 export function securityRouteActive() {
   if (typeof window === 'undefined') return false;
   return window.location.pathname.replace(/\/$/, '') === '/security';
+}
+
+export function replayRouteActive() {
+  if (typeof window === 'undefined') return false;
+  return window.location.pathname.replace(/\/$/, '') === '/security/replay';
 }
 
 // analyticsRouteActive reports whether the URL is the Analytics tab.

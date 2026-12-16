@@ -1,7 +1,14 @@
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
-import type { ConversationDetail, GuardEvent, GuardEventsResponse } from '../internal/local/web/src/types';
+import { conversationPath, generationIDFromHash, replayRouteActive } from '../internal/local/web/src/routing';
+import type {
+  ConversationDetail,
+  Generation,
+  GuardEvent,
+  GuardEventsResponse,
+  Part,
+} from '../internal/local/web/src/types';
 
 function response(body: unknown, status = 200): Response {
   return {
@@ -80,10 +87,10 @@ function eventsPage(events: GuardEvent[]): GuardEventsResponse {
   };
 }
 
-function installFetch(guards: () => Response) {
+function installFetch(guards: () => Response, detail = conversationDetail()) {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const url = new URL(String(input), 'http://local');
-    if (url.pathname === '/api/v1/conversations/c1') return Promise.resolve(response(conversationDetail()));
+    if (url.pathname === '/api/v1/conversations/c1') return Promise.resolve(response(detail));
     if (url.pathname === '/api/v1/guards/events') return Promise.resolve(guards());
     if (url.pathname === '/api/v1/conversations') return Promise.resolve(response({ conversations: [] }));
     return Promise.resolve(response({}));
@@ -110,6 +117,111 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.history.replaceState({}, '', '/');
+});
+
+function call(command: string, id = 'reused'): Part {
+  return { kind: 'tool_call', tool_call: { id, name: 'Bash', input_json: { command } } };
+}
+
+function openCall(generationID: string, ordinal: number, ...steps: Partial<Generation>[]) {
+  const detail = conversationDetail();
+  const base = detail.generations[0];
+  if (!base) throw new Error('missing fixture generation');
+  detail.generations = steps.map((step) => ({ ...base, ...step }));
+  installFetch(() => response({ sessions: [] }), detail);
+  vi.stubGlobal('scrollTo', vi.fn());
+  window.history.replaceState({}, '', conversationPath(detail.id, generationID, ordinal));
+  render(<App />);
+}
+
+async function expectFocusedCall(command: string) {
+  const button = (await screen.findByText(command)).closest('button');
+  expect(button).toBeTruthy();
+  await waitFor(() => expect(document.activeElement).toBe(button));
+  expect(window.scrollTo).toHaveBeenCalled();
+}
+
+describe('Guard Replay links', () => {
+  it.each(['/security/', '/security/replay/other', '/security/replay//'])('does not match replay at %s', (path) => {
+    window.history.replaceState({}, '', path);
+    expect(replayRouteActive()).toBe(false);
+  });
+
+  it('omits the ordinal without a generation or a valid output position', () => {
+    expect(conversationPath('c1', '', 0)).toBe('/conversations/c1');
+    expect(conversationPath('c1', undefined, 0)).toBe('/conversations/c1');
+    for (const ordinal of [-1, 0.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(conversationPath('c1', 'g1', ordinal)).toBe('/conversations/c1#g1');
+    }
+  });
+
+  it('opens the matching work group and follows a new ordinal in the same generation', async () => {
+    const id = 'g/1#part?call=90';
+    openCall(id, 0, {
+      generation_id: id,
+      input: [{ role: 'assistant', parts: [call('echo history')] }],
+      output: [
+        {
+          role: 'assistant',
+          parts: [call('echo first', ''), ...Array.from({ length: 40 }, (_, i) => call(`echo ${i}`))],
+        },
+        { role: 'assistant', parts: [{ kind: 'text', text: 'Next batch' }, call('echo last')] },
+      ],
+    });
+    expect(generationIDFromHash()).toBe(id);
+    await expectFocusedCall('echo first');
+    act(() => {
+      window.history.replaceState({}, '', conversationPath('c1', id, 41));
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await expectFocusedCall('echo last');
+  });
+
+  it('expands nested subagent runs to focus a repeated call ID in the requested generation', async () => {
+    openCall(
+      'child-2',
+      1,
+      { output: [{ role: 'assistant', parts: [call('echo parent')] }] },
+      {
+        generation_id: 'child',
+        parent_generation_ids: ['g1'],
+        agent_name: 'claude-code/reviewer',
+        output: [{ role: 'assistant', parts: [call('echo reviewer'), call('echo other')] }],
+      },
+      {
+        generation_id: 'child-2',
+        parent_generation_ids: ['child'],
+        agent_name: 'claude-code/reviewer/check',
+        output: [{ role: 'assistant', parts: [call('echo before'), call('echo target')] }],
+      },
+    );
+    await expectFocusedCall('echo target');
+    expect(screen.getByText('echo reviewer')).toBeTruthy();
+  });
+
+  it.each([true, false])('checks the record version before focusing a call (replaced: %s)', async (replaced) => {
+    const detail = conversationDetail();
+    const version = 'a'.repeat(64);
+    for (const gen of detail.generations) gen.record_version = replaced ? 'b'.repeat(64) : version;
+    installFetch(() => response({ sessions: [] }), detail);
+    vi.stubGlobal('scrollTo', vi.fn());
+    window.history.replaceState({}, '', conversationPath(detail.id, 'g1', 0, version));
+    render(<App />);
+    const command = await screen.findByText('rm -rf /tmp/x');
+    if (replaced) {
+      await waitFor(() => expect(command.closest('section.sigil-step-flash')).toBeTruthy());
+      expect(document.activeElement).not.toBe(command.closest('button'));
+    } else {
+      await expectFocusedCall('rm -rf /tmp/x');
+    }
+  });
+
+  it('falls back to the turn when the call no longer exists', async () => {
+    openCall('g1', 17, {});
+    const command = await screen.findByText('rm -rf /tmp/x');
+    await waitFor(() => expect(command.closest('section.sigil-step-flash')).toBeTruthy());
+    expect(document.activeElement).not.toBe(command.closest('button'));
+  });
 });
 
 describe('Session detail guard verdicts', () => {
