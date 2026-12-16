@@ -287,6 +287,7 @@ func TestStatusAtDeletedBranch(t *testing.T) {
 	gitRun(t, dir, "merge", "--squash", "squashed")
 	gitRun(t, dir, "commit", "-m", "squashed (#2)")
 	abandoned := branch("abandoned", "abandoned\n")
+	branch("pending", "pending\n")
 	for _, name := range []string{"merged", "squashed", "abandoned"} {
 		gitRun(t, dir, "branch", "-D", name)
 	}
@@ -301,12 +302,27 @@ func TestStatusAtDeletedBranch(t *testing.T) {
 		{"commit not in this clone", "gone", strings.Repeat("ab", 20), MergeClosed},
 		{"no commit", "merged", "", MergeClosed},
 		{"short commit", "merged", merged[:12], MergeClosed},
-		{"open branch ignores commit", "main", abandoned, MergeDefault},
+		{"default branch ignores commit", "main", abandoned, MergeDefault},
+		{"open branch ignores a landed commit", "pending", merged, MergeOpen},
 	}
 	for _, tc := range cases {
 		if s := got.StatusAt(tc.branch, tc.head); s != tc.want {
 			t.Errorf("%s: StatusAt(%q) = %q, want %q", tc.name, tc.branch, s, tc.want)
 		}
+	}
+}
+
+func TestStatusAtPastCommitBudgetStaysClosed(t *testing.T) {
+	r := &RepoMerges{
+		Default:     "main",
+		workspace:   "x",
+		mergedInto:  "refs/heads/main",
+		refs:        map[string]struct{}{},
+		merged:      map[string]struct{}{},
+		commitUntil: time.Now().Add(-time.Second),
+	}
+	if s := r.StatusAt("gone", strings.Repeat("ab", 20)); s != MergeClosed {
+		t.Fatalf("past-budget status = %q, want %q", s, MergeClosed)
 	}
 }
 

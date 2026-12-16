@@ -106,6 +106,39 @@ func TestAggregateBranchesWithoutPushesKeepsWorkspaceRows(t *testing.T) {
 	}
 }
 
+func TestAggregateBranchesReadsCheckoutsOnlyAfterAPush(t *testing.T) {
+	app := fakeCheckout(t, "acme/app")
+	var reads int
+	restore := workspaceRepo
+	workspaceRepo = func(workspace string) string {
+		reads++
+		return restore(workspace)
+	}
+	t.Cleanup(func() { workspaceRepo = restore })
+
+	aggregateBranches([]ConversationSummary{{Workspace: app, Branch: "feat"}})
+	assert.Zero(t, reads, "no session pushed, so no checkout is read")
+
+	aggregateBranches([]ConversationSummary{
+		{Workspace: app, Branch: "feat"},
+		{Workspace: app, Branch: "main", pushes: []gitbranch.Ref{{Repo: "acme/app", Branch: "feat"}}},
+	})
+	assert.Equal(t, 1, reads, "each workspace is read once per aggregate")
+}
+
+func TestAggregateBranchesJoinsPushWhenRepoTagIsExplicit(t *testing.T) {
+	app := fakeCheckout(t, "acme/app")
+	got := aggregateBranches([]ConversationSummary{
+		// An AGENTO11Y_TAGS repo=frontend replaced the repo tag the checkout
+		// would have given.
+		{Workspace: app, Branch: "feat", repo: "frontend"},
+		{Workspace: app, Branch: "main", pushes: []gitbranch.Ref{{Repo: "acme/app", Branch: "feat"}}},
+	})
+	require.Len(t, got, 1)
+	assert.Equal(t, "acme/app", got[0].Repo)
+	assert.Equal(t, 2, got[0].Sessions)
+}
+
 func TestAddPushes(t *testing.T) {
 	sha1 := strings.Repeat("1", 40)
 	sha2 := strings.Repeat("2", 40)

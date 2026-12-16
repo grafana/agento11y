@@ -659,6 +659,10 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 	return aggregate
 }
 
+// annotateBranchMergeStatus fills MergeStatus in two passes. The first reads
+// every row by name. The second checks the pushed commit of each row the first
+// found closed, which can need several git calls per branch, so it runs only
+// after every open branch had its turn, and within its own time limit.
 func annotateBranchMergeStatus(rows []BranchAggregate) {
 	stop := time.Now().Add(12 * time.Second)
 	byWorkspace := map[string]*gitbranch.RepoMerges{}
@@ -671,6 +675,14 @@ func annotateBranchMergeStatus(rows []BranchAggregate) {
 			}
 			state = gitbranch.InspectMerges(workspace)
 			byWorkspace[workspace] = state
+		}
+		rows[i].MergeStatus = state.Status(rows[i].Name)
+	}
+	stop = time.Now().Add(4 * time.Second)
+	for i := range rows {
+		state := byWorkspace[rows[i].Workspace]
+		if rows[i].MergeStatus != gitbranch.MergeClosed || rows[i].Head == "" || state == nil || time.Now().After(stop) {
+			continue
 		}
 		rows[i].MergeStatus = state.StatusAt(rows[i].Name, rows[i].Head)
 	}

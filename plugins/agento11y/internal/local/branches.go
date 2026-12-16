@@ -38,6 +38,10 @@ func (t branchTarget) key() string {
 // A session that pushed several branches counts once on each, and its tokens
 // and duration are split evenly between them, so the rows still add up to the
 // overview totals.
+//
+// Matching a session to a pushed row reads each workspace's checkout from
+// disk. That runs on the metrics request, so it only happens when some
+// session in the result pushed; otherwise every row keeps its workspace key.
 func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
 	repos := workspaceRepos{}
 	pushed := map[[2]string]bool{}
@@ -46,12 +50,16 @@ func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
 		for _, ref := range row.pushes {
 			pushed[[2]string{ref.Repo, ref.Branch}] = true
 		}
-		repo := repos.live(row.Workspace)
-		if repo == "" {
-			continue
-		}
-		if current, ok := checkouts[repo]; !ok || row.LastActivity.After(current.LastActivity) {
-			checkouts[repo] = row
+	}
+	if len(pushed) > 0 {
+		for _, row := range rows {
+			repo := repos.live(row.Workspace)
+			if repo == "" {
+				continue
+			}
+			if current, ok := checkouts[repo]; !ok || row.LastActivity.After(current.LastActivity) {
+				checkouts[repo] = row
+			}
 		}
 	}
 
@@ -116,6 +124,11 @@ func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
 // sessionBranches lists the rows one session counts toward: every branch it
 // pushed, else its own branch, keyed by repo when some session pushed that
 // repo and branch.
+//
+// The session's repo is its recorded repo tag or its checkout's origin. Both
+// are tried because each can miss: an explicit AGENTO11Y_TAGS repo replaces
+// the tag gitbranch.Repo would have written, which git.pushes still uses, and
+// a checkout deleted since the session has no origin to read.
 func sessionBranches(row ConversationSummary, pushed map[[2]string]bool, repos workspaceRepos) []branchTarget {
 	if len(row.pushes) > 0 {
 		targets := make([]branchTarget, len(row.pushes))
@@ -124,12 +137,13 @@ func sessionBranches(row ConversationSummary, pushed map[[2]string]bool, repos w
 		}
 		return targets
 	}
-	repo := row.repo
-	if repo == "" {
-		repo = repos.live(row.Workspace)
-	}
-	if repo != "" && pushed[[2]string{repo, row.Branch}] {
-		return []branchTarget{{repo: repo, name: row.Branch}}
+	if len(pushed) > 0 {
+		if row.repo != "" && pushed[[2]string{row.repo, row.Branch}] {
+			return []branchTarget{{repo: row.repo, name: row.Branch}}
+		}
+		if repo := repos.live(row.Workspace); repo != "" && pushed[[2]string{repo, row.Branch}] {
+			return []branchTarget{{repo: repo, name: row.Branch}}
+		}
 	}
 	return []branchTarget{{workspace: row.Workspace, name: row.Branch}}
 }
@@ -138,6 +152,9 @@ func sessionBranches(row ConversationSummary, pushed map[[2]string]bool, repos w
 // workspace that no longer exists has no repo: gitbranch would walk up from it
 // to whatever checkout holds its parent directory.
 type workspaceRepos map[string]string
+
+// workspaceRepo is a test seam for gitbranch.Repo.
+var workspaceRepo = gitbranch.Repo
 
 func (c workspaceRepos) live(workspace string) string {
 	if workspace == "" {
@@ -148,7 +165,7 @@ func (c workspaceRepos) live(workspace string) string {
 	}
 	var repo string
 	if info, err := os.Stat(workspace); err == nil && info.IsDir() {
-		repo = gitbranch.Repo(workspace)
+		repo = workspaceRepo(workspace)
 	}
 	c[workspace] = repo
 	return repo

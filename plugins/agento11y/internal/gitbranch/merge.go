@@ -21,6 +21,12 @@ const (
 
 const gitTimeout = 2 * time.Second
 const mergeWorkBudget = 4 * time.Second
+
+// commitWorkBudget bounds the checks StatusAt runs for branches that no
+// longer exist. It is separate from mergeWorkBudget, and starts when the first
+// such check runs, so a repo full of deleted pull request branches cannot use
+// up the time that open branches need.
+const commitWorkBudget = 2 * time.Second
 const squashLogLimit = "120"
 
 const (
@@ -42,6 +48,8 @@ type RepoMerges struct {
 	patchSince time.Time
 	patchUntil time.Time
 	workUntil  time.Time
+	// commitUntil is commitLanded's deadline, set by its first call.
+	commitUntil time.Time
 }
 
 // InspectMerges reads merge ancestry for workspace. Missing git, a missing
@@ -112,17 +120,19 @@ func (r *RepoMerges) Status(branch string) string {
 // drops the remote-tracking ref too, so Status reads such a branch as closed.
 // When head is a full commit hash still in the object store and it landed on
 // the default branch, by ancestry or as an equivalent patch, the branch is
-// merged. An empty or short head leaves Status unchanged.
+// merged. An empty or short head, or a check past commitWorkBudget, leaves
+// Status unchanged.
+//
+// A closed branch costs Status no git call, so a caller checking many
+// branches should call Status for all of them first and StatusAt for the
+// closed ones after, which keeps the open branches' checks inside
+// mergeWorkBudget.
 func (r *RepoMerges) StatusAt(branch, head string) string {
 	status := r.Status(branch)
 	if status != MergeClosed || !fullSHARegex.MatchString(head) {
 		return status
 	}
-	landed, known := r.commitLanded(head)
-	if !known {
-		return ""
-	}
-	if landed {
+	if landed, known := r.commitLanded(head); known && landed {
 		return MergeMerged
 	}
 	return MergeClosed
@@ -136,7 +146,10 @@ func (r *RepoMerges) commitLanded(commit string) (landed bool, known bool) {
 	if v, ok := r.landed[key]; ok {
 		return v, true
 	}
-	if r.overBudget() {
+	if r.commitUntil.IsZero() {
+		r.commitUntil = time.Now().Add(commitWorkBudget)
+	}
+	if past(r.commitUntil) {
 		return false, false
 	}
 	if r.landed == nil {
@@ -151,7 +164,7 @@ func (r *RepoMerges) commitLanded(commit string) (landed bool, known bool) {
 		r.landed[key] = true
 		return true, true
 	}
-	ok, done := r.squashPatchLanded(commit)
+	ok, done := r.squashPatchLanded(commit, r.commitUntil)
 	if !done {
 		return false, false
 	}
@@ -185,7 +198,7 @@ func (r *RepoMerges) equivalentOnDefault(branch string) (landed bool, known bool
 		r.landed[branch] = true
 		return true, true
 	}
-	ok, done := r.squashPatchLanded(ref)
+	ok, done := r.squashPatchLanded(ref, r.workUntil)
 	if !done {
 		return false, false
 	}
@@ -212,15 +225,15 @@ func (r *RepoMerges) cherryLanded(ref string) bool {
 	return saw
 }
 
-func (r *RepoMerges) squashPatchLanded(ref string) (landed bool, done bool) {
-	if r.overBudget() {
+func (r *RepoMerges) squashPatchLanded(ref string, deadline time.Time) (landed bool, done bool) {
+	if past(deadline) {
 		return false, false
 	}
 	ids, err := gitPatchIDs(r.workspace, "diff", r.mergedInto+"..."+ref)
 	if err != nil || len(ids) != 1 {
 		return false, err == nil
 	}
-	if r.overBudget() {
+	if past(deadline) {
 		return false, false
 	}
 	tipRaw, err := gitOutput(r.workspace, "log", "-1", "--format=%ct", ref)
@@ -231,24 +244,24 @@ func (r *RepoMerges) squashPatchLanded(ref string) (landed bool, done bool) {
 	if err != nil || tipSec <= 0 {
 		return false, true
 	}
-	if r.overBudget() {
+	if past(deadline) {
 		return false, false
 	}
 	tip := time.Unix(tipSec, 0)
-	if !r.loadMainPatchIDs(tip.Add(-squashLookback), tip.Add(squashLookahead)) {
+	if !r.loadMainPatchIDs(tip.Add(-squashLookback), tip.Add(squashLookahead), deadline) {
 		return false, false
 	}
 	_, ok := r.patchIDs[ids[0]]
 	return ok, true
 }
 
-func (r *RepoMerges) loadMainPatchIDs(since, until time.Time) bool {
+func (r *RepoMerges) loadMainPatchIDs(since, until, deadline time.Time) bool {
 	if r.patchIDs == nil {
 		r.patchIDs = map[string]struct{}{}
 	} else if !r.patchSince.IsZero() && !since.Before(r.patchSince) && !until.After(r.patchUntil) {
 		return true
 	}
-	if r.overBudget() {
+	if past(deadline) {
 		return false
 	}
 	if !r.patchSince.IsZero() && since.After(r.patchSince) {
@@ -275,7 +288,12 @@ func (r *RepoMerges) loadMainPatchIDs(since, until time.Time) bool {
 }
 
 func (r *RepoMerges) overBudget() bool {
-	return !r.workUntil.IsZero() && time.Now().After(r.workUntil)
+	return past(r.workUntil)
+}
+
+// past reports whether deadline is set and has passed.
+func past(deadline time.Time) bool {
+	return !deadline.IsZero() && time.Now().After(deadline)
 }
 
 // mergedIntoDefault prefers the local branch. After a PR lands, origin/feat
