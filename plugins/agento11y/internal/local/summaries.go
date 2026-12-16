@@ -419,24 +419,25 @@ func toolUsage(occurrences []toolOccurrence, since, before time.Time) []ToolUsag
 	return out
 }
 
-// addPushes merges one git.pushes value into refs. A repo and branch keep
-// their first position and take the newest commit, because a later push of
-// the same branch is the commit its pull request shows. A push the source
-// recorded without a commit keeps the commit an earlier push confirmed.
-func addPushes(refs []gitbranch.Ref, value string) []gitbranch.Ref {
+// addPushes merges one git.pushes value, from a generation at the given time,
+// into refs. A repo and branch keep their first position and take the commit
+// of their latest push, because that is the commit its pull request shows.
+// Records need not be in time order, since imports keep the source order. A
+// push recorded without a commit keeps the commit another push confirmed.
+func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
 	for v := range strings.FieldsSeq(value) {
 		ref, ok := gitbranch.ParseRef(v)
 		if !ok {
 			continue
 		}
-		i := slices.IndexFunc(refs, func(r gitbranch.Ref) bool {
+		i := slices.IndexFunc(refs, func(r sessionPush) bool {
 			return r.Repo == ref.Repo && r.Branch == ref.Branch
 		})
 		switch {
 		case i < 0:
-			refs = append(refs, ref)
-		case ref.SHA != "":
-			refs[i].SHA = ref.SHA
+			refs = append(refs, sessionPush{Ref: ref, At: at})
+		case ref.SHA != "" && (refs[i].SHA == "" || !at.Before(refs[i].At)):
+			refs[i].SHA, refs[i].At = ref.SHA, at
 		}
 	}
 	return refs
@@ -510,12 +511,12 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		if sum.repo == "" {
 			sum.repo = gen.Tags[autotag.KeyRepo]
 		}
-		sum.pushes = addPushes(sum.pushes, gen.Tags[autotag.KeyPushes])
 		if strings.Contains(gen.AgentName, "/") {
 			sum.Subagents++
 		}
 
 		timestamp := generationTime(gen, r.ReceivedAt)
+		sum.pushes = addPushes(sum.pushes, gen.Tags[autotag.KeyPushes], timestamp)
 		entry.generations = append(entry.generations, periodGeneration{
 			usage:     gen.Usage,
 			provider:  gen.Model.Provider,

@@ -3168,6 +3168,11 @@ export function ConversationsView({
           <span>
             {DRILLDOWN_LABELS[drilldown.kind]}{' '}
             <code>{drilldown.name || (drilldown.kind === 'branch' ? '(unknown)' : '(blank)')}</code>
+            {drilldown.kind === 'branch' && drilldown.repo && (
+              <Fragment>
+                {' · '}repo <code>{drilldown.repo}</code>
+              </Fragment>
+            )}
             {drilldown.workspace != null && (
               <Fragment>
                 {' · '}workspace <code>{drilldown.workspace || '(unknown)'}</code>

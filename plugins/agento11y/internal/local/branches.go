@@ -2,11 +2,19 @@ package local
 
 import (
 	"os"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 )
+
+// sessionPush is one branch a session pushed, and At is the time of the
+// generation whose push gave it its commit.
+type sessionPush struct {
+	gitbranch.Ref
+	At time.Time
+}
 
 // branchTarget is one branch row a session counts toward. A row keyed by repo
 // came from a push, or joined one; any other row is keyed by workspace.
@@ -15,6 +23,7 @@ type branchTarget struct {
 	workspace string
 	name      string
 	head      string
+	headAt    time.Time
 }
 
 func (t branchTarget) key() string {
@@ -95,9 +104,11 @@ func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
 			if row.LastActivity.After(branch.LastActivity) {
 				branch.LastActivity = row.LastActivity
 			}
-			if target.head != "" && (branch.Head == "" || !row.LastActivity.Before(headAt[key])) {
+			// The row's head is its latest push across sessions, not the push
+			// of its most recently active session.
+			if target.head != "" && (branch.Head == "" || !target.headAt.Before(headAt[key])) {
 				branch.Head = target.head
-				headAt[key] = row.LastActivity
+				headAt[key] = target.headAt
 			}
 		}
 	}
@@ -133,7 +144,7 @@ func sessionBranches(row ConversationSummary, pushed map[[2]string]bool, repos w
 	if len(row.pushes) > 0 {
 		targets := make([]branchTarget, len(row.pushes))
 		for i, ref := range row.pushes {
-			targets[i] = branchTarget{repo: ref.Repo, name: ref.Branch, head: ref.SHA}
+			targets[i] = branchTarget{repo: ref.Repo, name: ref.Branch, head: ref.SHA, headAt: ref.At}
 		}
 		return targets
 	}
@@ -146,6 +157,45 @@ func sessionBranches(row ConversationSummary, pushed map[[2]string]bool, repos w
 		}
 	}
 	return []branchTarget{{workspace: row.Workspace, name: row.Branch}}
+}
+
+// branchRowFilter selects the sessions aggregateBranches counts toward one
+// branch row, so a branch row opens the sessions it counts.
+//
+// A pushed row, named by repo and branch, holds the sessions that pushed that
+// branch and the sessions that pushed nothing whose repo and recorded branch
+// match it. A workspace row, named by branch alone (the workspace is filtered
+// separately), holds the sessions that pushed nothing on that branch.
+type branchRowFilter struct {
+	branch *string
+	repo   string
+	repos  workspaceRepos
+}
+
+// newBranchRowFilter ignores a repo without a branch, and an empty repo,
+// which no pushed row has.
+func newBranchRowFilter(branch, repo *string) branchRowFilter {
+	f := branchRowFilter{branch: branch, repos: workspaceRepos{}}
+	if branch != nil && repo != nil {
+		f.repo = *repo
+	}
+	return f
+}
+
+func (f branchRowFilter) matches(sum ConversationSummary) bool {
+	if f.branch == nil {
+		return true
+	}
+	branch := *f.branch
+	if f.repo == "" {
+		return len(sum.pushes) == 0 && sum.Branch == branch
+	}
+	if len(sum.pushes) > 0 {
+		return slices.ContainsFunc(sum.pushes, func(p sessionPush) bool {
+			return p.Repo == f.repo && p.Branch == branch
+		})
+	}
+	return sum.Branch == branch && (sum.repo == f.repo || f.repos.live(sum.Workspace) == f.repo)
 }
 
 // workspaceRepos caches gitbranch.Repo per workspace for one aggregate. A

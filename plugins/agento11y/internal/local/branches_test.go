@@ -4,8 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
@@ -121,7 +123,7 @@ func TestAggregateBranchesReadsCheckoutsOnlyAfterAPush(t *testing.T) {
 
 	aggregateBranches([]ConversationSummary{
 		{Workspace: app, Branch: "feat"},
-		{Workspace: app, Branch: "main", pushes: []gitbranch.Ref{{Repo: "acme/app", Branch: "feat"}}},
+		{Workspace: app, Branch: "main", pushes: []sessionPush{{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat"}}}},
 	})
 	assert.Equal(t, 1, reads, "each workspace is read once per aggregate")
 }
@@ -132,7 +134,7 @@ func TestAggregateBranchesJoinsPushWhenRepoTagIsExplicit(t *testing.T) {
 		// An AGENTO11Y_TAGS repo=frontend replaced the repo tag the checkout
 		// would have given.
 		{Workspace: app, Branch: "feat", repo: "frontend"},
-		{Workspace: app, Branch: "main", pushes: []gitbranch.Ref{{Repo: "acme/app", Branch: "feat"}}},
+		{Workspace: app, Branch: "main", pushes: []sessionPush{{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat"}}}},
 	})
 	require.Len(t, got, 1)
 	assert.Equal(t, "acme/app", got[0].Repo)
@@ -142,18 +144,80 @@ func TestAggregateBranchesJoinsPushWhenRepoTagIsExplicit(t *testing.T) {
 func TestAddPushes(t *testing.T) {
 	sha1 := strings.Repeat("1", 40)
 	sha2 := strings.Repeat("2", 40)
-	var refs []gitbranch.Ref
-	refs = addPushes(refs, "o/a:feat@"+sha1+" o/a:other@")
-	refs = addPushes(refs, "o/a:feat@ not-a-ref o/b:feat@"+sha2)
-	refs = addPushes(refs, "o/a:other@"+sha2+" o/a:feat@"+sha2)
-	assert.Equal(t, []gitbranch.Ref{
-		{Repo: "o/a", Branch: "feat", SHA: sha2},
-		{Repo: "o/a", Branch: "other", SHA: sha2},
-		{Repo: "o/b", Branch: "feat", SHA: sha2},
+	t1 := mustParse(t, "2026-12-01T10:00:00Z")
+	t2 := t1.Add(time.Hour)
+	t3 := t2.Add(time.Hour)
+	push := func(repo, branch, sha string, at time.Time) sessionPush {
+		return sessionPush{Ref: gitbranch.Ref{Repo: repo, Branch: branch, SHA: sha}, At: at}
+	}
+
+	var refs []sessionPush
+	refs = addPushes(refs, "o/a:feat@"+sha1+" o/a:other@", t1)
+	refs = addPushes(refs, "o/a:feat@ not-a-ref o/b:feat@"+sha2, t2)
+	refs = addPushes(refs, "o/a:other@"+sha2+" o/a:feat@"+sha2, t3)
+	assert.Equal(t, []sessionPush{
+		push("o/a", "feat", sha2, t3),
+		push("o/a", "other", sha2, t3),
+		push("o/b", "feat", sha2, t2),
 	}, refs)
-	assert.Equal(t, []gitbranch.Ref{{Repo: "o/a", Branch: "feat", SHA: sha1}},
-		addPushes(addPushes(nil, "o/a:feat@"+sha1), "o/a:feat@"),
-		"a push without a commit keeps the one an earlier push confirmed")
+
+	assert.Equal(t, []sessionPush{push("o/a", "feat", sha1, t1)},
+		addPushes(addPushes(nil, "o/a:feat@"+sha1, t1), "o/a:feat@", t2),
+		"a push without a commit keeps the one another push confirmed")
+	assert.Equal(t, []sessionPush{push("o/a", "feat", sha2, t2)},
+		addPushes(addPushes(nil, "o/a:feat@"+sha2, t2), "o/a:feat@"+sha1, t1),
+		"an earlier push read later does not replace the latest commit")
+}
+
+func TestAggregateBranchesHeadIsTheLatestPush(t *testing.T) {
+	older := strings.Repeat("1", 40)
+	newer := strings.Repeat("2", 40)
+	pushedAt := mustParse(t, "2026-12-01T10:00:00Z")
+	got := aggregateBranches([]ConversationSummary{
+		// Pushed the first commit, then kept working long after.
+		{Branch: "main", LastActivity: pushedAt.Add(5 * time.Hour), pushes: []sessionPush{
+			{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat", SHA: older}, At: pushedAt},
+		}},
+		// Pushed the final commit, and finished first.
+		{Branch: "main", LastActivity: pushedAt.Add(2 * time.Hour), pushes: []sessionPush{
+			{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat", SHA: newer}, At: pushedAt.Add(time.Hour)},
+		}},
+	})
+	require.Len(t, got, 1)
+	assert.Equal(t, newer, got[0].Head)
+}
+
+func TestBranchRowFilterMatchesAggregateRows(t *testing.T) {
+	app := fakeCheckout(t, "acme/app")
+	deploy := fakeCheckout(t, "acme/deploy")
+	pushed := []sessionPush{{Ref: gitbranch.Ref{Repo: "acme/deploy", Branch: "feat"}}}
+	sessions := map[string]ConversationSummary{
+		"pusher":   {Workspace: app, Branch: "main", pushes: pushed},
+		"joiner":   {Workspace: deploy, Branch: "feat"},
+		"tagged":   {Workspace: filepath.Join(t.TempDir(), "gone"), Branch: "feat", repo: "acme/deploy"},
+		"on-main":  {Workspace: app, Branch: "main"},
+		"other":    {Workspace: app, Branch: "feat"},
+		"deploy-x": {Workspace: deploy, Branch: "x"},
+	}
+	str := func(s string) *string { return &s }
+	matching := func(f branchRowFilter) []string {
+		var out []string
+		for name, sum := range sessions {
+			if f.matches(sum) {
+				out = append(out, name)
+			}
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	assert.Equal(t, []string{"joiner", "pusher", "tagged"}, matching(newBranchRowFilter(str("feat"), str("acme/deploy"))),
+		"a pushed row holds its pushers and the sessions that joined it")
+	assert.Equal(t, []string{"on-main"}, matching(newBranchRowFilter(str("main"), nil)),
+		"a workspace row leaves out the session that pushed elsewhere")
+	assert.Len(t, matching(newBranchRowFilter(nil, str("acme/deploy"))), len(sessions), "a repo without a branch filters nothing")
+	assert.Equal(t, []string{"joiner", "other", "tagged"}, matching(newBranchRowFilter(str("feat"), str(""))),
+		"an empty repo is a workspace row")
 }
 
 func TestTokenBucketsShare(t *testing.T) {

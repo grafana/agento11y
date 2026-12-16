@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1900,6 +1901,59 @@ func TestServer_BranchDrilldown(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &tokens))
 			assert.Equal(t, tc.tokens, sumFreshInput(tokens.Points))
+		})
+	}
+}
+
+// TestServer_PushedBranchDrilldown opens a pushed branch row by repo: its
+// sessions come from any checkout, and every endpoint confirms the repo.
+func TestServer_PushedBranchDrilldown(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	since := mustParse(t, "2026-05-21T10:00:00Z")
+	write := func(conv string, tags map[string]string, at time.Time, tokens int64) {
+		writeGen(t, storage, conv, "g", agento11y.Generation{
+			AgentName: "claude-code", StartedAt: at, Tags: tags,
+			Usage: agento11y.TokenUsage{InputTokens: tokens},
+		}, at.Format(time.RFC3339Nano))
+	}
+	write("pusher", map[string]string{"cwd": "/src/app", "git.branch": "main", "git.pushes": "acme/deploy:feat@"}, since.Add(time.Minute), 10)
+	write("joiner", map[string]string{"cwd": "/src/deploy", "git.branch": "feat", "repo": "acme/deploy"}, since.Add(2*time.Minute), 20)
+	write("on-main", map[string]string{"cwd": "/src/app", "git.branch": "main"}, since.Add(3*time.Minute), 40)
+	period := "since=2026-05-21T10:00:00Z&before=2026-05-21T11:00:00Z"
+
+	for _, tc := range []struct {
+		name, query string
+		want        []string
+		tokens      int64
+	}{
+		{name: "pushed row", query: "&repo=acme%2Fdeploy&branch=feat", want: []string{"joiner", "pusher"}, tokens: 30},
+		{name: "workspace row leaves out the pusher", query: "&workspace=%2Fsrc%2Fapp&branch=main", want: []string{"on-main"}, tokens: 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, endpoint := range []string{"/api/v1/conversations", "/api/v1/metrics/conversations", "/api/v1/metrics/tokens"} {
+				rr := httptest.NewRecorder()
+				srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, endpoint+"?"+period+tc.query, nil))
+				require.Equal(t, http.StatusOK, rr.Code, endpoint)
+				var body struct {
+					AppliedRepo   *string               `json:"applied_repo"`
+					Conversations []ConversationSummary `json:"conversations"`
+					Points        []TokenUsagePoint     `json:"points"`
+				}
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body), endpoint)
+				if strings.Contains(tc.query, "repo=") {
+					require.NotNil(t, body.AppliedRepo, endpoint)
+					assert.Equal(t, "acme/deploy", *body.AppliedRepo, endpoint)
+				} else {
+					assert.Nil(t, body.AppliedRepo, endpoint)
+				}
+				if endpoint == "/api/v1/metrics/tokens" {
+					assert.Equal(t, tc.tokens, sumFreshInput(body.Points))
+					continue
+				}
+				ids := summaryIDs(body.Conversations)
+				slices.Sort(ids)
+				assert.Equal(t, tc.want, ids, endpoint)
+			}
 		})
 	}
 }

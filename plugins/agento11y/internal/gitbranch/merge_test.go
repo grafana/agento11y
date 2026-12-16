@@ -301,7 +301,11 @@ func TestStatusAtDeletedBranch(t *testing.T) {
 		{"never landed", "abandoned", abandoned, MergeClosed},
 		{"commit not in this clone", "gone", strings.Repeat("ab", 20), MergeClosed},
 		{"no commit", "merged", "", MergeClosed},
-		{"short commit", "merged", merged[:12], MergeClosed},
+		{"commit push output abbreviated", "merged", merged[:7], MergeMerged},
+		{"abbreviated squash commit", "squashed", squashed[:10], MergeMerged},
+		{"abbreviated commit not in this clone", "gone", "abcdef1", MergeClosed},
+		{"too short to be a commit", "merged", merged[:6], MergeClosed},
+		{"not a commit", "merged", "--all", MergeClosed},
 		{"default branch ignores commit", "main", abandoned, MergeDefault},
 		{"open branch ignores a landed commit", "pending", merged, MergeOpen},
 	}

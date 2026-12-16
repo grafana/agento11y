@@ -1545,7 +1545,7 @@ describe('AnalyticsView', () => {
     ).toEqual(['open', 'merged', 'default', 'closed', 'unknown']);
   });
 
-  it('labels a pushed branch with its repo and opens it only when a checkout is known', () => {
+  it('labels a pushed branch with its repo and opens its sessions by repo', () => {
     const listed = conversation({ branch: 'feat' });
     const row = {
       sessions: 1,
@@ -1577,11 +1577,13 @@ describe('AnalyticsView', () => {
     );
     const pushed = document.querySelector('[data-branch-repo="acme/deploy"]') as HTMLAnchorElement;
     expect(pushed.textContent).toContain('acme/deploy');
-    expect(pushed.getAttribute('href')).toBe('/?workspace=%2Fsrc%2Fdeploy');
+    // Its sessions can come from any checkout, so the link names the repo
+    // rather than the checkout merge status reads.
+    expect(pushed.getAttribute('href')).toBe('/?repo=acme%2Fdeploy&branch=feat%2Frollout');
     expect(pushed.querySelector('[title="feat/rollout · acme/deploy · /src/deploy"]')).toBeTruthy();
     const noCheckout = document.querySelector('[data-branch-repo="acme/elsewhere"]') as HTMLAnchorElement;
     expect(noCheckout.textContent).toContain('acme/elsewhere');
-    expect(noCheckout.hasAttribute('href')).toBe(false);
+    expect(noCheckout.getAttribute('href')).toBe('/?repo=acme%2Felsewhere&branch=fix-a');
   });
 
   it('rolls branch spend up by git merge status', () => {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,11 @@ const mergeWorkBudget = 4 * time.Second
 // such check runs, so a repo full of deleted pull request branches cannot use
 // up the time that open branches need.
 const commitWorkBudget = 2 * time.Second
+
+// pushedCommitRegex accepts a full commit hash or the abbreviated one `git
+// push` prints, which is what history import records. Only hex reaches git.
+var pushedCommitRegex = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+
 const squashLogLimit = "120"
 
 const (
@@ -118,10 +124,10 @@ func (r *RepoMerges) Status(branch string) string {
 // StatusAt is Status for a branch whose last pushed commit is known. GitHub
 // deletes a pull request's branch once it merges, and a pruning fetch then
 // drops the remote-tracking ref too, so Status reads such a branch as closed.
-// When head is a full commit hash still in the object store and it landed on
-// the default branch, by ancestry or as an equivalent patch, the branch is
-// merged. An empty or short head, or a check past commitWorkBudget, leaves
-// Status unchanged.
+// When head names a commit still in the object store, by its full hash or an
+// unambiguous abbreviation, and it landed on the default branch, by ancestry
+// or as an equivalent patch, the branch is merged. An empty or malformed head,
+// or a check past commitWorkBudget, leaves Status unchanged.
 //
 // A closed branch costs Status no git call, so a caller checking many
 // branches should call Status for all of them first and StatusAt for the
@@ -129,7 +135,7 @@ func (r *RepoMerges) Status(branch string) string {
 // mergeWorkBudget.
 func (r *RepoMerges) StatusAt(branch, head string) string {
 	status := r.Status(branch)
-	if status != MergeClosed || !fullSHARegex.MatchString(head) {
+	if status != MergeClosed || !pushedCommitRegex.MatchString(head) {
 		return status
 	}
 	if landed, known := r.commitLanded(head); known && landed {
@@ -139,10 +145,11 @@ func (r *RepoMerges) StatusAt(branch, head string) string {
 }
 
 // commitLanded reports whether commit is on the default branch. A commit git
-// cannot find, from a clone other than this workspace or one gc removed, is
-// not landed: that is the closed branch Status reported.
-func (r *RepoMerges) commitLanded(commit string) (landed bool, known bool) {
-	key := "\x00" + commit
+// cannot find, from a clone other than this workspace or one gc removed, or an
+// abbreviation that names several, is not landed: that is the closed branch
+// Status reported.
+func (r *RepoMerges) commitLanded(head string) (landed bool, known bool) {
+	key := "\x00" + head
 	if v, ok := r.landed[key]; ok {
 		return v, true
 	}
@@ -154,6 +161,12 @@ func (r *RepoMerges) commitLanded(commit string) (landed bool, known bool) {
 	}
 	if r.landed == nil {
 		r.landed = map[string]bool{}
+	}
+	out, err := gitOutput(r.workspace, "rev-parse", "--verify", "--quiet", head+"^{commit}")
+	commit := strings.TrimSpace(out)
+	if err != nil || commit == "" {
+		r.landed[key] = false
+		return false, true
 	}
 	base, err := gitOutput(r.workspace, "merge-base", r.mergedInto, commit)
 	if err != nil {

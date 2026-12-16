@@ -63,7 +63,7 @@ type ConversationSummary struct {
 	// branch in first-push order, each with its newest known commit. Branch
 	// rows use both; neither is on the JSON payload.
 	repo   string
-	pushes []gitbranch.Ref
+	pushes []sessionPush
 }
 
 // ConversationMetricsAggregate contains exact KPI totals across every
@@ -206,10 +206,16 @@ type ConversationListOptions struct {
 	// pointer to the empty string selects conversations whose lifetime cwd is
 	// unknown.
 	Workspace *string
-	// Branch filters by the session's recorded git.branch with the same scope
-	// and presence rule as Workspace: exact and case-sensitive, and a pointer to
-	// the empty string selects sessions without a recorded branch.
+	// Branch selects the sessions behind one Analytics branch row, with the
+	// same scope and presence rule as Workspace: exact and case-sensitive, and
+	// a pointer to the empty string selects sessions without a recorded
+	// branch. Without Repo it is a workspace row: the session's recorded
+	// git.branch, for sessions that pushed nothing. With Repo it is a pushed
+	// row: see branchRowFilter.
 	Branch *string
+	// Repo names a pushed branch row's repo, as `owner/name`. It applies only
+	// with Branch.
+	Repo *string
 	// Tool keeps conversations with a matching observation, ignoring capitalization.
 	// ConversationMetrics always applies it; ListConversations applies it only
 	// when Exact is true. A non-nil pointer to an empty string matches no valid
@@ -364,6 +370,7 @@ func (s *Storage) ListConversationsPage(ctx context.Context, opts ConversationLi
 // listConversations returns up to limit matching rows and the file each came
 // from. limit ≤ 0 is unbounded.
 func (s *Storage) listConversations(ctx context.Context, opts ConversationListOptions, limit int) ([]ConversationSummary, []conversationFile, int, error) {
+	branchRows := newBranchRowFilter(opts.Branch, opts.Repo)
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, nil, 0, err
@@ -410,7 +417,7 @@ func (s *Storage) listConversations(ctx context.Context, opts ConversationListOp
 		}
 		var matchedTool *toolMatch
 		if opts.Exact {
-			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchMatches(entry.summary.Branch, opts.Branch) {
+			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(entry.summary) {
 				continue
 			}
 			if opts.Tool != nil || opts.Skill != nil {
@@ -529,6 +536,7 @@ func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummar
 // with zero usage and the call times as its bounds, so the list and these
 // totals still count one set.
 func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationListOptions) ([]ConversationSummary, int, ConversationMetricsAggregate, error) {
+	branchRows := newBranchRowFilter(opts.Branch, opts.Repo)
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, ConversationMetricsAggregate{}, err
@@ -557,7 +565,7 @@ func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationList
 			return nil, 0, ConversationMetricsAggregate{}, err
 		}
 		skipped += entry.skipped
-		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchMatches(entry.summary.Branch, opts.Branch) {
+		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(entry.summary) {
 			continue
 		}
 		match, matchedTool := toolMatches[f.id]
@@ -755,10 +763,6 @@ func (s *Storage) ToolUsage(ctx context.Context, opts ConversationListOptions) (
 
 func workspaceMatches(workspace string, filter *string) bool {
 	return filter == nil || workspace == *filter
-}
-
-func branchMatches(branch string, filter *string) bool {
-	return filter == nil || branch == *filter
 }
 
 // inPeriod applies the shared half-open generation-time range. A zero
@@ -1026,9 +1030,10 @@ type TokenUsageOptions struct {
 	// Workspace filters by the conversation's lifetime cwd when non-nil. The
 	// empty string selects conversations with no known cwd.
 	Workspace *string
-	// Branch filters by the conversation's recorded git.branch when non-nil,
-	// as ConversationListOptions.Branch does.
+	// Branch and Repo select the sessions behind one branch row, as the
+	// ConversationListOptions fields of the same names do.
 	Branch *string
+	Repo   *string
 	// Agent, Model, Status and MinSubagents select sessions with the rules of
 	// the ConversationListOptions fields of the same names. A selected session
 	// contributes all of its in-period usage, including models other than
@@ -1092,6 +1097,7 @@ var tokenUsageIntervals = []time.Duration{
 // allocate the whole store's usage on every request, to produce a response
 // that newTokenUsageBuckets bounds by the bucket count.
 func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) ([]TokenUsagePoint, time.Duration, error) {
+	branchRows := newBranchRowFilter(opts.Branch, opts.Repo)
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, err
@@ -1123,7 +1129,7 @@ func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) 
 		// file left with no point is skipped rather than ending the walk: a copy
 		// or restore that rewrote modification times orders the files by
 		// something other than their activity.
-		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchMatches(entry.summary.Branch, opts.Branch) {
+		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(entry.summary) {
 			continue
 		}
 		if !facets.facetsMatch(entry, nil) {

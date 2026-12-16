@@ -193,6 +193,7 @@ function sessionRequestParams(scope: SessionScope, now: number): URLSearchParams
     const filters = scope.sessionDrilldown;
     params.set(filters.kind, filters.name);
     if (filters.workspace != null) params.set('workspace', filters.workspace);
+    if (filters.kind === 'branch' && filters.repo) params.set('repo', filters.repo);
     if (filters.since) params.set('since', filters.since);
     if (filters.before) params.set('before', filters.before);
   } else {
@@ -296,12 +297,13 @@ function appendNewConversations(prev: ConversationSummary[], page: ConversationS
 // A daemon that predates a filter ignores it and answers with the unfiltered
 // set, so a filtered response counts only when it echoes the exact value.
 function confirmsAppliedFilters(
-  body: { applied_skill?: string; applied_branch?: string },
+  body: { applied_skill?: string; applied_branch?: string; applied_repo?: string },
   params: URLSearchParams,
 ): boolean {
   return (
     (!params.has('skill') || body.applied_skill === params.get('skill')) &&
-    (!params.has('branch') || body.applied_branch === params.get('branch'))
+    (!params.has('branch') || body.applied_branch === params.get('branch')) &&
+    (!params.has('repo') || body.applied_repo === params.get('repo'))
   );
 }
 
@@ -780,6 +782,7 @@ export function App() {
         facetParams.delete('workspace');
         // Another workspace leaves the branch, so its options span all branches.
         facetParams.delete('branch');
+        facetParams.delete('repo');
         void fetch(`/api/v1/conversations?${facetParams}`)
           .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
           .then((body: ConversationListResponse) => {
