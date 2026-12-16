@@ -1,8 +1,8 @@
 package local
 
 import (
+	"context"
 	"os"
-	"slices"
 	"sort"
 	"time"
 
@@ -51,14 +51,15 @@ func (t branchTarget) key() string {
 // Matching a session to a pushed row reads each workspace's checkout from
 // disk. That runs on the metrics request, so it only happens when some
 // session in the result pushed; otherwise every row keeps its workspace key.
-func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
-	repos := workspaceRepos{}
-	pushed := map[[2]string]bool{}
+// repos caches those reads for the request; nil starts an empty cache.
+func aggregateBranches(rows []ConversationSummary, repos workspaceRepos) []BranchAggregate {
+	if repos == nil {
+		repos = workspaceRepos{}
+	}
+	pushed := pushedBranches{}
 	checkouts := map[string]ConversationSummary{}
 	for _, row := range rows {
-		for _, ref := range row.pushes {
-			pushed[[2]string{ref.Repo, ref.Branch}] = true
-		}
+		pushed.add(row)
 	}
 	if len(pushed) > 0 {
 		for _, row := range rows {
@@ -76,6 +77,7 @@ func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
 	headAt := map[string]time.Time{}
 	for _, row := range rows {
 		targets := sessionBranches(row, pushed, repos)
+		totals, byModel := splitUsage(row, len(targets))
 		var duration float64
 		if !row.StartedAt.IsZero() && !row.LastActivity.IsZero() && !row.LastActivity.Before(row.StartedAt) {
 			duration = row.LastActivity.Sub(row.StartedAt).Seconds()
@@ -96,9 +98,9 @@ func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
 				branches[key] = branch
 			}
 			branch.Sessions++
-			branch.TokenBuckets = branch.TokenBuckets.plus(row.TokenBuckets.share(i, len(targets)))
-			for model, buckets := range row.TokenBucketsByModel {
-				branch.TokenBucketsByModel[model] = branch.TokenBucketsByModel[model].plus(buckets.share(i, len(targets)))
+			branch.TokenBuckets = branch.TokenBuckets.plus(totals[i])
+			for model, parts := range byModel {
+				branch.TokenBucketsByModel[model] = branch.TokenBucketsByModel[model].plus(parts[i])
 			}
 			branch.DurationSeconds += duration / float64(len(targets))
 			if row.LastActivity.After(branch.LastActivity) {
@@ -140,7 +142,7 @@ func aggregateBranches(rows []ConversationSummary) []BranchAggregate {
 // are tried because each can miss: an explicit AGENTO11Y_TAGS repo replaces
 // the tag gitbranch.Repo would have written, which git.pushes still uses, and
 // a checkout deleted since the session has no origin to read.
-func sessionBranches(row ConversationSummary, pushed map[[2]string]bool, repos workspaceRepos) []branchTarget {
+func sessionBranches(row ConversationSummary, pushed pushedBranches, repos workspaceRepos) []branchTarget {
 	if len(row.pushes) > 0 {
 		targets := make([]branchTarget, len(row.pushes))
 		for i, ref := range row.pushes {
@@ -159,43 +161,95 @@ func sessionBranches(row ConversationSummary, pushed map[[2]string]bool, repos w
 	return []branchTarget{{workspace: row.Workspace, name: row.Branch}}
 }
 
+// pushedBranches is the set of repo and branch pairs some session pushed.
+// Whether a session that pushed nothing joins a pushed row depends on it.
+type pushedBranches map[[2]string]bool
+
+func (p pushedBranches) add(sum ConversationSummary) {
+	for _, ref := range sum.pushes {
+		p[[2]string{ref.Repo, ref.Branch}] = true
+	}
+}
+
 // branchRowFilter selects the sessions aggregateBranches counts toward one
-// branch row, so a branch row opens the sessions it counts.
-//
-// A pushed row, named by repo and branch, holds the sessions that pushed that
-// branch and the sessions that pushed nothing whose repo and recorded branch
-// match it. A workspace row, named by branch alone (the workspace is filtered
-// separately), holds the sessions that pushed nothing on that branch.
+// branch row, so a branch row opens the sessions it counts. It places each
+// session with sessionBranches over pushed, the pushes of the same scope the
+// row was counted in, and keeps it when one of its rows is the requested one.
+// A pushed row is named by repo and branch. A workspace row is named by branch
+// alone, with the workspace filtered separately.
 type branchRowFilter struct {
 	branch *string
 	repo   string
+	pushed pushedBranches
 	repos  workspaceRepos
-}
-
-// newBranchRowFilter ignores a repo without a branch, and an empty repo,
-// which no pushed row has.
-func newBranchRowFilter(branch, repo *string) branchRowFilter {
-	f := branchRowFilter{branch: branch, repos: workspaceRepos{}}
-	if branch != nil && repo != nil {
-		f.repo = *repo
-	}
-	return f
 }
 
 func (f branchRowFilter) matches(sum ConversationSummary) bool {
 	if f.branch == nil {
 		return true
 	}
-	branch := *f.branch
-	if f.repo == "" {
-		return len(sum.pushes) == 0 && sum.Branch == branch
+	for _, target := range sessionBranches(sum, f.pushed, f.repos) {
+		if target.name == *f.branch && target.repo == f.repo {
+			return true
+		}
 	}
-	if len(sum.pushes) > 0 {
-		return slices.ContainsFunc(sum.pushes, func(p sessionPush) bool {
-			return p.Repo == f.repo && p.Branch == branch
-		})
+	return false
+}
+
+// branchRows builds the branch row filter for opts. With a Branch, it first
+// collects the pushes of every session the request would count without it:
+// the same workspace, period and facets. A Repo without a Branch, or an empty
+// one, which no pushed row has, names no pushed row.
+func (s *Storage) branchRows(ctx context.Context, opts ConversationListOptions, repos workspaceRepos) (branchRowFilter, error) {
+	f := branchRowFilter{branch: opts.Branch, pushed: pushedBranches{}, repos: repos}
+	if opts.Branch == nil {
+		return f, nil
 	}
-	return sum.Branch == branch && (sum.repo == f.repo || f.repos.live(sum.Workspace) == f.repo)
+	if opts.Repo != nil {
+		f.repo = *opts.Repo
+	}
+	files, err := s.conversationFiles()
+	if err != nil {
+		return f, err
+	}
+	for _, file := range files {
+		if !opts.Since.IsZero() && file.modTime.Before(opts.Since) {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return f, err
+		}
+		entry, err := s.summaries.get(file)
+		if err != nil {
+			return f, err
+		}
+		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !opts.facetsMatch(entry, nil) {
+			continue
+		}
+		f.pushed.add(withPeriodPushes(entry, opts.Since, opts.Before))
+	}
+	return f, nil
+}
+
+// withPeriodPushes is the session's lifetime summary with only the pushes its
+// generations in [since, before) recorded, the ones that period's usage
+// follows.
+func withPeriodPushes(entry *fileSummary, since, before time.Time) ConversationSummary {
+	sum := entry.summary
+	sum.pushes = periodPushes(entry.pushTouches, since, before)
+	return sum
+}
+
+// periodPushes merges the git.pushes values of the generations in [since,
+// before), as addPushes does for the whole session.
+func periodPushes(touches []pushTouch, since, before time.Time) []sessionPush {
+	var pushes []sessionPush
+	for _, touch := range touches {
+		if inPeriod(touch.timestamp, since, before) {
+			pushes = addPushes(pushes, touch.value, touch.timestamp)
+		}
+	}
+	return pushes
 }
 
 // workspaceRepos caches gitbranch.Repo per workspace for one aggregate. A
@@ -221,24 +275,27 @@ func (c workspaceRepos) live(workspace string) string {
 	return repo
 }
 
-// share returns part i of b split into n parts. The parts differ by at most
-// one token per bucket and add up to b.
-func (b TokenBuckets) share(i, n int) TokenBuckets {
-	if n <= 1 {
-		return b
+// splitUsage splits a session's usage evenly across n branch rows, each
+// model on its own, the way language.go splits a session across languages. A
+// part's total is the sum of its models, so a row's total tokens and its
+// per-model cost always agree. A session without per-model usage splits its
+// total.
+func splitUsage(row ConversationSummary, n int) ([]TokenBuckets, map[string][]TokenBuckets) {
+	weights := make([]int, n)
+	for i := range weights {
+		weights[i] = 1
 	}
-	part := func(v int64) int64 {
-		q, r := v/int64(n), v%int64(n)
-		if int64(i) < r {
-			q++
+	totals := make([]TokenBuckets, n)
+	if len(row.TokenBucketsByModel) == 0 {
+		return splitBuckets(row.TokenBuckets, weights), nil
+	}
+	byModel := make(map[string][]TokenBuckets, len(row.TokenBucketsByModel))
+	for model, buckets := range row.TokenBucketsByModel {
+		parts := splitBuckets(buckets, weights)
+		byModel[model] = parts
+		for i := range totals {
+			totals[i] = totals[i].plus(parts[i])
 		}
-		return q
 	}
-	return TokenBuckets{
-		FreshInput: part(b.FreshInput),
-		CacheRead:  part(b.CacheRead),
-		CacheWrite: part(b.CacheWrite),
-		Output:     part(b.Output),
-		Reasoning:  part(b.Reasoning),
-	}
+	return totals, byModel
 }

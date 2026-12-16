@@ -82,7 +82,10 @@ export interface BranchSessionFilters {
   before?: string;
 }
 
-export type AnalyticsResultScope = Pick<BranchSessionFilters, 'agent' | 'since' | 'before'>;
+// workspace is the Analytics workspace scope, which a pushed branch row keeps
+// because its sessions are not tied to one workspace of their own.
+export type AnalyticsResultScope = Pick<BranchSessionFilters, 'agent' | 'since' | 'before'> &
+  Partial<Pick<BranchSessionFilters, 'workspace'>>;
 
 export type SessionDrilldown = ExecutionSessionFilters | BranchSessionFilters;
 

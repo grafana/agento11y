@@ -1195,6 +1195,7 @@ export function App() {
             setAnalyticsAggregate(value.aggregate || null);
             setAnalyticsResultScope({
               agent: analyticsAgent === 'all' ? null : analyticsAgent,
+              workspace: currentParams.has('workspace') ? (currentParams.get('workspace') ?? '') : null,
               since: currentParams.get('since') ?? undefined,
               before,
             });

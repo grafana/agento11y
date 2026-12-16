@@ -43,10 +43,13 @@ type fileSummary struct {
 	// period-clipped conversation rows. toolOccurrences holds one timestamped
 	// occurrence per call (or orphan result), after calls and results have been
 	// paired across generations. languageTouches holds the file paths those
-	// calls named, clipped on the same generation timestamp.
+	// calls named, clipped on the same generation timestamp. pushTouches holds
+	// each generation's git.pushes value, so branch rows can follow only the
+	// pushes made in a period.
 	generations     []periodGeneration
 	toolOccurrences []toolOccurrence
 	languageTouches []languageTouch
+	pushTouches     []pushTouch
 
 	// skipped counts the lines no projection could decode. A reader adds it
 	// on every hit, so the count it reports describes the store rather than
@@ -419,6 +422,12 @@ func toolUsage(occurrences []toolOccurrence, since, before time.Time) []ToolUsag
 	return out
 }
 
+// pushTouch is one generation's git.pushes value and the generation's time.
+type pushTouch struct {
+	timestamp time.Time
+	value     string
+}
+
 // addPushes merges one git.pushes value, from a generation at the given time,
 // into refs. A repo and branch keep their first position and take the commit
 // of their latest push, because that is the commit its pull request shows.
@@ -516,7 +525,10 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		}
 
 		timestamp := generationTime(gen, r.ReceivedAt)
-		sum.pushes = addPushes(sum.pushes, gen.Tags[autotag.KeyPushes], timestamp)
+		if value := gen.Tags[autotag.KeyPushes]; value != "" {
+			sum.pushes = addPushes(sum.pushes, value, timestamp)
+			entry.pushTouches = append(entry.pushTouches, pushTouch{timestamp: timestamp, value: value})
+		}
 		entry.generations = append(entry.generations, periodGeneration{
 			usage:     gen.Usage,
 			provider:  gen.Model.Provider,

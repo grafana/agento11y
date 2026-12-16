@@ -370,7 +370,10 @@ func (s *Storage) ListConversationsPage(ctx context.Context, opts ConversationLi
 // listConversations returns up to limit matching rows and the file each came
 // from. limit ≤ 0 is unbounded.
 func (s *Storage) listConversations(ctx context.Context, opts ConversationListOptions, limit int) ([]ConversationSummary, []conversationFile, int, error) {
-	branchRows := newBranchRowFilter(opts.Branch, opts.Repo)
+	branchRows, err := s.branchRows(ctx, opts, workspaceRepos{})
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, nil, 0, err
@@ -417,7 +420,7 @@ func (s *Storage) listConversations(ctx context.Context, opts ConversationListOp
 		}
 		var matchedTool *toolMatch
 		if opts.Exact {
-			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(entry.summary) {
+			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(withPeriodPushes(entry, opts.Since, opts.Before)) {
 				continue
 			}
 			if opts.Tool != nil || opts.Skill != nil {
@@ -536,7 +539,12 @@ func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummar
 // with zero usage and the call times as its bounds, so the list and these
 // totals still count one set.
 func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationListOptions) ([]ConversationSummary, int, ConversationMetricsAggregate, error) {
-	branchRows := newBranchRowFilter(opts.Branch, opts.Repo)
+	// One cache serves the branch row filter and the aggregate's branch rows.
+	repos := workspaceRepos{}
+	branchRows, err := s.branchRows(ctx, opts, repos)
+	if err != nil {
+		return nil, 0, ConversationMetricsAggregate{}, err
+	}
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, ConversationMetricsAggregate{}, err
@@ -565,7 +573,7 @@ func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationList
 			return nil, 0, ConversationMetricsAggregate{}, err
 		}
 		skipped += entry.skipped
-		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(entry.summary) {
+		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
 			continue
 		}
 		match, matchedTool := toolMatches[f.id]
@@ -579,7 +587,7 @@ func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationList
 			}
 			summary = toolCallOnlySummary(entry, match)
 		}
-		if opts.matchesFacets(summary) {
+		if opts.matchesFacets(summary) && branchRows.matches(summary) {
 			out = append(out, summary)
 		}
 	}
@@ -597,14 +605,16 @@ func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationList
 		return out[i].ID < out[j].ID
 	})
 	matched := len(out)
-	aggregate := aggregateConversationMetrics(out)
+	aggregate := aggregateConversationMetrics(out, repos)
 	if opts.Limit > 0 && len(out) > opts.Limit {
 		out = out[:opts.Limit]
 	}
 	return out, matched, aggregate, nil
 }
 
-func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetricsAggregate {
+// aggregateConversationMetrics totals rows. repos caches the checkout reads of
+// the branch rows; nil starts an empty cache.
+func aggregateConversationMetrics(rows []ConversationSummary, repos workspaceRepos) ConversationMetricsAggregate {
 	aggregate := ConversationMetricsAggregate{
 		AgentHosts:          []string{},
 		TokenBucketsByModel: map[string]TokenBuckets{},
@@ -667,7 +677,7 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 		}
 		return aggregate.WorkspaceRows[i].Path < aggregate.WorkspaceRows[j].Path
 	})
-	aggregate.BranchRows = aggregateBranches(rows)
+	aggregate.BranchRows = aggregateBranches(rows, repos)
 	return aggregate
 }
 
@@ -691,6 +701,9 @@ func annotateBranchMergeStatus(rows []BranchAggregate) {
 		rows[i].MergeStatus = state.Status(rows[i].Name)
 	}
 	stop = time.Now().Add(4 * time.Second)
+	for _, state := range byWorkspace {
+		state.LimitCommitChecks(stop)
+	}
 	for _, i := range commitCheckOrder(rows, byWorkspace) {
 		if time.Now().After(stop) {
 			break
@@ -803,7 +816,7 @@ func clippedConversationSummary(entry *fileSummary, since, before time.Time) (Co
 		Workspace: entry.summary.Workspace,
 		Branch:    entry.summary.Branch,
 		repo:      entry.summary.repo,
-		pushes:    entry.summary.pushes,
+		pushes:    periodPushes(entry.pushTouches, since, before),
 		Status:    "ok",
 	}
 	agents := map[string]struct{}{}
@@ -1119,7 +1132,13 @@ var tokenUsageIntervals = []time.Duration{
 // allocate the whole store's usage on every request, to produce a response
 // that newTokenUsageBuckets bounds by the bucket count.
 func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) ([]TokenUsagePoint, time.Duration, error) {
-	branchRows := newBranchRowFilter(opts.Branch, opts.Repo)
+	branchRows, err := s.branchRows(ctx, ConversationListOptions{
+		Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace, Branch: opts.Branch, Repo: opts.Repo,
+		Agent: opts.Agent, Model: opts.Model, Status: opts.Status, MinSubagents: opts.MinSubagents,
+	}, workspaceRepos{})
+	if err != nil {
+		return nil, 0, err
+	}
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, err
@@ -1151,7 +1170,7 @@ func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) 
 		// file left with no point is skipped rather than ending the walk: a copy
 		// or restore that rewrote modification times orders the files by
 		// something other than their activity.
-		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(entry.summary) {
+		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(withPeriodPushes(entry, opts.Since, opts.Before)) {
 			continue
 		}
 		if !facets.facetsMatch(entry, nil) {

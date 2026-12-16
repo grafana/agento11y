@@ -1586,6 +1586,45 @@ describe('AnalyticsView', () => {
     expect(noCheckout.getAttribute('href')).toBe('/?repo=acme%2Felsewhere&branch=fix-a');
   });
 
+  it('keeps the Analytics workspace when it opens a pushed branch row', () => {
+    const listed = conversation({ branch: 'feat' });
+    render(
+      <AnalyticsView
+        {...viewProps({
+          conversations: [listed],
+          resultScope: { agent: null, workspace: '/src/app' },
+          aggregate: {
+            calls: 3,
+            errored: 0,
+            agents: 1,
+            agent_hosts: ['pi'],
+            workspaces: 1,
+            token_buckets: listed.token_buckets,
+            token_buckets_by_model: listed.token_buckets_by_model || {},
+            models: listed.models,
+            branch_rows: [
+              {
+                name: 'feat/rollout',
+                repo: 'acme/deploy',
+                workspace: '/src/deploy',
+                sessions: 1,
+                token_buckets: listed.token_buckets,
+                token_buckets_by_model: listed.token_buckets_by_model || {},
+                duration_seconds: 60,
+                last_activity: listed.last_activity,
+              },
+            ],
+          },
+        })}
+      />,
+    );
+    // The row counted only /src/app's sessions, so its link keeps that scope
+    // rather than the checkout merge status reads.
+    expect(document.querySelector('[data-branch-repo="acme/deploy"]')?.getAttribute('href')).toBe(
+      '/?workspace=%2Fsrc%2Fapp&repo=acme%2Fdeploy&branch=feat%2Frollout',
+    );
+  });
+
   it('rolls branch spend up by git merge status', () => {
     const listed = conversation({ branch: 'feat' });
     render(

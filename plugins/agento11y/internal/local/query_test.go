@@ -496,7 +496,7 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 	tied := aggregateConversationMetrics([]ConversationSummary{
 		{Workspace: "/zeta", LastActivity: before},
 		{Workspace: "/alpha", LastActivity: before},
-	})
+	}, nil)
 	require.Len(t, tied.WorkspaceRows, 2)
 	assert.Equal(t, "/alpha", tied.WorkspaceRows[0].Path)
 	assert.Equal(t, "/zeta", tied.WorkspaceRows[1].Path)
@@ -505,7 +505,7 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 		{Workspace: "/zeta", Branch: "main", LastActivity: before},
 		{Workspace: "/alpha", Branch: "main", LastActivity: before},
 		{Workspace: "/alpha", Branch: "feat", LastActivity: before},
-	})
+	}, nil)
 	require.Len(t, tiedBranches.BranchRows, 3)
 	assert.Equal(t, "feat", tiedBranches.BranchRows[0].Name)
 	assert.Equal(t, "/alpha", tiedBranches.BranchRows[0].Workspace)

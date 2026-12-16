@@ -1657,11 +1657,11 @@ function BranchesPanel({
             const status = mergeStatusIcon(row.mergeStatus);
             const statusKey = loading ? 'loading' : row.mergeStatus || 'unknown';
             // A pushed row gathers sessions from every checkout of its repo,
-            // so it opens by repo rather than by one workspace.
+            // so it opens by repo, within the Analytics workspace scope.
             const filters: BranchSessionFilters = {
               kind: 'branch',
               name: row.name,
-              workspace: row.repo ? null : row.workspace,
+              workspace: row.repo ? (scope?.workspace ?? null) : row.workspace,
               ...(row.repo ? { repo: row.repo } : {}),
               agent: scope?.agent ?? null,
               ...(scope?.since ? { since: scope.since } : {}),
