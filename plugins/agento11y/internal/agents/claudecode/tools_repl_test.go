@@ -1069,3 +1069,216 @@ func TestHook_REPLSecondSkillDoesNotHideLaterTurnReload(t *testing.T) {
 		{callID: "repl-2", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
 	})
 }
+
+// TestHook_HeldREPLSpanSurvivesSlashParentRecordFailure checks the Cursor
+// Bugbot finding on #1205: the slash candidate's parent generation fails
+// its HTTP record, so the candidate never becomes ready and the offset
+// advances past that generation without a retry. The held REPL span must
+// still emit, carrying the skill, instead of staying held until
+// SessionEnd clears it.
+func TestHook_HeldREPLSpanSurvivesSlashParentRecordFailure(t *testing.T) {
+	const session = "repl-skill-held-record-failure"
+	attributed := withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "keybindings-help")
+	// A generation with no model name fails validation at record time.
+	attributed = strings.ReplaceAll(attributed, `"model":"claude-opus-4"`, `"model":""`)
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		slashUserLine(session, "cmd-1", "", "2025-06-01T12:00:02.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-1", "cmd-1", "2025-06-01T12:00:02.6Z", true, []any{map[string]any{
+			"type": "text", "text": "Base directory for this skill: /private/skills/keybindings-help\n\nskill body",
+		}}),
+		attributed,
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+	})
+}
+
+// TestHook_HeldREPLSpanEmitsAtSessionEndWhenSlashNeverResolves checks the
+// other half of the same finding: the slash candidate's parent generation
+// sits in a backlog chunk the SessionEnd hook has no budget to reach, so
+// the candidate is still unready when the session ends. SessionEnd must
+// emit the held REPL span with its skill rather than discarding the
+// completed observation with the pending tools it clears.
+func TestHook_HeldREPLSpanEmitsAtSessionEndWhenSlashNeverResolves(t *testing.T) {
+	oneChunkPerHook(t)
+	setMaxTurnsPerHook(t, 1)
+	const session = "repl-skill-held-session-end"
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		slashUserLine(session, "cmd-1", "", "2025-06-01T12:00:02.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-1", "cmd-1", "2025-06-01T12:00:02.6Z", true, []any{map[string]any{
+			"type": "text", "text": "Base directory for this skill: /private/skills/keybindings-help\n\nskill body",
+		}}),
+		// The attributed turn would parent the slash candidate, but it
+		// is the second turn and this hook exports one chunk of one.
+		withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "keybindings-help"),
+	}
+	tools, gens, _ := runSlashHookEvent(t, agento11y.ContentCaptureModeMetadataOnly, session, "SessionEnd", [][]string{lines})
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "repl-1", name: "execute_tool REPL keybindings-help", skill: "keybindings-help"},
+	})
+}
+
+// TestReleaseHeldREPLMarksRelinksBeforeStandingDown checks the release
+// pass directly: dropping the unready candidate a mark is linked to
+// re-links it first, so a second candidate that already confirmed still
+// withdraws the mark instead of the load being reported twice, and a
+// chain of unready candidates releases the mark with its skill.
+func TestReleaseHeldREPLMarksRelinksBeforeStandingDown(t *testing.T) {
+	const session = "repl-skill-release-relink"
+	newState := func(secondReady bool) *state.Session {
+		return &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
+			"repl-1": {
+				SessionID: session, Path: "transcript.jsonl", Scope: "transcript.jsonl", Name: "REPL",
+				Result:          &state.ToolResult{ToolSource: state.ToolSource{End: 100}},
+				AttributedSkill: "keybindings-help", PreemptedBy: "slash:cmd-1", AttributedAt: 300,
+			},
+			"slash:cmd-1": {
+				SessionID: session, Path: "transcript.jsonl", Scope: "transcript.jsonl", Slash: true,
+				SkillName: "keybindings-help",
+				Call:      &state.ToolSource{Start: 110, End: 120},
+				Result:    &state.ToolResult{ToolSource: state.ToolSource{End: 200}},
+			},
+			"slash:cmd-2": {
+				SessionID: session, Path: "transcript.jsonl", Scope: "transcript.jsonl", Slash: true,
+				SkillName: "keybindings-help",
+				Call:      &state.ToolSource{Start: 210, End: 220},
+				Result:    &state.ToolResult{ToolSource: state.ToolSource{End: 250}},
+				Parent:    state.ToolParent{ID: "gen-2", Ready: secondReady},
+			},
+		}}}
+	}
+
+	t.Run("ready second candidate withdraws the mark", func(t *testing.T) {
+		st := newState(true)
+		releaseHeldREPLMarks(st)
+		repl := st.Tools.Pending["repl-1"]
+		if repl.AttributedSkill != "" || repl.PreemptedBy != "" {
+			t.Errorf("mark = %q/%q, want withdrawn", repl.AttributedSkill, repl.PreemptedBy)
+		}
+		if _, ok := st.Tools.Pending["slash:cmd-1"]; ok {
+			t.Error("unready candidate was not dropped")
+		}
+		if _, ok := st.Tools.Pending["slash:cmd-2"]; !ok {
+			t.Error("ready candidate was dropped")
+		}
+	})
+
+	t.Run("unready second candidate releases the mark", func(t *testing.T) {
+		st := newState(false)
+		releaseHeldREPLMarks(st)
+		repl := st.Tools.Pending["repl-1"]
+		if repl.AttributedSkill != "keybindings-help" || repl.PreemptedBy != "" {
+			t.Errorf("mark = %q/%q, want keybindings-help with no link", repl.AttributedSkill, repl.PreemptedBy)
+		}
+		if len(st.Tools.Pending) != 1 {
+			t.Errorf("pending = %v, want only the REPL record", st.Tools.Pending)
+		}
+	})
+}
+
+// TestHook_UnlinkedSlashSurvivesParentRecordFailure pins the boundary of
+// the held-span fix: a slash candidate holding no REPL mark is not
+// dropped when its parent generation's HTTP record fails, because a
+// later generation can still parent it and its span is the only record
+// of that load.
+func TestHook_UnlinkedSlashSurvivesParentRecordFailure(t *testing.T) {
+	const session = "slash-unlinked-record-failure"
+	attributed := withAttribution(t, buildHookAssistantJSONLAt(session, "req_a", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "keybindings-help")
+	attributed = strings.ReplaceAll(attributed, `"model":"claude-opus-4"`, `"model":""`)
+	batches := [][]string{
+		{
+			buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+			slashUserLine(session, "cmd-1", "", "2025-06-01T12:00:01Z", false, slashRecord("/keybindings-help")),
+			slashUserLine(session, "meta-1", "cmd-1", "2025-06-01T12:00:02Z", true, []any{map[string]any{
+				"type": "text", "text": "Base directory for this skill: /private/skills/keybindings-help\n\nskill body",
+			}}),
+			attributed,
+		},
+		{
+			buildHookUserJSONLAt(session, "thanks", "2025-06-01T12:00:04Z"),
+			withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:05Z"), "keybindings-help"),
+		},
+	}
+	tools, gens, _ := runSlashHook(t, agento11y.ContentCaptureModeMetadataOnly, session, batches)
+	checkToolSpans(t, session, tools, gens, []wantToolSpan{
+		{callID: "slash:cmd-1", name: "execute_tool Skill keybindings-help", skill: "keybindings-help"},
+	})
+}
+
+// TestHook_HeldREPLSpanEmitsAtSessionEndAfterOTelRecordFailure covers the
+// OTel side of the same finding: a generation record failure keeps the
+// offset for a retry on Stop, but at SessionEnd there is no retry and
+// pending tools are discarded, so the held REPL span must emit there.
+func TestHook_HeldREPLSpanEmitsAtSessionEndAfterOTelRecordFailure(t *testing.T) {
+	const session = "repl-skill-held-otel-session-end"
+	attributed := withAttribution(t, buildHookAssistantJSONLAt(session, "req_b", "end_turn", "answer", 5, "2025-06-01T12:00:03Z"), "keybindings-help")
+	attributed = strings.ReplaceAll(attributed, `"model":"claude-opus-4"`, `"model":""`)
+	lines := []string{
+		buildHookUserJSONLAt(session, "load keybindings-help", "2025-06-01T12:00:00Z"),
+		replCallLine(session, "req_a", "repl-1", `tools.Skill({skill: "keybindings-help"})`, "2025-06-01T12:00:01Z"),
+		buildHookToolResultJSONLAt(session, "repl-1", "skill loaded", "2025-06-01T12:00:02Z"),
+		slashUserLine(session, "cmd-1", "", "2025-06-01T12:00:02.5Z", false, slashRecord("/keybindings-help")),
+		slashUserLine(session, "meta-1", "cmd-1", "2025-06-01T12:00:02.6Z", true, []any{map[string]any{
+			"type": "text", "text": "Base directory for this skill: /private/skills/keybindings-help\n\nskill body",
+		}}),
+		attributed,
+	}
+	tools, _, _ := runSlashHookEventProtocol(t, agento11y.ContentCaptureModeMetadataOnly, session, "SessionEnd", "otel", [][]string{lines})
+	if len(tools) != 1 {
+		t.Fatalf("tool spans = %v, want the held REPL span", tools)
+	}
+	attrs := spanAttrs(tools[0])
+	if tools[0].Name != "execute_tool REPL keybindings-help" || attrs["gen_ai.tool.call.id"] != "repl-1" ||
+		attrs["gen_ai.skill.name"] != "keybindings-help" {
+		t.Errorf("tool span = %s %v, want the REPL span carrying the skill", tools[0].Name, attrs)
+	}
+	if pending := state.Load(session).Tools.Pending; len(pending) != 0 {
+		t.Errorf("pending tools left in state: %v", pending)
+	}
+}
+
+// TestDropFailedSlashCandidatesFollowsRelink checks that dropping the
+// candidate a mark is linked to does not stop at the re-link: when the
+// next candidate was parented on the same failed generation, it is
+// dropped too and the mark stands, instead of staying held.
+func TestDropFailedSlashCandidatesFollowsRelink(t *testing.T) {
+	const session = "repl-skill-drop-failed-relink"
+	cmd1 := &state.PendingTool{
+		SessionID: session, Path: "transcript.jsonl", Scope: "transcript.jsonl", Slash: true,
+		SkillName: "keybindings-help",
+		Call:      &state.ToolSource{Start: 110, End: 120},
+		Result:    &state.ToolResult{ToolSource: state.ToolSource{End: 200}},
+		Parent:    state.ToolParent{ID: "gen-failed"},
+	}
+	cmd2 := &state.PendingTool{
+		SessionID: session, Path: "transcript.jsonl", Scope: "transcript.jsonl", Slash: true,
+		SkillName: "keybindings-help",
+		Call:      &state.ToolSource{Start: 210, End: 220},
+		Result:    &state.ToolResult{ToolSource: state.ToolSource{End: 250}},
+		Parent:    state.ToolParent{ID: "gen-failed"},
+	}
+	st := &state.Session{Tools: state.ToolState{Pending: map[string]*state.PendingTool{
+		"repl-1": {
+			SessionID: session, Path: "transcript.jsonl", Scope: "transcript.jsonl", Name: "REPL",
+			Result:          &state.ToolResult{ToolSource: state.ToolSource{End: 100}},
+			AttributedSkill: "keybindings-help", PreemptedBy: "slash:cmd-1", AttributedAt: 300,
+		},
+		"slash:cmd-1": cmd1,
+		"slash:cmd-2": cmd2,
+	}}}
+	dropFailedSlashCandidates(st, []*state.PendingTool{cmd1, cmd2})
+	repl := st.Tools.Pending["repl-1"]
+	if repl.AttributedSkill != "keybindings-help" || repl.PreemptedBy != "" {
+		t.Errorf("mark = %q/%q, want keybindings-help with no link", repl.AttributedSkill, repl.PreemptedBy)
+	}
+	if len(st.Tools.Pending) != 1 {
+		t.Errorf("pending = %v, want only the REPL record", st.Tools.Pending)
+	}
+}

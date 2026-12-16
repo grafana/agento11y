@@ -331,6 +331,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 
 		logger.Printf("produced %d generations", len(gens))
 
+		var failedParents []*state.PendingTool
 		for i, gen := range gens {
 			var parentContext trace.SpanContext
 			recordClient, recorded := clients.forRecord(generationRecordKey(gen.ID))
@@ -342,16 +343,33 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 			if err != nil {
 				logger.Printf("enqueue: %v", err)
 				if protocol == agento11y.GenerationExportProtocolOTel {
+					// The offset is kept, so a later hook retries this
+					// generation and its slash candidates can still
+					// resolve — unless the session is ending, when
+					// pending tools are discarded and held REPL spans
+					// must emit now. State is not saved on this return,
+					// so a resumed session could report the load again
+					// on the slash span; that beats losing it when the
+					// session never resumes.
+					if sessionEnd {
+						releaseHeldREPLMarks(&st)
+					}
 					emitPendingTools(hookCtx, clients, &st, contentMode, r)
 					exportFailed()
 					return nil
 				}
+				// HTTP moves on: the offset advances past this
+				// generation without a retry, so slash candidates
+				// parented on it are dropped below when they hold a
+				// REPL span, freeing it to carry the load now.
+				failedParents = append(failedParents, parents[i]...)
 				continue
 			}
 			// Record invokes the callback before validation. Failed records must not
 			// make their pending tools ready, even if a span context was captured.
 			captureToolParent(parents[i], parentContext)
 		}
+		dropFailedSlashCandidates(&st, failedParents)
 		emitPendingTools(hookCtx, clients, &st, contentMode, r)
 
 		if err := clients.flush(hookCtx); err != nil {
@@ -369,6 +387,17 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		st.MetricsRecorded = nil
 		pruneToolSpawns(&st, input.TranscriptPath)
 		if sessionEnd && !more {
+			// Final chunk, whether the backlog is done or the budget
+			// ran out with some left: no later hook can resolve a
+			// held REPL mark, so release it and emit the span with
+			// its skill before clearing the pending tools. Doing
+			// this after the flush means the state saved below has
+			// the tool cursor past the candidate's lines, so a
+			// resumed session does not recreate it. Tool spans and
+			// their metrics go out through the OTel ForceFlush after
+			// the loop, so no second generation flush is needed.
+			releaseHeldREPLMarks(&st)
+			emitPendingTools(hookCtx, clients, &st, contentMode, r)
 			st.Tools.Pending = nil
 			st.Tools.Spawns = nil
 			st.Tools.CompletedChildren = nil

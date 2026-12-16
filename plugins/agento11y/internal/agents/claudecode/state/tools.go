@@ -78,9 +78,10 @@ type PendingTool struct {
 	// is confirmed, the mark stands down; when it is dropped, the mark
 	// stands. While the candidate is unready the REPL span is held from
 	// emission, so the load cannot be reported before it resolves; a
-	// candidate still unready at SessionEnd takes the held span with it
-	// when pending tools are cleared. A mark made with no such candidate
-	// has no link.
+	// candidate holding the mark whose parent generation's HTTP record
+	// failed, or that is still unready when the session ends, is
+	// dropped so the held span emits with its skill. A mark made with
+	// no such candidate has no link.
 	PreemptedBy string `json:"preempted_by,omitempty"`
 	// AttributedAt is the byte offset of the attribution line that made
 	// this mark. A slash candidate may only be linked to the mark when

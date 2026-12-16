@@ -427,11 +427,14 @@ func relinkPreemptedMarks(st *state.Session, droppedKey string, dropped *state.P
 // re-linked to the next candidate that could still account for the load.
 // While the linked candidate is still unready the REPL span is held from
 // emission entirely, so it cannot report the load before the candidate
-// resolves and then have the candidate report it again. A script that
-// loads two skills changes the attribution twice for one call: that call
-// already carries the first skill and its span cannot carry the second,
-// but the second change must not mark another call whose script does not
-// load it.
+// resolves and then have the candidate report it again. A candidate
+// holding the mark whose parent generation's HTTP record failed, or
+// that is still unready when the session ends, is dropped instead, so
+// the held span emits with its skill rather than being discarded. A script
+// that loads two skills changes the attribution twice for one call:
+// that call already carries the first skill and its span cannot carry
+// the second, but the second change must not mark another call whose
+// script does not load it.
 // The link goes only to a candidate whose expansion came after this REPL
 // call's result (or has no result yet): a candidate from an earlier turn
 // is a separate load and keeps the mark. The same after-the-REPL rule
@@ -657,7 +660,8 @@ func associateSlashSkills(st *state.Session, path string, sources map[int]transc
 // slash span will report the load and the REPL span must not. A mark
 // linked to a candidate whose parent is only set, not ready, stays:
 // that candidate can still be dropped, and a failed record leaves the
-// mark linked so a later drop re-links it instead of losing the skill.
+// mark linked so the drop that follows for HTTP, or the retry for OTel,
+// resolves it instead of losing the skill.
 // emitPendingTools calls this first, after the record loop has set
 // Parent.Ready on the recorded generations, so the withdrawal cannot be
 // defeated by the order spans happen to emit in.
@@ -671,6 +675,96 @@ func withdrawReadyLinkedMarks(st *state.Session) {
 			other.AttributedSkill = ""
 			other.PreemptedBy = ""
 		}
+	}
+}
+
+// dropSlashCandidate forgets a slash candidate that can never confirm and
+// re-links any REPL mark it held, so the mark stands (or moves to the next
+// candidate) instead of holding the REPL span for a resolution that will
+// not come.
+func dropSlashCandidate(st *state.Session, key string) {
+	p := st.Tools.Pending[key]
+	if p == nil || !p.Slash {
+		return
+	}
+	delete(st.Tools.Pending, key)
+	relinkPreemptedMarks(st, key, p)
+}
+
+// dropFailedSlashCandidates drops the slash candidates parented on a
+// generation whose HTTP record failed, when they hold a REPL mark. The
+// offset advances past that generation without a retry. The candidate
+// could still be parented on a later generation, but that would credit
+// the load to the wrong turn and hold the completed REPL span meanwhile
+// — until SessionEnd discarded it, if no later turn came. Dropping the
+// candidate lets the REPL span carry the load now. A candidate holding
+// no mark stays: a later generation can still parent it and its span is
+// the only record of that load. The OTel path keeps the offset and
+// retries the generation itself, so it must not call this.
+func dropFailedSlashCandidates(st *state.Session, parents []*state.PendingTool) {
+	if len(parents) == 0 {
+		return
+	}
+	// Dropping one candidate can re-link a mark onto a second candidate
+	// parented on the same failed generation, so repeat until no held
+	// candidate remains among the failed parents. Each pass drops at
+	// least one candidate.
+	for {
+		held := map[string]bool{}
+		for _, p := range st.Tools.Pending {
+			if p.PreemptedBy != "" {
+				held[p.PreemptedBy] = true
+			}
+		}
+		key := ""
+		for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+			p := st.Tools.Pending[k]
+			if held[k] && p.Slash && !p.Parent.Ready && slices.Contains(parents, p) {
+				key = k
+				break
+			}
+		}
+		if key == "" {
+			return
+		}
+		dropSlashCandidate(st, key)
+	}
+}
+
+// releaseHeldREPLMarks drops every unready slash candidate still holding
+// a REPL span. Call it only when no later hook can resolve the candidate
+// — the final SessionEnd chunk — so the held span emits with its skill
+// instead of being discarded with the pending tools SessionEnd clears.
+// Once the caller saves state, the tool cursor is past the candidate's
+// lines, so a resumed session does not recreate it and report the load
+// a second time.
+// Re-linking can move a mark onto another unready candidate, so this
+// repeats until no mark is held; each pass drops at least one candidate.
+func releaseHeldREPLMarks(st *state.Session) {
+	for {
+		key := ""
+		for _, k := range slices.Sorted(maps.Keys(st.Tools.Pending)) {
+			p := st.Tools.Pending[k]
+			if p.PreemptedBy == "" {
+				continue
+			}
+			cand := st.Tools.Pending[p.PreemptedBy]
+			if cand == nil || cand.Parent.Ready {
+				continue
+			}
+			if !cand.Slash {
+				// A link only ever points at a slash candidate; clear
+				// a corrupt one rather than holding the span forever.
+				p.PreemptedBy = ""
+				continue
+			}
+			key = p.PreemptedBy
+			break
+		}
+		if key == "" {
+			return
+		}
+		dropSlashCandidate(st, key)
 	}
 }
 
