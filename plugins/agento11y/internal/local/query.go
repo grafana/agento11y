@@ -691,13 +691,35 @@ func annotateBranchMergeStatus(rows []BranchAggregate) {
 		rows[i].MergeStatus = state.Status(rows[i].Name)
 	}
 	stop = time.Now().Add(4 * time.Second)
-	for i := range rows {
-		state := byWorkspace[rows[i].Workspace]
-		if rows[i].MergeStatus != gitbranch.MergeClosed || rows[i].Head == "" || state == nil || time.Now().After(stop) {
+	for _, i := range commitCheckOrder(rows, byWorkspace) {
+		if time.Now().After(stop) {
+			break
+		}
+		rows[i].MergeStatus = byWorkspace[rows[i].Workspace].StatusAt(rows[i].Name, rows[i].Head)
+	}
+}
+
+// commitCheckOrder lists the rows whose pushed commit the second pass checks,
+// grouped by workspace in the order each first appears, newest first within
+// it. A workspace's commit budget is a deadline from its first check, so its
+// checks run back to back rather than interleaved with other workspaces'.
+func commitCheckOrder(rows []BranchAggregate, states map[string]*gitbranch.RepoMerges) []int {
+	var workspaces []string
+	byWorkspace := map[string][]int{}
+	for i, row := range rows {
+		if row.MergeStatus != gitbranch.MergeClosed || row.Head == "" || states[row.Workspace] == nil {
 			continue
 		}
-		rows[i].MergeStatus = state.StatusAt(rows[i].Name, rows[i].Head)
+		if _, ok := byWorkspace[row.Workspace]; !ok {
+			workspaces = append(workspaces, row.Workspace)
+		}
+		byWorkspace[row.Workspace] = append(byWorkspace[row.Workspace], i)
 	}
+	var order []int
+	for _, workspace := range workspaces {
+		order = append(order, byWorkspace[workspace]...)
+	}
+	return order
 }
 
 // ToolUsage returns period-clipped per-conversation tool totals. When Tool and

@@ -220,6 +220,25 @@ func TestBranchRowFilterMatchesAggregateRows(t *testing.T) {
 		"an empty repo is a workspace row")
 }
 
+func TestCommitCheckOrderGroupsWorkspaces(t *testing.T) {
+	head := strings.Repeat("1", 40)
+	states := map[string]*gitbranch.RepoMerges{"/a": {}, "/b": {}}
+	rows := []BranchAggregate{
+		{Workspace: "/a", Name: "a1", Head: head, MergeStatus: gitbranch.MergeClosed},
+		{Workspace: "/b", Name: "b1", Head: head, MergeStatus: gitbranch.MergeClosed},
+		{Workspace: "/a", Name: "a-open", Head: head, MergeStatus: gitbranch.MergeOpen},
+		{Workspace: "/a", Name: "a2", Head: head, MergeStatus: gitbranch.MergeClosed},
+		{Workspace: "/b", Name: "b-no-head", MergeStatus: gitbranch.MergeClosed},
+		{Workspace: "/c", Name: "c-uninspected", Head: head, MergeStatus: gitbranch.MergeClosed},
+		{Workspace: "/b", Name: "b2", Head: head, MergeStatus: gitbranch.MergeClosed},
+	}
+	var got []string
+	for _, i := range commitCheckOrder(rows, states) {
+		got = append(got, rows[i].Name)
+	}
+	assert.Equal(t, []string{"a1", "a2", "b1", "b2"}, got)
+}
+
 func TestTokenBucketsShare(t *testing.T) {
 	b := TokenBuckets{FreshInput: 10, CacheRead: 1, CacheWrite: 2, Output: 7, Reasoning: 0}
 	var sum TokenBuckets
