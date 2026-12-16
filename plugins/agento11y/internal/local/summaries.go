@@ -2,12 +2,15 @@ package local
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 )
 
@@ -416,6 +419,29 @@ func toolUsage(occurrences []toolOccurrence, since, before time.Time) []ToolUsag
 	return out
 }
 
+// addPushes merges one git.pushes value into refs. A repo and branch keep
+// their first position and take the newest commit, because a later push of
+// the same branch is the commit its pull request shows. A push the source
+// recorded without a commit keeps the commit an earlier push confirmed.
+func addPushes(refs []gitbranch.Ref, value string) []gitbranch.Ref {
+	for v := range strings.FieldsSeq(value) {
+		ref, ok := gitbranch.ParseRef(v)
+		if !ok {
+			continue
+		}
+		i := slices.IndexFunc(refs, func(r gitbranch.Ref) bool {
+			return r.Repo == ref.Repo && r.Branch == ref.Branch
+		})
+		switch {
+		case i < 0:
+			refs = append(refs, ref)
+		case ref.SHA != "":
+			refs[i].SHA = ref.SHA
+		}
+	}
+	return refs
+}
+
 // decodeFileSummary reads one per-conversation JSONL file and fills the
 // list, token, and tool projections in a single pass.
 func decodeFileSummary(f conversationFile) (*fileSummary, error) {
@@ -481,6 +507,10 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		if sum.Branch == "" {
 			sum.Branch = gen.Tags["git.branch"]
 		}
+		if sum.repo == "" {
+			sum.repo = gen.Tags[autotag.KeyRepo]
+		}
+		sum.pushes = addPushes(sum.pushes, gen.Tags[autotag.KeyPushes])
 		if strings.Contains(gen.AgentName, "/") {
 			sum.Subagents++
 		}

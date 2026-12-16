@@ -577,6 +577,39 @@ func TestServer_BranchMerges(t *testing.T) {
 		require.Len(t, got.Branches, 1)
 		assert.Equal(t, "main", got.Branches[0].Name)
 		assert.Equal(t, "default", got.Branches[0].MergeStatus)
+
+		// A pull request branch that merged and was then deleted reads as
+		// closed by name, and as merged from the commit a session pushed.
+		run("checkout", "-b", "feat")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "feat"), []byte("feat\n"), 0o644))
+		run("add", "feat")
+		run("commit", "-m", "feat")
+		head, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+		require.NoError(t, err)
+		run("checkout", "main")
+		run("merge", "--no-ff", "-m", "merge feat", "feat")
+		run("branch", "-D", "feat")
+
+		resp = post(t, srv, "/api/v1/metrics/branch-merges", "application/json",
+			`{"branches":[`+
+				`{"name":"feat","repo":"acme/app","workspace":`+strconv.Quote(dir)+`,"head":`+strconv.Quote(strings.TrimSpace(string(head)))+`},`+
+				`{"name":"feat","workspace":`+strconv.Quote(dir)+`}]}`)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var pushed struct {
+			Branches []struct {
+				Name        string `json:"name"`
+				Repo        string `json:"repo"`
+				Head        string `json:"head"`
+				MergeStatus string `json:"merge_status"`
+			} `json:"branches"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&pushed))
+		require.Len(t, pushed.Branches, 2)
+		assert.Equal(t, "acme/app", pushed.Branches[0].Repo)
+		assert.Empty(t, pushed.Branches[0].Head, "the response names the row, it does not echo the commit")
+		assert.Equal(t, "merged", pushed.Branches[0].MergeStatus)
+		assert.Equal(t, "closed", pushed.Branches[1].MergeStatus)
 	})
 }
 

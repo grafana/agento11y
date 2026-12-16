@@ -640,6 +640,92 @@ describe('App analytics loading', () => {
     await waitFor(() => expect(firstAttribute('[data-merge-status="open"]', 'data-merge-status')).toBe('open'));
   });
 
+  it('asks merge status for a pushed branch by repo and pushed commit', async () => {
+    window.history.replaceState({}, '', '/analytics');
+    const stored = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const response = (body: unknown): Response =>
+      ({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(body),
+        text: () => Promise.resolve(''),
+      }) as Response;
+    const listed = conversation({ branch: 'feat' });
+    const head = 'a'.repeat(40);
+    const row = {
+      name: 'feat',
+      workspace: '/src/deploy',
+      sessions: 1,
+      token_buckets: listed.token_buckets,
+      token_buckets_by_model: listed.token_buckets_by_model || {},
+      duration_seconds: 60,
+      last_activity: listed.last_activity,
+    };
+    const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/v1/metrics/branch-merges') {
+        return Promise.resolve(
+          response({
+            branches: [
+              { name: 'feat', repo: 'acme/deploy', workspace: '/src/deploy', merge_status: 'merged' },
+              { name: 'feat', workspace: '/src/deploy', merge_status: 'closed' },
+            ],
+          }),
+        );
+      }
+      if (url.startsWith('/api/v1/metrics/conversations')) {
+        return Promise.resolve(
+          response({
+            conversations: [listed],
+            matched_conversations: 1,
+            aggregate: {
+              calls: listed.calls,
+              errored: 0,
+              agents: 1,
+              agent_hosts: ['pi'],
+              workspaces: 1,
+              token_buckets: listed.token_buckets,
+              token_buckets_by_model: listed.token_buckets_by_model || {},
+              models: listed.models,
+              branch_rows: [{ ...row, repo: 'acme/deploy', head }, row],
+            },
+          }),
+        );
+      }
+      if (url.startsWith('/api/v1/metrics/tokens')) {
+        return Promise.resolve(response({ points: [point()], interval_seconds: 3600 }));
+      }
+      if (url.startsWith('/api/v1/conversations')) {
+        return Promise.resolve(response({ conversations: [], total_conversations: 0 }));
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      const rows = [...document.querySelectorAll('[data-testid="branches"] [data-branch-row]')];
+      expect(rows.map((el) => el.getAttribute('data-branch-repo'))).toEqual(['acme/deploy', null]);
+      expect(rows.map((el) => el.querySelector('[data-merge-status]')?.getAttribute('data-merge-status'))).toEqual([
+        'merged',
+        'closed',
+      ]);
+    });
+    const request = fetchMock.mock.calls.find(([url]) => String(url) === '/api/v1/metrics/branch-merges');
+    expect(JSON.parse(String(request?.[1]?.body))).toEqual({
+      branches: [
+        { name: 'feat', repo: 'acme/deploy', workspace: '/src/deploy', head },
+        { name: 'feat', workspace: '/src/deploy' },
+      ],
+    });
+  });
+
   it('grows the token-ordered page until the cost ranking is proven', async () => {
     window.history.replaceState({}, '', '/analytics');
     const stored = new Map<string, string>();
@@ -1224,6 +1310,45 @@ describe('AnalyticsView', () => {
     expect(
       [...document.querySelectorAll('[data-merge-status-row]')].map((row) => row.getAttribute('data-merge-status-row')),
     ).toEqual(['open', 'merged', 'default', 'closed', 'unknown']);
+  });
+
+  it('labels a pushed branch with its repo and opens it only when a checkout is known', () => {
+    const listed = conversation({ branch: 'feat' });
+    const row = {
+      sessions: 1,
+      token_buckets: listed.token_buckets,
+      token_buckets_by_model: listed.token_buckets_by_model || {},
+      duration_seconds: 60,
+      last_activity: listed.last_activity,
+    };
+    render(
+      <AnalyticsView
+        {...viewProps({
+          conversations: [listed],
+          aggregate: {
+            calls: 3,
+            errored: 0,
+            agents: 1,
+            agent_hosts: ['pi'],
+            workspaces: 1,
+            token_buckets: listed.token_buckets,
+            token_buckets_by_model: listed.token_buckets_by_model || {},
+            models: listed.models,
+            branch_rows: [
+              { ...row, name: 'feat/rollout', repo: 'acme/deploy', workspace: '/src/deploy', merge_status: 'open' },
+              { ...row, name: 'fix-a', repo: 'acme/elsewhere' },
+            ],
+          },
+        })}
+      />,
+    );
+    const pushed = document.querySelector('[data-branch-repo="acme/deploy"]') as HTMLAnchorElement;
+    expect(pushed.textContent).toContain('acme/deploy');
+    expect(pushed.getAttribute('href')).toBe('/?workspace=%2Fsrc%2Fdeploy');
+    expect(pushed.querySelector('[title="feat/rollout · acme/deploy · /src/deploy"]')).toBeTruthy();
+    const noCheckout = document.querySelector('[data-branch-repo="acme/elsewhere"]') as HTMLAnchorElement;
+    expect(noCheckout.textContent).toContain('acme/elsewhere');
+    expect(noCheckout.hasAttribute('href')).toBe(false);
   });
 
   it('rolls branch spend up by git merge status', () => {

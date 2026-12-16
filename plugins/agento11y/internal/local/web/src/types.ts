@@ -64,7 +64,11 @@ export interface WorkspaceMetricsAggregate {
 
 export interface BranchMetricsAggregate {
   name: string;
+  /** Set when a session pushed this branch: rows are then keyed by repo, and workspace is a checkout of it. */
+  repo?: string;
   workspace?: string;
+  /** Newest commit a session pushed to the branch. */
+  head?: string;
   sessions: number;
   token_buckets: TokenBuckets;
   token_buckets_by_model: Record<string, TokenBuckets>;
@@ -74,7 +78,7 @@ export interface BranchMetricsAggregate {
 }
 
 export interface BranchMergeResponse {
-  branches: Array<Pick<BranchMetricsAggregate, 'name' | 'workspace' | 'merge_status'>>;
+  branches: Array<Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'merge_status'>>;
 }
 
 export interface LanguageMetricsAggregate {

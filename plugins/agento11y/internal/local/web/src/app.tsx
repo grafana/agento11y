@@ -108,18 +108,22 @@ function encodeAnalyticsWorkspace(value: string | null): string {
   return value == null ? ALL_WORKSPACES : `${WORKSPACE_PREFIX}${value}`;
 }
 
-function branchMergeKey(workspace: string | undefined, name: string) {
-  return `${workspace || ''}::${name}`;
+function branchMergeKey(row: Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace'>) {
+  return `${row.repo || ''}::${row.workspace || ''}::${row.name}`;
 }
 
 function branchMergeRefs(rows: BranchMetricsAggregate[] | undefined) {
   const seen = new Set<string>();
-  const refs: Array<Pick<BranchMetricsAggregate, 'name' | 'workspace'>> = [];
+  const refs: Array<Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'head'>> = [];
   for (const row of rows || []) {
-    const key = branchMergeKey(row.workspace, row.name);
+    const key = branchMergeKey(row);
     if (seen.has(key)) continue;
     seen.add(key);
-    refs.push(row.workspace ? { name: row.name, workspace: row.workspace } : { name: row.name });
+    const ref: Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'head'> = { name: row.name };
+    if (row.repo) ref.repo = row.repo;
+    if (row.workspace) ref.workspace = row.workspace;
+    if (row.head) ref.head = row.head;
+    refs.push(ref);
     if (refs.length >= MAX_BRANCH_MERGES) break;
   }
   return refs;
@@ -130,11 +134,11 @@ function applyBranchMergeStatuses(
   statuses: BranchMergeResponse['branches'],
 ): ConversationMetricsAggregate | null {
   if (!aggregate?.branch_rows) return aggregate;
-  const byKey = new Map(statuses.map((row) => [branchMergeKey(row.workspace, row.name), row.merge_status]));
+  const byKey = new Map(statuses.map((row) => [branchMergeKey(row), row.merge_status]));
   return {
     ...aggregate,
     branch_rows: aggregate.branch_rows.map((row) => {
-      const key = branchMergeKey(row.workspace, row.name);
+      const key = branchMergeKey(row);
       if (!byKey.has(key)) return row;
       return { ...row, merge_status: byKey.get(key) };
     }),

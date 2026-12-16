@@ -1558,9 +1558,13 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 	s.warmSummariesInBackground()
 }
 
+// branchMergeRow is one BranchAggregate row the viewer asks merge status for.
+// Repo only names the row back to the viewer; Workspace and Head are read.
 type branchMergeRow struct {
 	Name        string `json:"name"`
+	Repo        string `json:"repo,omitempty"`
 	Workspace   string `json:"workspace,omitempty"`
+	Head        string `json:"head,omitempty"`
 	MergeStatus string `json:"merge_status,omitempty"`
 }
 
@@ -1635,12 +1639,12 @@ func (s *Server) handleBranchMerges(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]BranchAggregate, len(req.Branches))
 	for i, branch := range req.Branches {
-		rows[i] = BranchAggregate{Name: branch.Name, Workspace: branch.Workspace}
+		rows[i] = BranchAggregate{Name: branch.Name, Repo: branch.Repo, Workspace: branch.Workspace, Head: branch.Head}
 	}
 	annotateBranchMergeStatus(rows)
 	out := make([]branchMergeRow, len(rows))
 	for i, row := range rows {
-		out[i] = branchMergeRow{Name: row.Name, Workspace: row.Workspace, MergeStatus: row.MergeStatus}
+		out[i] = branchMergeRow{Name: row.Name, Repo: row.Repo, Workspace: row.Workspace, MergeStatus: row.MergeStatus}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"branches": out})
 }

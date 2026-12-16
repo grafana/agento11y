@@ -107,6 +107,58 @@ func (r *RepoMerges) Status(branch string) string {
 	return MergeClosed
 }
 
+// StatusAt is Status for a branch whose last pushed commit is known. GitHub
+// deletes a pull request's branch once it merges, and a pruning fetch then
+// drops the remote-tracking ref too, so Status reads such a branch as closed.
+// When head is a full commit hash still in the object store and it landed on
+// the default branch, by ancestry or as an equivalent patch, the branch is
+// merged. An empty or short head leaves Status unchanged.
+func (r *RepoMerges) StatusAt(branch, head string) string {
+	status := r.Status(branch)
+	if status != MergeClosed || !fullSHARegex.MatchString(head) {
+		return status
+	}
+	landed, known := r.commitLanded(head)
+	if !known {
+		return ""
+	}
+	if landed {
+		return MergeMerged
+	}
+	return MergeClosed
+}
+
+// commitLanded reports whether commit is on the default branch. A commit git
+// cannot find, from a clone other than this workspace or one gc removed, is
+// not landed: that is the closed branch Status reported.
+func (r *RepoMerges) commitLanded(commit string) (landed bool, known bool) {
+	key := "\x00" + commit
+	if v, ok := r.landed[key]; ok {
+		return v, true
+	}
+	if r.overBudget() {
+		return false, false
+	}
+	if r.landed == nil {
+		r.landed = map[string]bool{}
+	}
+	base, err := gitOutput(r.workspace, "merge-base", r.mergedInto, commit)
+	if err != nil {
+		r.landed[key] = false
+		return false, true
+	}
+	if strings.TrimSpace(base) == commit || r.cherryLanded(commit) {
+		r.landed[key] = true
+		return true, true
+	}
+	ok, done := r.squashPatchLanded(commit)
+	if !done {
+		return false, false
+	}
+	r.landed[key] = ok
+	return ok, true
+}
+
 // equivalentOnDefault reports whether branch has already landed on the default
 // branch without being an ancestor. Single-commit squash and rebase landings
 // show up in `git cherry` as '-' lines. GitHub-style squash of several commits

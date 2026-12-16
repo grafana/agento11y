@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -263,6 +264,49 @@ func TestInspectMergesUnlandedBranchStaysOpen(t *testing.T) {
 	got := InspectMerges(dir)
 	if s := got.Status("feat"); s != MergeOpen {
 		t.Fatalf("unlanded feat status = %q, want %q", s, MergeOpen)
+	}
+}
+
+func TestStatusAtDeletedBranch(t *testing.T) {
+	dir := initRepo(t)
+
+	branch := func(name, content string) string {
+		gitRun(t, dir, "checkout", "-b", name, "main")
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitRun(t, dir, "add", name)
+		gitRun(t, dir, "commit", "-m", name)
+		head := gitOut(t, dir, "rev-parse", "HEAD")
+		gitRun(t, dir, "checkout", "main")
+		return head
+	}
+	merged := branch("merged", "merged\n")
+	gitRun(t, dir, "merge", "--no-ff", "-m", "merge merged", "merged")
+	squashed := branch("squashed", "squashed\n")
+	gitRun(t, dir, "merge", "--squash", "squashed")
+	gitRun(t, dir, "commit", "-m", "squashed (#2)")
+	abandoned := branch("abandoned", "abandoned\n")
+	for _, name := range []string{"merged", "squashed", "abandoned"} {
+		gitRun(t, dir, "branch", "-D", name)
+	}
+
+	got := InspectMerges(dir)
+	cases := []struct {
+		name, branch, head, want string
+	}{
+		{"merge commit", "merged", merged, MergeMerged},
+		{"squash", "squashed", squashed, MergeMerged},
+		{"never landed", "abandoned", abandoned, MergeClosed},
+		{"commit not in this clone", "gone", strings.Repeat("ab", 20), MergeClosed},
+		{"no commit", "merged", "", MergeClosed},
+		{"short commit", "merged", merged[:12], MergeClosed},
+		{"open branch ignores commit", "main", abandoned, MergeDefault},
+	}
+	for _, tc := range cases {
+		if s := got.StatusAt(tc.branch, tc.head); s != tc.want {
+			t.Errorf("%s: StatusAt(%q) = %q, want %q", tc.name, tc.branch, s, tc.want)
+		}
 	}
 }
 

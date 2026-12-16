@@ -58,6 +58,12 @@ type ConversationSummary struct {
 	// Both stay off the JSON payload; language_rows is the client contract.
 	languageFiles     map[string]int
 	unclassifiedFiles int
+	// repo is the first recorded repo tag. pushes holds the branches the
+	// session's generations pushed (the git.pushes tag), one per repo and
+	// branch in first-push order, each with its newest known commit. Branch
+	// rows use both; neither is on the JSON payload.
+	repo   string
+	pushes []gitbranch.Ref
 }
 
 // ConversationMetricsAggregate contains exact KPI totals across every
@@ -90,11 +96,18 @@ type WorkspaceAggregate struct {
 	LastActivity        time.Time               `json:"last_activity"`
 }
 
-// BranchAggregate is one (workspace, branch) group in conversation metrics.
-// The same branch name in two workspaces stays two rows.
+// BranchAggregate is one branch group in conversation metrics. A branch a
+// session pushed is keyed by Repo and Name, whichever checkout pushed it, and
+// Workspace is a local checkout of that repo to read merge status in. Any
+// other branch is keyed by Workspace and Name, so the same branch name in two
+// workspaces stays two rows. See aggregateBranches.
 type BranchAggregate struct {
-	Name                string                  `json:"name"`
-	Workspace           string                  `json:"workspace,omitempty"`
+	Name      string `json:"name"`
+	Repo      string `json:"repo,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	// Head is the newest commit a session pushed to the branch, when the
+	// push recorded one. Merge status uses it once the branch is deleted.
+	Head                string                  `json:"head,omitempty"`
 	Sessions            int                     `json:"sessions"`
 	TokenBuckets        TokenBuckets            `json:"token_buckets"`
 	TokenBucketsByModel map[string]TokenBuckets `json:"token_buckets_by_model"`
@@ -485,6 +498,8 @@ func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummar
 		Title:               entry.summary.Title,
 		Workspace:           entry.summary.Workspace,
 		Branch:              entry.summary.Branch,
+		repo:                entry.summary.repo,
+		pushes:              entry.summary.pushes,
 		Status:              "ok",
 		StartedAt:           match.first,
 		LastActivity:        match.last,
@@ -588,7 +603,6 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 	agents := map[string]struct{}{}
 	models := map[string]struct{}{}
 	workspaces := map[string]*WorkspaceAggregate{}
-	branches := map[string]*BranchAggregate{}
 	for _, row := range rows {
 		aggregate.Calls += row.Calls
 		if row.Status == "err" {
@@ -626,27 +640,6 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 		if row.LastActivity.After(workspace.LastActivity) {
 			workspace.LastActivity = row.LastActivity
 		}
-		branchKey := row.Workspace + "\x00" + row.Branch
-		branch := branches[branchKey]
-		if branch == nil {
-			branch = &BranchAggregate{
-				Name:                row.Branch,
-				Workspace:           row.Workspace,
-				TokenBucketsByModel: map[string]TokenBuckets{},
-			}
-			branches[branchKey] = branch
-		}
-		branch.Sessions++
-		branch.TokenBuckets = branch.TokenBuckets.plus(row.TokenBuckets)
-		for model, buckets := range row.TokenBucketsByModel {
-			branch.TokenBucketsByModel[model] = branch.TokenBucketsByModel[model].plus(buckets)
-		}
-		if !row.StartedAt.IsZero() && !row.LastActivity.IsZero() && !row.LastActivity.Before(row.StartedAt) {
-			branch.DurationSeconds += row.LastActivity.Sub(row.StartedAt).Seconds()
-		}
-		if row.LastActivity.After(branch.LastActivity) {
-			branch.LastActivity = row.LastActivity
-		}
 	}
 	aggregate.AgentHosts = sortedKeys(agents)
 	aggregate.Agents = len(aggregate.AgentHosts)
@@ -662,18 +655,7 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 		}
 		return aggregate.WorkspaceRows[i].Path < aggregate.WorkspaceRows[j].Path
 	})
-	for _, branch := range branches {
-		aggregate.BranchRows = append(aggregate.BranchRows, *branch)
-	}
-	sort.Slice(aggregate.BranchRows, func(i, j int) bool {
-		if !aggregate.BranchRows[i].LastActivity.Equal(aggregate.BranchRows[j].LastActivity) {
-			return aggregate.BranchRows[i].LastActivity.After(aggregate.BranchRows[j].LastActivity)
-		}
-		if aggregate.BranchRows[i].Name != aggregate.BranchRows[j].Name {
-			return aggregate.BranchRows[i].Name < aggregate.BranchRows[j].Name
-		}
-		return aggregate.BranchRows[i].Workspace < aggregate.BranchRows[j].Workspace
-	})
+	aggregate.BranchRows = aggregateBranches(rows)
 	return aggregate
 }
 
@@ -690,7 +672,7 @@ func annotateBranchMergeStatus(rows []BranchAggregate) {
 			state = gitbranch.InspectMerges(workspace)
 			byWorkspace[workspace] = state
 		}
-		rows[i].MergeStatus = state.Status(rows[i].Name)
+		rows[i].MergeStatus = state.StatusAt(rows[i].Name, rows[i].Head)
 	}
 }
 
@@ -774,6 +756,8 @@ func clippedConversationSummary(entry *fileSummary, since, before time.Time) (Co
 		Title:     entry.summary.Title,
 		Workspace: entry.summary.Workspace,
 		Branch:    entry.summary.Branch,
+		repo:      entry.summary.repo,
+		pushes:    entry.summary.pushes,
 		Status:    "ok",
 	}
 	agents := map[string]struct{}{}
