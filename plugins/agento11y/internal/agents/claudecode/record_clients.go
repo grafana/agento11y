@@ -25,6 +25,8 @@ type recordClients struct {
 	earlier map[string]bool
 	// recordedAt holds when this hook finished recording each key's metrics.
 	recordedAt map[string]time.Time
+	// sent holds the keys sent since the last takeSent, with or without metrics.
+	sent []string
 }
 
 func newRecordClients(client *agento11y.Client, cfg agento11y.Config, earlier []string) *recordClients {
@@ -43,6 +45,7 @@ func toolRecordKey(key string) string { return "tool:" + key }
 // function to call once the record has ended, which is when its metrics are
 // recorded.
 func (c *recordClients) forRecord(key string) (*agento11y.Client, func()) {
+	c.sent = append(c.sent, key)
 	if !c.earlier[key] {
 		return c.metrics, func() { c.recordedAt[key] = time.Now() }
 	}
@@ -50,6 +53,13 @@ func (c *recordClients) forRecord(key string) (*agento11y.Client, func()) {
 		c.quiet = agento11y.NewClient(emit.WithoutMetrics(c.quietConfig))
 	}
 	return c.quiet, func() {}
+}
+
+// takeSent returns the keys sent since the last call and forgets them.
+func (c *recordClients) takeSent() []string {
+	sent := c.sent
+	c.sent = nil
+	return sent
 }
 
 // flush flushes both clients. The client without metrics is flushed only
@@ -102,4 +112,22 @@ func rememberRecordedMetrics(sessionID string, keys []string, logger *log.Logger
 	if err := state.Save(sessionID, persisted); err != nil {
 		logger.Printf("save recorded metrics: %v", err)
 	}
+}
+
+// withoutKeys is keys minus drop, keeping the order of keys.
+func withoutKeys(keys, drop []string) []string {
+	if len(keys) == 0 || len(drop) == 0 {
+		return keys
+	}
+	dropped := make(map[string]bool, len(drop))
+	for _, key := range drop {
+		dropped[key] = true
+	}
+	var out []string
+	for _, key := range keys {
+		if !dropped[key] {
+			out = append(out, key)
+		}
+	}
+	return out
 }

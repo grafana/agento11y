@@ -223,6 +223,22 @@ func TestIDsUniqueSuffixesCollisions(t *testing.T) {
 	}
 }
 
+// A reserved ID belongs to a parent turn mapped later, so a child that
+// collides with it is suffixed as if the parent had been observed.
+func TestIDsReserveSuffixesCollisions(t *testing.T) {
+	ids := NewIDs()
+	ids.Reserve([]string{"later", ""})
+	ids.Observe([]agento11y.Generation{{ID: "later"}})
+	child := []agento11y.Generation{{ID: "later"}, {ID: ""}}
+	ids.Unique(child)
+	if child[0].ID != "later#1" {
+		t.Fatalf("child colliding with a reserved ID = %q, want later#1", child[0].ID)
+	}
+	if child[1].ID != "" {
+		t.Fatalf("empty child ID = %q, want it left empty", child[1].ID)
+	}
+}
+
 func toolResultLine(t *testing.T, toolUseID, content string) transcript.Line {
 	t.Helper()
 	raw, err := json.Marshal(map[string]any{

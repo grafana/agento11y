@@ -365,8 +365,14 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		if parentReady {
 			st.Offset = safeOffset
 		}
-		// Every record sent again this time is now exported.
-		st.MetricsRecorded = nil
+		// Every record sent again in this chunk is now exported. Keys for
+		// turns still unexported stay: an earlier hook delivered their metrics
+		// and a later hook may be the one that sends them.
+		if partial {
+			st.MetricsRecorded = withoutKeys(st.MetricsRecorded, clients.takeSent())
+		} else {
+			st.MetricsRecorded = nil
+		}
 		pruneToolSpawns(&st, input.TranscriptPath)
 		if sessionEnd && !more {
 			st.Tools.Pending = nil
