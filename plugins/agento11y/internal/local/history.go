@@ -192,9 +192,9 @@ type historyGapJSON struct {
 // handleHistoryGaps reports, per agent, the recent sessions on disk that this
 // store has no turns for, which means live capture missed them. It reads
 // session metadata only, like the offer, and keeps no state; the viewer
-// remembers a dismissal in the browser. local_mode says whether config.env
-// turns local mode on, off, or leaves it unset, because a local mode that is
-// not on is the usual reason for a gap.
+// remembers a dismissal in the browser. local_mode says whether config.env, or
+// failing that the daemon's environment, turns local mode on, off, or leaves
+// it unset, because a local mode that is not on is the usual reason for a gap.
 func (s *Server) handleHistoryGaps(w http.ResponseWriter, r *http.Request) {
 	report, err := s.storage.historyGaps(r.Context(), s.now())
 	if err != nil {

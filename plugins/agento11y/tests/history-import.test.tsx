@@ -123,7 +123,7 @@ describe('HistoryImportBanner missed sessions', () => {
     render(<HistoryImportBanner history={historyImport({ offers: [], gaps: gapReport() })} />);
     const text = screen.getByText(/never captured/).textContent ?? '';
     expect(text).toContain('Codex and Claude Code wrote 3 sessions this viewer never captured');
-    expect(text).toContain('Local mode is off in config.env');
+    expect(text).toContain('Local mode is off, so new sessions go past this viewer');
   });
 
   it.each([

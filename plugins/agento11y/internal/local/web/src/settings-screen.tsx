@@ -387,13 +387,15 @@ export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBa
 // hides what the reader saw, not capture breaking again later.
 const HISTORY_GAP_DISMISSED_KEY = 'sigil.local.historyGapDismissed';
 
-// historyGapCause says why live capture most likely missed the sessions.
+// historyGapCause says why live capture most likely missed the sessions. It
+// names no source: local_mode comes from config.env or, when the file does not
+// set it, the daemon's environment.
 function historyGapCause(localMode: HistoryGapReport['local_mode']): string {
   switch (localMode) {
     case 'off':
-      return 'Local mode is off in config.env, so new sessions go past this viewer.';
+      return 'Local mode is off, so new sessions go past this viewer.';
     case 'unset':
-      return 'Local mode is not set in config.env, so only sessions started with --local reach this viewer.';
+      return 'Local mode is not set, so only sessions started with --local reach this viewer.';
     default:
       return 'Run agento11y doctor to check that the agent hooks are installed.';
   }
