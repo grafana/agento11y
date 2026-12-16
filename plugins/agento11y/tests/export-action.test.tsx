@@ -692,7 +692,9 @@ describe('Markdown preview and download', () => {
 
   it('previews a large reply with many backtick runs', async () => {
     installRedact();
-    const reply = 'x`'.repeat(130_000);
+    // Enough runs to overflow a spread argument list. The tilde fence makes the
+    // transcript render one code block instead of 65,000 inline code spans.
+    const reply = `~~~\n${'x`'.repeat(130_000)}\n~~~`;
     renderDetail(sessionDetail({ generations: [gen('g1', 0, [text('user', 'Go')], [text('assistant', reply)])] }));
     const shown = await openReadyDialog();
     expect(shown.value).toContain(reply);
