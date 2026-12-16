@@ -3,6 +3,7 @@ package transcript
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -283,5 +284,56 @@ func TestReadAssistantTurnVSCodeFormatNoInteractionID(t *testing.T) {
 	}
 	if got.UserPrompt != prompt {
 		t.Fatalf("UserPrompt = %q", got.UserPrompt)
+	}
+}
+
+func TestReadLatestAssistantTurnSkipsOversizedLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	huge := "{\"type\":\"tool.execution_complete\",\"data\":{\"result\":\"" + strings.Repeat("x", maxLineBytes+100*1024) + "\"}}\n"
+	contents := "" +
+		"{\"type\":\"session.start\",\"data\":{\"sessionId\":\"sess-1\",\"copilotVersion\":\"1.0.48\"}}\n" +
+		"{\"type\":\"session.model_change\",\"data\":{\"newModel\":\"gpt-5.4\",\"reasoningEffort\":\"medium\"}}\n" +
+		"{\"type\":\"user.message\",\"data\":{\"content\":\"hello world\",\"interactionId\":\"int-1\"}}\n" +
+		huge +
+		"{\"type\":\"assistant.message\",\"data\":{\"messageId\":\"msg-1\",\"model\":\"gpt-5.4\",\"content\":\"assistant answer\",\"interactionId\":\"int-1\",\"turnId\":\"4\",\"inputTokens\":80,\"outputTokens\":12}}"
+	// No trailing newline: the final record is unterminated.
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	got, ok, err := ReadLatestAssistantTurn(path)
+	if err != nil {
+		t.Fatalf("ReadLatestAssistantTurn: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected transcript snapshot")
+	}
+	if got.Model != "gpt-5.4" || got.AssistantText != "assistant answer" {
+		t.Fatalf("snapshot = %+v", got)
+	}
+	if got.InputTokens == nil || *got.InputTokens != 80 || got.OutputTokens == nil || *got.OutputTokens != 12 {
+		t.Fatalf("tokens = %v / %v", got.InputTokens, got.OutputTokens)
+	}
+}
+
+func TestScanJSONLinesCountsOversizedLinesAgainstBudget(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	line := strings.Repeat("x", maxLineBytes+1) + "\n"
+	var b strings.Builder
+	for int64(b.Len()) <= maxTranscriptBytes {
+		b.WriteString(line)
+	}
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+	visited := 0
+	err := scanJSONLines(path, func([]byte) error { visited++; return nil })
+	if err == nil || !strings.Contains(err.Error(), "byte budget exceeded") {
+		t.Fatalf("err = %v, want byte budget exceeded", err)
+	}
+	if visited != 0 {
+		t.Fatalf("visited %d oversized lines", visited)
 	}
 }
