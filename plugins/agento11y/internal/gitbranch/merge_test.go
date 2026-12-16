@@ -276,6 +276,76 @@ func TestInspectMergesOutsideCheckout(t *testing.T) {
 	}
 }
 
+// repoWithOptionBranch is a checkout whose checked-out branch short name is
+// a git option selecting outsidePath. The branch is one commit ahead of
+// main, which is the shape merge inspection follows into git log. outsidePath
+// must be an absolute path whose slash-separated pieces are legal ref
+// components; the ref itself is one git accepts.
+func repoWithOptionBranch(t *testing.T, outsidePath string) (dir, branch string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the option value is a POSIX absolute path")
+	}
+	dir = initRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dir, "commit", "-am", "change")
+	branch = "--output=" + outsidePath
+	ref := "refs/heads/" + branch
+	gitRun(t, dir, "check-ref-format", ref)
+	gitRun(t, dir, "update-ref", ref, "HEAD")
+	gitRun(t, dir, "reset", "--hard", "HEAD~1")
+	gitRun(t, dir, "symbolic-ref", "HEAD", ref)
+	if got := Resolve(dir); got != branch {
+		t.Fatalf("Resolve(HEAD) = %q, want the option-shaped branch %q", got, branch)
+	}
+	return dir, branch
+}
+
+func inspectOptionBranch(t *testing.T, dir, branch string) {
+	t.Helper()
+	got := InspectMerges(dir)
+	if s := got.Status("main"); s != MergeDefault {
+		t.Fatalf("main status = %q, want %q", s, MergeDefault)
+	}
+	// The recorded branch is what the local viewer posts. Status must not
+	// hand that name to git as its own argument.
+	_ = got.Status(branch)
+}
+
+// TestOptionShapedBranchDoesNotWriteOutsideRepo guards the merge-status git
+// commands. A branch name that git check-ref-format accepts can still be a
+// log output option, and asking whether that branch is merged must leave an
+// existing file outside the checkout byte-for-byte unchanged.
+func TestOptionShapedBranchDoesNotWriteOutsideRepo(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "local-file")
+	const sentinel = "sentinel-do-not-replace\n"
+	if err := os.WriteFile(outside, []byte(sentinel), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir, branch := repoWithOptionBranch(t, outside)
+	inspectOptionBranch(t, dir, branch)
+	body, err := os.ReadFile(outside)
+	if err != nil {
+		t.Fatalf("read outside file: %v", err)
+	}
+	if string(body) != sentinel {
+		t.Fatalf("merge status replaced %s with %q while resolving branch %q", outside, body, branch)
+	}
+}
+
+// TestOptionShapedBranchDoesNotCreateOutsideFile is the same path when the
+// option names a file that does not exist yet. Creating it is a write.
+func TestOptionShapedBranchDoesNotCreateOutsideFile(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "created-by-branch-option")
+	dir, branch := repoWithOptionBranch(t, outside)
+	inspectOptionBranch(t, dir, branch)
+	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+		t.Fatalf("merge status created %s (stat err=%v)", outside, err)
+	}
+}
+
 func TestInspectMergesForEachRefFailureStaysUnknown(t *testing.T) {
 	dir := initRepo(t)
 	realGit, err := exec.LookPath("git")
