@@ -153,6 +153,9 @@ type BootstrapSpec struct {
 	Args     []string
 	Env      []string
 
+	// Plugin installation can refresh host policy. Check it before adding session options.
+	PrepareLaunch func(args, env []string) ([]string, []string)
+
 	// Logger receives SIGIL_DEBUG diagnostics (probe failures, install/update
 	// errors). Stderr is the user-facing channel for the "registering",
 	// "refreshing", and recovery-hint lines.
@@ -245,6 +248,9 @@ func Bootstrap(ctx context.Context, spec BootstrapSpec) error {
 		updatecheck.Record(spec.PluginLabel, spec.BinaryVersion)
 	}
 
+	if spec.PrepareLaunch != nil {
+		spec.Args, spec.Env = spec.PrepareLaunch(spec.Args, spec.Env)
+	}
 	return Exec(spec.ExecFn, bin, spec.BinName, spec.Args, spec.Env)
 }
 

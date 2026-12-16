@@ -328,6 +328,20 @@ describe('App analytics branch links', () => {
     });
   }
 
+  // The App loads the overview again when model prices arrive. That second
+  // load disables Refresh and clears the rows. Wait for it to end, or it can
+  // drop a click or move the request window later in a test.
+  async function settledOverview(fetchMock: ReturnType<typeof setup>['fetchMock']) {
+    await waitFor(() => {
+      const heaviest = fetchMock.mock.calls.filter(
+        ([input]) => new URL(String(input), 'http://local').searchParams.get('order') === 'tokens',
+      );
+      expect(heaviest).toHaveLength(2);
+      expect((screen.getByRole('button', { name: 'Refresh analytics' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    return branchLink();
+  }
+
   function expectSessionRequests(stub: ReturnType<typeof setup>, filters: BranchSessionFilters) {
     for (const endpoint of ['/api/v1/conversations', '/api/v1/metrics/conversations', '/api/v1/metrics/tokens']) {
       const request = stub.latest(endpoint);
@@ -347,7 +361,7 @@ describe('App analytics branch links', () => {
     window.history.replaceState({}, '', '/analytics');
     const stub = setup();
     render(<App />);
-    const link = await branchLink();
+    const link = await settledOverview(stub.fetchMock);
     const analytics = currentAnalyticsRequest(stub.fetchMock);
     const expected: BranchSessionFilters = {
       ...FIX,
@@ -358,11 +372,8 @@ describe('App analytics branch links', () => {
     expect(link.getAttribute('href')).toBe(href);
 
     stub.advance(5 * 60 * 1000);
-    // The overview remounts once model prices load, so re-query the row.
-    await waitFor(async () => {
-      fireEvent.click(await branchLink(), { button: 0 });
-      expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull();
-    });
+    fireEvent.click(link, { button: 0 });
+    expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull();
     expect(`${window.location.pathname}${window.location.search}`).toBe(href);
     expect(await screen.findByRole('button', { name: 'Clear branch filter' })).toBeTruthy();
     await waitFor(() => expectSessionRequests(stub, expected));
@@ -380,10 +391,7 @@ describe('App analytics branch links', () => {
     window.history.replaceState({}, '', '/analytics');
     const stub = setup();
     render(<App />);
-    await branchLink();
-    await waitFor(() =>
-      expect((screen.getByRole('button', { name: 'Refresh analytics' }) as HTMLButtonElement).disabled).toBe(false),
-    );
+    await settledOverview(stub.fetchMock);
     const settled = currentAnalyticsRequest(stub.fetchMock);
     const expected = branchSessionsPath({
       ...FIX,

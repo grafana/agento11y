@@ -17,6 +17,15 @@ import {
   tokenBucketCosts,
   useModelPrices,
 } from './formatters';
+import {
+  GroupRetrievals,
+  MemoryResult,
+  memoryToolName,
+  SessionMemories,
+  SessionMemory,
+  type SessionMemoryProps,
+  sessionMemory,
+} from './memory-session';
 import { Notice } from './notices';
 import { resumeCommand, resumeUnavailableMessage } from './resume';
 import { ResumeAction } from './resume-action';
@@ -102,7 +111,8 @@ function resolveResult(
   gen: Generation | null | undefined,
   next: Generation | null | undefined,
   call: ToolCall,
-  used: Set<ToolResult> = new Set(),
+  used: Set<ToolResult>,
+  detached?: ToolResult,
 ): ToolResult | null {
   const sameGeneration = resultParts(([] as Message[]).concat(gen?.output || [], gen?.input || []));
   const following = resultParts(next?.input || []);
@@ -112,6 +122,7 @@ function resolveResult(
     result =
       sameGeneration.find((item) => available(item) && item.tool_call_id === call.id) ||
       following.find((item) => available(item) && item.tool_call_id === call.id) ||
+      detached ||
       null;
   } else {
     result =
@@ -727,6 +738,7 @@ function toolCallKey(generationID: string, ordinal: number, version?: string) {
 /** One tool call and the result that answered it, as a transcript row. */
 export interface ToolCallRow {
   key: string;
+  runId: string;
   genId: string;
   id: string;
   name: string;
@@ -799,7 +811,7 @@ function summarizeSubagentRun(
   const errors: TranscriptErrorBlock[] = [];
   let returned = '';
   for (const gen of run.gens) {
-    const blocks = generationTranscriptBlocks(gen, nextByID.get(gen.generation_id), [], consumedResults);
+    const blocks = generationTranscriptBlocks(gen, nextByID.get(gen.generation_id), [], consumedResults, run.id);
     for (const block of blocks) {
       if (block.kind === 'work') calls.push(...block.calls);
       if (block.kind === 'error') errors.push(block);
@@ -824,7 +836,9 @@ function generationTranscriptBlocks(
   gen: Generation,
   next: Generation | null | undefined,
   subruns: SubagentRunSummary[],
-  consumedResults: Set<ToolResult> = new Set(),
+  consumedResults: Set<ToolResult>,
+  runId: string,
+  detachedResults?: Map<ToolCall, ToolResult>,
 ): TranscriptBlock[] {
   const blocks: TranscriptBlock[] = [];
   let work: TranscriptWorkBlock | null = null;
@@ -858,9 +872,10 @@ function generationTranscriptBlocks(
       const kind = partKind(part);
       if (kind === 'tool_call' && part.tool_call) {
         const call = part.tool_call;
-        const result = resolveResult(gen, next, call, consumedResults);
+        const result = resolveResult(gen, next, call, consumedResults, detachedResults?.get(call));
         const row: ToolCallRow = {
           key: toolCallKey(gen.generation_id, callIndex++, gen.record_version),
+          runId,
           genId: gen.generation_id,
           id: call.id || '',
           name: call.name || 'tool',
@@ -973,15 +988,65 @@ export function buildTranscript(steps: Generation[] | null | undefined, childIds
   const rows = flattenForest(forest);
   const nextByID = new Map<string, Generation | null>();
   for (const run of forest.runs.values()) {
-    run.gens.forEach((gen, index) => {
-      nextByID.set(gen.generation_id, run.gens[index + 1] || null);
-    });
+    const previousByCapture = new Map<boolean, Generation>();
+    for (const gen of run.gens) {
+      const previous = previousByCapture.get(!!gen.imported);
+      if (previous) nextByID.set(previous.generation_id, gen);
+      previousByCapture.set(!!gen.imported, gen);
+    }
   }
   const previousTopLevelByAgent = new Map<string, Generation>();
   const previousByID = new Map<string, Generation>();
+  const detachedResults = new Map<ToolCall, ToolResult>();
+  type PendingCall = { remaining: number; match?: { call: ToolCall; runId: string } };
+  const pendingByAgent = new Map<string, Map<string, PendingCall>>();
+  const detachedRuns = new Map<Generation, string>();
+  const rowByGen = new Map(rows.map((row) => [row.gen, row]));
+  const claimed = new Set<ToolResult>();
+  const consumedResults = new Set<ToolResult>();
   for (const gen of ordered) {
-    if (forest.isChild(gen)) continue;
-    const agent = gen.agent_name || '';
+    const row = rowByGen.get(gen);
+    if (!row || (row.depth === 0 && !forest.isChild(gen))) continue;
+    const detached = row.depth === 0 && row.run.gens.length === 1 && !gen.parent_generation_ids?.length;
+    const agent = JSON.stringify([!!gen.imported, gen.agent_name]);
+    const pendingCalls = pendingByAgent.get(agent) ?? new Map<string, PendingCall>();
+    pendingByAgent.set(agent, pendingCalls);
+    const sources = new Set<string>();
+    for (const result of resultParts(gen.input)) {
+      const id = result.tool_call_id;
+      if (!id || claimed.has(result)) continue;
+      const pending = pendingCalls.get(id);
+      if (!pending || (!detached && !pending.match)) continue;
+      claimed.add(result);
+      consumedResults.add(result);
+      if (pending.match) {
+        detachedResults.set(pending.match.call, result);
+        sources.add(pending.match.runId);
+      }
+      if (--pending.remaining === 0) pendingCalls.delete(id);
+    }
+    let runId = row.run.id;
+    if (detached && sources.size === 1) {
+      const [source] = sources;
+      if (source && Array.from(pendingCalls.values()).every((pending) => pending.match?.runId === source)) {
+        runId = source;
+      }
+    }
+    if (detached) detachedRuns.set(gen, runId);
+    for (const call of outputCalls(gen)) {
+      if (resolveResult(gen, nextByID.get(gen.generation_id), call, claimed) || !call.id) continue;
+      const id = call.id;
+      const pending = pendingCalls.get(id);
+      if (pending) {
+        pendingCalls.set(id, { remaining: pending.remaining + 1 });
+      } else {
+        pendingCalls.set(id, detached ? { remaining: 1, match: { call, runId } } : { remaining: 1 });
+      }
+    }
+  }
+  for (const gen of ordered) {
+    if (rowByGen.get(gen)?.depth !== 0 || forest.isChild(gen)) continue;
+    const agent = `${!!gen.imported}:${gen.agent_name || ''}`;
     const previous = previousTopLevelByAgent.get(agent);
     if (previous) {
       nextByID.set(previous.generation_id, gen);
@@ -989,7 +1054,6 @@ export function buildTranscript(steps: Generation[] | null | undefined, childIds
     }
     previousTopLevelByAgent.set(agent, gen);
   }
-  const consumedResults = new Set<ToolResult>();
   const subrunSummary = new Map<string, SubagentRunSummary>();
   const summarizeRun = (run: SubagentRunNode): SubagentRunSummary => {
     if (subrunSummary.has(run.id)) return subrunSummary.get(run.id) as SubagentRunSummary;
@@ -1052,9 +1116,21 @@ export function buildTranscript(steps: Generation[] | null | undefined, childIds
       const subruns = (forest.spawnedBy.get(row.gen.generation_id) || [])
         .map((run) => subrunSummary.get(run.id))
         .filter(Boolean) as SubagentRunSummary[];
+      // Hosts without parent links record one top-level run per agent.
+      const runId =
+        row.run.gens.length > 1 || row.gen.parent_generation_ids?.length || forest.isChild(row.gen)
+          ? (detachedRuns.get(row.gen) ?? row.run.id)
+          : `host:${!!row.gen.imported}:${row.gen.agent_name}`;
       appendTranscriptBlocks(
         current.blocks,
-        generationTranscriptBlocks(row.gen, nextByID.get(row.gen.generation_id), subruns, consumedResults),
+        generationTranscriptBlocks(
+          row.gen,
+          nextByID.get(row.gen.generation_id),
+          subruns,
+          consumedResults,
+          runId,
+          detachedResults,
+        ),
       );
     }
   }
@@ -1889,7 +1965,20 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
   const body = resultBody(call.result);
   const resolved = !!call.result;
   const lineCount = resolved ? (body ? body.split('\n').length : 0) : 0;
-  const [open, setOpen] = useState(call.failed);
+  const memory = useContext(SessionMemory);
+  const row = memory?.rows.get(call);
+  const marked = !!row && (row.retrieved.length > 0 || row.saved.length > 0);
+  const background = call.failed ? 'var(--tool-failed-bg)' : marked ? 'var(--memory-row-bg)' : 'transparent';
+  const memoryTarget =
+    window.history.state?.memoryCall === call.id && window.history.state?.memoryGeneration === call.genId;
+  const [open, setOpen] = useState(call.failed || memoryTarget);
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!memoryTarget) return;
+    setOpen(true);
+    button.current?.focus({ preventScroll: true });
+    button.current?.scrollIntoView?.({ block: 'center' });
+  }, [memoryTarget]);
   useEffect(() => {
     if (call.failed) setOpen(true);
   }, [call.failed]);
@@ -1900,13 +1989,28 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
       ? `error · ${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`
       : `${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`;
   const rowHeight = compact ? 28 : 30;
+  const resultHeader = (
+    <div
+      style={{
+        fontFamily: 'var(--fontFamilyMonospace)',
+        fontSize: 10,
+        letterSpacing: '0.08em',
+        color: call.failed ? 'var(--error-text)' : 'var(--fg2)',
+      }}
+    >
+      RESULT · {lineCount} {lineCount === 1 ? 'line' : 'lines'}
+    </div>
+  );
+  const result = <CappedBlock preStyle={call.failed ? { color: 'var(--error-text)' } : undefined}>{body}</CappedBlock>;
   return (
     <Fragment>
       <button
+        data-memory-target={memoryTarget || undefined}
+        className={row ? 'memory-tool' : undefined}
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
-        ref={focused ? target.ref : undefined}
+        ref={focused ? target.ref : button}
         style={{
           width: '100%',
           outlineOffset: -2,
@@ -1920,17 +2024,15 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
           cursor: 'pointer',
           border: 'none',
           borderBottom: verdict ? 'none' : '1px solid var(--border-weak)',
-          borderLeft: `2px solid ${call.failed ? 'var(--error-main)' : guardAccent(verdict)}`,
-          background: call.failed ? 'var(--tool-failed-bg)' : 'transparent',
+          borderLeft: `2px solid ${call.failed ? 'var(--error-main)' : marked && !verdict ? 'var(--brand-orange)' : guardAccent(verdict)}`,
+          background,
           textAlign: 'left',
           fontFamily: 'var(--fontFamilyMonospace)',
         }}
         onMouseEnter={(event) =>
           (event.currentTarget.style.background = call.failed ? 'var(--tool-failed-hover)' : 'var(--row-hover)')
         }
-        onMouseLeave={(event) =>
-          (event.currentTarget.style.background = call.failed ? 'var(--tool-failed-bg)' : 'transparent')
-        }
+        onMouseLeave={(event) => (event.currentTarget.style.background = background)}
       >
         <span
           style={{
@@ -1950,7 +2052,7 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
             whiteSpace: 'nowrap',
           }}
         >
-          {call.name}
+          {row ? (memoryToolName(call.name) ?? call.name) : call.name}
         </span>
         <span
           style={{
@@ -1975,6 +2077,11 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
           }}
         >
           {verdict && <GuardBadge event={verdict} />}
+          {!!row?.retrieved.length && (
+            <Badge tone="memory" icon="bookmark">
+              Retrieved from memory
+            </Badge>
+          )}
           {statusLabel}
         </span>
       </button>
@@ -2010,8 +2117,10 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
       )}
       {open && (
         <div
+          className={row && !call.failed && !verdict ? 'memory-result' : undefined}
           style={{
             background: 'var(--bg-canvas)',
+            borderLeft: marked && !call.failed && !verdict ? '2px solid var(--brand-orange)' : undefined,
             padding: compact ? '8px 10px 10px 32px' : '10px 12px 12px 36px',
             borderBottom: '1px solid var(--border-weak)',
           }}
@@ -2032,22 +2141,23 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
               <CappedBlock>{args}</CappedBlock>
             </div>
           )}
-          {resolved && (
-            <div>
-              <div
-                style={{
-                  marginBottom: 6,
-                  fontFamily: 'var(--fontFamilyMonospace)',
-                  fontSize: 10,
-                  letterSpacing: '0.08em',
-                  color: call.failed ? 'var(--error-text)' : 'var(--fg3)',
-                }}
+          {resolved &&
+            (memory && row ? (
+              <MemoryResult
+                key={`${call.id}:${row.directory}`}
+                session={memory}
+                row={row}
+                call={call}
+                header={resultHeader}
               >
-                RESULT · {lineCount} {lineCount === 1 ? 'line' : 'lines'}
-              </div>
-              <CappedBlock preStyle={call.failed ? { color: 'var(--error-text)' } : undefined}>{body}</CappedBlock>
-            </div>
-          )}
+                {result}
+              </MemoryResult>
+            ) : (
+              <>
+                <div style={{ marginBottom: 6 }}>{resultHeader}</div>
+                {result}
+              </>
+            ))}
         </div>
       )}
     </Fragment>
@@ -2196,6 +2306,7 @@ function WorkGroup({ block }: WorkGroupProps) {
           display: 'flex',
           alignItems: 'center',
           gap: 8,
+          flexWrap: 'wrap',
           padding: '0 0 4px',
           border: 'none',
           background: 'transparent',
@@ -2239,6 +2350,7 @@ function WorkGroup({ block }: WorkGroupProps) {
             · {failedCount} failed
           </span>
         )}
+        <GroupRetrievals block={block} />
         {subCount > 0 && (
           <span
             style={{
@@ -2417,10 +2529,13 @@ function TurnPager({ turns, activeTurn, onJump }: TurnPagerProps) {
   );
 }
 
-function callGroupPath(groups: Array<TranscriptWorkBlock | SubagentRunSummary>, key: string): string[] | null {
+function callGroupPath(
+  groups: Array<TranscriptWorkBlock | SubagentRunSummary>,
+  match: (call: ToolCallRow) => boolean,
+): string[] | null {
   for (const group of groups) {
-    if (group.calls.some((call) => call.key === key)) return [group.id];
-    const child = callGroupPath(group.subruns, key);
+    if (group.calls.some(match)) return [group.id];
+    const child = callGroupPath(group.subruns, match);
     if (child) return [group.id, ...child];
   }
   return null;
@@ -2434,13 +2549,21 @@ interface ConversationThreadProps {
 function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
   const toolbarH = useContext(ToolbarHeight);
   const groups = useMemo(() => turns.flatMap((turn) => turn.blocks.filter((block) => block.kind === 'work')), [turns]);
-  const [openGroups, setOpenGroups] = useState(
-    () => new Set(groups.filter((group) => group.calls.length <= 40).map((group) => group.id)),
-  );
+  const [openGroups, setOpenGroups] = useState(() => {
+    const { memoryCall, memoryGeneration } = window.history.state ?? {};
+    const memoryPath = memoryCall
+      ? callGroupPath(groups, (call) => call.id === memoryCall && call.genId === memoryGeneration)
+      : null;
+    return new Set([
+      ...groups.filter((group) => group.calls.length <= 40).map((group) => group.id),
+      ...(memoryPath ?? []),
+    ]);
+  });
   const [openReasoning, setOpenReasoning] = useState<Set<string>>(() => new Set());
   const [activeTurn, setActiveTurn] = useState(1);
   const [flash, setFlash] = useState<{ turnID: string; callKey: string | null } | null>(null);
   const [hashTarget, setHashTarget] = useState(conversationTargetFromHash);
+  const initialHash = useRef(hashTarget);
   const turnRefs = useRef<Record<string, HTMLElement | null>>({});
   const callRef = useRef<HTMLButtonElement>(null);
   const knownGroups = useRef(new Set(groups.map((group) => group.id)));
@@ -2507,7 +2630,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       if (!turn) return;
       const key = ordinal == null ? null : toolCallKey(id, ordinal, version);
       const work = turn.blocks.filter((block) => block.kind === 'work');
-      const path = key ? callGroupPath(work, key) : null;
+      const path = key ? callGroupPath(work, (call) => call.key === key) : null;
       const groupID = groupByGen.get(id);
       if (path) {
         setOpenGroups((previous) => new Set([...previous, ...path]));
@@ -2540,6 +2663,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
     if (!generationID || handledHash.current === hashTarget || !turnByGen.has(generationID)) return;
     const timer = setTimeout(() => {
       handledHash.current = hashTarget;
+      if (hashTarget === initialHash.current && document.querySelector('[data-memory-target]')) return;
       jumpTo(generationID, ordinal, version);
     }, 0);
     return () => clearTimeout(timer);
@@ -2610,6 +2734,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       style={{
         display: 'flex',
         gap: 16,
+        flexWrap: 'wrap',
         maxWidth: 968,
         margin: '0 auto',
       }}
@@ -2619,7 +2744,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       </div>
       <div
         style={{
-          flex: 1,
+          flex: '1 1 540px',
           minWidth: 0,
           maxWidth: 880,
           display: 'flex',
@@ -3216,6 +3341,7 @@ function GuardsPanel({ events }: GuardsPanelProps) {
 
 export function MetricsPanel({ conv, steps, turns, metrics, guardEvents, cost, onJump }: MetricsPanelProps) {
   const toolbarH = useContext(ToolbarHeight);
+  const memory = useContext(SessionMemory);
   const maxToolCount = metrics.toolHistogram.reduce((max, item) => Math.max(max, item.count), 0) || 1;
   const host = agentHosts(conv.agents)[0] || '';
   const stats = [
@@ -3284,6 +3410,11 @@ export function MetricsPanel({ conv, steps, turns, metrics, guardEvents, cost, o
           ))}
         </div>
       </PanelSection>
+      {memory && (
+        <PanelSection title="MEMORY">
+          <SessionMemories session={memory} />
+        </PanelSection>
+      )}
       {!metrics.usageAvailable && (
         <div
           style={{
@@ -3386,10 +3517,20 @@ interface TraceDetailViewProps {
   error: string | null;
   backHref: string;
   backLabel: string;
+  memory?: SessionMemoryProps;
   onBack: () => void;
 }
 
-export function TraceDetailView({ conv, detail, loading, error, backHref, backLabel, onBack }: TraceDetailViewProps) {
+export function TraceDetailView({
+  conv,
+  detail,
+  loading,
+  error,
+  backHref,
+  backLabel,
+  onBack,
+  memory,
+}: TraceDetailViewProps) {
   const steps = useMemo(() => (detail ? detail.generations : []), [detail]);
   const childIds = detail?.child_generation_ids;
   const turns = useMemo(() => buildTranscript(steps, childIds), [steps, childIds]);
@@ -3476,6 +3617,19 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
     }
     return { byCall, unmatched, blocked, redacted };
   }, [guardFetch, conv.id, detail]);
+  const session = useMemo(
+    () =>
+      memory && detailMatches
+        ? sessionMemory(
+            memory,
+            conv.id,
+            steps,
+            turns.flatMap((turn) => turn.blocks.filter((block) => block.kind === 'work')),
+            (id) => !!guards.byCall.get(id)?.some(guardBlocked),
+          )
+        : null,
+    [memory, detailMatches, conv.id, steps, turns, guards],
+  );
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [toolbarH, setToolbarH] = useState(TOOLBAR_H);
   useEffect(() => {
@@ -3641,45 +3795,47 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
             {resumeUnavailable}
           </div>
         )}
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 0 }}>
-          <main style={{ flex: 1, minWidth: 0, padding: '28px 32px 96px' }}>
-            {error && (
-              <Notice kind="error" title="Failed to load session">
-                {error}
-              </Notice>
-            )}
-            {!error && loading && (
-              <div
-                style={{
-                  color: 'var(--fg3)',
-                  fontFamily: 'var(--fontFamilyMonospace)',
-                  fontSize: 12,
-                }}
-              >
-                Loading…
-              </div>
-            )}
-            {!error && !loading && detail && showProfiler && profile && (
-              <SubagentProfiler key={conv.id} profile={profile} />
-            )}
+        <SessionMemory.Provider value={session}>
+          <div className="session-layout" style={{ display: 'flex', alignItems: 'flex-start', gap: 0 }}>
+            <main style={{ flex: 1, minWidth: 0, padding: '28px 32px 96px' }}>
+              {error && (
+                <Notice kind="error" title="Failed to load session">
+                  {error}
+                </Notice>
+              )}
+              {!error && loading && (
+                <div
+                  style={{
+                    color: 'var(--fg3)',
+                    fontFamily: 'var(--fontFamilyMonospace)',
+                    fontSize: 12,
+                  }}
+                >
+                  Loading…
+                </div>
+              )}
+              {!error && !loading && detail && showProfiler && profile && (
+                <SubagentProfiler key={conv.id} profile={profile} />
+              )}
+              {!error && !loading && detail && !showProfiler && (
+                <GuardVerdicts.Provider value={guards.byCall}>
+                  <ConversationThread turns={turns} jumpRef={jumpRef} />
+                </GuardVerdicts.Provider>
+              )}
+            </main>
             {!error && !loading && detail && !showProfiler && (
-              <GuardVerdicts.Provider value={guards.byCall}>
-                <ConversationThread turns={turns} jumpRef={jumpRef} />
-              </GuardVerdicts.Provider>
+              <MetricsPanel
+                conv={conv}
+                steps={steps}
+                turns={turns}
+                metrics={metrics}
+                guardEvents={guards.unmatched}
+                cost={cost}
+                onJump={(id) => jumpRef.current(id)}
+              />
             )}
-          </main>
-          {!error && !loading && detail && !showProfiler && (
-            <MetricsPanel
-              conv={conv}
-              steps={steps}
-              turns={turns}
-              metrics={metrics}
-              guardEvents={guards.unmatched}
-              cost={cost}
-              onJump={(id) => jumpRef.current(id)}
-            />
-          )}
-        </div>
+          </div>
+        </SessionMemory.Provider>
       </div>
     </ToolbarHeight.Provider>
   );

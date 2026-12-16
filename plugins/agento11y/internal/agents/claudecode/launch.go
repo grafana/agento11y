@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agentinstall"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/launcher"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 )
@@ -75,15 +76,22 @@ var (
 // and placeholder auth values so it talks to the in-process receiver
 // instead of Grafana Cloud.
 func Launch(ctx context.Context, args []string, localEnv *local.LaunchEnv, _ io.Reader, _, stderr io.Writer, logger *log.Logger, binaryVersion string) error {
+	var endpoint string
+	if localEnv != nil {
+		endpoint = localEnv.Endpoint
+	}
 	return launcher.Bootstrap(ctx, launcher.BootstrapSpec{
 		BinName:     "claude",
 		PluginLabel: PluginName,
 		LookPath:    lookPath,
 		ExecFn:      execFn,
-		Args:        args,
-		Env:         local.Environ(localEnv),
-		Logger:      logger,
-		Stderr:      stderr,
+		PrepareLaunch: func(args, env []string) ([]string, []string) {
+			return memorytools.PrepareLaunch(ctx, "claude-code", endpoint, args, env)
+		},
+		Args:   args,
+		Env:    local.Environ(localEnv),
+		Logger: logger,
+		Stderr: stderr,
 		// Treat a broken installed_plugins.json the same as missing:
 		// claude's own CLI is the source of truth and will fail loudly if
 		// something is genuinely wrong.

@@ -51,6 +51,7 @@ import {
   resolveConversationTitle,
   toolResultText,
 } from "./mappers.js";
+import { MemoryTools, takeMemoryReceiver } from "./memory.js";
 import { RequestObservation } from "./requestObservation.js";
 import {
   NOT_FORKED,
@@ -111,6 +112,8 @@ export default function (pi: ExtensionAPI) {
   let skillCatalog: SkillIdentity[] = [];
 
   const toolExecutions = new ToolExecutions();
+  const receiver = takeMemoryReceiver();
+  const memory = receiver ? new MemoryTools(pi, receiver) : undefined;
 
   const requestObservation = new RequestObservation();
 
@@ -162,9 +165,11 @@ export default function (pi: ExtensionAPI) {
     firstTokenTime = 0;
     assistantMessageEndTime = 0;
     toolExecutions.reset();
+    memory?.resetTurn();
   }
 
   async function resetSessionState() {
+    memory?.stop();
     config = null;
     if (telemetry) {
       try {
@@ -469,6 +474,13 @@ export default function (pi: ExtensionAPI) {
       logger.debug(
         `enabled, auth=${config.auth.mode}${config.local ? " local=true" : ""}`,
       );
+      if (memory) {
+        try {
+          await memory.start(config.endpoint, config.agentName);
+        } catch {
+          logger.debug("Memory unavailable for this session");
+        }
+      }
       if (config.local) {
         // Where the session went is not obvious once the endpoint stops being
         // the configured one, so name the receiver the transcript lands in.
@@ -636,7 +648,11 @@ export default function (pi: ExtensionAPI) {
     }
     if (!sigil) return;
     toolExecutions.guardInput(event, skillCatalog, ctx.cwd);
-    if (guardReadiness.kind !== "ready" || !config) return;
+    if (!config) return;
+    if (guardReadiness.kind !== "ready") {
+      memory?.allow(event, ctx);
+      return;
+    }
     const res = await runToolCallGuard({
       client: guardReadiness.client,
       agentName: config.agentName,
@@ -656,7 +672,10 @@ export default function (pi: ExtensionAPI) {
       failOpen: guardIntent?.failOpen ?? true,
       logger: { warn: (msg: string) => logger.warn(msg) },
     });
-    if (!res) return;
+    if (!res) {
+      memory?.allow(event, ctx);
+      return;
+    }
     toolExecutions.guardChanged(
       event,
       "transform" in res ? res.transform : undefined,
@@ -680,6 +699,7 @@ export default function (pi: ExtensionAPI) {
         }
       }
       Object.assign(input, res.transform);
+      memory?.allow(event, ctx);
     } catch {
       logger.warn("tool_call transform apply failed");
       if (guardIntent?.failOpen === false) {
@@ -882,6 +902,7 @@ export default function (pi: ExtensionAPI) {
       logger.error("turn_end failed", err);
     } finally {
       toolExecutions.reset();
+      memory?.resetTurn();
     }
   });
 

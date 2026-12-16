@@ -28,8 +28,10 @@ type providerUsage struct {
 }
 
 type shellCall struct {
-	id      string
-	command string
+	id        string
+	command   string
+	tool      string
+	arguments map[string]string
 	// marker appears in the command, and in its output unless exportedResult is set.
 	marker string
 	// output must appear in the result the CLI returns to the model.
@@ -384,8 +386,11 @@ func anthropicEvents(response modelResponse, messageID string) []map[string]any 
 	}
 	for _, call := range response.calls {
 		input, _ := json.Marshal(map[string]string{"command": call.command})
+		if call.tool != "" {
+			input, _ = json.Marshal(call.arguments)
+		}
 		block(index,
-			map[string]any{"type": "tool_use", "id": call.id, "name": "Bash", "input": map[string]any{}},
+			map[string]any{"type": "tool_use", "id": call.id, "name": cmp.Or(call.tool, "Bash"), "input": map[string]any{}},
 			map[string]any{"type": "input_json_delta", "partial_json": string(input)})
 		index++
 	}
@@ -403,8 +408,15 @@ func responsesEvents(response modelResponse, responseID string) []map[string]any
 	}
 	for _, call := range response.calls {
 		arguments, _ := json.Marshal(map[string]string{"cmd": call.command})
-		items = append(items, map[string]any{"type": "function_call", "id": "fc_" + call.id, "call_id": call.id,
-			"name": "exec_command", "arguments": string(arguments)})
+		if call.tool != "" {
+			arguments, _ = json.Marshal(call.arguments)
+		}
+		item := map[string]any{"type": "function_call", "id": "fc_" + call.id, "call_id": call.id,
+			"name": cmp.Or(call.tool, "exec_command"), "arguments": string(arguments)}
+		if tool, ok := strings.CutPrefix(call.tool, "mcp__agento11y__"); ok {
+			item["namespace"], item["name"] = "mcp__agento11y", tool
+		}
+		items = append(items, item)
 	}
 	events := []map[string]any{{"type": "response.created", "response": map[string]any{"id": responseID}}}
 	for i, item := range items {

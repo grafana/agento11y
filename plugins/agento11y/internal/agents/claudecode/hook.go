@@ -26,6 +26,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/userid"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/guard"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
@@ -433,13 +434,10 @@ func discardSessionTools(sessionID string, logger *log.Logger) {
 	}
 }
 
-// handlePreToolUse evaluates the tool call against agento11y guards and writes a
-// PreToolUse deny envelope to stdout when the call is blocked, or an
-// allow+updatedInput envelope when a Transform rule redacted the tool
-// arguments. A plain allow stays silent on stdout. All agento11y transport,
-// credential, fail-open/closed, and local-endpoint placeholder behaviour
-// lives in the shared guard helper so this stays in lockstep with the codex
-// and copilot agents.
+// handlePreToolUse writes a deny envelope for blocked calls. A transform
+// writes allow+updatedInput only for tools other than Memory. A plain allow
+// stays silent. The shared guard helper owns transport, credentials, failure
+// policy and local-endpoint placeholders for Claude Code, Codex and Copilot.
 func handlePreToolUse(ctx context.Context, stdout io.Writer, input *hookInput, st state.Session, agentName string, logger *log.Logger) {
 	res := guard.EvaluateToolCall(ctx, envconfig.ResolveGuards(logger), guard.ToolCallInput{
 		AgentName:      agentName,
@@ -455,8 +453,22 @@ func handlePreToolUse(ctx context.Context, stdout io.Writer, input *hookInput, s
 		guard.WriteHookSpecificOutputDeny(stdout, res.Reason)
 		return
 	}
-	if len(res.UpdatedInputJSON) > 0 {
-		guard.WriteHookSpecificOutputUpdatedInput(stdout, res.UpdatedInputJSON)
+	switch memorytools.Bind(ctx, stdout, memorytools.Binding{
+		Host: "claude-code", Agent: agentName, Session: input.SessionID, Call: input.ToolUseID,
+		Directory: input.Cwd, Tool: input.ToolName, Input: input.ToolInput,
+	}, res.UpdatedInputJSON) {
+	case memorytools.Bound:
+		return
+	case memorytools.BindFailed:
+		if len(res.UpdatedInputJSON) > 0 {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"hookSpecificOutput": map[string]any{
+				"hookEventName": "PreToolUse", "updatedInput": res.UpdatedInputJSON,
+			}})
+		}
+	case memorytools.NotMemory:
+		if len(res.UpdatedInputJSON) > 0 {
+			guard.WriteHookSpecificOutputUpdatedInput(stdout, res.UpdatedInputJSON)
+		}
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 	"github.com/stretchr/testify/require"
 )
@@ -350,7 +353,55 @@ func TestLaunch_UpdateFailureHintUsesInstalledKey(t *testing.T) {
 	}
 }
 
+func TestLaunch_MemoryTools(t *testing.T) {
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"enabled":true,"notes":true}`)
+	}))
+	defer receiver.Close()
+	t.Setenv("AGENTO11Y_AUTO_UPDATE", "false")
+	t.Setenv(memorytools.ReceiverEnv, "stale")
+	dir := t.TempDir()
+	writeInstalled(t, dir, `{"plugins":{"agento11y-claude-code@agento11y":[{"scope":"user"}]}}`)
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	withLookPath(t, func(string) (string, error) { return "claude", nil })
+	withRunInstall(t, func(context.Context, string, io.Writer) error {
+		t.Fatal("unexpected plugin install")
+		return nil
+	})
+	var argv, env []string
+	withExecFn(t, func(_ string, a, e []string) error {
+		argv, env = a, e
+		return nil
+	})
+
+	config := filepath.Join(dir, "mine.json")
+	require.NoError(t, os.WriteFile(config, []byte(`{"mcpServers":{"mine":{"command":"mine"}}}`), 0o600))
+	args := []string{"-p", "check this", "--resume", "abc", "--mcp-config", config, "--allowedTools", "Bash", "Read"}
+	localEnv := &local.LaunchEnv{Endpoint: receiver.URL, OTLPEndpoint: receiver.URL + "/otlp"}
+	require.NoError(t, Launch(t.Context(), args, localEnv, nil, io.Discard, io.Discard, nopLogger(), "dev"))
+	binary, err := os.Executable()
+	require.NoError(t, err)
+	require.Equal(t, slices.Concat([]string{"claude"}, args, memorytools.Args("claude-code", binary, receiver.URL)), argv)
+	require.Equal(t, receiver.URL, envToMap(env)[memorytools.ReceiverEnv])
+	require.Equal(t, "stale", os.Getenv(memorytools.ReceiverEnv))
+
+	writeInstalled(t, dir, `{"plugins":{}}`)
+	withRunInstall(t, func(context.Context, string, io.Writer) error {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "remote-settings.json"), []byte(`{"disableSideloadFlags":true}`), 0o600))
+		return nil
+	})
+	args = []string{"-p", "check this"}
+	require.NoError(t, Launch(t.Context(), args, localEnv, nil, io.Discard, io.Discard, nopLogger(), "dev"))
+	require.Equal(t, slices.Concat([]string{"claude"}, args), argv)
+	require.NotContains(t, envToMap(env), memorytools.ReceiverEnv)
+	require.Equal(t, receiver.URL, envToMap(env)["AGENTO11Y_ENDPOINT"])
+}
+
 func TestLaunch_LocalInjectsEnvAndForwardsArgs(t *testing.T) {
+	receiver := httptest.NewServer(http.NotFoundHandler()) // Older local receiver.
+	defer receiver.Close()
+	t.Setenv("AGENTO11Y_AUTO_UPDATE", "false")
+	t.Setenv(memorytools.ReceiverEnv, "stale")
 	dir := t.TempDir()
 	writeInstalled(t, dir, `{"version":2,"plugins":{"sigil-cc@grafana-sigil":[{"scope":"user"}]}}`)
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
@@ -373,8 +424,8 @@ func TestLaunch_LocalInjectsEnvAndForwardsArgs(t *testing.T) {
 	})
 
 	localEnv := &local.LaunchEnv{
-		Endpoint:     "http://127.0.0.1:9000",
-		OTLPEndpoint: "http://127.0.0.1:9000/otlp",
+		Endpoint:     receiver.URL,
+		OTLPEndpoint: receiver.URL + "/otlp",
 	}
 	if err := Launch(context.Background(), []string{"--resume", "abc"}, localEnv, strings.NewReader(""), io.Discard, io.Discard, nopLogger(), "dev"); err != nil {
 		t.Fatalf("Launch returned err: %v", err)
@@ -383,10 +434,12 @@ func TestLaunch_LocalInjectsEnvAndForwardsArgs(t *testing.T) {
 		t.Fatalf("exec argv = %v", execArgv)
 	}
 	got := envToMap(execEnv)
-	if got["SIGIL_ENDPOINT"] != "http://127.0.0.1:9000" {
+	_, inherited := got[memorytools.ReceiverEnv]
+	require.False(t, inherited)
+	if got["SIGIL_ENDPOINT"] != receiver.URL {
 		t.Errorf("SIGIL_ENDPOINT = %q", got["SIGIL_ENDPOINT"])
 	}
-	if got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"] != "http://127.0.0.1:9000/otlp" {
+	if got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"] != receiver.URL+"/otlp" {
 		t.Errorf("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT = %q", got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"])
 	}
 	if got["SIGIL_AUTH_TENANT_ID"] != "local" || got["SIGIL_AUTH_TOKEN"] != "local" {
@@ -398,6 +451,8 @@ func TestLaunch_LocalInjectsEnvAndForwardsArgs(t *testing.T) {
 }
 
 func TestLaunch_NormalModeDoesNotInjectLocalEnv(t *testing.T) {
+	t.Setenv("AGENTO11Y_AUTO_UPDATE", "false")
+	t.Setenv(memorytools.ReceiverEnv, "stale")
 	dir := t.TempDir()
 	writeInstalled(t, dir, `{"version":2,"plugins":{"sigil-cc@grafana-sigil":[{"scope":"user"}]}}`)
 	t.Setenv("CLAUDE_CONFIG_DIR", dir)
@@ -417,6 +472,8 @@ func TestLaunch_NormalModeDoesNotInjectLocalEnv(t *testing.T) {
 		t.Fatalf("Launch returned err: %v", err)
 	}
 	got := envToMap(execEnv)
+	_, inherited := got[memorytools.ReceiverEnv]
+	require.False(t, inherited)
 	if got["SIGIL_ENDPOINT"] != "https://cloud.example.com" {
 		t.Errorf("SIGIL_ENDPOINT changed: %q", got["SIGIL_ENDPOINT"])
 	}

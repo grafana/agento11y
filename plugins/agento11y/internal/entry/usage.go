@@ -31,7 +31,7 @@ func startUsage(args []string) {
 			return
 		}
 	}
-	if len(args) >= 2 && args[0] == "local" && args[1] == "serve" {
+	if len(args) >= 2 && args[0] == "local" && (args[1] == "serve" || args[1] == "memory-mcp") {
 		capture.Suppress()
 		return
 	}

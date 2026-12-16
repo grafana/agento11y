@@ -55,6 +55,7 @@ func TestStartUsageRecordsOnlyResolvedFields(t *testing.T) {
 		{name: "help flag", args: []string{"skills", "list", "--help"}, surface: usagestats.SurfaceHelp, command: "skills list", flags: "help"},
 		{name: "hook", args: []string{"codex", "hook"}, suppressed: true},
 		{name: "daemon", args: []string{"local", "serve"}, suppressed: true},
+		{name: "memory MCP", args: []string{"local", "memory-mcp", "http://127.0.0.1:4318"}, suppressed: true},
 		{name: "version", args: []string{"--version"}, suppressed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1670,6 +1670,12 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 	if routeHelp(append([]string{"local"}, args...), stdout, stderr) {
 		return
 	}
+	if args[0] == "memory-mcp" {
+		if len(args) != 2 || runMemoryMCP(context.Background(), args[1]) != nil {
+			exit(1)
+		}
+		return
+	}
 	// Apply dotenv before resolving the state dir so XDG_STATE_HOME set
 	// only in $XDG_CONFIG_HOME/agento11y/config.env reaches local.StateDir().
 	// Each stateful verb relies on that resolution.
