@@ -15,10 +15,14 @@ import (
 )
 
 // fakeGitRealEnv names the real git for a copy of this test binary installed
-// as git on PATH. The copy fails every for-each-ref and runs the real git for
-// everything else. A Go binary works on every platform, where a shell script
-// named git is not found on Windows.
-const fakeGitRealEnv = "AGENTO11Y_TEST_FAKE_GIT_REAL"
+// as git on PATH. The copy fails every call of the subcommand fakeGitFailEnv
+// names, for-each-ref by default, and runs the real git for everything else.
+// A Go binary works on every platform, where a shell script named git is not
+// found on Windows.
+const (
+	fakeGitRealEnv = "AGENTO11Y_TEST_FAKE_GIT_REAL"
+	fakeGitFailEnv = "AGENTO11Y_TEST_FAKE_GIT_FAIL"
+)
 
 func TestMain(m *testing.M) {
 	if realGit := os.Getenv(fakeGitRealEnv); realGit != "" {
@@ -28,7 +32,11 @@ func TestMain(m *testing.M) {
 }
 
 func runFakeGit(realGit string, args []string) int {
-	if slices.Contains(args, "for-each-ref") {
+	fail := os.Getenv(fakeGitFailEnv)
+	if fail == "" {
+		fail = "for-each-ref"
+	}
+	if slices.Contains(args, fail) {
 		return 128
 	}
 	cmd := exec.Command(realGit, args...)
@@ -337,6 +345,41 @@ func TestInspectMergesOutsideCheckout(t *testing.T) {
 	}
 	if InspectMerges("").Status("main") != "" {
 		t.Fatal("empty workspace should stay unknown")
+	}
+}
+
+func TestStatusAtFailedScanStaysUnknown(t *testing.T) {
+	dir := initRepo(t)
+	gitRun(t, dir, "checkout", "-b", "squashed")
+	if err := os.WriteFile(filepath.Join(dir, "squashed"), []byte("squashed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dir, "add", "squashed")
+	gitRun(t, dir, "commit", "-m", "squashed")
+	// A second commit keeps git cherry from matching the squash, so the
+	// check reaches the patch ids.
+	if err := os.WriteFile(filepath.Join(dir, "more"), []byte("more\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dir, "add", "more")
+	gitRun(t, dir, "commit", "-m", "more")
+	head := gitOut(t, dir, "rev-parse", "HEAD")
+	gitRun(t, dir, "checkout", "main")
+	gitRun(t, dir, "merge", "--squash", "squashed")
+	gitRun(t, dir, "commit", "-m", "squashed (#2)")
+	gitRun(t, dir, "branch", "-D", "squashed")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The squash check reads patch ids; with that command failing, git
+	// cannot tell whether the deleted branch landed.
+	t.Setenv(fakeGitFailEnv, "patch-id")
+	installFakeGit(t, realGit)
+
+	got := InspectMerges(dir)
+	if s := got.StatusAt("squashed", head); s != "" {
+		t.Fatalf("failed-scan status = %q, want unknown", s)
 	}
 }
 

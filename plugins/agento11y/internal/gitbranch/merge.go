@@ -127,7 +127,8 @@ func (r *RepoMerges) Status(branch string) string {
 // When head names a commit still in the object store, by its full hash or an
 // unambiguous abbreviation, and it landed on the default branch, by ancestry
 // or as an equivalent patch, the branch is merged. An empty or malformed head,
-// or a check past commitWorkBudget, leaves Status unchanged.
+// or a check past commitWorkBudget, leaves Status unchanged. A check that a
+// failing git command cut short is unknown, because git could not tell.
 //
 // A closed branch costs Status no git call, so a caller checking many
 // branches should call Status for all of them first and StatusAt for the
@@ -138,10 +139,15 @@ func (r *RepoMerges) StatusAt(branch, head string) string {
 	if status != MergeClosed || !pushedCommitRegex.MatchString(head) {
 		return status
 	}
-	if landed, known := r.commitLanded(head); known && landed {
+	landed, known := r.commitLanded(head)
+	switch {
+	case known && landed:
 		return MergeMerged
+	case known || past(r.commitUntil):
+		return MergeClosed
+	default:
+		return ""
 	}
-	return MergeClosed
 }
 
 // commitLanded reports whether commit is on the default branch. A commit git
