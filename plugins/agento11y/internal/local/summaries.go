@@ -447,11 +447,22 @@ func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
 		switch {
 		case i < 0:
 			refs = append(refs, sessionPush{Ref: ref, At: at})
-		case !at.Before(refs[i].At):
+		case laterPush(at, ref.SHA, refs[i].At, refs[i].SHA):
 			refs[i].SHA, refs[i].At = ref.SHA, at
 		}
 	}
 	return refs
+}
+
+// laterPush reports whether a push at `at` of commit sha replaces the one at
+// curAt of curSHA. The later push wins. Equal times do not say which came
+// later, so the tie goes to a known commit over none, and otherwise to the
+// greater hash, which keeps the result independent of record and row order.
+func laterPush(at time.Time, sha string, curAt time.Time, curSHA string) bool {
+	if !at.Equal(curAt) {
+		return at.After(curAt)
+	}
+	return sha > curSHA
 }
 
 // decodeFileSummary reads one per-conversation JSONL file and fills the

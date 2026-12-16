@@ -112,7 +112,7 @@ func aggregateBranches(rows []ConversationSummary, repos workspaceRepos) []Branc
 			// be the branch point, and merge status then reads the branch by
 			// name. A session that joined the row pushed nothing, so its zero
 			// time never wins.
-			if !target.headAt.IsZero() && !target.headAt.Before(headAt[key]) {
+			if !target.headAt.IsZero() && laterPush(target.headAt, target.head, headAt[key], branch.Head) {
 				branch.Head = target.head
 				headAt[key] = target.headAt
 			}

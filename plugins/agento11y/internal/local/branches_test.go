@@ -245,6 +245,34 @@ func TestAggregateBranchesLatestPushWithoutCommitClearsHead(t *testing.T) {
 	assert.Empty(t, got[0].Head, "the branch point is not what the pull request merged")
 }
 
+func TestEqualPushTimesKeepACommitWhateverTheOrder(t *testing.T) {
+	sha := strings.Repeat("1", 40)
+	at := mustParse(t, "2026-12-01T10:00:00Z")
+	with := sessionPush{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat", SHA: sha}, At: at}
+	without := sessionPush{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat"}, At: at}
+
+	for name, values := range map[string][2]string{
+		"commit first":    {with.String(), without.String()},
+		"no commit first": {without.String(), with.String()},
+	} {
+		refs := addPushes(addPushes(nil, values[0], at), values[1], at)
+		require.Len(t, refs, 1, name)
+		assert.Equal(t, sha, refs[0].SHA, name)
+	}
+	for name, order := range map[string][]sessionPush{
+		"commit first":    {with, without},
+		"no commit first": {without, with},
+	} {
+		var rows []ConversationSummary
+		for _, p := range order {
+			rows = append(rows, ConversationSummary{Branch: "main", pushes: []sessionPush{p}})
+		}
+		got := aggregateBranches(rows, nil)
+		require.Len(t, got, 1, name)
+		assert.Equal(t, sha, got[0].Head, name)
+	}
+}
+
 func TestToolCallOnlySummaryHasNoPushes(t *testing.T) {
 	entry := &fileSummary{summary: ConversationSummary{
 		Branch: "main",
