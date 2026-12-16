@@ -46,6 +46,7 @@ export interface ConversationSummary {
 export interface ConversationListResponse {
   applied_skill?: string;
   applied_branch?: string;
+  applied_repo?: string;
   conversations: ConversationSummary[];
   total_conversations: number;
   /** Set when the receiver honoured ?paged=1; an older receiver omits it. */
@@ -65,7 +66,11 @@ export interface WorkspaceMetricsAggregate {
 
 export interface BranchMetricsAggregate {
   name: string;
+  /** Set when a session pushed this branch: rows are then keyed by repo, and workspace is a checkout of it. */
+  repo?: string;
   workspace?: string;
+  /** Newest commit a session pushed to the branch. */
+  head?: string;
   sessions: number;
   token_buckets: TokenBuckets;
   token_buckets_by_model: Record<string, TokenBuckets>;
@@ -75,7 +80,7 @@ export interface BranchMetricsAggregate {
 }
 
 export interface BranchMergeResponse {
-  branches: Array<Pick<BranchMetricsAggregate, 'name' | 'workspace' | 'merge_status'>>;
+  branches: Array<Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'merge_status'>>;
 }
 
 export interface LanguageMetricsAggregate {
@@ -108,6 +113,7 @@ export interface ConversationMetricsAggregate {
 export interface ConversationMetricsResponse {
   applied_skill?: string;
   applied_branch?: string;
+  applied_repo?: string;
   aggregate: ConversationMetricsAggregate;
   conversations: ConversationSummary[];
   matched_conversations: number;
@@ -237,6 +243,7 @@ export type TokenChartStatus = 'loading' | 'ready' | 'unsupported' | 'error';
 
 export interface TokenUsageResponse {
   applied_branch?: string;
+  applied_repo?: string;
   points: TokenUsagePoint[];
   interval_seconds: number;
   /** Set by receivers that filter points by agent, model, status and subagents. */

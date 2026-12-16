@@ -129,6 +129,9 @@ interface WorkspaceRow extends WorkspaceAggregate {}
 
 interface BranchRow {
   workspace: string;
+  // Set when a session pushed the branch; the row then gathers every session
+  // that pushed it, whichever checkout they ran in.
+  repo: string;
   name: string;
   count: number;
   cost: number | null;
@@ -216,7 +219,7 @@ const LANGUAGE_MARKS: Record<string, string> = {
   sql: 'Q',
 };
 const MERGE_STATUS_TOOLTIP =
-  "Compared with each workspace's current git default branch using local refs from the last fetch. Run git fetch in the workspace to refresh.";
+  "A session that pushed counts toward the branches it pushed, from any checkout, and splits its usage between them. Other sessions count toward their working directory's branch. Status compares each branch with its repository's git default branch using local refs from the last fetch. Run git fetch in the workspace to refresh.";
 const MODEL_GRID = 'minmax(72px, 1fr) 70px 68px 56px';
 const SHAPE_GRID = '82px minmax(0, 1fr) 26px';
 const SESSION_GRID = '26px minmax(0, 1fr) 130px 84px 88px 128px 88px';
@@ -342,8 +345,8 @@ function aggregateWorkspaces(
   return [...rows.values()];
 }
 
-function branchKey(workspace: string, name: string) {
-  return `${workspace}\0${name}`;
+function branchKey(repo: string, workspace: string, name: string) {
+  return `${repo}\0${workspace}\0${name}`;
 }
 
 function branchAggregateRows(branches: readonly BranchMetricsAggregate[], prices: ModelPrices | null): BranchRow[] {
@@ -352,6 +355,7 @@ function branchAggregateRows(branches: readonly BranchMetricsAggregate[], prices
     const last = Date.parse(branch.last_activity);
     return {
       workspace: branch.workspace || '',
+      repo: branch.repo || '',
       name: branch.name || '',
       count: branch.sessions,
       cost: estimate.value,
@@ -369,11 +373,12 @@ function aggregateBranches(conversations: readonly ConversationSummary[], prices
   for (const conversation of conversations) {
     const workspace = conversation.workspace || '';
     const name = conversation.branch || '';
-    const key = branchKey(workspace, name);
+    const key = branchKey('', workspace, name);
     let row = rows.get(key);
     if (!row) {
       row = {
         workspace,
+        repo: '',
         name,
         count: 0,
         cost: null,
@@ -1651,18 +1656,22 @@ function BranchesPanel({
             const branchLabel = row.name || '(unknown)';
             const status = mergeStatusIcon(row.mergeStatus);
             const statusKey = loading ? 'loading' : row.mergeStatus || 'unknown';
+            // A pushed row gathers sessions from every checkout of its repo,
+            // so it opens by repo, within the Analytics workspace scope.
             const filters: BranchSessionFilters = {
               kind: 'branch',
               name: row.name,
-              workspace: row.workspace,
+              workspace: row.repo ? (scope?.workspace ?? null) : row.workspace,
+              ...(row.repo ? { repo: row.repo } : {}),
               agent: scope?.agent ?? null,
               ...(scope?.since ? { since: scope.since } : {}),
               ...(scope?.before ? { before: scope.before } : {}),
             };
             return (
               <a
-                key={branchKey(row.workspace, row.name)}
+                key={branchKey(row.repo, row.workspace, row.name)}
                 data-branch-row={`${row.workspace}::${row.name}`}
+                data-branch-repo={row.repo || undefined}
                 href={branchSessionsPath(filters)}
                 onClick={(event) => {
                   if (!isPlainLeftClick(event)) return;
@@ -1685,7 +1694,7 @@ function BranchesPanel({
                 onMouseLeave={(event) => (event.currentTarget.style.background = 'transparent')}
               >
                 <span
-                  title={`${branchLabel}${row.workspace ? ` · ${row.workspace}` : ''}`}
+                  title={[branchLabel, row.repo, row.workspace].filter(Boolean).join(' · ')}
                   style={{
                     minWidth: 0,
                     display: 'flex',
@@ -1716,7 +1725,7 @@ function BranchesPanel({
                       fontSize: 11,
                     }}
                   >
-                    {workspace.leaf}
+                    {row.repo || workspace.leaf}
                   </span>
                 </span>
                 <span

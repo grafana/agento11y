@@ -2,12 +2,15 @@ package local
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 )
 
@@ -40,10 +43,13 @@ type fileSummary struct {
 	// period-clipped conversation rows. toolOccurrences holds one timestamped
 	// occurrence per call (or orphan result), after calls and results have been
 	// paired across generations. languageTouches holds the file paths those
-	// calls named, clipped on the same generation timestamp.
+	// calls named, clipped on the same generation timestamp. pushTouches holds
+	// each generation's git.pushes value, so branch rows can follow only the
+	// pushes made in a period.
 	generations     []periodGeneration
 	toolOccurrences []toolOccurrence
 	languageTouches []languageTouch
+	pushTouches     []pushTouch
 
 	// skipped counts the lines no projection could decode. A reader adds it
 	// on every hit, so the count it reports describes the store rather than
@@ -416,6 +422,57 @@ func toolUsage(occurrences []toolOccurrence, since, before time.Time) []ToolUsag
 	return out
 }
 
+// pushTouch is one generation's git.pushes value and the generation's time.
+type pushTouch struct {
+	timestamp time.Time
+	value     string
+}
+
+// addPushes merges one git.pushes value, from a generation at the given time,
+// into refs. A repo and branch keep their first position and take the commit
+// of their latest push, because that is the commit its pull request shows.
+// Records need not be in time order, since imports keep the source order. A
+// latest push recorded without a commit, from a background push or push
+// output that named none, clears the commit: an earlier one can be the branch
+// point rather than what the pull request merged.
+//
+// The values of one tag share its generation's time but are in push order,
+// newest last (see autotag.AppendPushes), so within a tag a later value always
+// wins. laterPush only orders pushes from different records.
+func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
+	inThisTag := map[int]bool{}
+	for v := range strings.FieldsSeq(value) {
+		ref, ok := gitbranch.ParseRef(v)
+		if !ok {
+			continue
+		}
+		i := slices.IndexFunc(refs, func(r sessionPush) bool {
+			return r.Repo == ref.Repo && r.Branch == ref.Branch
+		})
+		switch {
+		case i < 0:
+			inThisTag[len(refs)] = true
+			refs = append(refs, sessionPush{Ref: ref, At: at})
+		case inThisTag[i] || laterPush(at, ref.SHA, refs[i].At, refs[i].SHA):
+			inThisTag[i] = true
+			refs[i].SHA, refs[i].At = ref.SHA, at
+		}
+	}
+	return refs
+}
+
+// laterPush reports whether a push at `at` of commit sha, from one record,
+// replaces the one at curAt of curSHA, from another. The later push wins.
+// Equal times across records do not say which came later, so the tie goes to
+// a known commit over none, and otherwise to the greater hash, which keeps the
+// result independent of record and row order.
+func laterPush(at time.Time, sha string, curAt time.Time, curSHA string) bool {
+	if !at.Equal(curAt) {
+		return at.After(curAt)
+	}
+	return sha > curSHA
+}
+
 // decodeFileSummary reads one per-conversation JSONL file and fills the
 // list, token, and tool projections in a single pass.
 func decodeFileSummary(f conversationFile) (*fileSummary, error) {
@@ -481,11 +538,18 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		if sum.Branch == "" {
 			sum.Branch = gen.Tags["git.branch"]
 		}
+		if sum.repo == "" {
+			sum.repo = gen.Tags[autotag.KeyRepo]
+		}
 		if strings.Contains(gen.AgentName, "/") {
 			sum.Subagents++
 		}
 
 		timestamp := generationTime(gen, r.ReceivedAt)
+		if value := gen.Tags[autotag.KeyPushes]; value != "" {
+			sum.pushes = addPushes(sum.pushes, value, timestamp)
+			entry.pushTouches = append(entry.pushTouches, pushTouch{timestamp: timestamp, value: value})
+		}
 		entry.generations = append(entry.generations, periodGeneration{
 			usage:     gen.Usage,
 			provider:  gen.Model.Provider,

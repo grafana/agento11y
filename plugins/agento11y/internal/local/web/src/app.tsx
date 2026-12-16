@@ -110,18 +110,22 @@ function encodeAnalyticsWorkspace(value: string | null): string {
   return value == null ? ALL_WORKSPACES : `${WORKSPACE_PREFIX}${value}`;
 }
 
-function branchMergeKey(workspace: string | undefined, name: string) {
-  return `${workspace || ''}::${name}`;
+function branchMergeKey(row: Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace'>) {
+  return `${row.repo || ''}::${row.workspace || ''}::${row.name}`;
 }
 
 function branchMergeRefs(rows: BranchMetricsAggregate[] | undefined) {
   const seen = new Set<string>();
-  const refs: Array<Pick<BranchMetricsAggregate, 'name' | 'workspace'>> = [];
+  const refs: Array<Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'head'>> = [];
   for (const row of rows || []) {
-    const key = branchMergeKey(row.workspace, row.name);
+    const key = branchMergeKey(row);
     if (seen.has(key)) continue;
     seen.add(key);
-    refs.push(row.workspace ? { name: row.name, workspace: row.workspace } : { name: row.name });
+    const ref: Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'head'> = { name: row.name };
+    if (row.repo) ref.repo = row.repo;
+    if (row.workspace) ref.workspace = row.workspace;
+    if (row.head) ref.head = row.head;
+    refs.push(ref);
     if (refs.length >= MAX_BRANCH_MERGES) break;
   }
   return refs;
@@ -132,11 +136,11 @@ function applyBranchMergeStatuses(
   statuses: BranchMergeResponse['branches'],
 ): ConversationMetricsAggregate | null {
   if (!aggregate?.branch_rows) return aggregate;
-  const byKey = new Map(statuses.map((row) => [branchMergeKey(row.workspace, row.name), row.merge_status]));
+  const byKey = new Map(statuses.map((row) => [branchMergeKey(row), row.merge_status]));
   return {
     ...aggregate,
     branch_rows: aggregate.branch_rows.map((row) => {
-      const key = branchMergeKey(row.workspace, row.name);
+      const key = branchMergeKey(row);
       if (!byKey.has(key)) return row;
       return { ...row, merge_status: byKey.get(key) };
     }),
@@ -189,6 +193,7 @@ function sessionRequestParams(scope: SessionScope, now: number): URLSearchParams
     const filters = scope.sessionDrilldown;
     params.set(filters.kind, filters.name);
     if (filters.workspace != null) params.set('workspace', filters.workspace);
+    if (filters.kind === 'branch' && filters.repo) params.set('repo', filters.repo);
     if (filters.since) params.set('since', filters.since);
     if (filters.before) params.set('before', filters.before);
   } else {
@@ -292,12 +297,13 @@ function appendNewConversations(prev: ConversationSummary[], page: ConversationS
 // A daemon that predates a filter ignores it and answers with the unfiltered
 // set, so a filtered response counts only when it echoes the exact value.
 function confirmsAppliedFilters(
-  body: { applied_skill?: string; applied_branch?: string },
+  body: { applied_skill?: string; applied_branch?: string; applied_repo?: string },
   params: URLSearchParams,
 ): boolean {
   return (
     (!params.has('skill') || body.applied_skill === params.get('skill')) &&
-    (!params.has('branch') || body.applied_branch === params.get('branch'))
+    (!params.has('branch') || body.applied_branch === params.get('branch')) &&
+    (!params.has('repo') || body.applied_repo === params.get('repo'))
   );
 }
 
@@ -776,6 +782,7 @@ export function App() {
         facetParams.delete('workspace');
         // Another workspace leaves the branch, so its options span all branches.
         facetParams.delete('branch');
+        facetParams.delete('repo');
         void fetch(`/api/v1/conversations?${facetParams}`)
           .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
           .then((body: ConversationListResponse) => {
@@ -1188,6 +1195,7 @@ export function App() {
             setAnalyticsAggregate(value.aggregate || null);
             setAnalyticsResultScope({
               agent: analyticsAgent === 'all' ? null : analyticsAgent,
+              workspace: currentParams.has('workspace') ? (currentParams.get('workspace') ?? '') : null,
               since: currentParams.get('since') ?? undefined,
               before,
             });

@@ -384,12 +384,15 @@ describe('Sessions branch drill-down', () => {
   };
   const SEARCH = 'Search prompts, responses, tool output, title, agent, model…';
 
-  function stubBranchSessions() {
+  function stubBranchSessions({ echoRepo = true } = {}) {
     stubLocalStorage([['sigil.local.groupBy', 'none']]);
     const listed = conversation({ id: 'session-fix', title: 'Queue fix session', branch: 'fix/queue' });
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = new URL(String(input), 'http://localhost');
-      const echo = url.searchParams.has('branch') ? { applied_branch: url.searchParams.get('branch') } : {};
+      const echo = {
+        ...(url.searchParams.has('branch') ? { applied_branch: url.searchParams.get('branch') } : {}),
+        ...(echoRepo && url.searchParams.has('repo') ? { applied_repo: url.searchParams.get('repo') } : {}),
+      };
       if (url.pathname === '/api/v1/conversations')
         return Promise.resolve(response({ conversations: [listed], total_conversations: 1, ...echo }));
       if (url.pathname === '/api/v1/metrics/conversations')
@@ -487,6 +490,29 @@ describe('Sessions branch drill-down', () => {
     expect(banner()).toContain('Branch fix/queue');
     await expectScope(fetchMock, fixScope);
     expect(lastRequest(fetchMock, '/api/v1/conversations')?.searchParams.has('model')).toBe(false);
+  });
+
+  it('opens a pushed branch row by repo, from any checkout', async () => {
+    const pushed: BranchSessionFilters = { ...FIX, workspace: null, repo: 'acme/deploy' };
+    window.history.replaceState({}, '', branchSessionsPath(pushed));
+    expect(branchSessionFiltersFromLocation()).toEqual(pushed);
+    const fetchMock = stubBranchSessions();
+    render(<App />);
+    expect(await screen.findByRole('link', { name: /Queue fix session/ })).toBeTruthy();
+    expect(banner()).toContain('Branch fix/queue · repo acme/deploy');
+    expect(banner()).not.toContain('workspace');
+    await expectScope(fetchMock, { ...fixScope, workspace: null });
+    for (const endpoint of SESSION_ENDPOINTS) {
+      expect(lastRequest(fetchMock, endpoint)?.searchParams.get('repo'), endpoint).toBe('acme/deploy');
+    }
+  });
+
+  it('reports branch filtering unavailable when a receiver ignores the repo', async () => {
+    window.history.replaceState({}, '', branchSessionsPath({ ...FIX, workspace: null, repo: 'acme/deploy' }));
+    stubBranchSessions({ echoRepo: false });
+    render(<App />);
+    expect(await screen.findByText('Branch filtering unavailable')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Queue fix session/ })).toBeNull();
   });
 
   it('keeps the agent in the route when the agent facet changes', async () => {

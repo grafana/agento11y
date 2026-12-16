@@ -25,6 +25,17 @@ func (r Ref) String() string {
 	return r.Repo + ":" + r.Branch + "@" + r.SHA
 }
 
+// ParseRef reads one value String wrote. It reports false when the value has
+// no `:` or `@` or names no repo or branch.
+func ParseRef(value string) (Ref, bool) {
+	repo, rest, ok := strings.Cut(value, ":")
+	at := strings.LastIndexByte(rest, '@')
+	if !ok || at < 0 || repo == "" || at == 0 {
+		return Ref{}, false
+	}
+	return Ref{Repo: repo, Branch: rest[:at], SHA: rest[at+1:]}, true
+}
+
 // userHomeDir is a test seam for os.UserHomeDir, used to expand `~` in a
 // command's directory arguments.
 var userHomeDir = os.UserHomeDir
