@@ -90,6 +90,21 @@ func readLiveSubagentFiles(files []string, parent string, st *state.Session, log
 	return reads, readErr
 }
 
+// spawnedSubagentReads keeps the subagent transcripts whose spawning parent
+// turn has been mapped, so their first generation can link to it. The hook
+// uses it while parent turns remain for a later chunk: a subagent mapped
+// before its spawn is exported unlinked, and its offset moves past the
+// generation that needed the link.
+func spawnedSubagentReads(reads []liveSubagentRead, st *state.Session) []liveSubagentRead {
+	var out []liveSubagentRead
+	for _, item := range reads {
+		if st.SubagentParents[subagent.FileKey(item.path)] != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
 // liveSubagentGens incrementally maps sibling and nested subagent transcripts
 // and attaches new turns to the parent session. Each file resumes from the
 // byte offset stored in st so a background agent that keeps writing after its
