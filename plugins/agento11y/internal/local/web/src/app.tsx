@@ -31,6 +31,7 @@ import {
   conversationsPath,
   IMPORT_ACTIVE_TTL_MS,
   IMPORT_REFRESH_DEBOUNCE_MS,
+  type OpenTarget,
   REFRESH_DEBOUNCE_MS,
   type SessionDrilldown,
   securityRouteActive,
@@ -1674,14 +1675,14 @@ export function App() {
     return () => clearInterval(id);
   }, [view]);
 
-  const openConv = (c: { id: string }) => {
+  const openConv = (c: OpenTarget) => {
     setShowSecurity(false);
     const returnState: DetailReturnState = {
       view: view === 'analytics' ? 'analytics' : view === 'security' ? 'security' : 'conversations',
       workspace: view === 'conversations' ? workspace : null,
       returnPath: `${window.location.pathname}${window.location.search}`,
     };
-    window.history.pushState(returnState, '', conversationPath(c.id));
+    window.history.pushState(returnState, '', conversationPath(c.id, c.generation_id));
     setShowSettings(false);
     setShowAnalytics(false);
     setSelectedID(c.id);
