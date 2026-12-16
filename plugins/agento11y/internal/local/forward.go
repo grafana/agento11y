@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -158,7 +159,10 @@ type forwardLoader struct {
 	logger *log.Logger
 	client *http.Client
 
-	wg sync.WaitGroup
+	// ctx is the parent of every dispatch context. newServer sets it to the
+	// server's context, so Server.Close cancels deliveries in flight.
+	ctx context.Context
+	wg  sync.WaitGroup
 
 	dispatchMu       sync.Mutex
 	runtimes         map[string]*forwardRuntime
@@ -197,6 +201,7 @@ func newForwardLoader(path string, logger *log.Logger) *forwardLoader {
 		path:   path,
 		logger: logger,
 		client: &http.Client{Timeout: 10 * time.Second},
+		ctx:    context.Background(),
 		legs:   make(map[string]forwardLeg),
 	}
 }
@@ -855,8 +860,8 @@ func (l *forwardLoader) recentLegs() map[string]forwardLeg {
 	return maps.Clone(l.legs)
 }
 
-// wait blocks until all in-flight forwards complete. Used by tests; the daemon
-// never calls it.
+// wait blocks until all in-flight forwards complete. The receiver teardown
+// calls it once no handler is running, because handlers start forwards.
 func (l *forwardLoader) wait() { l.wg.Wait() }
 
 // buildGenerationPayload wraps the raw generations back into an

@@ -835,6 +835,255 @@
     .tools-chart-stack a { display: block; min-height: 2px; }
     .tools-chart-stack a:hover { filter: brightness(1.18); }
 
+    .viewer-github-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 30px;
+      padding: 0 10px;
+      border: 1px solid var(--border-medium);
+      border-radius: 2px;
+      background: var(--control-bg);
+      color: var(--fg2);
+      font-size: 12.5px;
+      font-weight: 500;
+      text-decoration: none;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .viewer-github-link:hover,
+    .viewer-github-link:focus-visible {
+      background: var(--action-hover);
+      color: var(--fg1);
+    }
+
+    .export-menu {
+      position: absolute;
+      z-index: 30;
+      top: calc(100% + 4px);
+      right: 0;
+      width: min(300px, calc(100vw - 32px));
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-default);
+      background: var(--bg-secondary);
+      box-shadow: var(--menu-shadow);
+    }
+    .export-menu-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 10px;
+      border: none;
+      border-radius: var(--radius-default);
+      background: transparent;
+      color: var(--fg1);
+      font-family: var(--fontFamily);
+      font-size: 12.5px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .export-menu-item svg { color: var(--fg3); flex: none; }
+    .export-menu-item:hover,
+    .export-menu-item:focus-visible { background: var(--action-hover); }
+    .export-menu-note {
+      padding: 0 10px 6px 30px;
+      color: var(--fg3);
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+
+    /* The header and footer stay in view; only the preview scrolls, so
+       Download stays reachable for a long transcript or a short window. */
+    .export-dialog {
+      width: min(880px, calc(100vw - 32px));
+      max-width: none;
+      height: min(760px, calc(100dvh - 32px));
+      max-height: none;
+      margin: auto;
+      padding: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      background: var(--bg-secondary);
+      color: var(--fg1);
+      font-family: var(--fontFamily);
+      font-size: 13px;
+      box-shadow: var(--modal-shadow);
+      overflow: hidden;
+    }
+    .export-dialog[open] { display: flex; flex-direction: column; }
+    .export-dialog::backdrop { background: var(--modal-backdrop); }
+    .export-dialog-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-1);
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-weak);
+      flex: none;
+    }
+    .export-dialog-title {
+      margin: 0;
+      color: var(--fg-max);
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .export-dialog-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px 18px;
+      overflow: auto;
+    }
+    .export-dialog-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      color: var(--fg1);
+      line-height: 1.4;
+      cursor: pointer;
+    }
+    .export-dialog-option input { margin: 2px 0 0; flex: none; accent-color: var(--primary-main); }
+    .export-dialog-warning {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      margin: 0;
+      color: var(--warning-text);
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .export-dialog-warning svg { flex: none; margin-top: 2px; }
+    .export-dialog-preview {
+      flex: 1 1 auto;
+      min-height: 140px;
+      width: 100%;
+      box-sizing: border-box;
+      margin: 0;
+      padding: 12px 14px;
+      resize: none;
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-default);
+      background: var(--bg-canvas);
+      color: var(--fg1);
+      font-family: var(--fontFamilyMonospace);
+      font-size: 12px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .export-dialog-status {
+      flex: 1 1 auto;
+      min-height: 140px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 14px;
+      border: 1px dashed var(--border-medium);
+      border-radius: var(--radius-default);
+      color: var(--fg2);
+      line-height: 1.5;
+    }
+    .export-dialog-status-error { color: var(--error-text); border-color: var(--error-border); border-style: solid; }
+    .export-dialog-footer {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: var(--space-1);
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-weak);
+      background: var(--bg-secondary);
+      flex: none;
+    }
+    .export-dialog-button,
+    .export-dialog-close {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 12px;
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-default);
+      background: transparent;
+      color: var(--fg1);
+      font-family: var(--fontFamily);
+      font-size: 12.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .export-dialog-close { border-color: transparent; color: var(--fg2); padding: 0 8px; }
+    .export-dialog-button:hover:not(:disabled),
+    .export-dialog-close:hover { background: var(--action-hover); color: var(--fg1); }
+    .export-dialog-primary {
+      border-color: var(--primary-main);
+      background: var(--primary-main);
+      color: #fff;
+    }
+    .export-dialog-primary:hover:not(:disabled) { background: var(--primary-main); color: #fff; filter: brightness(1.1); }
+    .export-dialog-button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .message-copy { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .message-copy-row { display: flex; align-items: center; gap: 10px; min-height: 20px; }
+    .message-copy-button {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 4px;
+      margin-left: -4px;
+      border: none;
+      border-radius: var(--radius-default);
+      background: transparent;
+      color: var(--fg3);
+      font-family: var(--fontFamily);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .message-copy-button:hover { color: var(--fg1); background: var(--action-hover); }
+    .message-copy-done { display: inline-flex; align-items: center; gap: 4px; color: var(--success-text); font-size: 11.5px; }
+    .message-copy-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: 640px;
+      padding: 12px;
+      border: 1px solid var(--border-medium);
+      border-radius: var(--radius-default);
+      background: var(--bg-secondary);
+      box-shadow: var(--surface-shadow);
+      font-size: 12px;
+      color: var(--fg2);
+    }
+    .message-copy-panel-title { color: var(--fg1); font-weight: 500; }
+    .message-copy-field {
+      width: 100%;
+      box-sizing: border-box;
+      resize: vertical;
+      padding: 8px;
+      border: 1px solid var(--border-weak);
+      border-radius: var(--radius-default);
+      background: var(--bg-canvas);
+      color: var(--fg-max);
+      font-family: var(--fontFamilyMonospace);
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .message-copy-panel-actions { display: flex; justify-content: flex-end; }
+    @media (max-width: 520px) {
+      .export-dialog { width: calc(100vw - 16px); height: calc(100dvh - 16px); }
+      .export-dialog-header, .export-dialog-body, .export-dialog-footer { padding-left: 12px; padding-right: 12px; }
+      .export-dialog-footer .export-dialog-button { flex: 1 1 auto; justify-content: center; }
+    }
+
     @media (max-width: 760px) {
       .viewer-header {
         --viewer-header-padding: 8px;
@@ -842,7 +1091,7 @@
         --viewer-nav-gap: 8px;
         --viewer-nav-font-size: 12px;
       }
-      .viewer-wordmark-text, .viewer-header-divider { display: none; }
+      .viewer-wordmark-text, .viewer-header-divider, .viewer-github-label { display: none; }
       .tools-search { min-width: min(260px, calc(100vw - 80px)); flex: 1; }
       .tools-filter-spacer { display: none; }
       .tools-panel-caption { width: 100%; }

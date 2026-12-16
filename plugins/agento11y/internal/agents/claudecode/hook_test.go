@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/useragent"
@@ -674,6 +676,7 @@ func TestReadTranscriptSettled_StopWaitsPastToolUseTail(t *testing.T) {
 // it waits out the settle window. A SessionEnd can close a session that never
 // wrote a transcript, so it returns at once instead of delaying the exit.
 func TestHook_OnlyStopWaitsForMissingTranscript(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	prev := transcriptSettleWindow
 	transcriptSettleWindow = time.Second
 	t.Cleanup(func() { transcriptSettleWindow = prev })
@@ -2976,5 +2979,170 @@ func TestHook_RedactsSubagentTranscriptSecrets(t *testing.T) {
 	}
 	if !sawPrompt || !sawTool || !sawReply {
 		t.Fatalf("redacted fields: prompt=%v tool=%v reply=%v (logs:\n%s\nbody:\n%s)", sawPrompt, sawTool, sawReply, logs, body)
+	}
+}
+
+// TestHook_ThinkingTextFollowsCaptureMode pins that the thinking text a
+// transcript carries reaches the export in content modes and is stripped
+// under metadata_only, while thinking_enabled stays in every mode.
+func TestHook_ThinkingTextFollowsCaptureMode(t *testing.T) {
+	const thinking = "weigh the two readings of the request"
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{"metadata_only", false},
+		{"no_tool_content", true},
+		{"full", true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+			envconfig.PinAliasEnvBlank(t)
+			var bodies []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "read body", http.StatusBadRequest)
+					return
+				}
+				bodies = append(bodies, string(body))
+				r.Body = io.NopCloser(strings.NewReader(string(body)))
+				acceptGenerationExport(w, r)
+			}))
+			defer server.Close()
+			setHookExportEnv(t, server.URL)
+			t.Setenv("AGENTO11Y_CONTENT_CAPTURE_MODE", tc.mode)
+
+			sessionID := "thinking-" + tc.mode
+			path := filepath.Join(dir, sessionID+".jsonl")
+			jsonl := strings.Join([]string{
+				buildHookUserJSONL(sessionID, "which one?"),
+				buildHookAssistantLineAt(sessionID, "req-think", "end_turn", hookFixtureTimestamp, []any{
+					map[string]any{"type": "thinking", "thinking": thinking, "signature": "sig"},
+					map[string]any{"type": "text", "text": "the first"},
+				}, 12),
+			}, "\n") + "\n"
+			if err := os.WriteFile(path, []byte(jsonl), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			runHookForTest(t, hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path})
+			if len(bodies) != 1 {
+				t.Fatalf("exports = %d, want 1", len(bodies))
+			}
+			if got := strings.Contains(bodies[0], thinking); got != tc.want {
+				t.Errorf("thinking text exported = %v, want %v; body=%s", got, tc.want, bodies[0])
+			}
+			if !strings.Contains(bodies[0], `"thinking_enabled":true`) {
+				t.Errorf("thinking_enabled missing from export: %s", bodies[0])
+			}
+		})
+	}
+}
+
+// TestHook_GitPushesTag runs a Stop hook over a turn that pushed from another
+// checkout, in the default metadata_only mode, and checks the generation that
+// made the call carries the pushed branch only when repo and branch tagging is
+// on.
+func TestHook_GitPushesTag(t *testing.T) {
+	const sha = "8f0063b6a1c3e5d7f9b1a3c5e7d9f1b3a5c7e9d1"
+	tests := []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{name: "tagging off"},
+		{
+			name: "tagging on",
+			env:  map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true"},
+			want: "fixture/deploy:feat@" + sha,
+		},
+		{
+			name: "branch names not allowed",
+			env:  map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true", "AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES": "user,repo"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tags := map[string]map[string]string{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Generations []struct {
+						ID        string            `json:"id"`
+						RequestID string            `json:"request_id"`
+						Tags      map[string]string `json:"tags"`
+					} `json:"generations"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				resp := struct {
+					Results []map[string]any `json:"results"`
+				}{}
+				for _, g := range req.Generations {
+					tags[g.ID] = g.Tags
+					resp.Results = append(resp.Results, map[string]any{"generation_id": g.ID, "accepted": true})
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(resp)
+			}))
+			defer server.Close()
+
+			dir := t.TempDir()
+			checkout := filepath.Join(dir, "deploy")
+			for path, content := range map[string]string{
+				".git/HEAD":                     "ref: refs/heads/feat\n",
+				".git/config":                   "[remote \"origin\"]\n\turl = git@github.com:fixture/deploy.git\n",
+				".git/refs/heads/feat":          sha + "\n",
+				".git/refs/remotes/origin/feat": sha + "\n",
+			} {
+				full := filepath.Join(checkout, filepath.FromSlash(path))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sessionID := "git-pushes-session"
+			transcript := strings.Join([]string{
+				buildHookUserJSONL(sessionID, "ship it"),
+				buildHookAssistantLineAt(sessionID, "req-1", "tool_use", hookFixtureTimestamp, []any{map[string]any{
+					"type": "tool_use", "id": "push_1", "name": "Bash",
+					"input": map[string]any{"command": "cd " + filepath.ToSlash(checkout) + " && git push -q"},
+				}}, 7),
+				buildHookToolResultJSONL(sessionID, "push_1", ""),
+				buildHookAssistantJSONL(sessionID, "req-2", "end_turn", "pushed", 5),
+			}, "\n") + "\n"
+			transcriptPath := filepath.Join(dir, "transcript.jsonl")
+			if err := os.WriteFile(transcriptPath, []byte(transcript), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+			envconfig.PinAliasEnvBlank(t)
+			setHookExportEnv(t, server.URL)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			runHookForTest(t, hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: transcriptPath, Cwd: dir})
+
+			if len(tags) != 2 {
+				t.Fatalf("exported %d generations, want 2: %v", len(tags), tags)
+			}
+			var got []string
+			for _, g := range tags {
+				if v, ok := g[autotag.KeyPushes]; ok {
+					got = append(got, v)
+				}
+			}
+			var want []string
+			if tt.want != "" {
+				want = []string{tt.want}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("%s values = %q, want %q", autotag.KeyPushes, got, want)
+			}
+		})
 	}
 }

@@ -48,6 +48,7 @@ from .exporters import GRPCGenerationExporter, HTTPGenerationExporter, NoopGener
 from .hooks import HookEvaluateRequest, HookEvaluateResponse
 from .hooks import evaluate_hook as _evaluate_hook
 from .models import (
+    AgentRunStart,
     ContentCaptureMode,
     ConversationRating,
     ConversationRatingInput,
@@ -82,6 +83,9 @@ from .validation import validate_embedding_result, validate_embedding_start, val
 
 if TYPE_CHECKING:
     from opentelemetry.util.genai.invocation import InferenceInvocation
+
+    from .agent_run import AgentRunRecorder
+    from .decision import DecisionOutcome, DecisionRecorder, DecisionStart, DecisionValidationError
 
 _span_attr_generation_id = "agento11y.generation.id"
 _span_attr_sdk_name = "agento11y.sdk.name"
@@ -467,6 +471,29 @@ class Client:
         self._tool_calls_histogram: Histogram = self._meter.create_histogram(
             _metric_tool_calls_per_operation, unit="count"
         )
+        from .decision import (
+            DECISION_PROBABILITY_BUCKETS,
+            METRIC_DECISION_ANSWER_PROBABILITY,
+            METRIC_DECISION_ANSWERS,
+            METRIC_DECISION_OUTCOMES,
+        )
+
+        self._decision_answers_counter = self._meter.create_counter(
+            METRIC_DECISION_ANSWERS,
+            unit="{answer}",
+            description="Decision answers by question and low-cardinality answer label.",
+        )
+        self._decision_probability_histogram: Histogram = self._meter.create_histogram(
+            METRIC_DECISION_ANSWER_PROBABILITY,
+            unit="1",
+            description="Probability of each decision answer.",
+            explicit_bucket_boundaries_advisory=DECISION_PROBABILITY_BUCKETS,
+        )
+        self._decision_outcomes_counter = self._meter.create_counter(
+            METRIC_DECISION_OUTCOMES,
+            unit="{outcome}",
+            description="Decision outcomes, from decision spans and outcome spans.",
+        )
 
         if self._otel_handler is not None:
             from .otel_export import SCHEMA_URL
@@ -560,6 +587,49 @@ class Client:
             started_at=started_at,
             _content_capture_mode=embedding_mode,
         )
+
+    def start_decision(self, start: DecisionStart) -> DecisionRecorder:
+        """Starts an experimental decision span.
+
+        Raises :class:`ExperimentalFeatureDisabledError` unless
+        ``AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES`` is set. Invalid input never
+        raises: the SDK drops the invalid part, records
+        ``error.type=decision_invalid``, and reports the problem through
+        ``DecisionRecorder.error`` after ``end()``. Use the recorder as a context
+        manager so a fallback generation becomes a child span.
+        """
+
+        from .decision import _start_decision
+
+        return _start_decision(self, start)
+
+    def record_decision_outcome(self, outcome: DecisionOutcome) -> DecisionValidationError | None:
+        """Records a zero-duration decision outcome span and counts the outcome.
+
+        Returns a :class:`DecisionValidationError` and records nothing when the
+        outcome is invalid. Raises :class:`ExperimentalFeatureDisabledError`
+        unless experimental features are enabled.
+        """
+
+        from .decision import _record_decision_outcome
+
+        return _record_decision_outcome(self, outcome)
+
+    def start_agent_run(self, start: AgentRunStart | None = None) -> AgentRunRecorder:
+        """Starts an ``invoke_agent`` span for one agent run.
+
+        Use the recorder as a context manager, so the run's generations and tool executions are
+        its children and inherit its agent name, agent version, and conversation ID. The span
+        carries no provider, model, or content: Agent Observability does not store it as a
+        generation, and records the run's duration as
+        ``agento11y_agent_invocation_duration_seconds``. The span sets ``agento11y.record=true``,
+        so Grafana Cloud forwards it to Agent Observability.
+        """
+
+        from .agent_run import _start_agent_run
+
+        self._assert_open()
+        return _start_agent_run(self, start if start is not None else AgentRunStart())
 
     def start_tool_execution(self, start: ToolExecutionStart) -> ToolExecutionRecorder:
         """Starts a tool execution recorder."""
@@ -1982,8 +2052,12 @@ class GenerationRecorder:
 
         try:
             if self._otel_invocation is not None:
-                self._otel_invocation.attributes["agento11y.record"] = "false"
-                self._finish_otel_invocation()
+                # InferenceInvocation.stop() would record the duration metric for a call
+                # that did not happen. util-genai started this span on the SDK clock, not client._now().
+                self._otel_finished = True
+                self.span.set_attribute("agento11y.record", "false")
+                self.span.set_status(Status(StatusCode.OK))
+                self.span.end()
             else:
                 self.span.set_status(Status(StatusCode.OK))
                 self.span.end(end_time=_datetime_to_ns(_to_utc(self.client._now())))

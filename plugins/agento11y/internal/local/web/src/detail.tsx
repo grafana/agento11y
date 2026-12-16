@@ -1,15 +1,21 @@
 import { Markdown } from 'markdown-to-jsx';
 import type { CSSProperties, MutableRefObject, ReactNode, TableHTMLAttributes } from 'react';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { CopyMessage, downloadFile, ExportAction } from './export-action';
 import { durationBetweenSeconds, formatDuration, formatTime, formatTokens, NO_VALUE } from './formatters';
 import { Notice } from './notices';
+import { resumeCommand, resumeUnavailableMessage } from './resume';
+import { ResumeAction } from './resume-action';
 import { generationIDFromHash, isPlainLeftClick } from './routing';
-import { agentColor, agentHosts, agentShort, HEADER_H, Icon, isSubagent, ModelPill } from './shell';
+import { agentColor, agentHosts, agentShort, Badge, HEADER_H, Icon, isSubagent, ModelPill } from './shell';
 import type {
   ConversationDetail,
   ConversationSummary,
   Generation,
+  GuardEvent,
+  GuardEventsResponse,
   Message,
+  MessageRole,
   Part,
   PartKind,
   TokenBuckets,
@@ -50,6 +56,17 @@ function resultParts(messages: Message[] | undefined): ToolResult[] {
       (part): part is Part & { tool_result: ToolResult } => partKind(part) === 'tool_result' && !!part.tool_result,
     )
     .map((part) => part.tool_result);
+}
+
+/** Every recorded tool call of a conversation by its ID, for joining guard events. */
+export function toolCallsById(detail: ConversationDetail | null | undefined): Map<string, ToolCall> {
+  const out = new Map<string, ToolCall>();
+  for (const gen of detail?.generations || []) {
+    for (const call of outputCalls(gen)) {
+      if (call.id && !out.has(call.id)) out.set(call.id, call);
+    }
+  }
+  return out;
 }
 
 function outputCalls(gen: Generation | null | undefined): ToolCall[] {
@@ -129,6 +146,18 @@ function scanPreambleBlocks(source: string): PreambleScan {
 interface PreambleSplit {
   preamble: string;
   prompt: string;
+}
+
+/**
+ * The prompt a transcript export keeps: the text after any harness preamble,
+ * or nothing when the input is only preamble. The display rule differs: it
+ * shows a preamble-only input rather than an empty prompt.
+ */
+export function promptWithoutPreamble(text: string | null | undefined): string {
+  const source = String(text || '');
+  const scan = scanPreambleBlocks(source);
+  if (scan.tags.length === 0) return source;
+  return source.slice(scan.end).replace(/^\s+/, '');
 }
 
 export function splitPreamble(text: string | null | undefined): PreambleSplit {
@@ -285,9 +314,9 @@ function CappedBlock({ children, maxHeight = 180, preStyle }: CappedBlockProps) 
 }
 
 /** A tool call's recorded arguments: named arguments, or the raw string the host wrote. */
-type ToolCallInput = string | Record<string, unknown> | null;
+export type ToolCallInput = string | Record<string, unknown> | null;
 
-function toolCallArgPreview(input: ToolCallInput): string {
+export function toolCallArgPreview(input: ToolCallInput): string {
   if (!input) return '';
   if (typeof input === 'string') return input.length > 140 ? `${input.slice(0, 140)}…` : input;
   for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'cmd', 'name']) {
@@ -561,6 +590,10 @@ interface TranscriptProseBlock {
   kind: 'prose';
   text: string;
   genId: string;
+  /** The output message's role; hosts can record text under another role. */
+  role: MessageRole;
+  /** The output message's position, which groups the parts of one reply. */
+  messageIndex: number;
 }
 
 interface TranscriptReasoningBlock {
@@ -664,7 +697,7 @@ function generationTranscriptBlocks(
     return work;
   };
 
-  for (const message of gen.output || []) {
+  for (const [messageIndex, message] of (gen.output || []).entries()) {
     for (const part of message.parts || []) {
       const kind = partKind(part);
       if (kind === 'tool_call' && part.tool_call) {
@@ -689,6 +722,8 @@ function generationTranscriptBlocks(
           kind: 'prose',
           text: part.text ?? '',
           genId: gen.generation_id,
+          role: message.role,
+          messageIndex,
         });
       } else if (kind === 'thinking' && (part.thinking || '').trim()) {
         sawReasoning = true;
@@ -966,6 +1001,10 @@ function promptLine(turn: TranscriptTurn): string {
 // rows are fixed-height, because the second one's offset is the first
 // one's height.
 const TURN_RULE_H = 32;
+// Height of TraceDetailView's sticky toolbar. The toolbar grows when its
+// actions wrap, and the sticky rows and scroll offsets below follow it.
+const TOOLBAR_H = 46;
+const ToolbarHeight = createContext(TOOLBAR_H);
 const SPEAKER_H = 26;
 
 interface TurnRuleProps {
@@ -976,6 +1015,7 @@ interface TurnRuleProps {
 
 function TurnRule({ turn, slowest, first }: TurnRuleProps) {
   const asked = promptLine(turn);
+  const toolbarH = useContext(ToolbarHeight);
   return (
     // A sticky box can only stick inside its own parent, so this row is a
     // direct child of the turn section rather than a wrapper's child, and
@@ -983,7 +1023,7 @@ function TurnRule({ turn, slowest, first }: TurnRuleProps) {
     <div
       style={{
         position: 'sticky',
-        top: HEADER_H + 46,
+        top: HEADER_H + toolbarH,
         zIndex: 3,
         height: TURN_RULE_H,
         marginTop: first ? 0 : 20,
@@ -1086,11 +1126,12 @@ interface SpeakerLabelProps {
 
 function SpeakerLabel({ speaker, suffix }: SpeakerLabelProps) {
   const { label, colour, rule } = SPEAKERS[speaker];
+  const toolbarH = useContext(ToolbarHeight);
   return (
     <div
       style={{
         position: 'sticky',
-        top: HEADER_H + 46 + TURN_RULE_H,
+        top: HEADER_H + toolbarH + TURN_RULE_H,
         zIndex: 2,
         height: SPEAKER_H,
         display: 'flex',
@@ -1243,27 +1284,48 @@ function UserMessage({ turn }: UserMessageProps) {
           No user message content captured.
         </div>
       )}
-      {clamp && (
-        <button
-          type="button"
-          onClick={() => setFull((value) => !value)}
-          style={{
-            marginTop: 7,
-            padding: 0,
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--fg3)',
-            cursor: 'pointer',
-            fontSize: 11.5,
-          }}
-          onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg1)')}
-          onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg3)')}
-        >
-          {full ? 'Show less' : `Show full message · ${lineCount} lines`}
-        </button>
+      {split.prompt && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 14, marginTop: 7 }}>
+          {clamp && (
+            <button
+              type="button"
+              onClick={() => setFull((value) => !value)}
+              style={{
+                padding: 0,
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--fg3)',
+                cursor: 'pointer',
+                fontSize: 11.5,
+              }}
+              onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg1)')}
+              onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg3)')}
+            >
+              {full ? 'Show less' : `Show full message · ${lineCount} lines`}
+            </button>
+          )}
+          <CopyMessage text={split.prompt} label="Copy prompt" />
+        </div>
       )}
     </div>
   );
+}
+
+/**
+ * Maps the last prose block of each output message to the message's full
+ * text, so one copy control follows a reply that spans several parts.
+ */
+function proseMessageEnds(blocks: TranscriptBlock[]): Map<number, string> {
+  const groups = new Map<string, { last: number; texts: string[] }>();
+  blocks.forEach((block, index) => {
+    if (block.kind !== 'prose') return;
+    const key = `${block.genId}\u0000${block.messageIndex}`;
+    const group = groups.get(key) ?? { last: index, texts: [] };
+    group.last = index;
+    group.texts.push(block.text);
+    groups.set(key, group);
+  });
+  return new Map(Array.from(groups.values(), (group) => [group.last, group.texts.join('\n\n')]));
 }
 
 interface ProseBlockProps {
@@ -1445,12 +1507,102 @@ function FailureGlyph() {
   );
 }
 
+/** A session's guard events by tool call ID, oldest first, for ToolRow. A call checked twice keeps both. */
+const GuardVerdicts = createContext<Map<string, GuardEvent[]>>(new Map());
+
+function guardBlocked(event: GuardEvent): boolean {
+  return event.outcome === 'deny' || event.outcome === 'fail_closed';
+}
+
+/** The since for a session's guard events: UTC midnight of its first generation's day, minus one day. */
+function guardEventsSince(steps: Generation[]): string {
+  let first = 0;
+  for (const gen of steps) {
+    const ms = tsMs(gen.started_at);
+    if (ms > 0 && (first === 0 || ms < first)) first = ms;
+  }
+  if (first === 0) return '';
+  const day = new Date(first);
+  const since = Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate()) - 24 * 60 * 60 * 1000;
+  return new Date(since).toISOString().replace('.000Z', 'Z');
+}
+
+function guardEventsFrom(body: Partial<GuardEventsResponse> | null | undefined): GuardEvent[] {
+  const sessions = Array.isArray(body?.sessions) ? body.sessions : [];
+  return sessions.flatMap((session) => (Array.isArray(session?.events) ? session.events : []));
+}
+
+function guardDecider(event: GuardEvent): string {
+  // none covers a local evaluation failure as well as a Cloud failure. Fail
+  // open follows only a Cloud failure, after the local rules ran.
+  if (event.outcome === 'fail_open') return 'No Cloud verdict';
+  if (event.decided_by === 'none') return 'No guard answered';
+  const ms = Math.round(Number(event.latency_ms) || 0);
+  return `${event.decided_by === 'cloud' ? 'Cloud' : 'Local'} guard · ${ms <= 0 ? '<1 ms' : `${ms} ms`}`;
+}
+
+function guardNote(event: GuardEvent): string {
+  const prompt = event.phase === 'preflight';
+  if (guardBlocked(event)) {
+    return prompt ? 'The agent was told the prompt was blocked.' : 'Not run. The agent was told the call was blocked.';
+  }
+  const notes: string[] = [];
+  if (event.outcome === 'fail_open')
+    notes.push('The Cloud guard gave no verdict and guards are set to fail open, so the call ran.');
+  const replaced = (event.redactions || []).reduce((sum, item) => sum + (Number(item?.count) || 0), 0);
+  if (replaced > 0) notes.push(`${replaced} ${replaced === 1 ? 'value' : 'values'} replaced before the call ran.`);
+  return notes.join(' ');
+}
+
+function GuardBadge({ event }: { event: GuardEvent }) {
+  const kind = guardBlocked(event)
+    ? { label: 'Blocked', tone: 'error' as const, icon: 'shield' }
+    : event.outcome === 'redact'
+      ? { label: 'Redacted', tone: 'warning' as const, icon: undefined }
+      : event.outcome === 'fail_open'
+        ? { label: 'Unchecked', tone: 'neutral' as const, icon: undefined }
+        : null;
+  if (!kind) return null;
+  const rule = event.rule_title || event.rule_id || (event.redactions || [])[0]?.rule_id || '';
+  return (
+    <span style={{ display: 'inline-flex', fontFamily: 'var(--fontFamily)' }}>
+      <Badge tone={kind.tone} icon={kind.icon} title={event.rule_id || undefined}>
+        {rule ? `${kind.label} · ${rule}` : kind.label}
+      </Badge>
+    </span>
+  );
+}
+
+function guardRank(event: GuardEvent): number {
+  if (guardBlocked(event)) return 3;
+  if (event.outcome === 'redact') return 2;
+  return event.outcome === 'fail_open' ? 1 : 0;
+}
+
+// The verdict a tool row is marked with: the most severe, the latest on a tie.
+function rowVerdict(events: GuardEvent[]): GuardEvent | undefined {
+  let marked: GuardEvent | undefined;
+  for (const event of events) {
+    if (!marked || guardRank(event) >= guardRank(marked)) marked = event;
+  }
+  return marked;
+}
+
+function guardAccent(event: GuardEvent | undefined): string {
+  if (!event) return 'transparent';
+  if (guardBlocked(event)) return 'var(--error-main)';
+  return event.outcome === 'redact' ? 'var(--warning-main)' : 'var(--border-medium)';
+}
+
 interface ToolRowProps {
   call: ToolCallRow;
   compact?: boolean;
 }
 
 function ToolRow({ call, compact = false }: ToolRowProps) {
+  const verdicts = useContext(GuardVerdicts);
+  const events = (call.id && verdicts.get(call.id)) || [];
+  const verdict = rowVerdict(events);
   const body = resultBody(call.result);
   const resolved = !!call.result;
   const lineCount = resolved ? (body ? body.split('\n').length : 0) : 0;
@@ -1481,8 +1633,8 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
           height: rowHeight,
           cursor: 'pointer',
           border: 'none',
-          borderBottom: '1px solid var(--border-weak)',
-          borderLeft: call.failed ? '2px solid var(--error-main)' : '2px solid transparent',
+          borderBottom: verdict ? 'none' : '1px solid var(--border-weak)',
+          borderLeft: `2px solid ${call.failed ? 'var(--error-main)' : guardAccent(verdict)}`,
           background: call.failed ? 'var(--tool-failed-bg)' : 'transparent',
           textAlign: 'left',
           fontFamily: 'var(--fontFamilyMonospace)',
@@ -1528,14 +1680,48 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
         </span>
         <span
           style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
             color: call.failed ? 'var(--error-text)' : 'var(--fg3)',
             fontSize: compact ? 10.5 : 11,
             whiteSpace: 'nowrap',
           }}
         >
+          {verdict && <GuardBadge event={verdict} />}
           {statusLabel}
         </span>
       </button>
+      {verdict && (
+        <div
+          style={{
+            display: 'grid',
+            gap: 4,
+            padding: compact ? '0 10px 6px 32px' : '0 12px 7px 36px',
+            borderBottom: '1px solid var(--border-weak)',
+            borderLeft: `2px solid ${call.failed ? 'var(--error-main)' : guardAccent(verdict)}`,
+            fontSize: 11.5,
+            color: 'var(--fg2)',
+          }}
+        >
+          {events.map((event, i) => {
+            const note = guardNote(event);
+            return (
+              <div
+                key={`${event.ts}|${i}`}
+                style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '2px 10px' }}
+              >
+                {/* The row header carries the only badge when there is one verdict. */}
+                {events.length > 1 && <GuardBadge event={event} />}
+                <span style={{ fontFamily: 'var(--fontFamilyMonospace)', fontSize: 11, color: 'var(--fg3)' }}>
+                  {guardDecider(event)}
+                </span>
+                {note && <span>{note}</span>}
+              </div>
+            );
+          })}
+        </div>
+      )}
       {open && (
         <div
           style={{
@@ -1825,6 +2011,7 @@ interface AgentBlockProps {
 }
 
 function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReasoning }: AgentBlockProps) {
+  const messageEnds = useMemo(() => proseMessageEnds(turn.blocks), [turn.blocks]);
   return (
     <div style={{ marginTop: 10, paddingBottom: 2 }}>
       <SpeakerLabel speaker="agent" />
@@ -1844,7 +2031,19 @@ function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReason
         </div>
       )}
       {turn.blocks.map((block, index) => {
-        if (block.kind === 'prose') return <ProseBlock key={`p${block.genId}-${index}`} text={block.text} />;
+        if (block.kind === 'prose') {
+          const copyText = messageEnds.get(index);
+          return (
+            <Fragment key={`p${block.genId}-${index}`}>
+              <ProseBlock text={block.text} />
+              {copyText != null && (
+                <div style={{ marginTop: -4, marginBottom: 12 }}>
+                  <CopyMessage text={copyText} label="Copy reply" />
+                </div>
+              )}
+            </Fragment>
+          );
+        }
         if (block.kind === 'reasoning') {
           return (
             <ReasoningBlock
@@ -1879,6 +2078,7 @@ interface TurnPagerProps {
 }
 
 function TurnPager({ turns, activeTurn, onJump }: TurnPagerProps) {
+  const toolbarH = useContext(ToolbarHeight);
   const index = Math.max(
     0,
     turns.findIndex((turn) => turn.index === activeTurn),
@@ -1899,7 +2099,7 @@ function TurnPager({ turns, activeTurn, onJump }: TurnPagerProps) {
     <div
       style={{
         position: 'sticky',
-        top: HEADER_H + 46 + 28,
+        top: HEADER_H + toolbarH + 28,
         display: 'flex',
         flexDirection: 'column',
         gap: 8,
@@ -1954,6 +2154,7 @@ interface ConversationThreadProps {
 }
 
 function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
+  const toolbarH = useContext(ToolbarHeight);
   const groups = useMemo(() => turns.flatMap((turn) => turn.blocks.filter((block) => block.kind === 'work')), [turns]);
   const [openGroups, setOpenGroups] = useState(
     () => new Set(groups.filter((group) => group.calls.length <= 40).map((group) => group.id)),
@@ -2023,7 +2224,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
         requestAnimationFrame(() => {
           const node = turnRefs.current[turn.startGenId];
           if (node) {
-            const top = window.scrollY + node.getBoundingClientRect().top - (HEADER_H + 46 + 24);
+            const top = window.scrollY + node.getBoundingClientRect().top - (HEADER_H + toolbarH + 24);
             window.scrollTo({
               top: Math.max(0, top),
               behavior: 'smooth',
@@ -2035,7 +2236,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       if (flashTimer.current) clearTimeout(flashTimer.current);
       flashTimer.current = setTimeout(() => setFlashID(null), 1400);
     },
-    [groupByGen, turnByGen],
+    [groupByGen, turnByGen, toolbarH],
   );
   useEffect(() => {
     jumpRef.current = jumpTo;
@@ -2082,7 +2283,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       for (const turn of turns) {
         const node = turnRefs.current[turn.startGenId];
         if (!node) continue;
-        if (node.getBoundingClientRect().top - (HEADER_H + 46 + 28) > 0) break;
+        if (node.getBoundingClientRect().top - (HEADER_H + toolbarH + 28) > 0) break;
         current = turn.index;
       }
       setActiveTurn(current);
@@ -2098,7 +2299,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onScroll);
     };
-  }, [turns]);
+  }, [turns, toolbarH]);
 
   const slowest = turns.reduce<TranscriptTurn | null>(
     (current, turn) => (!current || turn.durationSec > current.durationSec ? turn : current),
@@ -2572,10 +2773,68 @@ interface MetricsPanelProps {
   steps: Generation[];
   turns: TranscriptTurn[];
   metrics: TranscriptMetrics;
+  /** Guard events that match no stored tool call, such as preflight events. */
+  guardEvents: GuardEvent[];
   onJump: (id: string) => void;
 }
 
-function MetricsPanel({ conv, steps, turns, metrics, onJump }: MetricsPanelProps) {
+interface GuardsPanelProps {
+  events: GuardEvent[];
+}
+
+function GuardsPanel({ events }: GuardsPanelProps) {
+  return (
+    <PanelSection title="GUARDS" aside={`${events.length} ${events.length === 1 ? 'event' : 'events'}`}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {events.map((event, index) => {
+          const prompt = event.phase === 'preflight';
+          const names = (event.tool_calls || []).map((call) => call?.name || 'tool').join(', ');
+          const note = guardNote(event);
+          return (
+            <div
+              key={`${event.ts}:${index}`}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                padding: '8px 10px',
+                border: '1px solid var(--border-weak)',
+                borderRadius: 8,
+                background: 'var(--bg-canvas)',
+                fontSize: 11.5,
+                color: 'var(--fg2)',
+              }}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                <span
+                  style={{
+                    color: 'var(--fg1)',
+                    fontFamily: 'var(--fontFamilyMonospace)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {prompt ? 'Prompt' : names || 'tool'}
+                </span>
+                <GuardBadge event={event} />
+              </div>
+              <div style={{ fontFamily: 'var(--fontFamilyMonospace)', fontSize: 11, color: 'var(--fg3)' }}>
+                {new Date(event.ts).toLocaleDateString([], { month: 'short', day: 'numeric' })}, {formatTime(event.ts)}{' '}
+                · {guardDecider(event)}
+              </div>
+              <div style={{ color: 'var(--fg3)' }}>{prompt ? 'Prompt not recorded' : 'Input not recorded'}</div>
+              {note && <div>{note}</div>}
+            </div>
+          );
+        })}
+      </div>
+    </PanelSection>
+  );
+}
+
+function MetricsPanel({ conv, steps, turns, metrics, guardEvents, onJump }: MetricsPanelProps) {
+  const toolbarH = useContext(ToolbarHeight);
   const maxToolCount = metrics.toolHistogram.reduce((max, item) => Math.max(max, item.count), 0) || 1;
   const host = agentHosts(conv.agents)[0] || '';
   const stats = [
@@ -2600,9 +2859,9 @@ function MetricsPanel({ conv, steps, turns, metrics, onJump }: MetricsPanelProps
         width: 320,
         flex: 'none',
         position: 'sticky',
-        top: HEADER_H + 46,
+        top: HEADER_H + toolbarH,
         alignSelf: 'flex-start',
-        maxHeight: `calc(100vh - ${HEADER_H + 46}px)`,
+        maxHeight: `calc(100vh - ${HEADER_H + toolbarH}px)`,
         overflow: 'auto',
         borderLeft: '1px solid var(--border-weak)',
         background: 'var(--bg-primary)',
@@ -2665,6 +2924,7 @@ function MetricsPanel({ conv, steps, turns, metrics, onJump }: MetricsPanelProps
       )}
       <TimelinePanel turns={turns} metrics={metrics} onJump={onJump} />
       <WorthALook steps={steps} turns={turns} metrics={metrics} onJump={onJump} />
+      {guardEvents.length > 0 && <GuardsPanel events={guardEvents} />}
       <PanelSection title="TOOLS USED">
         {metrics.toolHistogram.length === 0 ? (
           <div style={{ color: 'var(--fg3)', fontSize: 11.5 }}>No tools recorded.</div>
@@ -2750,8 +3010,73 @@ interface TraceDetailViewProps {
 export function TraceDetailView({ conv, detail, loading, error, backHref, backLabel, onBack }: TraceDetailViewProps) {
   const steps = useMemo(() => (detail ? detail.generations : []), [detail]);
   const turns = useMemo(() => buildTranscript(steps), [steps]);
+  // The list row can belong to a newer selection than the loaded detail for
+  // one render, and only matching detail may supply a command.
+  const resume = detail && detail.id === conv.id ? detail.resume : undefined;
+  const exportReady = !!detail && detail.id === conv.id && !loading && !error;
+  const command = resumeCommand(resume);
+  const resumeNoteId = useId();
+  const resumeUnavailable =
+    resume && command == null
+      ? resumeUnavailableMessage(resume.status === 'unavailable' ? resume.reason : 'invalid_workspace')
+      : null;
   const metrics = useMemo(() => buildTranscriptMetrics(steps, turns), [steps, turns]);
   const jumpRef = useRef<(id: string) => void>(() => {});
+  const genCount = steps.length;
+  const guardSince = useMemo(() => guardEventsSince(steps), [steps]);
+  const [guardFetch, setGuardFetch] = useState<{ id: string; events: GuardEvent[] }>({ id: '', events: [] });
+  useEffect(() => {
+    const id = conv.id;
+    if (genCount === 0) {
+      setGuardFetch({ id, events: [] });
+      return;
+    }
+    const controller = new AbortController();
+    const params = new URLSearchParams({ conversation_id: id });
+    if (guardSince) params.set('since', guardSince);
+    fetch(`/api/v1/guards/events?${params}`, { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((body: Partial<GuardEventsResponse> | null) => setGuardFetch({ id, events: guardEventsFrom(body) }))
+      .catch(() => {
+        if (!controller.signal.aborted) setGuardFetch({ id, events: [] });
+      });
+    return () => controller.abort();
+  }, [conv.id, genCount, guardSince]);
+  const guards = useMemo(() => {
+    const events = guardFetch.id === conv.id ? guardFetch.events : [];
+    const calls = toolCallsById(detail);
+    const byCall = new Map<string, GuardEvent[]>();
+    const unmatched: GuardEvent[] = [];
+    let blocked = 0;
+    let redacted = 0;
+    for (const event of events) {
+      if (!event) continue;
+      if (guardBlocked(event)) blocked++;
+      else if (event.outcome === 'redact') redacted++;
+      let matched = false;
+      if (event.phase !== 'preflight') {
+        for (const call of event.tool_calls || []) {
+          if (call?.id && calls.has(call.id)) {
+            const list = byCall.get(call.id);
+            if (!list) byCall.set(call.id, [event]);
+            else if (!list.includes(event)) list.push(event);
+            matched = true;
+          }
+        }
+      }
+      if (!matched) unmatched.push(event);
+    }
+    return { byCall, unmatched, blocked, redacted };
+  }, [guardFetch, conv.id, detail]);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [toolbarH, setToolbarH] = useState(TOOLBAR_H);
+  useEffect(() => {
+    const node = toolbarRef.current;
+    if (!node || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => setToolbarH(node.offsetHeight || TOOLBAR_H));
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   const wallSec =
     metrics.wallMs > 0 ? metrics.wallMs / 1000 : durationBetweenSeconds(conv.started_at, conv.last_activity);
   const buttonStyle: CSSProperties = {
@@ -2771,131 +3096,171 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
     whiteSpace: 'nowrap',
   };
   const onExport = () => {
-    const blob = new Blob([JSON.stringify({ ...conv, generations: steps }, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${conv.id}.json`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadFile(JSON.stringify({ ...conv, generations: steps }, null, 2), `${conv.id}.json`, 'application/json');
   };
   return (
-    <div
-      style={{
-        display: 'flex',
-        flexDirection: 'column',
-        flex: 1,
-        minHeight: 0,
-        background: 'var(--bg-canvas)',
-      }}
-    >
+    <ToolbarHeight.Provider value={toolbarH}>
       <div
         style={{
           display: 'flex',
-          alignItems: 'center',
-          gap: 10,
-          height: 46,
-          padding: '0 16px',
-          borderBottom: '1px solid var(--border-weak)',
-          background: 'var(--bg-primary)',
-          position: 'sticky',
-          top: HEADER_H,
-          zIndex: 4,
-          minWidth: 0,
+          flexDirection: 'column',
+          flex: 1,
+          minHeight: 0,
+          background: 'var(--bg-canvas)',
         }}
       >
-        <a
-          href={backHref}
-          aria-label={`Back to ${backLabel}`}
-          onClick={(event) => {
-            if (!isPlainLeftClick(event)) return;
-            event.preventDefault();
-            onBack();
-          }}
+        <div
+          ref={toolbarRef}
           style={{
-            fontSize: 13,
-            color: 'var(--fg2)',
-            textDecoration: 'none',
-            whiteSpace: 'nowrap',
-            flexShrink: 0,
-            cursor: 'pointer',
-          }}
-          onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg-max)')}
-          onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg2)')}
-        >
-          {backLabel}
-        </a>
-        <Icon name="cright" size={11} style={{ color: 'var(--fg3)', flexShrink: 0 }} />
-        <span
-          style={{
-            fontFamily: 'var(--fontFamilyMonospace)',
-            fontSize: 13,
-            color: 'var(--fg-max)',
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            rowGap: 8,
+            columnGap: 10,
+            minHeight: TOOLBAR_H,
+            boxSizing: 'border-box',
+            padding: '8px 16px',
+            borderBottom: '1px solid var(--border-weak)',
+            background: 'var(--bg-primary)',
+            position: 'sticky',
+            top: HEADER_H,
+            zIndex: 4,
             minWidth: 0,
           }}
         >
-          {conv.title || conv.id}
-        </span>
-        {(conv.models || []).map((model) => (
-          <ModelPill key={model} name={model} />
-        ))}
-        <span
-          style={{
-            fontSize: 12,
-            color: 'var(--fg3)',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          {turns.length} {turns.length === 1 ? 'turn' : 'turns'} · {formatDuration(wallSec)}
-        </span>
-        <span style={{ flex: 1 }} />
-        <button
-          type="button"
-          title="Download trace as JSON"
-          onClick={onExport}
-          style={buttonStyle}
-          onMouseEnter={(event) => (event.currentTarget.style.background = 'var(--action-hover)')}
-          onMouseLeave={(event) => (event.currentTarget.style.background = 'transparent')}
-        >
-          <Icon name="download" size={12} />
-          Export JSON
-        </button>
-      </div>
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 0 }}>
-        <main style={{ flex: 1, minWidth: 0, padding: '28px 32px 96px' }}>
-          {error && (
-            <Notice kind="error" title="Failed to load session">
-              {error}
-            </Notice>
-          )}
-          {!error && loading && (
-            <div
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              flex: '1 1 240px',
+              minWidth: 0,
+              overflow: 'hidden',
+            }}
+          >
+            <a
+              href={backHref}
+              aria-label={`Back to ${backLabel}`}
+              onClick={(event) => {
+                if (!isPlainLeftClick(event)) return;
+                event.preventDefault();
+                onBack();
+              }}
               style={{
-                color: 'var(--fg3)',
+                fontSize: 13,
+                color: 'var(--fg2)',
+                textDecoration: 'none',
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
+                cursor: 'pointer',
+              }}
+              onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg-max)')}
+              onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg2)')}
+            >
+              {backLabel}
+            </a>
+            <Icon name="cright" size={11} style={{ color: 'var(--fg3)', flexShrink: 0 }} />
+            <span
+              style={{
                 fontFamily: 'var(--fontFamilyMonospace)',
-                fontSize: 12,
+                fontSize: 13,
+                color: 'var(--fg-max)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                minWidth: 0,
               }}
             >
-              Loading…
-            </div>
-          )}
-          {!error && !loading && detail && <ConversationThread turns={turns} jumpRef={jumpRef} />}
-        </main>
-        {!error && !loading && detail && (
-          <MetricsPanel
-            conv={conv}
-            steps={steps}
-            turns={turns}
-            metrics={metrics}
-            onJump={(id) => jumpRef.current(id)}
-          />
+              {conv.title || conv.id}
+            </span>
+            {(conv.models || []).map((model) => (
+              <ModelPill key={model} name={model} />
+            ))}
+            {guards.blocked > 0 && (
+              <Badge tone="error" icon="shield">
+                {`${guards.blocked} blocked`}
+              </Badge>
+            )}
+            {guards.redacted > 0 && <Badge tone="warning">{`${guards.redacted} redacted`}</Badge>}
+            <span
+              style={{
+                fontSize: 12,
+                color: 'var(--fg3)',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {turns.length} {turns.length === 1 ? 'turn' : 'turns'} · {formatDuration(wallSec)}
+            </span>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginLeft: 'auto', justifyContent: 'flex-end' }}>
+            {resume && (
+              <ResumeAction
+                conversationId={conv.id}
+                agent={resume.status === 'ready' ? resume.agent : null}
+                command={command}
+                describedBy={resumeUnavailable ? resumeNoteId : undefined}
+                buttonStyle={buttonStyle}
+              />
+            )}
+            <ExportAction
+              conversationId={conv.id}
+              detail={exportReady ? detail : null}
+              ready={exportReady}
+              onDownloadJSON={onExport}
+              buttonStyle={buttonStyle}
+            />
+          </div>
+        </div>
+        {resumeUnavailable && (
+          <div
+            id={resumeNoteId}
+            style={{
+              padding: '6px 16px',
+              borderBottom: '1px solid var(--border-weak)',
+              background: 'var(--bg-primary)',
+              color: 'var(--fg2)',
+              fontSize: 12,
+            }}
+          >
+            {resumeUnavailable}
+          </div>
         )}
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 0 }}>
+          <main style={{ flex: 1, minWidth: 0, padding: '28px 32px 96px' }}>
+            {error && (
+              <Notice kind="error" title="Failed to load session">
+                {error}
+              </Notice>
+            )}
+            {!error && loading && (
+              <div
+                style={{
+                  color: 'var(--fg3)',
+                  fontFamily: 'var(--fontFamilyMonospace)',
+                  fontSize: 12,
+                }}
+              >
+                Loading…
+              </div>
+            )}
+            {!error && !loading && detail && (
+              <GuardVerdicts.Provider value={guards.byCall}>
+                <ConversationThread turns={turns} jumpRef={jumpRef} />
+              </GuardVerdicts.Provider>
+            )}
+          </main>
+          {!error && !loading && detail && (
+            <MetricsPanel
+              conv={conv}
+              steps={steps}
+              turns={turns}
+              metrics={metrics}
+              guardEvents={guards.unmatched}
+              onJump={(id) => jumpRef.current(id)}
+            />
+          )}
+        </div>
       </div>
-    </div>
+    </ToolbarHeight.Provider>
   );
 }

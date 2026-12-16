@@ -1,7 +1,9 @@
 // Package gitbranch resolves git facts about a workspace root — the checked
 // out branch and the repository it belongs to — without shelling out to
 // `git`. Shared across the codex, copilot, and cursor mappers so non-cursor
-// agents don't import a cursor-scoped package.
+// agents don't import a cursor-scoped package. PushedRefs and
+// ParsePushOutput report the branches an agent's shell command pushed, in
+// whichever checkout it ran.
 package gitbranch
 
 import (

@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "forbidden_attributes": [
+    "gen_ai.provider.name",
+    "gen_ai.request.model",
+    "gen_ai.response.model",
+    "agento11y.generation.id",
+    "agento11y.conversation.title",
+    "user.id",
+    "gen_ai.input.messages",
+    "gen_ai.output.messages",
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.output_tokens"
+  ],
+  "cases": [
+    {
+      "id": "identified",
+      "start": {"agent_name": "GDPAgent", "agent_version": "1.2.0", "conversation_id": "conv-1"},
+      "span_name": "invoke_agent GDPAgent",
+      "status": "OK",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_agent",
+        "agento11y.record": "true",
+        "gen_ai.agent.name": "GDPAgent",
+        "gen_ai.agent.version": "1.2.0",
+        "gen_ai.conversation.id": "conv-1"
+      }
+    },
+    {
+      "id": "trimmed",
+      "start": {"agent_name": "  planner  ", "agent_version": " ", "conversation_id": "\t"},
+      "span_name": "invoke_agent planner",
+      "status": "OK",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_agent",
+        "agento11y.record": "true",
+        "gen_ai.agent.name": "planner"
+      }
+    },
+    {
+      "id": "anonymous",
+      "start": {},
+      "span_name": "invoke_agent",
+      "status": "OK",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_agent",
+        "agento11y.record": "true"
+      }
+    },
+    {
+      "id": "failed",
+      "start": {"agent_name": "planner", "conversation_id": "conv-2"},
+      "error": "the agent gave up: secret customer text",
+      "span_name": "invoke_agent planner",
+      "status": "ERROR",
+      "status_description": "sdk_error",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_agent",
+        "agento11y.record": "true",
+        "gen_ai.agent.name": "planner",
+        "gen_ai.conversation.id": "conv-2",
+        "error.type": "agent_run_error",
+        "error.category": "sdk_error"
+      }
+    },
+    {
+      "id": "paused",
+      "start": {"agent_name": "planner", "conversation_id": "conv-3"},
+      "paused_seconds": 12.5,
+      "span_name": "invoke_agent planner",
+      "status": "OK",
+      "attributes": {
+        "gen_ai.operation.name": "invoke_agent",
+        "agento11y.record": "true",
+        "gen_ai.agent.name": "planner",
+        "gen_ai.conversation.id": "conv-3",
+        "agento11y.agent_run.paused_duration": "12.5"
+      }
+    }
+  ]
+}

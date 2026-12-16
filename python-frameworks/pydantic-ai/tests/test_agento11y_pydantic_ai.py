@@ -19,6 +19,7 @@ from agento11y import (
     MessageRole,
     Part,
     PartKind,
+    TokenInputSemantics,
     ToolCall,
     ToolResult,
 )
@@ -336,6 +337,7 @@ def test_agento11y_pydantic_ai_capability_wrap_model_request() -> None:
         assert generation.usage.cache_read_input_tokens == 3
         assert generation.usage.cache_write_input_tokens == 2
         assert generation.usage.total_tokens == 15
+        assert generation.usage.input_semantics == TokenInputSemantics.INCLUSIVE
     finally:
         client.shutdown()
 
@@ -460,7 +462,7 @@ def test_agento11y_pydantic_ai_capability_wrap_run_chain_spans() -> None:
     assert len(capture.ends) == 1
     start_kwargs = capture.starts[0]["kwargs"]
     assert start_kwargs["run_type"] == "agent"
-    # A run of an agent without a name is recorded under its model's.
+    # The run context has no agent, so the run is recorded under its model's name.
     assert start_kwargs["run_name"] == "gpt-5"
 
 
@@ -1125,7 +1127,6 @@ def test_agento11y_pydantic_ai_agent_run_survives_a_response_that_cannot_be_reco
     assert [record.getMessage() for record in caplog.records] == ["agento11y: model response not recorded"]
 
 
-# Pydantic AI 2.x has a field for reasoning tokens; 1.x model classes leave the count in `details`.
 _REASONING_USAGE: list[dict[str, Any]] = (
     [{"output_reasoning_tokens": 7}]
     if "output_reasoning_tokens" in RequestUsage.__dataclass_fields__

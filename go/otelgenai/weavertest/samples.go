@@ -1,6 +1,7 @@
 package weavertest
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -118,10 +119,31 @@ func SampleFromSpan(span *tracepb.Span) (Sample, error) {
 	}}, nil
 }
 
+// structuredAttributes are the content attributes the GenAI registry types as
+// `any`. Their values may hold kvlists. It must match
+// _genai_content_schema_keys in policies/genai_content_validation.rego.
+var structuredAttributes = map[string]bool{
+	"gen_ai.input.messages":      true,
+	"gen_ai.output.messages":     true,
+	"gen_ai.system_instructions": true,
+	"gen_ai.tool.definitions":    true,
+	"gen_ai.retrieval.documents": true,
+	"gen_ai.prompt.variables":    true,
+	"gen_ai.tool.call.arguments": true,
+	"gen_ai.tool.call.result":    true,
+	"gen_ai.memory.records":      true,
+}
+
 func sampleAttributes(attrs []*commonpb.KeyValue) ([]SampleAttribute, error) {
 	out := make([]SampleAttribute, 0, len(attrs))
 	for _, attr := range attrs {
-		value, err := encodeAnyValue(attr.GetValue())
+		if attr.GetValue().GetValue() == nil {
+			// Weaver types a JSON null as None and reports nothing about it,
+			// so encoding one would record the attribute as conformant.
+			return nil, fmt.Errorf("attribute %q: attribute has no value", attr.GetKey())
+		}
+		encoder := valueEncoder{structured: structuredAttributes[attr.GetKey()]}
+		value, err := encoder.encode(attr.GetValue(), "")
 		if err != nil {
 			return nil, fmt.Errorf("attribute %q: %w", attr.GetKey(), err)
 		}
@@ -130,15 +152,24 @@ func sampleAttributes(attrs []*commonpb.KeyValue) ([]SampleAttribute, error) {
 	return out, nil
 }
 
-// encodeAnyValue renders an OTLP value as the JSON Weaver types it from.
-func encodeAnyValue(value *commonpb.AnyValue) (json.RawMessage, error) {
+// valueEncoder renders an OTLP value as the JSON Weaver types it from.
+// Weaver infers no type for a JSON object, so it reports no type_mismatch
+// for one. Only a structured content attribute may hold a kvlist, and the
+// content policy checks it against the registry's JSON schema.
+type valueEncoder struct {
+	structured bool
+}
+
+// encode writes value. path locates a nested value in an error, for example
+// [0].parts[2].
+func (e valueEncoder) encode(value *commonpb.AnyValue, path string) (json.RawMessage, error) {
 	switch v := value.GetValue().(type) {
 	case nil:
-		// An attribute with no value at all. Weaver types a JSON null as
-		// None and reports nothing about it, so encoding one would record
-		// the attribute as conformant. Fail instead, for the same reason
-		// the kvlist branch below does.
-		return nil, fmt.Errorf("attribute has no value")
+		// The content schemas allow null for many properties.
+		if e.structured {
+			return json.RawMessage("null"), nil
+		}
+		return nil, atPath(path, fmt.Errorf("value is empty"))
 	case *commonpb.AnyValue_StringValue:
 		return json.Marshal(v.StringValue)
 	case *commonpb.AnyValue_BoolValue:
@@ -146,13 +177,14 @@ func encodeAnyValue(value *commonpb.AnyValue) (json.RawMessage, error) {
 	case *commonpb.AnyValue_IntValue:
 		return json.RawMessage(strconv.FormatInt(v.IntValue, 10)), nil
 	case *commonpb.AnyValue_DoubleValue:
-		return encodeDouble(v.DoubleValue)
+		encoded, err := encodeDouble(v.DoubleValue)
+		return encoded, atPath(path, err)
 	case *commonpb.AnyValue_BytesValue:
 		return json.Marshal(base64.StdEncoding.EncodeToString(v.BytesValue))
 	case *commonpb.AnyValue_ArrayValue:
 		items := make([]json.RawMessage, 0, len(v.ArrayValue.GetValues()))
-		for _, item := range v.ArrayValue.GetValues() {
-			encoded, err := encodeAnyValue(item)
+		for index, item := range v.ArrayValue.GetValues() {
+			encoded, err := e.encode(item, fmt.Sprintf("%s[%d]", path, index))
 			if err != nil {
 				return nil, err
 			}
@@ -160,13 +192,54 @@ func encodeAnyValue(value *commonpb.AnyValue) (json.RawMessage, error) {
 		}
 		return json.Marshal(items)
 	case *commonpb.AnyValue_KvlistValue:
-		// OTLP allows map values. The GenAI registry defines no map attributes,
-		// and Weaver's sample schema cannot represent map values. Return an error
-		// rather than omit the attribute from the verdict.
-		return nil, fmt.Errorf("kvlist attribute values are not supported by the Weaver sample schema")
+		if !e.structured {
+			return nil, atPath(path, fmt.Errorf("kvlist values are supported only for structured content attributes"))
+		}
+		return e.encodeKvlist(v.KvlistValue, path)
 	default:
-		return nil, fmt.Errorf("unknown OTLP value type %T", v)
+		return nil, atPath(path, fmt.Errorf("unknown OTLP value type %T", v))
 	}
+}
+
+// encodeKvlist writes a JSON object in the kvlist's key order. OTLP allows a
+// repeated key, which JSON cannot hold without dropping one of the values.
+func (e valueEncoder) encodeKvlist(kvlist *commonpb.KeyValueList, path string) (json.RawMessage, error) {
+	seen := make(map[string]bool, len(kvlist.GetValues()))
+	var out bytes.Buffer
+	out.WriteByte('{')
+	for index, pair := range kvlist.GetValues() {
+		if seen[pair.GetKey()] {
+			return nil, atPath(path, fmt.Errorf("duplicate kvlist key %q", pair.GetKey()))
+		}
+		seen[pair.GetKey()] = true
+		key, err := json.Marshal(pair.GetKey())
+		if err != nil {
+			return nil, err
+		}
+		child := pair.GetKey()
+		if path != "" {
+			child = path + "." + child
+		}
+		value, err := e.encode(pair.GetValue(), child)
+		if err != nil {
+			return nil, err
+		}
+		if index > 0 {
+			out.WriteByte(',')
+		}
+		out.Write(key)
+		out.WriteByte(':')
+		out.Write(value)
+	}
+	out.WriteByte('}')
+	return out.Bytes(), nil
+}
+
+func atPath(path string, err error) error {
+	if err == nil || path == "" {
+		return err
+	}
+	return fmt.Errorf("at %s: %w", path, err)
 }
 
 // encodeDouble always writes a fractional part. Weaver infers the type from

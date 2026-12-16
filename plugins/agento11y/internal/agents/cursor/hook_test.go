@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -79,6 +80,12 @@ func TestHookDispatch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			// Keep the hook off the developer's own app state, which holds the
+			// signed-in account email.
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+			t.Setenv("AppData", filepath.Join(home, "AppData", "Roaming"))
 			t.Setenv("SIGIL_GUARDS_ENABLED", "")
 			t.Setenv("SIGIL_GUARDS_FAIL_OPEN", "")
 			t.Setenv("SIGIL_GUARDS_TIMEOUT_MS", "")

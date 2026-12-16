@@ -47,6 +47,9 @@ class OpenAiConformanceTest {
             Generation generation = singleDebugGeneration(client);
             assertThat(generation.getMode()).isEqualTo(GenerationMode.SYNC);
             assertThat(generation.getModel().getProvider()).isEqualTo("openai");
+            assertThat(generation.getUsage().getInputTokens()).isEqualTo(120L);
+            assertThat(generation.getUsage().getCacheReadInputTokens()).isEqualTo(8L);
+            assertThat(generation.getUsage().getCacheWriteInputTokens()).isEqualTo(16L);
             assertThat(generation.getArtifacts()).isEmpty();
         }
     }
@@ -63,6 +66,8 @@ class OpenAiConformanceTest {
             Generation generation = singleDebugGeneration(client);
             assertThat(generation.getMode()).isEqualTo(GenerationMode.STREAM);
             assertThat(generation.getStopReason()).isEqualTo("tool_calls");
+            assertThat(generation.getUsage().getCacheReadInputTokens()).isEqualTo(3L);
+            assertThat(generation.getUsage().getCacheWriteInputTokens()).isEqualTo(6L);
             assertThat(generation.getOutput()).isNotEmpty();
             assertThat(generation.getArtifacts()).hasSizeGreaterThanOrEqualTo(2);
             assertThat(generation.getArtifacts().stream().anyMatch(artifact -> "PROVIDER_EVENT".equals(artifact.getKind().name())))
@@ -86,6 +91,7 @@ class OpenAiConformanceTest {
             assertThat(generation.getStopReason()).isEqualTo("stop");
             assertThat(generation.getUsage().getTotalTokens()).isEqualTo(100L);
             assertThat(generation.getUsage().getCacheReadInputTokens()).isEqualTo(2L);
+            assertThat(generation.getUsage().getCacheWriteInputTokens()).isEqualTo(4L);
             assertThat(generation.getUsage().getReasoningTokens()).isEqualTo(3L);
             assertThat(generation.getArtifacts()).isEmpty();
         }
@@ -103,6 +109,8 @@ class OpenAiConformanceTest {
             Generation generation = singleDebugGeneration(client);
             assertThat(generation.getMode()).isEqualTo(GenerationMode.STREAM);
             assertThat(generation.getStopReason()).isEqualTo("stop");
+            assertThat(generation.getUsage().getCacheReadInputTokens()).isEqualTo(10L);
+            assertThat(generation.getUsage().getCacheWriteInputTokens()).isEqualTo(12L);
             assertThat(generation.getArtifacts()).hasSizeGreaterThanOrEqualTo(2);
             assertThat(generation.getArtifacts().stream().anyMatch(artifact -> "PROVIDER_EVENT".equals(artifact.getKind().name())))
                     .isTrue();
@@ -160,6 +168,7 @@ class OpenAiConformanceTest {
             assertThat(chatGeneration.getResponseModel()).isEqualTo("gpt-5");
             assertThat(chatGeneration.getOutput()).isEmpty();
             assertThat(chatGeneration.getStopReason()).isEmpty();
+            assertThat(chatGeneration.getUsage().getCacheWriteInputTokens()).isZero();
         }
 
         try (Agento11yClient client = newClient(new CapturingExporter(), 1)) {
@@ -303,7 +312,7 @@ class OpenAiConformanceTest {
                     "prompt_tokens": 120,
                     "completion_tokens": 42,
                     "total_tokens": 162,
-                    "prompt_tokens_details": {"cached_tokens": 8},
+                    "prompt_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 16},
                     "completion_tokens_details": {"reasoning_tokens": 5}
                   }
                 }
@@ -370,7 +379,8 @@ class OpenAiConformanceTest {
                   "usage": {
                     "prompt_tokens": 20,
                     "completion_tokens": 5,
-                    "total_tokens": 25
+                    "total_tokens": 25,
+                    "prompt_tokens_details": {"cached_tokens": 3, "cache_write_tokens": 6}
                   }
                 }
                 """,
@@ -456,7 +466,7 @@ class OpenAiConformanceTest {
                     "input_tokens": 80,
                     "output_tokens": 20,
                     "total_tokens": 100,
-                    "input_tokens_details": {"cached_tokens": 2},
+                    "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 4},
                     "output_tokens_details": {"reasoning_tokens": 3}
                   }
                 }
@@ -498,7 +508,8 @@ class OpenAiConformanceTest {
                     "usage": {
                       "input_tokens": 42,
                       "output_tokens": 14,
-                      "total_tokens": 56
+                      "total_tokens": 56,
+                      "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 12}
                     }
                   }
                 }

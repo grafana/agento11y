@@ -146,6 +146,8 @@ Enable only for debugging:
 OpenAI usage details map into normalized token usage fields:
 
 - Chat Completions: `prompt_tokens_details.cached_tokens` -> `usage.cacheReadInputTokens`
+- Chat Completions: `prompt_tokens_details.cache_write_tokens` -> `usage.cacheWriteInputTokens`
 - Chat Completions: `completion_tokens_details.reasoning_tokens` -> `usage.reasoningTokens`
 - Responses: `input_tokens_details.cached_tokens` -> `usage.cacheReadInputTokens`
+- Responses: `input_tokens_details.cache_write_tokens` -> `usage.cacheWriteInputTokens`
 - Responses: `output_tokens_details.reasoning_tokens` -> `usage.reasoningTokens`

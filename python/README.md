@@ -376,6 +376,36 @@ with client.start_streaming_generation(
     rec.set_result(output=[assistant_text_message("partial stream summary")])
 ```
 
+## Decision Spans (experimental)
+
+Use `start_decision(...)` for a model call that answers structured questions: a predicate, a choice, or a score. Decisions emit OTel spans and SDK metrics only. They need `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true`, and the Agent Observability backend must support decision spans before you send them to Grafana Cloud. See [Decisions](../docs/concepts/decisions.md).
+
+```python
+from agento11y import DecisionEnd, DecisionQuestion, DecisionResult, DecisionStart
+
+start = DecisionStart(
+    name="agent.followup_gate",
+    provider="example-decider",
+    model="decider-1",
+    questions=[DecisionQuestion.choice("verdict", ["now", "later", "never"])],
+)
+with client.start_decision(start) as rec:
+    rec.set_result(DecisionEnd(results=[DecisionResult.choice("verdict", "later", probability=0.71)]))
+```
+
+## Agent Runs
+
+Wrap each agent run (the model calls and tool executions for one input) in an `invoke_agent` span. Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it.
+
+```python
+from agento11y import AgentRunStart
+
+with client.start_agent_run(AgentRunStart(agent_name="support-agent", conversation_id=conversation_id)):
+    ...  # generations and tool executions started here are children of the run
+```
+
+If the run waits for a person, such as for an approval, record the wait with `rec.set_paused_duration(d)`; Agent Observability then also reports the run without the wait. An exception raised in the block marks the run failed. See [agent runs](../docs/concepts/agent-runs.md).
+
 ## Embedding Observability
 
 Use `start_embedding(...)` for embedding API calls. Embedding recording emits OTel spans and SDK metrics only, and does not enqueue generation exports.
@@ -785,7 +815,7 @@ client = Client(cfg)
 - Always call `shutdown()` during process teardown to avoid dropped telemetry.
 - `recorder.set_call_error(exc)` marks provider-call failures on the generation payload and span status.
 - `recorder.err()` is for local SDK runtime errors only (validation, queue full, payload too large, shutdown).
-- `recorder.discard()` ends a generation or tool recorder without recording it: nothing is exported and no metric is recorded. Use it instead of `end()` for a call that turned out not to happen, such as a model request a framework skipped.
+- `recorder.discard()` ends a generation or tool recorder's span with OK status and records nothing else: no generation, tool arguments, tool result or metric. The span is still exported, and with OTel generation export a generation span carries `agento11y.record=false`. Use it instead of `end()` for a call that turned out not to happen, such as a model request a framework skipped.
 
 ## SDK metrics
 
@@ -1170,6 +1200,7 @@ Core client and lifecycle:
 - `Client.start_generation(...)`
 - `Client.start_streaming_generation(...)`
 - `Client.start_tool_execution(...)`
+- `Client.start_decision(...)`, `Client.record_decision_outcome(...)`, `decision_link(...)` (experimental)
 - `Client.flush()`
 - `Client.shutdown()`
 

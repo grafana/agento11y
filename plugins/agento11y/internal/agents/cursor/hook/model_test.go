@@ -187,7 +187,7 @@ func TestAfterAgentThought(t *testing.T) {
 			if tc.seed != nil {
 				tc.seed(t, logger)
 			}
-			AfterAgentThought(tc.payload, logger)
+			AfterAgentThought(tc.payload, config.Config{}, logger)
 			tc.verify(t, &logBuf)
 		})
 	}

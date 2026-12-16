@@ -12,6 +12,8 @@
   <ItemGroup>
     <ProjectReference Include="../Grafana.Agento11y/Grafana.Agento11y.csproj" />
     <PackageReference Include="Anthropic" />
+    <!-- Pin the transitive System.Text.Json from the provider SDK to the patched version. -->
+    <PackageReference Include="System.Text.Json" />
   </ItemGroup>
 
   <ItemGroup>

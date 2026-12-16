@@ -2,6 +2,7 @@ package local
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -44,9 +45,9 @@ func TestSkillsToolsMetricsReconcilesBeforeSelectingSkills(t *testing.T) {
 	})
 	require.NoError(t, err)
 	opts := ToolAnalyticsOptions{Since: lower, Before: upper, Interval: 5 * time.Minute}
-	got, err := storage.SkillsToolsMetrics(opts)
+	got, err := storage.SkillsToolsMetrics(context.Background(), opts)
 	require.NoError(t, err)
-	tools, err := storage.ToolAnalytics(opts)
+	tools, err := storage.ToolAnalytics(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Equal(t, tools, got.Tools)
 	assert.Equal(t, ToolAnalyticsTotals{Calls: 11, Failures: 2, Tools: 5, Sessions: 2, DurationSamples: 8}, got.Tools.Totals)
@@ -89,7 +90,7 @@ func TestSkillsToolsMetricsReconcilesBeforeSelectingSkills(t *testing.T) {
 		t.Run("workspace="+tc.workspace, func(t *testing.T) {
 			filteredOpts := opts
 			filteredOpts.Workspace = &tc.workspace
-			filtered, err := storage.SkillsToolsMetrics(filteredOpts)
+			filtered, err := storage.SkillsToolsMetrics(context.Background(), filteredOpts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.calls, filtered.Skills.Totals.Calls)
 			assert.Equal(t, tc.sessions, filtered.Skills.Totals.Sessions)
@@ -123,7 +124,7 @@ func TestSkillAnalyticsIntervalUsesRenderedExtent(t *testing.T) {
 		{name: "explicit coarse interval and partial bucket", opts: ToolAnalyticsOptions{Since: marked.Add(-time.Minute), Before: marked.Add(time.Minute), Interval: 4 * time.Hour}, skillIntervalSeconds: 14400, toolIntervalSeconds: 14400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := storage.SkillsToolsMetrics(tc.opts)
+			got, err := storage.SkillsToolsMetrics(context.Background(), tc.opts)
 			require.NoError(t, err)
 			params := url.Values{}
 			if !tc.opts.Since.IsZero() {
@@ -184,7 +185,7 @@ func TestSkillAnalyticsTimestampAndDurationEligibility(t *testing.T) {
 				StartedAt: tc.start, CompletedAt: tc.end,
 			}})
 			require.NoError(t, err)
-			got, err := storage.SkillsToolsMetrics(ToolAnalyticsOptions{Interval: time.Hour})
+			got, err := storage.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{Interval: time.Hour})
 			require.NoError(t, err)
 			assert.Equal(t, tc.calls, got.Skills.Totals.Calls)
 			assert.Equal(t, tc.samples, got.Skills.Totals.DurationSamples)
@@ -220,7 +221,7 @@ func TestSkillAnalyticsRedeliveryReplacesOrRemovesMarker(t *testing.T) {
 				first := skillSpan("conv-old", "span", "call", "Read", "old:Skill", at, time.Second, false)
 				_, err := storage.appendToolSpans([]toolSpanRecord{first})
 				require.NoError(t, err)
-				before, err := storage.SkillsToolsMetrics(ToolAnalyticsOptions{})
+				before, err := storage.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{})
 				require.NoError(t, err)
 				require.Equal(t, 1, before.Skills.Totals.Calls)
 				last := first
@@ -233,7 +234,7 @@ func TestSkillAnalyticsRedeliveryReplacesOrRemovesMarker(t *testing.T) {
 				restarted, err := NewStorage(storage.Dir())
 				require.NoError(t, err)
 				for _, reader := range []*Storage{storage, restarted} {
-					got, err := reader.SkillsToolsMetrics(ToolAnalyticsOptions{})
+					got, err := reader.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{})
 					require.NoError(t, err)
 					assert.Equal(t, ToolAnalyticsTotals{Calls: 2, Tools: 1, Sessions: 2, DurationSamples: 1}, got.Tools.Totals)
 					if marker != "other:Skill" {
@@ -266,7 +267,7 @@ func TestSkillsToolsMetricsIncludesMoreThanSessionPage(t *testing.T) {
 	}
 	_, err := storage.appendToolSpans(spans)
 	require.NoError(t, err)
-	got, err := storage.SkillsToolsMetrics(ToolAnalyticsOptions{Since: at, Before: at.Add(time.Hour)})
+	got, err := storage.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{Since: at, Before: at.Add(time.Hour)})
 	require.NoError(t, err)
 	assert.Equal(t, SkillAnalyticsTotals{Calls: 205, Skills: 1, Sessions: 205, DurationSamples: 205}, got.Skills.Totals)
 	assert.Equal(t, 205, got.Tools.Totals.Calls)
@@ -278,7 +279,7 @@ func TestSkillsToolsMetricsIncludesMoreThanSessionPage(t *testing.T) {
 
 func TestSkillsToolsMetricsEmptyAndReadErrors(t *testing.T) {
 	storage := newStorage(t)
-	got, err := storage.SkillsToolsMetrics(ToolAnalyticsOptions{})
+	got, err := storage.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{})
 	require.NoError(t, err)
 	encoded, err := json.Marshal(got)
 	require.NoError(t, err)
@@ -299,7 +300,7 @@ func TestSkillsToolsMetricsEmptyAndReadErrors(t *testing.T) {
 			path := filepath.Join(broken.Dir(), directory)
 			require.NoError(t, os.RemoveAll(path))
 			require.NoError(t, os.WriteFile(path, nil, 0o600))
-			_, err := broken.SkillsToolsMetrics(ToolAnalyticsOptions{})
+			_, err := broken.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{})
 			assert.Error(t, err)
 		})
 	}
@@ -321,7 +322,7 @@ func TestSkillsToolsMetricsReadsObservationsOnce(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	storage.SetLogger(log.New(&logs, "", 0))
-	got, err := storage.SkillsToolsMetrics(ToolAnalyticsOptions{})
+	got, err := storage.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 1, got.Tools.Totals.Calls)
 	assert.Equal(t, 1, got.Skills.Totals.Calls)
@@ -351,7 +352,7 @@ func TestSkillAnalyticsUsesReconciledTimestamp(t *testing.T) {
 				TraceID: "trace", SpanID: "span", ConversationID: "conv", ToolCallID: "call", ToolName: "Read", SkillName: "skill", StartedAt: tc.span,
 			}})
 			require.NoError(t, err)
-			got, err := storage.SkillsToolsMetrics(ToolAnalyticsOptions{Since: lower, Before: upper})
+			got, err := storage.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{Since: lower, Before: upper})
 			require.NoError(t, err)
 			assert.Equal(t, SkillAnalyticsTotals{Calls: tc.calls, Skills: tc.calls, Sessions: tc.calls}, got.Skills.Totals)
 			assert.Equal(t, tc.calls, sumToolBucketCalls(got.Skills.Buckets))

@@ -205,7 +205,7 @@ func TestRun_HelpIsARealCommand(t *testing.T) {
 // Non-launcher rows are hand-written, so adding a subcommand to run and
 // forgetting this list is not caught.
 func helpRows() []string {
-	rows := []string{"\n  cursor "}
+	rows := []string{"\n  grok-build "}
 	for _, name := range []string{"login", "doctor", "skills", "guards", "local", "history", "help"} {
 		rows = append(rows, "\n  "+name+" ")
 	}

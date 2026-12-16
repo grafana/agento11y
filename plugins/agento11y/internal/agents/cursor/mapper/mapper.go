@@ -1,8 +1,8 @@
 // Package mapper turns the on-disk Fragment + Session + StopPayload into a
 // agento11y Generation suitable for emission via the Go SDK. Every content
-// field it exports — conversation title, user prompt, assistant text, tool
-// arguments, tool results and the stop error — goes through internal/redact
-// first. The mapper is the only redaction boundary for the generation
+// field it exports — conversation title, user prompt, assistant text,
+// thinking, tool arguments, tool results and the stop error — goes through
+// internal/redact first. The mapper is the only redaction boundary for the generation
 // export: the emit client sets no GenerationSanitizer, so nothing downstream
 // scrubs. Tool spans take a separate path and are redacted in hook/emit.go.
 package mapper
@@ -17,6 +17,7 @@ import (
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/tags"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -27,8 +28,9 @@ var errCursorStop = errors.New("cursor_stop_error")
 
 // AgentName is the default value reported as `agent_name` on every emitted
 // generation. AGENTO11Y_AGENT_NAME overrides it per run through
-// Inputs.AgentName.
-const AgentName = "cursor"
+// Inputs.AgentName. It was "cursor" until Cursor was renamed Grok Build;
+// setting AGENTO11Y_AGENT_NAME=cursor keeps the old name.
+const AgentName = "grok-build"
 
 // StopStatus is the normalized stop reason ("completed" / "aborted" / "error").
 type StopStatus string
@@ -60,7 +62,7 @@ type Inputs struct {
 	// SkipPromptRedaction exports the user prompt without redaction. The zero
 	// value redacts; envconfig.ResolveRedactInput owns the policy.
 	SkipPromptRedaction bool
-	// AgentName overrides the exported agent identity. Blank means "cursor".
+	// AgentName overrides the exported agent identity. Blank means "grok-build".
 	AgentName string
 	// AgentVersion overrides the version the session reports when non-empty,
 	// so AGENTO11Y_AGENT_VERSION applies to Cursor as it does to the other
@@ -129,13 +131,20 @@ func MapFragment(in Inputs) Mapped {
 		// The hook payload carries no CLI-versus-IDE marker, so the product
 		// name is the entrypoint, as Codex hardcodes "codex". Background
 		// agents are already their own tag.
-		Entrypoint:        "cursor",
+		Entrypoint:        AgentName,
 		WorkspaceRoot:     workspaceRoot,
 		Cwd:               firstToolCwd(frag.Tools),
 		GitBranch:         gitbranch.Resolve(workspaceRoot),
 		IsBackgroundAgent: isBackgroundAgent,
 		ContentCapture:    in.ContentCapture,
 	})
+
+	if frag.Pushes != "" {
+		if tagMap == nil {
+			tagMap = map[string]string{}
+		}
+		tagMap[autotag.KeyPushes] = frag.Pushes
+	}
 
 	uid := resolveUserID(in.UserIDOverride, userEmail)
 
@@ -343,8 +352,8 @@ func extractCallError(stop *StopInput, red *redact.Redactor) error {
 
 // resolveUserID picks the user id for emitted generations: SIGIL_USER_ID
 // override wins, falling back to the payload's user_email. Whitespace-only
-// values are treated as unset. Cursor's payload carries user_email directly,
-// so unlike claude-code there's no ~/.claude.json fallback.
+// values are treated as unset. The session email is the payload's user_email,
+// or the app's signed-in account when a headless payload sends none.
 func resolveUserID(override, payloadEmail string) string {
 	if v := strings.TrimSpace(override); v != "" {
 		return v
@@ -391,6 +400,21 @@ func buildMessages(frag *fragment.Fragment, mode agento11y.ContentCaptureMode, r
 				agento11y.TextPart(prompt),
 			},
 		})
+	}
+
+	// Thinking blocks, in arrival order, ahead of the tool calls and text
+	// they led to. The hook stores them only in the modes that keep text.
+	if mode != agento11y.ContentCaptureModeMetadataOnly && len(frag.Thinking) > 0 {
+		var parts []agento11y.Part
+		for _, seg := range frag.Thinking {
+			if strings.TrimSpace(seg.Text) == "" {
+				continue
+			}
+			parts = append(parts, agento11y.ThinkingPart(mapperutil.BoundText(red.Thinking(seg.Text), mapperutil.MaxThinkingBytes)))
+		}
+		if len(parts) > 0 {
+			output = append(output, agento11y.Message{Role: agento11y.RoleAssistant, Parts: parts})
+		}
 	}
 
 	// Tool calls + results, interleaved per agento11y's convention:

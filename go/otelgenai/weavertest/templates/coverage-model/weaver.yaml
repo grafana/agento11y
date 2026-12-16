@@ -38,7 +38,10 @@ templates:
         tool_execution_kinds: ([.refinements.spans[]? | select(.id ==
           "gen_ai.execute_tool.load_skill.internal" or .id ==
           "gen_ai.execute_tool.read_skill_resource.internal" or .id ==
-          "gen_ai.execute_tool.command.internal")] | map({
+          "gen_ai.execute_tool.command.internal" or .id ==
+          "gen_ai.execute_tool.load_skill" or .id ==
+          "gen_ai.execute_tool.read_skill_resource" or .id ==
+          "gen_ai.execute_tool.command")] | map({
           key: .id,
           value: {type: .type, kind: .kind, attributes: attributes},
         }) | from_entries),

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agentinstall"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/opencode"
@@ -153,7 +154,7 @@ func TestRun_UnknownVerbExits2(t *testing.T) {
 func TestRun_DispatchesToMatchingAgentHook(t *testing.T) {
 	// Swap in a mock hook so we don't depend on real adapter behaviour.
 	called := map[string]int{}
-	wantAgents := []string{"claude-code", "codex", "copilot", "cursor"}
+	wantAgents := []string{"claude-code", "codex", "copilot", "grok-build"}
 
 	prev := agents
 	t.Cleanup(func() { agents = prev })
@@ -177,6 +178,15 @@ func TestRun_DispatchesToMatchingAgentHook(t *testing.T) {
 		if stderr.Len() != 0 {
 			t.Errorf("stderr non-empty for %q: %q", a, stderr.String())
 		}
+	}
+
+	// cursor is the name every hooks.json entry agento11y wrote still calls.
+	var stdout, stderr bytes.Buffer
+	withExit(t, func() {
+		run([]string{"cursor", "hook"}, strings.NewReader(`{}`), &stdout, &stderr)
+	})
+	if called["grok-build"] != 2 {
+		t.Errorf("cursor alias: grok-build called %d times, want 2", called["grok-build"])
 	}
 }
 
@@ -302,7 +312,7 @@ func TestRun_HookLocalRewritesEndpoint(t *testing.T) {
 			prev := agents
 			t.Cleanup(func() { agents = prev })
 			agents = map[string]agentHook{
-				"cursor": func(_ context.Context, _ io.Reader, _ io.Writer, _ *log.Logger) error {
+				"grok-build": func(_ context.Context, _ io.Reader, _ io.Writer, _ *log.Logger) error {
 					gotEndpoint = os.Getenv("AGENTO11Y_ENDPOINT")
 					gotCapture = os.Getenv("AGENTO11Y_CONTENT_CAPTURE_MODE")
 					return nil
@@ -358,7 +368,7 @@ func TestRun_HookLocalSkipsStartAfterFailure(t *testing.T) {
 	prev := agents
 	t.Cleanup(func() { agents = prev })
 	agents = map[string]agentHook{
-		"cursor": func(_ context.Context, _ io.Reader, _ io.Writer, _ *log.Logger) error { return nil },
+		"grok-build": func(_ context.Context, _ io.Reader, _ io.Writer, _ *log.Logger) error { return nil },
 	}
 
 	runHook := func() {
@@ -413,7 +423,7 @@ func TestRun_HookLocalUnsupportedKeepsCloudEndpoint(t *testing.T) {
 	prev := agents
 	t.Cleanup(func() { agents = prev })
 	agents = map[string]agentHook{
-		"cursor": func(_ context.Context, _ io.Reader, _ io.Writer, _ *log.Logger) error { return nil },
+		"grok-build": func(_ context.Context, _ io.Reader, _ io.Writer, _ *log.Logger) error { return nil },
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -830,7 +840,8 @@ func TestRun_CodexLauncherErrorExits1(t *testing.T) {
 	}
 }
 
-// `sigil cursor install`/`uninstall` must dispatch to the installer before
+// `sigil cursor install`/`uninstall`, and the same verbs under the
+// grok-build alias, must dispatch to the installer before
 // the generic non-`hook` verb rejection, while `sigil cursor hook` still
 // reaches the hook handler and an unknown cursor verb still exits 2. Each
 // row stubs all three seams with counters so the want* fields pin both the
@@ -851,62 +862,66 @@ func TestRun_CursorInstallDispatch(t *testing.T) {
 		{name: "install dispatches to seam", verb: "install", wantInstall: 1},
 		{name: "uninstall dispatches to seam", verb: "uninstall", wantUninstall: 1},
 		{name: "hook verb still dispatches to handler", verb: "hook", wantHook: 1},
-		{name: "unknown cursor verb exits 2", verb: "bogus", wantExit: exitPtr(2), wantStderrContains: `unknown cursor verb "bogus"`},
+		{name: "unknown verb exits 2", verb: "bogus", wantExit: exitPtr(2), wantStderrContains: `unknown {cmd} verb "bogus"`},
 		{name: "install error exits 1", verb: "install", installErr: errors.New("boom"), wantInstall: 1, wantExit: exitPtr(1), wantStderrContains: "agento11y: boom"},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			isolateDotenvHome(t)
-			// Credentials present so install does not chain the login prompt.
-			t.Setenv("SIGIL_ENDPOINT", "https://cloud.example.com")
-			t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
-			t.Setenv("SIGIL_AUTH_TOKEN", "token")
+	for _, command := range []string{"cursor", "grok-build"} {
+		for _, tc := range cases {
+			t.Run(command+"/"+tc.name, func(t *testing.T) {
+				isolateDotenvHome(t)
+				// Credentials present so install does not chain the login prompt.
+				t.Setenv("SIGIL_ENDPOINT", "https://cloud.example.com")
+				t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
+				t.Setenv("SIGIL_AUTH_TOKEN", "token")
 
-			install, uninstall, hook := 0, 0, 0
-			withStubCursorInstall(t, func(_, _ io.Writer, _ *log.Logger) error {
-				install++
-				return tc.installErr
-			})
-			withStubCursorUninstall(t, func(io.Writer, io.Writer, *log.Logger) error {
-				uninstall++
-				return nil
-			})
-			prev := agents
-			t.Cleanup(func() { agents = prev })
-			agents = map[string]agentHook{
-				"cursor": func(context.Context, io.Reader, io.Writer, *log.Logger) error {
-					hook++
+				install, uninstall, hook := 0, 0, 0
+				withStubCursorInstall(t, func(_, _ io.Writer, _ *log.Logger) error {
+					install++
+					return tc.installErr
+				})
+				withStubCursorUninstall(t, func(io.Writer, io.Writer, *log.Logger) error {
+					uninstall++
 					return nil
-				},
-			}
+				})
+				prev := agents
+				t.Cleanup(func() { agents = prev })
+				agents = map[string]agentHook{
+					"grok-build": func(context.Context, io.Reader, io.Writer, *log.Logger) error {
+						hook++
+						return nil
+					},
+				}
 
-			var stdout, stderr bytes.Buffer
-			gotExit := withExit(t, func() {
-				run([]string{"cursor", tc.verb}, strings.NewReader(`{}`), &stdout, &stderr)
+				var stdout, stderr bytes.Buffer
+				gotExit := withExit(t, func() {
+					run([]string{command, tc.verb}, strings.NewReader(`{}`), &stdout, &stderr)
+				})
+
+				switch {
+				case tc.wantExit == nil && gotExit != nil:
+					t.Fatalf("exit = %d, want no exit (stderr=%q)", *gotExit, stderr.String())
+				case tc.wantExit != nil && (gotExit == nil || *gotExit != *tc.wantExit):
+					t.Fatalf("exit = %v, want %d (stderr=%q)", gotExit, *tc.wantExit, stderr.String())
+				}
+				assert.Equal(t, tc.wantInstall, install, "install calls")
+				assert.Equal(t, tc.wantUninstall, uninstall, "uninstall calls")
+				assert.Equal(t, tc.wantHook, hook, "hook calls")
+				if tc.wantStderrContains != "" {
+					assert.Contains(t, stderr.String(), strings.ReplaceAll(tc.wantStderrContains, "{cmd}", command))
+				}
 			})
-
-			switch {
-			case tc.wantExit == nil && gotExit != nil:
-				t.Fatalf("exit = %d, want no exit (stderr=%q)", *gotExit, stderr.String())
-			case tc.wantExit != nil && (gotExit == nil || *gotExit != *tc.wantExit):
-				t.Fatalf("exit = %v, want %d (stderr=%q)", gotExit, *tc.wantExit, stderr.String())
-			}
-			assert.Equal(t, tc.wantInstall, install, "install calls")
-			assert.Equal(t, tc.wantUninstall, uninstall, "uninstall calls")
-			assert.Equal(t, tc.wantHook, hook, "hook calls")
-			if tc.wantStderrContains != "" {
-				assert.Contains(t, stderr.String(), tc.wantStderrContains)
-			}
-		})
+		}
 	}
 }
 
-// On first install (no credentials yet) the login prompt is chained, mirroring
-// the launcher auto-prompt; when credentials are present it is skipped.
+// Installation readiness follows the effective transport, not API credentials.
 func TestRun_CursorInstallLoginChain(t *testing.T) {
 	cases := []struct {
 		name                 string
+		protocol             string
+		collector            string
+		rawCollector         string
 		creds                bool
 		local                bool
 		invalidLocal         bool
@@ -924,7 +939,14 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 			wantOfferLocal:       true,
 			wantOfferLocalDaemon: true,
 		},
-		{name: "skips login when credentials present", creds: true},
+		{name: "API-only config offers default OTel setup", creds: true, loginErr: login.ErrNotInteractive, wantLoginCalls: 1, wantOfferLocal: true, wantOfferLocalDaemon: true},
+		{name: "explicit HTTP credentials ready", protocol: "http", creds: true},
+		{name: "legacy grpc compatibility ready", protocol: "grpc", creds: true},
+		{name: "none compatibility ready", protocol: "none", creds: true},
+		{name: "OTLP-only default ready", collector: "http://127.0.0.1:4318"},
+		{name: "explicit OTel ready", protocol: "otel", collector: "http://127.0.0.1:4318"},
+		{name: "shell OTEL_EXPORTER_OTLP_ENDPOINT still offers setup", rawCollector: "http://127.0.0.1:4318", loginErr: login.ErrNotInteractive, wantLoginCalls: 1, wantOfferLocal: true, wantOfferLocalDaemon: true},
+		{name: "cancelled OTel setup preserves install", creds: true, loginErr: login.ErrAborted, wantLoginCalls: 1, wantOfferLocal: true, wantOfferLocalDaemon: true, wantStderr: "setup aborted"},
 		{name: "skips login when local mode is persisted", local: true},
 		{
 			name:                 "invalid local value still offers destination",
@@ -940,7 +962,7 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 			wantLoginCalls:       1,
 			wantOfferLocal:       true,
 			wantOfferLocalDaemon: true,
-			wantStderr:           "Cursor hook now captures sessions locally",
+			wantStderr:           "Grok Build hook now captures sessions locally",
 		},
 		{
 			name:                 "local daemon result names Cloud forwarding",
@@ -955,6 +977,9 @@ func TestRun_CursorInstallLoginChain(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateDotenvHome(t)
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", tc.rawCollector)
+			t.Setenv("AGENTO11Y_PROTOCOL", tc.protocol)
+			t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", tc.collector)
 			if tc.local {
 				t.Setenv("AGENTO11Y_LOCAL", "true")
 			}
@@ -1034,7 +1059,7 @@ func TestRegisteredInstallersIncludeExistingManagedInstallers(t *testing.T) {
 	}
 	assert.Contains(t, names, "claude")
 	assert.Contains(t, names, "copilot")
-	assert.Contains(t, names, "cursor")
+	assert.Contains(t, names, "grok-build")
 	assert.Contains(t, names, "opencode")
 	assert.Contains(t, names, "pi")
 }
@@ -1194,19 +1219,19 @@ func TestRun_AgentsReconcileJSON(t *testing.T) {
 			called = append(called, "claude")
 			return true, nil
 		}},
-		{Name: "cursor", Install: func(context.Context, io.Writer, *log.Logger) (bool, error) {
-			called = append(called, "cursor")
+		{Name: "grok-build", Install: func(context.Context, io.Writer, *log.Logger) (bool, error) {
+			called = append(called, "grok-build")
 			return false, nil
 		}},
 	})
 
 	var stdout, stderr bytes.Buffer
 	gotExit := withExit(t, func() {
-		run([]string{"agents", "reconcile", "--agents", "cursor,claude", "--json"}, strings.NewReader(""), &stdout, &stderr)
+		run([]string{"agents", "reconcile", "--agents", "grok-build,claude", "--json"}, strings.NewReader(""), &stdout, &stderr)
 	})
 	require.Nil(t, gotExit, "stderr=%q", stderr.String())
 	require.Empty(t, stderr.String())
-	assert.Equal(t, []string{"cursor", "claude"}, called)
+	assert.Equal(t, []string{"grok-build", "claude"}, called)
 
 	var result agentReconcileReport
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &result), "stdout=%q", stdout.String())
@@ -1215,10 +1240,39 @@ func TestRun_AgentsReconcileJSON(t *testing.T) {
 		Status:        "converged",
 		Agento11y:     reconcileBinary{Version: "v0.0.1-test"},
 		Agents: []agentInstallResult{
-			{Agent: "cursor", Status: "already_installed"},
+			{Agent: "grok-build", Status: "already_installed"},
 			{Agent: "claude", Status: "installed"},
 		},
 	}, result)
+}
+
+// cursor names the grok-build installer, and naming it twice under both names
+// is a repeat.
+func TestRun_AgentsReconcileCursorAlias(t *testing.T) {
+	called := make([]string, 0, 1)
+	withStubRegisteredInstallers(t, []agentinstall.Spec{
+		{Name: "grok-build", Install: func(context.Context, io.Writer, *log.Logger) (bool, error) {
+			called = append(called, "grok-build")
+			return true, nil
+		}},
+	})
+
+	var stdout, stderr bytes.Buffer
+	gotExit := withExit(t, func() {
+		run([]string{"agents", "reconcile", "--agents", "cursor", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	})
+	require.Nil(t, gotExit, "stderr=%q", stderr.String())
+	assert.Equal(t, []string{"grok-build"}, called)
+	assert.Contains(t, stdout.String(), `"agent":"grok-build"`)
+
+	stdout.Reset()
+	stderr.Reset()
+	gotExit = withExit(t, func() {
+		run([]string{"agents", "reconcile", "--agents", "grok-build,cursor", "--json"}, strings.NewReader(""), &stdout, &stderr)
+	})
+	require.NotNil(t, gotExit)
+	assert.Equal(t, 2, *gotExit)
+	assert.Contains(t, stderr.String(), `--agents repeats "grok-build"`)
 }
 
 func TestRun_AgentsReconcileAllIncludesNewlyRegisteredInstallers(t *testing.T) {
@@ -1615,6 +1669,7 @@ func TestRun_CodexTenantOnlyCredentialsSkipAutoPrompt(t *testing.T) {
 			t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
 			t.Setenv("SIGIL_AUTH_TOKEN", "")
 			t.Setenv("SIGIL_AUTH_MODE", tc.authMode)
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 
 			loginCalls := 0
 			withStubLoginRun(t, func(context.Context, login.RunOpts) (login.Result, error) {
@@ -1864,7 +1919,8 @@ func TestRun_DoctorSubcommand(t *testing.T) {
 		wantExit      *int // nil = no exit
 		wantStdoutHas string
 	}{
-		{name: "unconfigured is healthy and exits 0", argv: []string{"doctor"}, wantStdoutHas: "agento11y doctor"},
+		{name: "default OTel unconfigured exits 0", argv: []string{"doctor"}, wantStdoutHas: "agento11y login"},
+		{name: "explicit HTTP unconfigured exits 0", argv: []string{"doctor"}, env: map[string]string{"AGENTO11Y_PROTOCOL": "http"}, wantStdoutHas: "agento11y doctor"},
 		{name: "require Cloud fails when unconfigured", argv: []string{"doctor", "--require-cloud"}, wantExit: new(1), wantStdoutHas: "Cloud requirement failed"},
 		{name: "json mode emits sections", argv: []string{"doctor", "--json"}, wantStdoutHas: `"conversations"`},
 		{
@@ -2644,6 +2700,31 @@ func TestRun_LoginSubcommandFlags(t *testing.T) {
 			wantStderr: []string{"no token"},
 		},
 		{
+			name: "protocol http",
+			args: []string{"login", "--protocol", "http", "--endpoint", "http://127.0.0.1:1", "--tenant", "1", "--token", "x", "--no-verify"},
+			wantOpts: &login.RunOpts{
+				Endpoint: "http://127.0.0.1:1", TenantID: "1", Token: "x", SkipVerify: true,
+				SaveProtocol: agento11y.GenerationExportProtocolHTTP,
+				ShowNextStep: true, OfferLocal: true, OfferLocalDaemon: true,
+			},
+		},
+		{
+			name: "protocol in upper case",
+			args: []string{"login", "--protocol", "OTEL", "--endpoint", "http://127.0.0.1:1", "--tenant", "1", "--token", "x", "--no-verify"},
+			wantOpts: &login.RunOpts{
+				Endpoint: "http://127.0.0.1:1", TenantID: "1", Token: "x", SkipVerify: true,
+				SaveProtocol: agento11y.GenerationExportProtocolOTel,
+				ShowNextStep: true, OfferLocal: true, OfferLocalDaemon: true,
+			},
+		},
+		{
+			// grpc and none are SDK compatibility values, not choices to save.
+			name:       "protocol grpc",
+			args:       []string{"login", "--protocol", "grpc"},
+			wantExit:   new(2),
+			wantStderr: []string{"--protocol must be http or otel"},
+		},
+		{
 			name:       "positional argument",
 			args:       []string{"login", "unexpected"},
 			wantExit:   new(2),
@@ -2732,7 +2813,8 @@ func TestRun_LoginSubcommandFlags(t *testing.T) {
 			if got.Endpoint != want.Endpoint || got.TenantID != want.TenantID || got.Token != want.Token ||
 				got.OTLPEndpoint != want.OTLPEndpoint || got.SkipVerify != want.SkipVerify ||
 				got.AssumeYes != want.AssumeYes || got.ShowNextStep != want.ShowNextStep ||
-				got.OfferLocal != want.OfferLocal || got.OfferLocalDaemon != want.OfferLocalDaemon {
+				got.OfferLocal != want.OfferLocal || got.OfferLocalDaemon != want.OfferLocalDaemon ||
+				got.SaveProtocol != want.SaveProtocol {
 				t.Errorf("RunOpts =\n%+v\nwant\n%+v", *got, want)
 			}
 		})

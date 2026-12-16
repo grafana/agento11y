@@ -53,6 +53,7 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 	anyTransform := false
 	transformRuleID := ""
 	var appliedTransforms []*Transform
+	tally := &redactionTally{}
 
 	// snapshot returns transformed_input only after a rewrite. ApplyTransform
 	// already made working private, so no second copy is needed.
@@ -77,6 +78,7 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 				Reason:           reason,
 				TransformedInput: snapshot(),
 				Evaluations:      out,
+				Redactions:       tally.counts,
 			}, transformOf(appliedTransforms), true
 		default:
 			return Response{
@@ -109,7 +111,7 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 		}
 
 		if rule.transform != nil {
-			next, changed, dropped := ApplyTransform(working, rule.transform, logger)
+			next, changed, dropped := applyTransformCounted(working, rule.transform, logger, false, tally)
 			working = next
 			appliedTransforms = append(appliedTransforms, rule.transform)
 			if changed {
@@ -171,6 +173,7 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 		RuleID:           transformRuleID,
 		TransformedInput: snapshot(),
 		Evaluations:      out,
+		Redactions:       tally.counts,
 	}, transformOf(appliedTransforms), nil
 }
 

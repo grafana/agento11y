@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"testing"
@@ -134,7 +135,7 @@ func TestLanguageMixAllocatesByDistinctFiles(t *testing.T) {
 		Usage:     agento11y.TokenUsage{InputTokens: 7},
 	}, "2026-05-21T10:20:00Z")
 
-	_, _, aggregate, err := s.ConversationMetrics(ConversationListOptions{
+	_, _, aggregate, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
 		Since:  mustParse(t, "2026-05-21T10:00:00Z"),
 		Before: mustParse(t, "2026-05-21T11:00:00Z"),
 	})
@@ -198,7 +199,7 @@ func TestLanguageMixAllocatesByDistinctFiles(t *testing.T) {
 	assert.Equal(t, aggregate.TokenBuckets.Output, output)
 	assert.NotContains(t, byID, "rust")
 
-	rows, _, _, err := s.ConversationMetrics(ConversationListOptions{})
+	rows, _, _, err := s.ConversationMetrics(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.NotEmpty(t, rows)
 	encodedRow, err := json.Marshal(rows[0])

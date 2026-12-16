@@ -16,6 +16,27 @@ _genai_content_schema_keys := {
 	"gen_ai.system_instructions": "gen-ai-system-instructions",
 	"gen_ai.tool.definitions":    "gen-ai-tool-definitions",
 	"gen_ai.retrieval.documents": "gen-ai-retrieval-documents",
+	"gen_ai.prompt.variables":    "gen-ai-prompt-variables",
+	"gen_ai.tool.call.arguments": "gen-ai-tool-call-arguments",
+	"gen_ai.tool.call.result":    "gen-ai-tool-call-result",
+	"gen_ai.memory.records":      "gen-ai-memory-records",
+}
+
+# Before semantic-conventions-genai v0.1.0, these content attributes may be
+# JSON strings. The tool call and memory attributes are left out: there an
+# object is only expected, and a plain-text tool result is conformant. From
+# v0.1.0 on, genai_content_not_structured reports every string value instead.
+_genai_string_content_keys := {
+	"gen_ai.input.messages",
+	"gen_ai.output.messages",
+	"gen_ai.system_instructions",
+	"gen_ai.tool.definitions",
+	"gen_ai.retrieval.documents",
+}
+
+_string_content_checked(attr_name) if {
+	not data["weavertest-registry"].structured_content
+	_genai_string_content_keys[attr_name]
 }
 
 deny contains result if {
@@ -23,6 +44,7 @@ deny contains result if {
 	attr_name := input.sample.attribute.name
 	attr_value := input.sample.attribute.value
 	is_string(attr_value)
+	_string_content_checked(attr_name)
 
 	key := _genai_content_schema_keys[attr_name]
 	data[key]
@@ -45,6 +67,7 @@ deny contains result if {
 	attr_value := input.sample.attribute.value
 	is_string(attr_value)
 	json.is_valid(attr_value)
+	_string_content_checked(attr_name)
 
 	key := _genai_content_schema_keys[attr_name]
 	# Undefined (so the rule skips this attribute) when the schema isn't loaded
@@ -72,5 +95,55 @@ deny contains result if {
 			"Attribute '%v' value does not conform to the GenAI schema: %v",
 			[attr_name, errors],
 		),
+	}
+}
+
+# Structured values arrive as JSON values, not strings, so they are matched
+# against the schema directly. Weaver's OTLP receiver turns a kvlist into null
+# and drops kvlist items from an array. Null is skipped. An array is still
+# checked. The content schemas set no minimum length, so an array that lost
+# items fails only where the original fails too, for example an array where
+# the schema wants an object.
+deny contains result if {
+	input.sample.attribute
+	attr_name := input.sample.attribute.name
+	attr_value := input.sample.attribute.value
+	attr_value != null
+	not is_string(attr_value)
+
+	key := _genai_content_schema_keys[attr_name]
+	schema := data[key]
+
+	[matched, errors] := json.match_schema(attr_value, schema)
+	not matched
+
+	result := {
+		"id":    "genai_content_schema",
+		"level": "violation",
+		"context": {
+			"attribute": attr_name,
+			"errors":    errors,
+		},
+		"message": sprintf(
+			"Attribute '%v' value does not conform to the GenAI schema: %v",
+			[attr_name, errors],
+		),
+	}
+}
+
+# From semantic-conventions-genai v0.1.0, content attributes must be structured
+# values. Setup writes the flag from the registry manifest's schema_url.
+deny contains result if {
+	data["weavertest-registry"].structured_content
+	input.sample.attribute
+	attr_name := input.sample.attribute.name
+	is_string(input.sample.attribute.value)
+	_genai_content_schema_keys[attr_name]
+
+	result := {
+		"id":    "genai_content_not_structured",
+		"level": "violation",
+		"context": {"attribute": attr_name},
+		"message": sprintf("Attribute '%v' must be a structured value, not a JSON string", [attr_name]),
 	}
 }

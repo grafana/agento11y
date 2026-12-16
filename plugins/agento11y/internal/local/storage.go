@@ -30,6 +30,9 @@ const (
 
 	StatusFile = "server.json"
 	LockFile   = "server.lock"
+	// ServeLockFile is held by a receiver for as long as it serves the store.
+	// The OS drops the lock when the process dies.
+	ServeLockFile = "serve.lock"
 
 	// StoreFile records what the daemon has already done to the store on
 	// disk, so the modification-time pass over every conversation file runs
@@ -91,6 +94,17 @@ func NewStorage(dir string) (*Storage, error) {
 	}
 	if err := os.MkdirAll(filepath.Join(dir, ConversationsDir), 0o700); err != nil {
 		return nil, fmt.Errorf("local storage: mkdir %s: %w", dir, err)
+	}
+	return &Storage{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+}
+
+// OpenStorageReadOnly returns a read-only handle rooted at dir without
+// creating dir or any subdirectories. Callers that only inspect existing
+// local conversations use this so reading on a fresh machine never leaves
+// empty state directories behind.
+func OpenStorageReadOnly(dir string) (*Storage, error) {
+	if dir == "" {
+		return nil, fmt.Errorf("local storage: empty dir")
 	}
 	return &Storage{dir: dir, locks: map[string]*sync.Mutex{}}, nil
 }

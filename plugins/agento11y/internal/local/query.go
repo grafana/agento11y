@@ -2,6 +2,8 @@ package local
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,10 +28,14 @@ type ConversationSummary struct {
 	Title        string    `json:"title,omitempty"`
 	StartedAt    time.Time `json:"started_at"`
 	LastActivity time.Time `json:"last_activity"`
-	Calls        int       `json:"calls"`
-	InputTokens  int64     `json:"input_tokens"`
-	OutputTokens int64     `json:"output_tokens"`
-	TotalTokens  int64     `json:"total_tokens"`
+	// LastCaptureAt is the latest started_at or completed_at of a model call
+	// the receiver captured. History imports and receipt times do not count:
+	// an import can be stamped with the time it ran, not when the call did.
+	LastCaptureAt time.Time `json:"last_capture_at,omitzero"`
+	Calls         int       `json:"calls"`
+	InputTokens   int64     `json:"input_tokens"`
+	OutputTokens  int64     `json:"output_tokens"`
+	TotalTokens   int64     `json:"total_tokens"`
 	// TokenBuckets sums the disjoint per-generation buckets across the
 	// conversation, for the list's token breakdown tooltip.
 	TokenBuckets        TokenBuckets            `json:"token_buckets"`
@@ -159,6 +165,12 @@ type ConversationDetail struct {
 	ID          string           `json:"id"`
 	Title       string           `json:"title,omitempty"`
 	Generations []GenerationView `json:"generations"`
+	// Resume is nil for conversations no supported agent recorded.
+	Resume *ResumeInfo `json:"resume,omitempty"`
+	// ChildGenerationIDs lists the subagent generations in display order.
+	// The viewer cannot see the subagent tag, which is the only mark on a
+	// Claude sidechain without attribution.
+	ChildGenerationIDs []string `json:"child_generation_ids,omitempty"`
 }
 
 // ConversationListOptions selects rows for list and metrics queries. Limit
@@ -210,6 +222,24 @@ type ConversationListOptions struct {
 	// MinSubagents keeps conversations with at least this many subagent steps.
 	// Zero means no filter.
 	MinSubagents int
+	// After resumes the list strictly after this row in file order. Nil starts
+	// at the newest file. Only ListConversationsPage reads it.
+	After *ConversationCursor
+}
+
+// ConversationCursor is the last row of a list page: its file modification
+// time and conversation ID, the pair the list orders by.
+type ConversationCursor struct {
+	ModTime time.Time `json:"t"`
+	ID      string    `json:"id"`
+}
+
+// precedes reports whether f sorts at or before the cursor row.
+func (c ConversationCursor) precedes(f conversationFile) bool {
+	if !f.modTime.Equal(c.ModTime) {
+		return f.modTime.After(c.ModTime)
+	}
+	return f.id <= c.ID
 }
 
 func (opts ConversationListOptions) matchesFacets(sum ConversationSummary) bool {
@@ -287,35 +317,75 @@ type ConversationToolUsage struct {
 // modification time and last activity agree. An exact or faceted Sessions
 // request instead filters generation or reconciled tool observations before
 // Limit; it still returns each matching conversation's lifetime summary.
-func (s *Storage) ListConversations(opts ConversationListOptions) (page []ConversationSummary, total int, err error) {
+func (s *Storage) ListConversations(ctx context.Context, opts ConversationListOptions) (page []ConversationSummary, total int, err error) {
+	opts.After = nil
+	page, _, total, err = s.listConversations(ctx, opts, opts.Limit)
+	return page, total, err
+}
+
+// ListConversationsPage is ListConversations resumed after opts.After. It
+// reads one matching row past Limit, so next is nil exactly when no further
+// row matches. Rows changed between pages can move ahead of the cursor: the
+// pages are not a snapshot.
+func (s *Storage) ListConversationsPage(ctx context.Context, opts ConversationListOptions) (page []ConversationSummary, next *ConversationCursor, total int, err error) {
+	want := opts.Limit
+	if want > 0 {
+		want++
+	}
+	page, files, total, err := s.listConversations(ctx, opts, want)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if opts.Limit > 0 && len(page) > opts.Limit {
+		page = page[:opts.Limit]
+		last := files[opts.Limit-1]
+		next = &ConversationCursor{ModTime: last.modTime, ID: last.id}
+	}
+	return page, next, total, nil
+}
+
+// listConversations returns up to limit matching rows and the file each came
+// from. limit ≤ 0 is unbounded.
+func (s *Storage) listConversations(ctx context.Context, opts ConversationListOptions, limit int) ([]ConversationSummary, []conversationFile, int, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	capacity := len(files)
-	if opts.Limit > 0 && opts.Limit < capacity {
-		capacity = opts.Limit
+	total := len(files)
+	defer s.summaries.prune(files)
+	candidates := files
+	if opts.After != nil {
+		cursor := *opts.After
+		candidates = files[sort.Search(len(files), func(i int) bool { return !cursor.precedes(files[i]) }):]
+	}
+	capacity := len(candidates)
+	if limit > 0 && limit < capacity {
+		capacity = limit
 	}
 	out := make([]ConversationSummary, 0, capacity)
+	sources := make([]conversationFile, 0, capacity)
 	var toolMatches map[string]toolMatch
 	if opts.Exact && (opts.Tool != nil || opts.Skill != nil) {
-		toolMatches, err = s.conversationExecutionMatches(opts)
+		toolMatches, err = s.conversationExecutionMatches(ctx, opts)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 	}
 	var skipped int
 	defer func() { s.logSkipped("list conversations", skipped) }()
-	for _, f := range files {
+	for _, f := range candidates {
 		// A generation-side lower bound can stop on file activity. A tool
 		// sidecar can be newer than its conversation file, so tool/skill-filtered
 		// walks must inspect every conversation candidate before limiting.
 		if !opts.Since.IsZero() && opts.Tool == nil && opts.Skill == nil && f.modTime.Before(opts.Since) {
 			break
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, nil, 0, err
+		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 		skipped += entry.skipped
 		if !entry.ok {
@@ -340,12 +410,12 @@ func (s *Storage) ListConversations(opts ConversationListOptions) (page []Conver
 			continue
 		}
 		out = append(out, entry.summary)
-		if opts.Limit > 0 && len(out) == opts.Limit {
+		sources = append(sources, f)
+		if limit > 0 && len(out) == limit {
 			break
 		}
 	}
-	s.summaries.prune(files)
-	return out, len(files), nil
+	return out, sources, total, nil
 }
 
 func entryHasGenerationInPeriod(entry *fileSummary, since, before time.Time) bool {
@@ -365,25 +435,25 @@ type toolMatch struct {
 	first, last time.Time
 }
 
-func (s *Storage) conversationExecutionMatches(opts ConversationListOptions) (map[string]toolMatch, error) {
+func (s *Storage) conversationExecutionMatches(ctx context.Context, opts ConversationListOptions) (map[string]toolMatch, error) {
 	if opts.Skill != nil {
 		key := skillNameKey(*opts.Skill)
-		return s.conversationObservationMatches(opts.Since, opts.Before, opts.Workspace, func(observation toolObservation) bool {
+		return s.conversationObservationMatches(ctx, opts.Since, opts.Before, opts.Workspace, func(observation toolObservation) bool {
 			return key != "" && skillObservationName(observation) == key && nanosRepresentable(observation.Timestamp)
 		})
 	}
-	return s.conversationToolMatches(*opts.Tool, opts.Since, opts.Before, opts.Workspace)
+	return s.conversationToolMatches(ctx, *opts.Tool, opts.Since, opts.Before, opts.Workspace)
 }
 
-func (s *Storage) conversationToolMatches(tool string, since, before time.Time, workspace *string) (map[string]toolMatch, error) {
+func (s *Storage) conversationToolMatches(ctx context.Context, tool string, since, before time.Time, workspace *string) (map[string]toolMatch, error) {
 	key := toolNameKey(tool)
-	return s.conversationObservationMatches(since, before, workspace, func(observation toolObservation) bool {
+	return s.conversationObservationMatches(ctx, since, before, workspace, func(observation toolObservation) bool {
 		return key != "" && toolNameKey(observation.Name) == key
 	})
 }
 
-func (s *Storage) conversationObservationMatches(since, before time.Time, workspace *string, accepts func(toolObservation) bool) (map[string]toolMatch, error) {
-	observations, err := s.toolObservations()
+func (s *Storage) conversationObservationMatches(ctx context.Context, since, before time.Time, workspace *string, accepts func(toolObservation) bool) (map[string]toolMatch, error) {
+	observations, err := s.toolObservations(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -439,7 +509,7 @@ func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummar
 // span can place outside its generation's period. Such a conversation is kept
 // with zero usage and the call times as its bounds, so the list and these
 // totals still count one set.
-func (s *Storage) ConversationMetrics(opts ConversationListOptions) ([]ConversationSummary, int, ConversationMetricsAggregate, error) {
+func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationListOptions) ([]ConversationSummary, int, ConversationMetricsAggregate, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, ConversationMetricsAggregate{}, err
@@ -447,7 +517,7 @@ func (s *Storage) ConversationMetrics(opts ConversationListOptions) ([]Conversat
 	out := make([]ConversationSummary, 0, len(files))
 	var toolMatches map[string]toolMatch
 	if opts.Tool != nil || opts.Skill != nil {
-		toolMatches, err = s.conversationExecutionMatches(opts)
+		toolMatches, err = s.conversationExecutionMatches(ctx, opts)
 		if err != nil {
 			return nil, 0, ConversationMetricsAggregate{}, err
 		}
@@ -459,6 +529,9 @@ func (s *Storage) ConversationMetrics(opts ConversationListOptions) ([]Conversat
 		// tool/skill-filtered walk must inspect every candidate, as the list does.
 		if !opts.Since.IsZero() && opts.Tool == nil && opts.Skill == nil && f.modTime.Before(opts.Since) {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, ConversationMetricsAggregate{}, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
@@ -625,7 +698,7 @@ func annotateBranchMergeStatus(rows []BranchAggregate) {
 // conversation facets are unset, membership and ordering use the same clipped
 // summaries as ConversationMetrics. Result failures remain attributed to their
 // call's generation timestamp.
-func (s *Storage) ToolUsage(opts ConversationListOptions) ([]ConversationToolUsage, error) {
+func (s *Storage) ToolUsage(ctx context.Context, opts ConversationListOptions) ([]ConversationToolUsage, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, err
@@ -640,6 +713,9 @@ func (s *Storage) ToolUsage(opts ConversationListOptions) ([]ConversationToolUsa
 	for _, f := range files {
 		if !opts.Since.IsZero() && f.modTime.Before(opts.Since) {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
@@ -827,9 +903,15 @@ func (s *Storage) ConversationDetail(id string) (*ConversationDetail, error) {
 	}
 	path := filepath.Join(s.dir, ConversationsDir, id+".jsonl")
 	out := &ConversationDetail{ID: id}
+	resume := newResumeScan()
+	children := map[string]bool{}
 	skipped, err := scanLatestGenerationRecords(path, func(_ generationRecord, gen storedGeneration) {
 		if out.Title == "" && gen.title() != "" {
 			out.Title = gen.title()
+		}
+		resume.add(gen)
+		if gen.isChild() {
+			children[gen.ID] = true
 		}
 		usage := gen.Usage.toSDK()
 		input := gen.inputMessages()
@@ -864,11 +946,20 @@ func (s *Storage) ConversationDetail(id string) (*ConversationDetail, error) {
 		return nil, err
 	}
 	if len(out.Generations) == 0 {
+		if skipped > 0 {
+			return nil, fmt.Errorf("conversation %q has %d unreadable record(s) and no decodable generations", id, skipped)
+		}
 		return nil, nil
 	}
+	out.Resume = resume.result(id)
 	sort.SliceStable(out.Generations, func(i, j int) bool {
 		return out.Generations[i].StartedAt.Before(out.Generations[j].StartedAt)
 	})
+	for _, gen := range out.Generations {
+		if children[gen.GenerationID] {
+			out.ChildGenerationIDs = append(out.ChildGenerationIDs, gen.GenerationID)
+		}
+	}
 
 	// Each step shows the data of exactly one model call: its own input (the
 	// user prompt, or the tool results the harness fed into THIS request)
@@ -931,31 +1022,31 @@ type TokenUsageOptions struct {
 	// Workspace filters by the conversation's lifetime cwd when non-nil. The
 	// empty string selects conversations with no known cwd.
 	Workspace *string
-	// Agent keeps conversations whose agent hosts include this value when
-	// non-empty. It is tested the way the conversation list and metrics test
-	// their agent facet: against the period-clipped summary when Since or
-	// Before is set, and against the lifetime summary otherwise, so the token
-	// chart counts the same conversations as the cost KPIs beside it.
-	Agent string
+	// Agent, Model, Status and MinSubagents select sessions with the rules of
+	// the ConversationListOptions fields of the same names. A selected session
+	// contributes all of its in-period usage, including models other than
+	// Model, so the chart sums to the Sessions totals beside it.
+	Agent        string
+	Model        string
+	Status       string
+	MinSubagents int
 	// Interval is the bucket width. Zero asks for a derived interval that
 	// keeps the response under maxTokenUsageBuckets buckets.
 	Interval time.Duration
 }
 
-// agentMatches applies the Agent facet with the rule
-// ConversationListOptions.facetsMatch uses: the period-clipped summary when
-// the request names a period, the lifetime summary otherwise. A conversation
-// that used the agent only outside the range has no in-range generation under
-// it, so it contributes nothing to the chart, matching the cost totals.
-func (opts TokenUsageOptions) agentMatches(entry *fileSummary) bool {
-	if opts.Agent == "" {
-		return true
+// sessionFacets lets the chart select sessions with
+// ConversationListOptions.facetsMatch, the rule the Sessions list and totals
+// use.
+func (opts TokenUsageOptions) sessionFacets() ConversationListOptions {
+	return ConversationListOptions{
+		Since:        opts.Since,
+		Before:       opts.Before,
+		Agent:        opts.Agent,
+		Model:        opts.Model,
+		Status:       opts.Status,
+		MinSubagents: opts.MinSubagents,
 	}
-	if opts.Since.IsZero() && opts.Before.IsZero() {
-		return agentHostListed(entry.summary.Agents, opts.Agent)
-	}
-	clipped, ok := clippedConversationSummary(entry, opts.Since, opts.Before)
-	return ok && agentHostListed(clipped.Agents, opts.Agent)
 }
 
 // maxTokenUsageBuckets caps how many buckets a derived interval produces.
@@ -993,13 +1084,14 @@ var tokenUsageIntervals = []time.Duration{
 // into their buckets, rather than concatenated first. Concatenating would
 // allocate the whole store's usage on every request, to produce a response
 // that newTokenUsageBuckets bounds by the bucket count.
-func (s *Storage) TokenUsagePoints(opts TokenUsageOptions) ([]TokenUsagePoint, time.Duration, error) {
+func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) ([]TokenUsagePoint, time.Duration, error) {
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, err
 	}
 	var skipped int
 	defer func() { s.logSkipped("token metrics", skipped) }()
+	facets := opts.sessionFacets()
 
 	eligible := make([]*fileSummary, 0, len(files))
 	var first, last time.Time
@@ -1009,6 +1101,9 @@ func (s *Storage) TokenUsagePoints(opts TokenUsageOptions) ([]TokenUsagePoint, t
 		// the walk without opening it.
 		if !opts.Since.IsZero() && f.modTime.Before(opts.Since) {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
 		}
 		entry, err := s.summaries.get(f)
 		if err != nil {
@@ -1024,7 +1119,7 @@ func (s *Storage) TokenUsagePoints(opts TokenUsageOptions) ([]TokenUsagePoint, t
 		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
 			continue
 		}
-		if !opts.agentMatches(entry) {
+		if !facets.facetsMatch(entry, nil) {
 			continue
 		}
 		entryFirst, entryLast, ok := entry.bounds(opts.Since, opts.Before)
@@ -1190,15 +1285,19 @@ func tokenUsagePoint(rec summaryRecord) (TokenUsagePoint, bool) {
 // therefore never below the point in the same record, so the chart can skip
 // a file by its modification time.
 func recordActivity(gen summaryGeneration, receivedAt string) time.Time {
-	when := gen.CompletedAt
-	if gen.StartedAt.After(when) {
-		when = gen.StartedAt
-	}
+	when := explicitActivity(gen)
 	if !when.IsZero() {
 		return when
 	}
 	when, _ = time.Parse(time.RFC3339Nano, receivedAt)
 	return when
+}
+
+func explicitActivity(gen summaryGeneration) time.Time {
+	if gen.StartedAt.After(gen.CompletedAt) {
+		return gen.StartedAt
+	}
+	return gen.CompletedAt
 }
 
 // generationTime is the wall-clock moment a generation ran, preferring
@@ -1232,14 +1331,14 @@ func generationTime(gen summaryGeneration, receivedAt string) time.Time {
 //     so cache_read/cache_write are extra on top. OpenAI, Gemini, and
 //     codex fold cached tokens into input_tokens, so cache_read is a
 //     subset that must be carved back out (see cacheReadInsideInput).
+//   - cache_write: OpenAI and codex count cache writes inside input_tokens
+//     as well, so cache_write is carved out too (see cacheWriteInsideInput).
+//     Every other provider keeps it standalone.
 //   - reasoning: OpenAI and codex nest reasoning inside output
 //     (completion) tokens, so it's carved out. Gemini reports thoughts as
 //     additive (output is just the candidate tokens) and Anthropic
 //     doesn't populate it, so for those reasoning stands alone (see
 //     reasoningInsideOutput).
-//
-// No provider the heuristic maps folds cache_write into input, so without
-// the inclusive marker cache_write always stands alone.
 //
 // For well-formed usage the buckets sum back to what the provider
 // reported: inclusive-marked usage input + output; provider-raw Anthropic
@@ -1264,6 +1363,9 @@ func disjointTokenUsage(u agento11y.TokenUsage, provider string) TokenBuckets {
 		b.FreshInput = nonNeg(b.FreshInput - b.CacheRead - b.CacheWrite)
 	case cacheReadInsideInput(provider):
 		b.FreshInput = nonNeg(b.FreshInput - b.CacheRead)
+		if cacheWriteInsideInput(provider) {
+			b.FreshInput = nonNeg(b.FreshInput - b.CacheWrite)
+		}
 	}
 	if reasoningInsideOutput(provider) {
 		b.Output = nonNeg(b.Output - b.Reasoning)
@@ -1294,6 +1396,21 @@ func cacheReadInsideInput(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "openai", "azure", "azure-openai", "azureopenai", "codex",
 		"gemini", "google", "googleai", "google-genai", "vertex", "vertexai", "google-vertex":
+		return true
+	default:
+		return false
+	}
+}
+
+// cacheWriteInsideInput reports whether the provider counts cache_write
+// tokens within input_tokens. OpenAI reports cache_write_tokens as part of
+// prompt_tokens/input_tokens, and codex usage comes from the Responses
+// API. Gemini reports no cache writes, and Anthropic keeps them separate.
+// Like cacheReadInsideInput, it only applies to usage without an
+// input-semantics marker.
+func cacheWriteInsideInput(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "openai", "azure", "azure-openai", "azureopenai", "codex":
 		return true
 	default:
 		return false
@@ -1357,6 +1474,13 @@ func threadMessages(input, output []agento11y.Message) []agento11y.Message {
 // mid-append is the usual reason), so the caller can report a file the
 // viewer is only partly reading.
 func scanJSONL[T any](path string, decode func([]byte) (T, bool), visit func(T)) (skipped int, err error) {
+	return scanJSONLContext(context.Background(), path, decode, visit)
+}
+
+func scanJSONLContext[T any](ctx context.Context, path string, decode func([]byte) (T, bool), visit func(T)) (skipped int, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1370,6 +1494,9 @@ func scanJSONL[T any](path string, decode func([]byte) (T, bool), visit func(T))
 	// the default 64 KiB.
 	sc.Buffer(make([]byte, 64*1024), maxJSONLRecordBytes)
 	for sc.Scan() {
+		if err := ctx.Err(); err != nil {
+			return skipped, err
+		}
 		line := sc.Bytes()
 		if len(line) == 0 {
 			continue
@@ -1388,9 +1515,13 @@ func scanJSONL[T any](path string, decode func([]byte) (T, bool), visit func(T))
 // re-exported generation replaces the earlier copy of itself. Values whose
 // key is empty are all kept, in file order.
 func scanLatestJSONL[T any](path string, decode func([]byte) (T, bool), keyOf func(T) string, visit func(T)) (int, error) {
+	return scanLatestJSONLContext(context.Background(), path, decode, keyOf, visit)
+}
+
+func scanLatestJSONLContext[T any](ctx context.Context, path string, decode func([]byte) (T, bool), keyOf func(T) string, visit func(T)) (int, error) {
 	indexByKey := map[string]int{}
 	var values []T
-	skipped, err := scanJSONL(path, decode, func(value T) {
+	skipped, err := scanJSONLContext(ctx, path, decode, func(value T) {
 		key := keyOf(value)
 		if key == "" {
 			values = append(values, value)
@@ -1407,6 +1538,9 @@ func scanLatestJSONL[T any](path string, decode func([]byte) (T, bool), keyOf fu
 		return skipped, err
 	}
 	for _, value := range values {
+		if err := ctx.Err(); err != nil {
+			return skipped, err
+		}
 		visit(value)
 	}
 	return skipped, nil
@@ -1431,6 +1565,10 @@ func decodeGenerationRecord(line []byte) (scannedGenerationRecord, bool) {
 	if err := json.Unmarshal(line, &rec); err != nil {
 		return scannedGenerationRecord{}, false
 	}
+	trimmedGen := bytes.TrimSpace(rec.Generation)
+	if len(trimmedGen) == 0 || trimmedGen[0] != '{' {
+		return scannedGenerationRecord{}, false
+	}
 	var gen storedGeneration
 	if err := json.Unmarshal(rec.Generation, &gen); err != nil {
 		var summary summaryGenerationCore
@@ -1449,7 +1587,7 @@ func decodeGenerationRecord(line []byte) (scannedGenerationRecord, bool) {
 // visit for the newest copy of every decodable record. The detail view and
 // search need the full stored generation, message trees included.
 func scanLatestGenerationRecords(path string, visit func(generationRecord, storedGeneration)) (int, error) {
-	return scanLatestJSONL(path, decodeGenerationRecord, func(r scannedGenerationRecord) string {
+	return scanLatestJSONLContext(context.Background(), path, decodeGenerationRecord, func(r scannedGenerationRecord) string {
 		return r.generationID()
 	}, func(r scannedGenerationRecord) {
 		visit(r.record, r.gen)
@@ -1457,10 +1595,13 @@ func scanLatestGenerationRecords(path string, visit func(generationRecord, store
 }
 
 func (r scannedGenerationRecord) generationID() string {
-	if id := strings.TrimSpace(r.record.GenerationID); id != "" {
-		return id
+	if strings.TrimSpace(r.record.GenerationID) != "" {
+		return r.record.GenerationID
 	}
-	return strings.TrimSpace(r.gen.ID)
+	if strings.TrimSpace(r.gen.ID) != "" {
+		return r.gen.ID
+	}
+	return ""
 }
 
 // scanLatestSummaryRecords walks one per-conversation JSONL file decoding
@@ -1473,19 +1614,37 @@ func scanLatestSummaryRecords(path string, visit func(summaryRecord)) (int, erro
 }
 
 func decodeSummaryRecord(line []byte) (summaryRecord, bool) {
-	var rec summaryRecord
-	if err := json.Unmarshal(line, &rec); err == nil {
-		return rec, true
+	var rec struct {
+		ReceivedAt     string             `json:"received_at"`
+		GenerationID   string             `json:"generation_id"`
+		ConversationID string             `json:"conversation_id"`
+		Generation     *summaryGeneration `json:"generation"`
 	}
-	var fallback summaryRecordWithoutTools
-	if err := json.Unmarshal(line, &fallback); err != nil {
+	if err := json.Unmarshal(line, &rec); err == nil {
+		if rec.Generation == nil {
+			return summaryRecord{}, false
+		}
+		return summaryRecord{
+			ReceivedAt:     rec.ReceivedAt,
+			GenerationID:   rec.GenerationID,
+			ConversationID: rec.ConversationID,
+			Generation:     *rec.Generation,
+		}, true
+	}
+	var fallback struct {
+		ReceivedAt     string                 `json:"received_at"`
+		GenerationID   string                 `json:"generation_id"`
+		ConversationID string                 `json:"conversation_id"`
+		Generation     *summaryGenerationCore `json:"generation"`
+	}
+	if err := json.Unmarshal(line, &fallback); err != nil || fallback.Generation == nil {
 		return summaryRecord{}, false
 	}
 	return summaryRecord{
 		ReceivedAt:     fallback.ReceivedAt,
 		GenerationID:   fallback.GenerationID,
 		ConversationID: fallback.ConversationID,
-		Generation:     summaryGeneration{summaryGenerationCore: fallback.Generation},
+		Generation:     summaryGeneration{summaryGenerationCore: *fallback.Generation},
 	}, true
 }
 

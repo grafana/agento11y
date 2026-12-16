@@ -1,7 +1,7 @@
 // Package entry implements the shared CLI entrypoint behind the
 // cmd/agento11y and cmd/agento11y binaries. Both commands are the same single
-// binary used by the Claude Code, Codex, Copilot, Cursor, OpenCode, pi, and
-// Vibe agent plugins. It accepts:
+// binary used by the Claude Code, Codex, Copilot, Grok Build (formerly
+// Cursor), OpenCode, pi, and Vibe agent plugins. It accepts:
 //
 //	agento11y <agent> hook                                            — dispatch a JSON hook payload on stdin to <agent>
 //	agento11y claude   [--local|--no-local] [--tag k=v] [-- args...]  — exec claude after bootstrapping the agento11y-claude-code plugin
@@ -10,14 +10,14 @@
 //	agento11y opencode [--local|--no-local] [--tag k=v] [-- args...]  — exec opencode after bootstrapping the @grafana/agento11y-opencode plugin
 //	agento11y pi       [--local|--no-local] [--tag k=v] [-- args...]  — exec pi after bootstrapping the @grafana/agento11y-pi extension
 //	agento11y vibe     [--local|--no-local] [--tag k=v] [-- args...]  — exec vibe after installing the sigil hook in vibe's hooks.toml
-//	agento11y cursor   install|uninstall                              — wire (or remove) the Cursor hook in ~/.cursor/hooks.json
+//	agento11y grok-build install|uninstall                            — wire (or remove) the Grok Build hook in ~/.cursor/hooks.json (`cursor` is an alias)
 //	agento11y chatgpt  install [--json]|uninstall                     — register (or remove) the agento11y-codex plugin for the ChatGPT desktop app
 //	agento11y claude   install [--json]                               — register the Claude Code plugin without launching or prompting
 //	agento11y harbor   [run] -- <harbor run arguments>                — run Harbor with live experiment publishing
 //	agento11y harbor   export <job-directory> [flags]                 — publish a completed Harbor job
 //	agento11y agents   reconcile --agents all|name[,name...] --json   — reconcile registered noninteractive installers
 //	agento11y local start|open|status [--json]|stop|restart           — manage the local capture daemon
-//	agento11y history import <agent> [flags]                          — backfill an agent's existing local sessions
+//	agento11y history import [agent] [flags]                          — backfill existing local sessions, every agent's by default
 //	agento11y skills list|show <name>                                 — print an agent skill bundled into this binary
 //	agento11y help                                                    — print the expanded command list
 //	agento11y --version                                               — print the build version
@@ -38,6 +38,7 @@
 package entry
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -79,6 +80,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/localhealth"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/login"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/skills"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/usagestats"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/usagestats/capture"
@@ -192,10 +194,25 @@ var agents = map[string]agentHook{
 	"claude-code": claudecode.Hook,
 	"codex":       codex.Hook,
 	"copilot":     copilot.Hook,
-	"cursor":      cursor.Hook,
+	"grok-build":  cursor.Hook,
 	"vibe":        vibe.Hook,
-	"agy":         agy.Hook,
+	agy.HookAgent: agy.Hook,
 	"kiro":        kiro.Hook,
+}
+
+// agentAliases maps an older argv agent name to its canonical one. Cursor was
+// renamed Grok Build, and every hooks.json entry agento11y has written calls
+// `<bin> cursor hook`, so that name keeps working for good.
+var agentAliases = map[string]string{
+	"cursor": "grok-build",
+}
+
+// canonicalAgent resolves an argv agent name through agentAliases.
+func canonicalAgent(name string) string {
+	if canonical, ok := agentAliases[name]; ok {
+		return canonical
+	}
+	return name
 }
 
 // launchers maps the argv name to its launcher adapter. Launchers are
@@ -529,28 +546,34 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		if args[0] == "codex" {
 			hasCredentials = codexconfig.HasCredentials()
 		}
-		if needsLauncherLogin(localEnv, protocol, hasCredentials) {
+		if needsLauncherLogin(localEnv, protocol, hasCredentials, fileEnv) {
 			result, err := loginRun(context.Background(), login.RunOpts{
-				Stderr:           stderr,
-				Logger:           logger,
-				OfferLocal:       !destinationSet,
-				OfferLocalDaemon: true,
-				KeepLocalSetting: keepLocalSetting,
+				Stderr:             stderr,
+				Logger:             logger,
+				OfferLocal:         !destinationSet,
+				OfferLocalDaemon:   true,
+				KeepLocalSetting:   keepLocalSetting,
+				GenerationProtocol: protocol,
 			})
+			fallback := "continuing without capture"
+			if protocol == agento11y.GenerationExportProtocolOTel && otel.EndpointFromEnv() != "" {
+				// Hooks still fall back to a shell-only OTLP endpoint.
+				fallback = "sessions go to the collector in OTEL_EXPORTER_OTLP_ENDPOINT"
+			}
 			switch {
 			case err == nil, errors.Is(err, login.ErrNotInteractive):
 				// either succeeded or no TTY; continue.
 			case errors.Is(err, login.ErrAborted):
-				_, _ = fmt.Fprintln(stderr, "agento11y: setup aborted; continuing without capture")
+				_, _ = fmt.Fprintf(stderr, "agento11y: setup aborted; %s\n", fallback)
 			case errors.Is(err, login.ErrNotVerified):
 				logger.Printf("auto-login: %v", err)
-				_, _ = fmt.Fprintln(stderr, "agento11y: credentials not saved; continuing without capture")
+				_, _ = fmt.Fprintf(stderr, "agento11y: credentials not saved; %s\n", fallback)
 			default:
 				logger.Printf("auto-login: %v", err)
-				_, _ = fmt.Fprintf(stderr, "agento11y: setup failed (%v); continuing without capture\n", err)
+				_, _ = fmt.Fprintf(stderr, "agento11y: setup failed (%v); %s\n", err, fallback)
 			}
 			if err == nil && result.UsesLocalDaemon {
-				endpoint, otlp, localErr := setupLocalLaunch(stderr, "")
+				endpoint, otlp, localErr := setupLocalLaunch(stderr, "", protocol)
 				if localErr == nil {
 					localEnv = &local.LaunchEnv{Endpoint: endpoint, OTLPEndpoint: otlp}
 				} else {
@@ -568,7 +591,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		return
 	}
 
-	agent, verb := args[0], args[1]
+	agent, verb := canonicalAgent(args[0]), args[1]
 	hook, ok := agents[agent]
 	if !ok {
 		_, _ = fmt.Fprintf(stderr, "agento11y: unknown agent %q\n", agent)
@@ -576,11 +599,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 		return
 	}
 
-	// Cursor has no launcher (it is a GUI app), so `agento11y cursor install`
-	// wires its hooks directly. This branch sits before the generic
-	// non-`hook` verb rejection below so `install`/`uninstall` reach the
-	// installer while `agento11y cursor hook` still falls through to dispatch.
-	if agent == "cursor" && (verb == "install" || verb == "uninstall") {
+	// Grok Build has no launcher (it is a GUI app), so `agento11y grok-build
+	// install` (or the `cursor` alias) wires its hooks directly. This branch
+	// sits before the generic non-`hook` verb rejection below so
+	// `install`/`uninstall` reach the installer while `agento11y grok-build
+	// hook` still falls through to dispatch.
+	if agent == "grok-build" && (verb == "install" || verb == "uninstall") {
 		runCursorInstall(verb, stdout, stderr)
 		return
 	}
@@ -617,7 +641,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) {
 
 func dispatchHook(args []string, hook agentHook, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
 	ctx := context.Background()
-	if args[0] == "agy" && len(args) == 3 && (args[2] == "PreInvocation" || args[2] == "PreToolUse") {
+	if args[0] == agy.HookAgent && len(args) == 3 && (args[2] == "PreInvocation" || args[2] == "PreToolUse") {
 		return agy.Guard(ctx, args[2], stdin, stdout, logger)
 	}
 	return hook(ctx, stdin, stdout, logger)
@@ -663,7 +687,7 @@ var (
 // receiver is already healthy. When local.ReceiverSupported reports false,
 // the configured endpoint is left in place.
 func applyLocalHookEnv(logger *log.Logger) {
-	if !envconfig.ParseBool(envconfig.Getenv("LOCAL")) {
+	if !envconfig.LocalMode(envconfig.LookupEnv) {
 		return
 	}
 	if !hookLocalReceiverSupported() {
@@ -732,7 +756,7 @@ func resetLocalHookStartFailureForTest() {
 
 type loginFlags struct {
 	endpoint, tenant, token, otlpEndpoint string
-	envFile                               string
+	envFile, protocol                     string
 	tokenStdin, noVerify, assumeYes       bool
 }
 
@@ -744,6 +768,7 @@ func newLoginFlags() (*flag.FlagSet, *loginFlags) {
 	fs.StringVar(&opts.token, "token", "", "access-policy token with the sigil:write scope")
 	fs.BoolVar(&opts.tokenStdin, "token-stdin", false, "read the token from stdin; requires --endpoint and --tenant, or an --env-file that sets them. Cannot be combined with --token.")
 	fs.StringVar(&opts.otlpEndpoint, "otlp-endpoint", "", "OTLP endpoint")
+	fs.StringVar(&opts.protocol, "protocol", "", "generation transport to save: http, or otel for the default")
 	fs.BoolVar(&opts.noVerify, "no-verify", false, "skip the credential check")
 	fs.BoolVar(&opts.assumeYes, "yes", false, "save even when the check fails")
 	fs.StringVar(&opts.envFile, "env-file", "", "read an environment block from `path` (- for stdin) and save its settings; login names on stderr any key it does not take")
@@ -769,6 +794,14 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		return
 	}
 
+	saveProtocol := agento11y.GenerationExportProtocol(strings.ToLower(strings.TrimSpace(opts.protocol)))
+	switch saveProtocol {
+	case "", agento11y.GenerationExportProtocolHTTP, agento11y.GenerationExportProtocolOTel:
+	default:
+		usageError(stderr, "login", fmt.Sprintf("--protocol must be http or otel, got %q", opts.protocol))
+		exit(2)
+		return
+	}
 	if opts.envFile == "-" && opts.tokenStdin {
 		usageError(stderr, "login", "--env-file - and --token-stdin both read stdin; pass one")
 		exit(2)
@@ -816,6 +849,7 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		TenantID:         opts.tenant,
 		Token:            opts.token,
 		OTLPEndpoint:     opts.otlpEndpoint,
+		SaveProtocol:     saveProtocol,
 		Block:            block,
 		SkipVerify:       opts.noVerify,
 		AssumeYes:        opts.assumeYes,
@@ -834,7 +868,7 @@ func runLoginCommand(args []string, stdin io.Reader, stderr io.Writer) {
 		exit(1)
 		return
 	case errors.Is(err, login.ErrNotInteractive):
-		_, _ = fmt.Fprintln(stderr, "agento11y login: cannot prompt because stdin is not a terminal. Run from an interactive shell, pass --endpoint, --tenant and --token (or --token-stdin), pass the environment block with --env-file (for example op document get <name> | agento11y login --env-file -), or set AGENTO11Y_ENDPOINT, AGENTO11Y_AUTH_TENANT_ID and AGENTO11Y_AUTH_TOKEN in your environment (the legacy SIGIL_* names still work).")
+		_, _ = fmt.Fprintln(stderr, "agento11y login: cannot prompt because stdin is not a terminal. Run from an interactive shell, pass --endpoint, --tenant, --token (or --token-stdin) and --otlp-endpoint, pass the environment block with --env-file (for example op document get <name> | agento11y login --env-file -), or set AGENTO11Y_ENDPOINT, AGENTO11Y_AUTH_TENANT_ID and AGENTO11Y_AUTH_TOKEN in your environment (the legacy SIGIL_* names still work).")
 		exit(1)
 		return
 	default:
@@ -943,52 +977,68 @@ func readTokenStdin(fs *flag.FlagSet, endpoint, tenant string, hasBlock bool, st
 	return token, true
 }
 
-// runCursorInstall handles `agento11y cursor install` and `sigil cursor
-// uninstall`. install wires agento11y's hook into ~/.cursor/hooks.json and, when
-// neither Cloud credentials nor a local answer are configured yet, chains the
-// interactive login prompt the same way the launchers do; uninstall removes the
+// runCursorInstall handles `agento11y grok-build install` and `agento11y
+// grok-build uninstall`, and the same verbs under the `cursor` alias. install wires agento11y's hook into ~/.cursor/hooks.json and, when
+// the selected transport's connection is missing, chains the interactive login
+// prompt the same way the launchers do; uninstall removes the
 // hook entries.
 func runCursorInstall(verb string, stdout, stderr io.Writer) {
 	// dotenv must run before InitLogger so SIGIL_DEBUG=true set only in
 	// $XDG_CONFIG_HOME/agento11y/config.env still enables file logging, and
 	// before HasCredentials so dotenv-supplied credentials are visible.
-	dotenv.ApplyEnv(nil)
-	logger, closeLog := cli.InitLogger("cursor")
+	fileEnv := dotenv.ApplyEnv(nil)
+	logger, closeLog := cli.InitLogger("grok-build")
 	defer closeLog()
 
 	if verb == "uninstall" {
 		if err := cursorUninstall(stdout, stderr, logger); err != nil {
-			logger.Printf("cursor uninstall: %v", err)
+			logger.Printf("grok-build uninstall: %v", err)
 			_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
 			exit(1)
 		}
 		return
 	}
 
-	if err := cursorInstall(stdout, stderr, logger); err != nil {
-		logger.Printf("cursor install: %v", err)
+	protocol, err := selectLaunchTransport("grok-build")
+	localValue, _, _ := envconfig.LookupEnv("LOCAL")
+	localMode := envconfig.ParseBool(localValue)
+	localOTLP := ""
+	if localMode {
+		localOTLP = fmt.Sprintf("http://127.0.0.1:%d/otlp", local.DefaultPort)
+	}
+	if err == nil {
+		err = validateSuppliedLaunchTransport(protocol, localOTLP)
+	}
+	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
 		exit(1)
 		return
 	}
 
-	// A wired hook needs Cloud credentials or local mode. If it has neither, chain
-	// the login prompt on first install. login.Run returns ErrNotInteractive when
+	if err := cursorInstall(stdout, stderr, logger); err != nil {
+		logger.Printf("grok-build install: %v", err)
+		_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
+		exit(1)
+		return
+	}
+
+	// A wired hook needs the selected transport's connection or local mode.
+	// Chain setup when it is missing. login.Run returns ErrNotInteractive when
 	// stdin is not a TTY (CI, piped input); in that case we leave setup for later.
 	// A failed or aborted login never fails the install: the hook is already wired.
-	localValue, _, _ := envconfig.LookupEnv("LOCAL")
-	if !dotenv.HasCredentials() && !envconfig.ParseBool(localValue) {
+	if !localMode && needsLauncherLogin(nil, protocol, dotenv.HasCredentials(), fileEnv) {
 		result, err := loginRun(context.Background(), login.RunOpts{
-			Stderr:           stderr,
-			Logger:           logger,
-			OfferLocal:       !localDestinationSet(),
-			OfferLocalDaemon: true,
+			Stderr:             stderr,
+			Logger:             logger,
+			OfferLocal:         !localDestinationSet(),
+			OfferLocalDaemon:   true,
+			GenerationProtocol: protocol,
 		})
 		switch {
 		case err == nil && result.LocalMode:
-			_, _ = fmt.Fprintln(stderr, "agento11y: Cursor hook now captures sessions locally")
+			_, _ = fmt.Fprintln(stderr, "agento11y: Grok Build hook now captures sessions locally")
 		case err == nil && result.UsesLocalDaemon:
-			_, _ = fmt.Fprintln(stderr, "agento11y: Cursor hook now captures sessions locally and forwards them to Grafana Cloud")
+			_, _ = fmt.Fprintln(stderr, "agento11y: Grok Build hook now captures sessions locally and forwards them to Grafana Cloud")
 		case err == nil, errors.Is(err, login.ErrNotInteractive):
 			// either succeeded or no TTY; nothing to report.
 		case errors.Is(err, login.ErrAborted):
@@ -1062,7 +1112,7 @@ func runAgentInstall(agent string, args []string, stdout, stderr io.Writer) {
 		changed, err = chatgptInstall(context.Background(), writer)
 	}
 	switch {
-	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound):
+	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound), errors.Is(err, agy.ErrHostNotFound):
 		result.Status = "missing_host"
 	case err != nil:
 		result.Status, result.Error = "error", err.Error()
@@ -1230,7 +1280,7 @@ func parseReconcileAgents(raw string, available map[string]agentinstall.Spec, av
 	for name := range strings.SplitSeq(raw, ",") {
 		name = strings.TrimSpace(name)
 		if name == "" {
-			usageError(stderr, "agents reconcile", "--agents contains an empty name; use a comma-separated list such as claude,cursor")
+			usageError(stderr, "agents reconcile", "--agents contains an empty name; use a comma-separated list such as claude,grok-build")
 			exit(2)
 			return nil, false
 		}
@@ -1239,6 +1289,7 @@ func parseReconcileAgents(raw string, available map[string]agentinstall.Spec, av
 			exit(2)
 			return nil, false
 		}
+		name = canonicalAgent(name)
 		if seen[name] {
 			usageError(stderr, "agents reconcile", fmt.Sprintf("--agents repeats %q; name each agent once", name))
 			exit(2)
@@ -1380,17 +1431,15 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 	}
 	forwarded, localFlag, noLocalFlag, flagTags := opts.forwarded, opts.local, opts.noLocal, opts.tags
 	localMode := !noLocalFlag && (localFlag || envLocal.on)
-	if (name == "pi" || name == "opencode") && strings.EqualFold(envconfig.Getenv("PROTOCOL"), "otel") {
-		_, _ = fmt.Fprintf(stderr, "agento11y: %s live capture does not support OTel generation export. Set AGENTO11Y_PROTOCOL=http for this launch; Go history imports support OTel.\n", name)
-		exit(1)
-		return nil, nil, false, "", false
-	}
 	localOTLP := ""
 	if localMode {
 		// Managed local launches replace the collector before capture starts.
 		localOTLP = fmt.Sprintf("http://127.0.0.1:%d/otlp", local.DefaultPort)
 	}
-	protocol, err := resolveLaunchTransport(localOTLP)
+	protocol, err := selectLaunchTransport(name)
+	if err == nil {
+		err = validateSuppliedLaunchTransport(protocol, localOTLP)
+	}
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "agento11y: %v\n", err)
 		exit(1)
@@ -1419,7 +1468,7 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 		if localFlag {
 			sourceKey = ""
 		}
-		endpoint, otlp, err := setupLocalLaunch(stderr, sourceKey)
+		endpoint, otlp, err := setupLocalLaunch(stderr, sourceKey, protocol)
 		if err != nil {
 			exit(1)
 			return nil, nil, false, "", false
@@ -1429,18 +1478,57 @@ func parseLauncherArgs(name string, rest []string, stderr io.Writer, envLocal lo
 	return forwarded, localEnv, noLocalFlag, protocol, true
 }
 
-func needsLauncherLogin(localEnv *local.LaunchEnv, protocol agento11y.GenerationExportProtocol, hasCredentials bool) bool {
-	return localEnv == nil && protocol == agento11y.GenerationExportProtocolHTTP && !hasCredentials
+func needsLauncherLogin(localEnv *local.LaunchEnv, protocol agento11y.GenerationExportProtocol, hasCredentials bool, fileEnv map[string]string) bool {
+	if localEnv != nil {
+		return false
+	}
+	if protocol == agento11y.GenerationExportProtocolOTel {
+		return savedOTLPEndpoint(fileEnv) == ""
+	}
+	return !hasCredentials
 }
 
-func resolveLaunchTransport(localOTLP string) (agento11y.GenerationExportProtocol, error) {
-	look := func(suffix string) (string, string, bool) {
-		if suffix == "OTEL_EXPORTER_OTLP_ENDPOINT" && localOTLP != "" {
-			return localOTLP, "local receiver", true
-		}
-		return envconfig.LookupEnv(suffix)
+// savedOTLPEndpoint applies login's rule: a raw OTEL_EXPORTER_OTLP_ENDPOINT
+// exported only in the shell may belong to another collector, so it is not a
+// saved connection. Call after dotenv.ApplyEnv, which merges the branded keys
+// from config.env into the process env.
+func savedOTLPEndpoint(fileEnv map[string]string) string {
+	return cmp.Or(envconfig.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), strings.TrimSpace(fileEnv["OTEL_EXPORTER_OTLP_ENDPOINT"]))
+}
+
+// Pi and OpenCode live capture supports only HTTP, so an unset protocol
+// selects HTTP for those launches. Go hooks and imports default to OTel.
+func selectLaunchTransport(name string) (agento11y.GenerationExportProtocol, error) {
+	protocol, err := envconfig.SelectGenerationTransportWith(envconfig.LookupEnv)
+	if err != nil {
+		return "", err
 	}
-	return envconfig.ResolveGenerationTransportWith(look, os.Getenv)
+	if name == "pi" || name == "opencode" {
+		if strings.TrimSpace(envconfig.Getenv("PROTOCOL")) == "" {
+			return agento11y.GenerationExportProtocolHTTP, nil
+		}
+		if protocol == agento11y.GenerationExportProtocolOTel {
+			return "", fmt.Errorf("%s live capture does not support OTel generation export. Set AGENTO11Y_PROTOCOL=http for this launch; Go history imports support OTel.", name)
+		}
+	}
+	return protocol, nil
+}
+
+// Missing settings are repairable by setup; malformed supplied settings are not.
+func validateSuppliedLaunchTransport(protocol agento11y.GenerationExportProtocol, localOTLP string) error {
+	if localOTLP == "" && otel.EndpointFromEnv() == "" {
+		return nil
+	}
+	return validateLaunchTransport(protocol, localOTLP)
+}
+
+// validateLaunchTransport checks the endpoint OTel generation export will use:
+// localOTLP when the launch uses the local receiver, else the configured one.
+func validateLaunchTransport(protocol agento11y.GenerationExportProtocol, localOTLP string) error {
+	if protocol != agento11y.GenerationExportProtocolOTel {
+		return nil
+	}
+	return envconfig.ValidateGenerationOTLPEndpoint(cmp.Or(localOTLP, otel.EndpointFromEnv()))
 }
 
 // normalizeTag validates a `--tag` value and returns it as a trimmed
@@ -1503,7 +1591,7 @@ func mergeTags(existing string, flagTags []string) string {
 // setupLocalLaunch starts the local receiver if needed and returns the
 // endpoint URLs the launcher should pass to the agent. envKey names the
 // variable that turned local mode on, or is empty when a flag did.
-func setupLocalLaunch(stderr io.Writer, envKey string) (endpoint, otlp string, err error) {
+func setupLocalLaunch(stderr io.Writer, envKey string, protocol agento11y.GenerationExportProtocol) (endpoint, otlp string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1522,7 +1610,7 @@ func setupLocalLaunch(stderr io.Writer, envKey string) (endpoint, otlp string, e
 
 	endpoint = status.Endpoint
 	otlp = status.Endpoint + "/otlp"
-	protocol, err := resolveLaunchTransport(otlp)
+	err = validateLaunchTransport(protocol, otlp)
 	if err == nil && protocol == agento11y.GenerationExportProtocolOTel {
 		err = localhealth.RequireGenerationIngest(ctx, otlp)
 	}
@@ -1665,6 +1753,10 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 			return
 		}
 		_, _ = fmt.Fprintln(stdout, clihelp.New(stdout).Success(fmt.Sprintf("agento11y local receiver running at %s (pid %d)", status.Endpoint, status.PID)))
+	case "search":
+		runLocalSearch(args[1:], dir, stdout, stderr)
+	case "show":
+		runLocalShow(args[1:], dir, stdout, stderr)
 	case "serve":
 		// Internal: invoked by the daemon child. Blocks until SIGTERM.
 		logger, closeLog := cli.InitLogger("local")

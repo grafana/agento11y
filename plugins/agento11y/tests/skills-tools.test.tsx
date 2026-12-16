@@ -713,6 +713,16 @@ describe('Execution analytics integration', () => {
     expect(screen.queryByText('No sessions in the selected bucket.')).toBeNull();
     expect(screen.queryByText(/^Showing .* to/)).toBeNull();
     expect(screen.getByText('Tokens in exact range')).toBeTruthy();
+    expect(
+      screen.getByText(
+        `Sessions in this range and workspace that match the toolbar filters, not only sessions matching the ${kind}`,
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(`for sessions matching the toolbar filters, not usage attributed to the selected ${kind}.`, {
+        exact: false,
+      }),
+    ).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Filter to this time bucket/ })).toBeNull();
     await act(async () => {});
   });

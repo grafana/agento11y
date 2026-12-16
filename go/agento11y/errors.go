@@ -78,6 +78,9 @@ var (
 	// ErrHookTransportFailed wraps hook evaluation transport failures.
 	// Only surfaced when HooksConfig.FailOpen is false.
 	ErrHookTransportFailed = errors.New("agento11y: hook evaluation transport failed")
+	// ErrDecisionInvalid wraps decision and decision outcome validation
+	// failures. The decision span is still recorded without the invalid parts.
+	ErrDecisionInvalid = errors.New("agento11y: decision validation failed")
 	// ErrExperimentalFeatureDisabled is returned when an experimental features are disabled,
 	// but the client tried to use them.
 	ErrExperimentalFeatureDisabled = errors.New("agento11y: experimental feature disabled")

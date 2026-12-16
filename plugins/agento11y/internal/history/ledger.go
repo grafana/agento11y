@@ -83,13 +83,13 @@ func ledgerDir() string {
 func ledgerPath(agent AgentID, destination string) string {
 	// The registered agent IDs are already filename-safe; SafeComponent keeps
 	// that true if the set ever grows.
-	return filepath.Join(ledgerDir(), xdg.SafeComponent(string(agent)), xdg.SafeComponent(destination)+".jsonl")
+	return filepath.Join(ledgerDir(), xdg.SafeComponent(agent.stableKey()), xdg.SafeComponent(destination)+".jsonl")
 }
 
 // legacyLedgerPath is the one ledger an agent had before destinations, beside
 // the per-agent directories. It did not record where its turns went.
 func legacyLedgerPath(agent AgentID) string {
-	return filepath.Join(ledgerDir(), xdg.SafeComponent(string(agent))+".jsonl")
+	return filepath.Join(ledgerDir(), xdg.SafeComponent(agent.stableKey())+".jsonl")
 }
 
 // localDestination is the local daemon's store, whatever port it listens on:

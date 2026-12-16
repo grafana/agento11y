@@ -17,6 +17,10 @@
 //
 // Tool calls can be wrapped with Client.StartToolExecution + ToolExecutionRecorder.End.
 //
+// Decision model calls (structured predicate, choice, and score answers) can be
+// recorded with Client.StartDecision and Client.RecordDecisionOutcome. They are
+// experimental; see FeatureDecisions.
+//
 // Start returns a context for your provider call. End is a no-arg, no-return
 // finalizer safe for defer. It is idempotent and nil-safe.
 //

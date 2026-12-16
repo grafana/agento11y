@@ -293,6 +293,19 @@ try {
 }
 ```
 
+## Agent Runs
+
+Wrap each agent run (the model calls and tool executions for one input) in an `invoke_agent` span. Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it.
+
+```typescript
+const answer = await client.startAgentRun({ agentName: 'support-agent', conversationId }, async () => {
+  // Generations and tool executions started here are children of the run.
+  return agent.answer(question);
+});
+```
+
+If the run waits for a person, such as for an approval, record the wait with `run.setPausedDurationMs(ms)`; Agent Observability then also reports the run without the wait. The callback form needs an OpenTelemetry context manager, such as the one `NodeTracerProvider.register()` installs. A thrown error marks the run failed. See [agent runs](../docs/concepts/agent-runs.md).
+
 ## Embedding Observability
 
 Use `startEmbedding(...)` for embedding API calls. Embedding recording creates OTel spans and SDK metrics only, and does not enqueue generation exports.

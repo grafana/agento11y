@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"math"
 	"slices"
 	"sort"
@@ -89,8 +90,8 @@ type conversationToolSource struct {
 
 // ToolAnalytics reconciles every source observation before applying the
 // selected range and workspace. No result limit participates in this query.
-func (s *Storage) ToolAnalytics(opts ToolAnalyticsOptions) (ToolAnalytics, error) {
-	observations, err := s.toolObservations()
+func (s *Storage) ToolAnalytics(ctx context.Context, opts ToolAnalyticsOptions) (ToolAnalytics, error) {
+	observations, err := s.toolObservations(ctx)
 	if err != nil {
 		return ToolAnalytics{}, err
 	}
@@ -158,7 +159,7 @@ func executionAnalyticsFromObservations(observations []toolObservation, opts Too
 // span. A readable generation summary supplies session/workspace identity; a
 // sidecar without one still contributes to analytics but cannot create a
 // Sessions row.
-func (s *Storage) toolObservations() ([]toolObservation, error) {
+func (s *Storage) toolObservations(ctx context.Context) ([]toolObservation, error) {
 	conversationFiles, err := s.conversationFiles()
 	if err != nil {
 		return nil, err
@@ -186,6 +187,9 @@ func (s *Storage) toolObservations() ([]toolObservation, error) {
 		s.logSkipped("skills-tools span metrics", skippedSpans)
 	}()
 	for _, file := range conversationFiles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entry, err := s.summaries.get(file)
 		if err != nil {
 			return nil, err
@@ -203,6 +207,9 @@ func (s *Storage) toolObservations() ([]toolObservation, error) {
 	// conversation attribute changed; file order is the legacy tie-break.
 	persistedSpans := make([]toolSpanRecord, 0)
 	for _, file := range spanFiles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entry, err := s.toolSpans.get(file)
 		if err != nil {
 			return nil, err

@@ -680,9 +680,8 @@ func piBlocks(raw json.RawMessage) []piContentBlock {
 // piAssistantOutput ports mapAssistantOutput (plugins/pi/src/mappers.ts): one
 // output message per content block, in the order the model produced them.
 //
-// Unlike Claude Code, pi persists thinking text, so an imported turn carries
-// the same thinking a live one did. A redacted thinking block is skipped, the
-// way live skips it.
+// pi persists thinking text, so an imported turn carries the same thinking a
+// live one did. A redacted thinking block is skipped, the way live skips it.
 func piAssistantOutput(blocks []piContentBlock) []agento11y.Message {
 	var out []agento11y.Message
 	for _, block := range blocks {

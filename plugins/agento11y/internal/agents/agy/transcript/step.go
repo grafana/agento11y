@@ -49,3 +49,18 @@ func StatePath(id string) string {
 type LiveReceipts struct {
 	Exported map[string]map[int]bool `json:",omitempty"`
 }
+
+// UserRequest extracts the user text without the host-generated metadata.
+// It cuts at the last closing tag, as the Cursor importer does for its
+// <user_query> wrapper, so a tag quoted inside the typed text stays in it.
+func UserRequest(content string) string {
+	body, ok := strings.CutPrefix(content, "<USER_REQUEST>\n")
+	if !ok {
+		return ""
+	}
+	end := strings.LastIndex(body, "\n</USER_REQUEST>")
+	if end < 0 {
+		return ""
+	}
+	return body[:end]
+}

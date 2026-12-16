@@ -2,11 +2,14 @@ package local
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -626,6 +629,30 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 					assert.Equal(t, len(tc.want), got.MatchedConversations, path)
 				}
 			}
+
+			period := "since=2026-08-21T09:00:00Z&before=2026-08-21T11:00:00Z&" + tc.query
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/conversations?limit=1&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var metrics struct {
+				Aggregate ConversationMetricsAggregate `json:"aggregate"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &metrics)
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens?interval=60&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var tokens struct {
+				Points  []TokenUsagePoint `json:"points"`
+				Applied *bool             `json:"session_facets_applied"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &tokens)
+			require.NotNil(t, tokens.Applied, "the receiver confirms it applied the session filters")
+			assert.True(t, *tokens.Applied)
+			var total TokenBuckets
+			for _, p := range tokens.Points {
+				total = total.plus(p.TokenBuckets)
+			}
+			assert.Equal(t, metrics.Aggregate.TokenBuckets, total, "the chart sums to the totals for the same filters")
 		})
 	}
 
@@ -655,6 +682,9 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 			"/api/v1/conversations?subagents=-1",
 			"/api/v1/metrics/conversations?status=maybe",
 			"/api/v1/metrics/conversations?subagents=many",
+			"/api/v1/metrics/tokens?status=maybe",
+			"/api/v1/metrics/tokens?subagents=many",
+			"/api/v1/metrics/tokens?subagents=-1",
 		} {
 			rr := httptest.NewRecorder()
 			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, path, nil))
@@ -1067,6 +1097,9 @@ func TestServer_Routing(t *testing.T) {
 		{name: "empty branch merges serves an array", method: http.MethodPost, path: "/api/v1/metrics/branch-merges", contentType: wire.ContentTypeJSON, body: "{}", want: http.StatusOK, wantContentType: "application/json", wantBodyHas: `"branches":[]`},
 		{name: "empty tool metrics serves an array", method: http.MethodGet, path: "/api/v1/metrics/tools", want: http.StatusOK, wantContentType: "application/json", wantBodyHas: `"conversations":[]`},
 		{name: "empty skills-tools metrics serves tools only", method: http.MethodGet, path: "/api/v1/metrics/skills-tools", want: http.StatusOK, wantContentType: "application/json", wantBodyHas: `"tools":{"totals":{"calls":0`},
+		{name: "empty guard metrics serves arrays", method: http.MethodGet, path: "/api/v1/metrics/guards", want: http.StatusOK, wantContentType: "application/json", wantBodyHas: `"buckets":[],"agents":[],"rules":[]`},
+		{name: "empty guard events serves an array", method: http.MethodGet, path: "/api/v1/guards/events", want: http.StatusOK, wantContentType: "application/json", wantBodyHas: `"sessions":[]`},
+		{name: "wrong method on guard events", method: http.MethodPost, path: "/api/v1/guards/events", contentType: wire.ContentTypeJSON, body: "{}", want: http.StatusMethodNotAllowed},
 		{name: "unknown route", method: http.MethodPost, path: "/api/v1/unknown", contentType: wire.ContentTypeJSON, body: "{}", want: http.StatusNotFound},
 		{name: "wrong method on generations export", method: http.MethodPut, path: "/api/v1/generations:export", contentType: wire.ContentTypeJSON, body: "{}", want: http.StatusMethodNotAllowed},
 		{name: "hook evaluate serves JSON", method: http.MethodPost, path: "/api/v1/hooks:evaluate", contentType: wire.ContentTypeJSON, body: `{"phase":"postflight"}`, want: http.StatusOK, wantContentType: "application/json", wantBodyHas: `"action":"allow"`},
@@ -1269,6 +1302,15 @@ func TestServer_APIConversations(t *testing.T) {
 		CompletedAt: mustParse(t, "2026-05-21T11:00:01Z"),
 		Usage:       agento11y.TokenUsage{InputTokens: 10, OutputTokens: 5},
 	}, "2026-05-21T11:00:01Z")
+	// Older than both, so the limit and since cases still return only conv-B.
+	const piSession = "01a1b6bf-e6c8-7627-a64e-26fbc210f69f"
+	writeGen(t, storage, piSession, "g3", agento11y.Generation{
+		AgentName:   "pi",
+		Model:       agento11y.ModelRef{Name: "claude-opus-4-7"},
+		StartedAt:   mustParse(t, "2026-05-20T09:00:00Z"),
+		CompletedAt: mustParse(t, "2026-05-20T09:00:01Z"),
+		Tags:        map[string]string{"cwd": "/work/repo"},
+	}, "2026-05-20T09:00:01Z")
 
 	cases := []struct {
 		name          string
@@ -1279,7 +1321,7 @@ func TestServer_APIConversations(t *testing.T) {
 		wantBodyLacks []string // none of these may appear
 	}{
 		{
-			name:   "list returns both conversations newest first",
+			name:   "list returns conversations newest first",
 			method: http.MethodGet, path: "/api/v1/conversations",
 			want:        http.StatusOK,
 			wantBodyHas: []string{`"conversations"`, `"id":"conv-B"`, `"id":"conv-A"`, `"calls":1`, `"total_tokens":15`},
@@ -1311,7 +1353,7 @@ func TestServer_APIConversations(t *testing.T) {
 			name:   "a range holding nothing still counts the store",
 			method: http.MethodGet, path: "/api/v1/conversations?since=2027-01-01T00:00:00Z",
 			want:          http.StatusOK,
-			wantBodyHas:   []string{`"conversations":[]`, `"total_conversations":2`},
+			wantBodyHas:   []string{`"conversations":[]`, `"total_conversations":3`},
 			wantBodyLacks: []string{`"id":"conv-`},
 		},
 		{
@@ -1331,6 +1373,20 @@ func TestServer_APIConversations(t *testing.T) {
 			method: http.MethodGet, path: "/api/v1/conversations/conv-A",
 			want:        http.StatusOK,
 			wantBodyHas: []string{`"id":"conv-A"`, `"generation_id":"g1"`, `"total_tokens":150`},
+		},
+		{
+			name:   "detail offers a resume target without a list request",
+			method: http.MethodGet, path: "/api/v1/conversations/" + piSession,
+			want: http.StatusOK,
+			wantBodyHas: []string{
+				`"resume":{"status":"ready","agent":"pi","session_id":"` + piSession + `","cwd":"/work/repo"}`,
+			},
+		},
+		{
+			name:   "detail reports why a recognized session cannot resume",
+			method: http.MethodGet, path: "/api/v1/conversations/conv-B",
+			want:        http.StatusOK,
+			wantBodyHas: []string{`"resume":{"status":"unavailable","reason":"unsupported_id"}`},
 		},
 		{
 			name:   "detail 404s on unknown conversation",
@@ -1730,7 +1786,7 @@ func TestServer_APITokenMetrics_EmptyStorage(t *testing.T) {
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, `{"interval_seconds":10,"points":[]}`, strings.TrimSpace(rr.Body.String()))
+	assert.Equal(t, `{"interval_seconds":10,"points":[],"session_facets_applied":true}`, strings.TrimSpace(rr.Body.String()))
 }
 
 // configPathFor returns the dotenv path newTestServer wired into the server,
@@ -1776,9 +1832,12 @@ func TestServer_Config_RoundTrip(t *testing.T) {
 	assert.True(t, got.Settings.AutoUpdate)
 	assert.Equal(t, guardsOff, got.Settings.Guards)
 	assert.False(t, got.Settings.LocalForward)
+	assert.Equal(t, "otel", got.GenerationProtocol)
+	assert.Empty(t, got.GenerationProtocolError)
 	assert.Equal(t, forwardStatus{Mode: forwardModeOff, Destinations: []forwardDestinationStatus{}, ForwardingPath: filepath.Join(filepath.Dir(srv.configPath), forwardingFile)}, got.ForwardStatus)
 	assert.Empty(t, got.ForwardStatus.Reason, "forwarding off by default is not a paused state")
 
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	// Save a non-default configuration.
 	resp := putConfig(t, srv, Settings{
 		Theme:        themeSystem,
@@ -1806,6 +1865,8 @@ func TestServer_Config_RoundTrip(t *testing.T) {
 	assert.False(t, saved.Settings.AutoUpdate)
 	assert.Equal(t, "alice", saved.Settings.UserID)
 	assert.True(t, saved.Settings.LocalForward)
+	assert.Equal(t, "http", saved.GenerationProtocol)
+	assert.Empty(t, saved.GenerationProtocolError)
 	// The saved toggle plus usable credentials resolve to a live forwarding
 	// posture, reduced to metadata_only by the saved capture mode. No OTLP
 	// endpoint was configured, so that leg reports why it stays off. Guards
@@ -1840,6 +1901,154 @@ func TestServer_Config_RoundTrip(t *testing.T) {
 	var reread configResponse
 	require.NoError(t, json.Unmarshal(rr2.Body.Bytes(), &reread))
 	assert.Equal(t, saved.Settings, reread.Settings)
+}
+
+func TestServer_Config_GenerationProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, preferredEnv, legacyEnv, want, wantError string
+	}{
+		{name: "missing", want: "otel"},
+		{name: "empty", want: "otel"},
+		{name: "empty protocol", file: "AGENTO11Y_PROTOCOL=\n", want: "otel"},
+		{name: "whitespace", file: "AGENTO11Y_PROTOCOL='  '\n", want: "otel"},
+		{name: "otel without endpoint or opt-in", file: "AGENTO11Y_PROTOCOL=otel\nAGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=false\n", want: "otel"},
+		{name: "http", file: "AGENTO11Y_PROTOCOL=http\n", want: "http"},
+		{name: "grpc compatibility", file: "AGENTO11Y_PROTOCOL=grpc\n", want: "http"},
+		{name: "none compatibility", file: "AGENTO11Y_PROTOCOL=none\n", want: "http"},
+		{name: "case and trim", file: "AGENTO11Y_PROTOCOL=' HTTP '\n", want: "http"},
+		{name: "unknown", file: "AGENTO11Y_PROTOCOL=typo\n", wantError: "unsupported AGENTO11Y_PROTOCOL"},
+		{name: "legacy unknown", file: "SIGIL_PROTOCOL=typo\n", preferredEnv: "http", wantError: "unsupported SIGIL_PROTOCOL"},
+		{name: "file preferred beats file legacy", file: "AGENTO11Y_PROTOCOL=otel\nSIGIL_PROTOCOL=http\n", want: "otel"},
+		{name: "file legacy beats preferred shell", file: "SIGIL_PROTOCOL=http\n", preferredEnv: "otel", want: "http"},
+		{name: "file preferred beats legacy shell", file: "AGENTO11Y_PROTOCOL=http\n", legacyEnv: "otel", want: "http"},
+		{name: "blank preferred falls back to file legacy", file: "AGENTO11Y_PROTOCOL=' '\nSIGIL_PROTOCOL=none\n", preferredEnv: "otel", want: "http"},
+		{name: "blank file falls back to shell", file: "AGENTO11Y_PROTOCOL=' '\n", preferredEnv: "http", want: "http"},
+		{name: "shell preferred beats legacy", preferredEnv: "otel", legacyEnv: "http", want: "otel"},
+		{name: "shell legacy", legacyEnv: "grpc", want: "http"},
+		{name: "shell unknown", preferredEnv: "typo", wantError: "unsupported AGENTO11Y_PROTOCOL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodPatch} {
+				t.Run(method, func(t *testing.T) {
+					srv, dir := newTestServer(t)
+					path := configPathFor(dir)
+					if tc.file != "" || tc.name == "empty" {
+						require.NoError(t, os.WriteFile(path, []byte(tc.file), 0o600))
+					}
+					t.Setenv("AGENTO11Y_PROTOCOL", tc.preferredEnv)
+					t.Setenv("SIGIL_PROTOCOL", tc.legacyEnv)
+					before := dotenv.LoadDotenv(path, nil)
+					var resp *http.Response
+					switch method {
+					case http.MethodPut:
+						resp = putConfig(t, srv, Settings{Theme: themeLight, Guards: guardsOff, AutoUpdate: true,
+							Endpoint: "https://cloud.example.test", TenantID: "123", Token: "test-token"})
+					case http.MethodPatch:
+						resp = patchTheme(t, srv, `{"theme":"light"}`)
+					default:
+						resp = doReq(t, srv, method, "/api/v1/config", "")
+					}
+					defer resp.Body.Close()
+					require.Equal(t, http.StatusOK, resp.StatusCode)
+					var body map[string]json.RawMessage
+					decodeJSON(t, resp.Body, &body)
+					require.Contains(t, body, "generationProtocol")
+					require.Contains(t, body, "generationProtocolError")
+					var protocol, protocolError string
+					require.NoError(t, json.Unmarshal(body["generationProtocol"], &protocol))
+					require.NoError(t, json.Unmarshal(body["generationProtocolError"], &protocolError))
+					assert.Equal(t, tc.want, protocol)
+					if tc.wantError == "" {
+						assert.Empty(t, protocolError)
+					} else {
+						assert.Contains(t, protocolError, tc.wantError)
+					}
+					var settings Settings
+					require.NoError(t, json.Unmarshal(body["settings"], &settings))
+					assert.False(t, settings.LocalForward, "status must resolve even with forwarding disabled")
+					if method != http.MethodGet {
+						assert.Equal(t, themeLight, settings.Theme)
+						assert.Equal(t, "light", dotenv.LoadDotenv(path, nil)["AGENTO11Y_THEME"], "status errors must not block unrelated edits")
+					}
+					after := dotenv.LoadDotenv(path, nil)
+					for _, key := range []string{"AGENTO11Y_PROTOCOL", "SIGIL_PROTOCOL", "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES"} {
+						assert.Equal(t, strings.TrimSpace(before[key]), strings.TrimSpace(after[key]), "read-only key %s", key)
+					}
+					var settingsKeys map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(body["settings"], &settingsKeys))
+					assert.NotContains(t, settingsKeys, "generationProtocol")
+					assert.NotContains(t, settingsKeys, "generationProtocolError")
+				})
+			}
+		})
+	}
+}
+
+func TestServer_Config_ReadErrors(t *testing.T) {
+	for _, kind := range []string{"directory", "scan failure"} {
+		t.Run(kind, func(t *testing.T) {
+			srv, dir := newTestServer(t)
+			path := configPathFor(dir)
+			if kind == "directory" {
+				require.NoError(t, os.Mkdir(path, 0o700))
+			} else {
+				require.NoError(t, os.WriteFile(path, []byte("AGENTO11Y_PROTOCOL=http\n"+strings.Repeat("x", 70*1024)), 0o600))
+			}
+			t.Setenv("AGENTO11Y_PROTOCOL", "otel")
+			resp := doReq(t, srv, http.MethodGet, "/api/v1/config", "")
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var got configResponse
+			decodeJSON(t, resp.Body, &got)
+			assert.Empty(t, got.GenerationProtocol)
+			assert.Contains(t, got.GenerationProtocolError, "read config:")
+		})
+	}
+}
+
+func TestServer_Config_PersistedSaveReadError(t *testing.T) {
+	for _, method := range []string{http.MethodPut, http.MethodPatch} {
+		t.Run(method, func(t *testing.T) {
+			srv, dir := newTestServer(t)
+			path := configPathFor(dir)
+			// This line is readable initially, but the writer's added quotes
+			// push it over bufio.Scanner's limit. The save succeeds and only
+			// the response re-read fails.
+			const prefix = "AGENTO11Y_UNMANAGED="
+			line := prefix + strings.Repeat("x", 64*1024-len(prefix)-4) + " y"
+			require.NoError(t, os.WriteFile(path, []byte("AGENTO11Y_PROTOCOL=http\n"+line+"\n"), 0o600))
+			_, err := dotenv.ReadDotenv(path, nil)
+			require.NoError(t, err)
+			var resp *http.Response
+			if method == http.MethodPut {
+				resp = putConfig(t, srv, Settings{Theme: themeLight, Guards: guardsOff, AutoUpdate: true})
+			} else {
+				resp = patchTheme(t, srv, `{"theme":"light"}`)
+			}
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode, "a persisted save must not be reported as failed")
+			var saved configResponse
+			decodeJSON(t, resp.Body, &saved)
+			assert.Equal(t, themeLight, saved.Settings.Theme)
+			assert.Contains(t, saved.Preview, "AGENTO11Y_THEME=light")
+			assert.Empty(t, saved.GenerationProtocol)
+			assert.Contains(t, saved.GenerationProtocolError, "read config:")
+			onDisk, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Contains(t, string(onDisk), "AGENTO11Y_THEME=light\n")
+			assert.Contains(t, string(onDisk), "AGENTO11Y_PROTOCOL=http\n")
+			_, err = dotenv.ReadDotenv(path, nil)
+			require.Error(t, err)
+
+			resp = doReq(t, srv, http.MethodGet, "/api/v1/config", "")
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var got configResponse
+			decodeJSON(t, resp.Body, &got)
+			assert.Equal(t, saved.GenerationProtocol, got.GenerationProtocol)
+			assert.Equal(t, saved.GenerationProtocolError, got.GenerationProtocolError)
+		})
+	}
 }
 
 func TestServer_Config_PatchTheme(t *testing.T) {
@@ -3819,6 +4028,34 @@ func writeDevViewerSource(t *testing.T, source string) string {
 	return dir
 }
 
+// TestServer_UseEnv covers a server whose settings come from a resolved
+// environment that the process environment does not hold.
+func TestServer_UseEnv(t *testing.T) {
+	srv, _ := newTestServer(t)
+	web := writeDevViewer(t, "from-env")
+	require.NoError(t, os.WriteFile(filepath.Join(web, "app.css"), []byte(".from-env{}"), 0o600))
+	srv.useEnv(map[string]string{
+		"AGENTO11Y_LOCAL_ALLOWED_HOSTS": "viewer.test",
+		"SIGIL_LOCAL_ALLOWED_HOSTS":     "viewer.test",
+		"SIGIL_LOCAL_WEB_DIR":           web,
+	})
+
+	get := func(host, path string) *httptest.ResponseRecorder {
+		req := newLocalRequest(http.MethodGet, path, nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
+	}
+	assert.Equal(t, http.StatusOK, get("viewer.test", "/healthz").Code)
+	assert.Equal(t, http.StatusForbidden, get("other.test", "/healthz").Code)
+
+	bundle := get("127.0.0.1:8765", "/assets/app.js")
+	require.Equal(t, http.StatusOK, bundle.Code)
+	assert.Contains(t, bundle.Body.String(), `"from-env"`)
+	assert.Equal(t, ".from-env{}", get("127.0.0.1:8765", "/assets/app.css").Body.String())
+}
+
 // TestServer_Forwarding_ToggleOffStopsForwarding covers the config.env write
 // path end to end for the case the daemon's own environment disagrees: `local
 // serve` materializes config.env into its process env at boot, so a deleted key
@@ -4298,4 +4535,228 @@ func TestServer_Guards_UnknownPackRejected(t *testing.T) {
 	resp := doReq(t, s, http.MethodPut, "/api/v1/guards", `{"packs":{"nope":true}}`)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+type pagedListResponse struct {
+	Conversations      []ConversationSummary `json:"conversations"`
+	TotalConversations int                   `json:"total_conversations"`
+	Paged              *bool                 `json:"paged"`
+	NextCursor         *string               `json:"next_cursor"`
+}
+
+func getConversationList(t *testing.T, srv *Server, query string) (int, pagedListResponse, map[string]json.RawMessage) {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/conversations?"+query, nil))
+	var body pagedListResponse
+	var fields map[string]json.RawMessage
+	if rr.Code == http.StatusOK {
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &fields))
+	}
+	return rr.Code, body, fields
+}
+
+func TestServer_ListConversationsPaged(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	base := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	seedPagedConversations(t, storage, base, 201, 2, 1)
+
+	t.Run("unpaged response keeps its shape", func(t *testing.T) {
+		code, body, fields := getConversationList(t, srv, "")
+		require.Equal(t, http.StatusOK, code)
+		assert.Len(t, body.Conversations, conversationListLimit)
+		assert.Equal(t, 201, body.TotalConversations)
+		assert.NotContains(t, fields, "paged")
+		assert.NotContains(t, fields, "next_cursor")
+		code, _, fields = getConversationList(t, srv, "paged=0")
+		require.Equal(t, http.StatusOK, code)
+		assert.NotContains(t, fields, "paged")
+	})
+
+	t.Run("pages through 201 matches", func(t *testing.T) {
+		code, first, _ := getConversationList(t, srv, "paged=1")
+		require.Equal(t, http.StatusOK, code)
+		require.Len(t, first.Conversations, conversationListLimit)
+		require.NotNil(t, first.Paged)
+		assert.True(t, *first.Paged)
+		require.NotNil(t, first.NextCursor)
+		assert.Equal(t, 201, first.TotalConversations)
+
+		code, second, fields := getConversationList(t, srv, "paged=1&cursor="+url.QueryEscape(*first.NextCursor))
+		require.Equal(t, http.StatusOK, code)
+		require.Len(t, second.Conversations, 1)
+		require.NotNil(t, second.Paged)
+		assert.True(t, *second.Paged)
+		assert.NotContains(t, fields, "next_cursor")
+
+		ids := append(summaryIDs(first.Conversations), summaryIDs(second.Conversations)...)
+		unique := map[string]bool{}
+		for _, id := range ids {
+			unique[id] = true
+		}
+		assert.Len(t, unique, 201)
+	})
+
+	t.Run("an insertion between pages does not repeat or skip rows", func(t *testing.T) {
+		srv, storage, _ := newTestServerStorage(t)
+		seedPagedConversations(t, storage, base, 5, 1, 1)
+		code, first, _ := getConversationList(t, srv, "paged=1&limit=2")
+		require.Equal(t, http.StatusOK, code)
+		require.NotNil(t, first.NextCursor)
+		writeGen(t, storage, "conv-new", "g-new", agento11y.Generation{Model: agento11y.ModelRef{Name: "m"}}, base.Add(time.Hour).Format(time.RFC3339Nano))
+		setConversationModTime(t, storage, "conv-new", base.Add(time.Hour))
+
+		seen := summaryIDs(first.Conversations)
+		cursor := *first.NextCursor
+		for cursor != "" {
+			code, page, _ := getConversationList(t, srv, "paged=1&limit=2&cursor="+url.QueryEscape(cursor))
+			require.Equal(t, http.StatusOK, code)
+			seen = append(seen, summaryIDs(page.Conversations)...)
+			cursor = ""
+			if page.NextCursor != nil {
+				cursor = *page.NextCursor
+			}
+		}
+		assert.Equal(t, []string{"conv-004", "conv-003", "conv-002", "conv-001", "conv-000"}, seen)
+	})
+
+	for _, query := range []string{
+		"paged=1&cursor=not-a-cursor",
+		"paged=1&cursor=",
+		"paged=1&cursor=" + base64.RawURLEncoding.EncodeToString([]byte(`{"id":"conv-001"}`)),
+		"cursor=" + url.QueryEscape(encodeConversationCursor(ConversationCursor{ModTime: base, ID: "conv-001"})),
+		"paged=maybe",
+	} {
+		t.Run("rejects "+query, func(t *testing.T) {
+			code, _, _ := getConversationList(t, srv, query)
+			assert.Equal(t, http.StatusBadRequest, code)
+		})
+	}
+}
+
+// The values below are synthetic: the AWS documentation example key and an
+// alphabet-only GitHub token shape.
+const (
+	transcriptAWSKey   = "AKIAIOSFODNN7EXAMPLE"
+	transcriptGitHubPA = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"
+	transcriptEmail    = "dev.person@example.test"
+)
+
+func TestServer_RedactTranscript(t *testing.T) {
+	s, _ := newTestServer(t)
+	in := []string{
+		"Use key " + transcriptAWSKey + " and mail " + transcriptEmail,
+		"No secrets here.",
+		"",
+		"token=" + transcriptGitHubPA,
+	}
+	body, err := json.Marshal(map[string]any{"messages": in})
+	require.NoError(t, err)
+	resp := postBytes(t, s, "/api/v1/transcripts:redact", "application/json", body)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	var got struct {
+		Messages []string `json:"messages"`
+	}
+	decodeJSON(t, resp.Body, &got)
+	require.Len(t, got.Messages, len(in))
+	assert.Equal(t, "Use key [REDACTED:aws-access-token] and mail [REDACTED:email]", got.Messages[0])
+	assert.Equal(t, "No secrets here.", got.Messages[1])
+	assert.Equal(t, "", got.Messages[2])
+	assert.NotContains(t, got.Messages[3], transcriptGitHubPA)
+	assert.Contains(t, got.Messages[3], "[REDACTED:")
+
+	empty := post(t, s, "/api/v1/transcripts:redact", "application/json", `{"messages":[]}`)
+	defer empty.Body.Close()
+	require.Equal(t, http.StatusOK, empty.StatusCode)
+	raw, err := io.ReadAll(empty.Body)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"messages":[]}`, string(raw))
+}
+
+func TestServer_RedactTranscriptRejects(t *testing.T) {
+	secret := "mail " + transcriptEmail
+	oversized := `{"messages":["` + strings.Repeat("a", maxHookBodyBytes) + `"]}`
+	for _, tc := range []struct {
+		name, method, contentType, origin, body string
+		status                                  int
+	}{
+		{name: "not JSON", body: `{"messages":["` + secret + `"`, status: http.StatusBadRequest},
+		{name: "missing messages", body: `{}`, status: http.StatusBadRequest},
+		{name: "null messages", body: `{"messages":null}`, status: http.StatusBadRequest},
+		{name: "non-string message", body: `{"messages":["` + secret + `",42]}`, status: http.StatusBadRequest},
+		{name: "session context attached", body: `{"messages":["` + secret + `"],"conversation_id":"conv-A"}`, status: http.StatusBadRequest},
+		{name: "trailing value", body: `{"messages":["` + secret + `"]}{"messages":[]}`, status: http.StatusBadRequest},
+		{name: "array body", body: `["` + secret + `"]`, status: http.StatusBadRequest},
+		{name: "over 4 MiB", body: oversized, status: http.StatusRequestEntityTooLarge},
+		{name: "form content type", contentType: "application/x-www-form-urlencoded", body: `{"messages":["` + secret + `"]}`, status: http.StatusUnsupportedMediaType},
+		{name: "cross-origin page", origin: "https://example.test", body: `{"messages":["` + secret + `"]}`, status: http.StatusForbidden},
+		{name: "GET", method: http.MethodGet, status: http.StatusMethodNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newTestServer(t)
+			method := cmp.Or(tc.method, http.MethodPost)
+			req := newLocalRequest(method, "/api/v1/transcripts:redact", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, req)
+			assert.Equal(t, tc.status, rr.Code)
+			assert.NotContains(t, rr.Body.String(), transcriptEmail, "an error must not echo the text")
+		})
+	}
+}
+
+// TestServer_RedactTranscriptKeepsNoCopy sends text through a daemon that
+// forwards to Cloud and logs everything, then checks that the text reached
+// neither Cloud, the log, nor any file under the store or config directory.
+func TestServer_RedactTranscriptKeepsNoCopy(t *testing.T) {
+	hits := make(chan string, 8)
+	cloud := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cloud.Close()
+	clearForwardEnv(t)
+	dir := filepath.Join(t.TempDir(), "local")
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	configPath := writeConfigEnvFile(t, map[string]string{
+		"AGENTO11Y_LOCAL_FORWARD": "true", "AGENTO11Y_ENDPOINT": cloud.URL,
+		"AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k", "AGENTO11Y_DEBUG": "true",
+	})
+	s := NewServer(storage, log.New(&logs, "", 0), configPath)
+	s.forward.client = cloud.Client()
+
+	marker := "transcript-marker-7f3a"
+	for _, body := range []string{
+		`{"messages":["` + marker + ` ` + transcriptAWSKey + `","` + marker + ` ` + transcriptEmail + `"]}`,
+		`{"messages":["` + marker + `"],"conversation_id":"conv-A"}`,
+	} {
+		resp := post(t, s, "/api/v1/transcripts:redact", "application/json", body)
+		resp.Body.Close()
+	}
+	s.forward.wait()
+
+	assert.Empty(t, hits, "redaction must not contact Cloud")
+	for _, leaked := range []string{marker, transcriptAWSKey, transcriptEmail} {
+		assert.NotContains(t, logs.String(), leaked)
+	}
+	for _, root := range []string{dir, filepath.Dir(configPath)} {
+		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), marker, path)
+			return nil
+		}))
+	}
 }

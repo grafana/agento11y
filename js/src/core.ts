@@ -26,6 +26,8 @@ export type {
   Agento11yLogger,
   Agento11ySdkConfig,
   Agento11ySdkConfigInput,
+  AgentRunRecorder,
+  AgentRunStart,
   ApiConfig,
   Artifact,
   ContentCaptureMode,

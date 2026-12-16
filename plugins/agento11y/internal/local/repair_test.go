@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/filelock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -120,11 +121,11 @@ func TestRepairStoreModTimes_Outcomes(t *testing.T) {
 		{
 			name: "another daemon holding the lock skips this pass",
 			arrange: func(t *testing.T, s *Storage) {
-				held, err := acquireFileLock(filepath.Join(s.Dir(), RepairLockFile), false)
+				held, err := filelock.Acquire(filepath.Join(s.Dir(), RepairLockFile), false)
 				require.NoError(t, err)
-				t.Cleanup(held.release)
+				t.Cleanup(held.Release)
 			},
-			wantErr: errLockBusy,
+			wantErr: filelock.ErrBusy,
 		},
 	}
 	for _, tc := range cases {
@@ -171,23 +172,23 @@ func TestAcquireFileLock(t *testing.T) {
 		wantErr      error
 	}{
 		{name: "a free lock is taken"},
-		{name: "a held lock reports the holder", hold: true, wantErr: errLockBusy},
+		{name: "a held lock reports the holder", hold: true, wantErr: filelock.ErrBusy},
 		{name: "a released lock is free again", hold: true, releaseFirst: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), RepairLockFile)
 			if tc.hold {
-				held, err := acquireFileLock(path, false)
+				held, err := filelock.Acquire(path, false)
 				require.NoError(t, err)
 				if tc.releaseFirst {
-					held.release()
+					held.Release()
 				} else {
-					t.Cleanup(held.release)
+					t.Cleanup(held.Release)
 				}
 			}
 
-			lock, err := acquireFileLock(path, false)
+			lock, err := filelock.Acquire(path, false)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 				assert.Nil(t, lock, "a refused lock hands back nothing to release")
@@ -195,7 +196,7 @@ func TestAcquireFileLock(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, lock)
-			lock.release()
+			lock.Release()
 		})
 	}
 }

@@ -247,6 +247,7 @@ func TestPostToolUseRedactsErrorMessageInFullMode(t *testing.T) {
 }
 
 func TestStopSuccessfulExportDeletesFragmentAndUsesAuth(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
@@ -309,6 +310,7 @@ func TestStopExportsRepositoryFromSessionCWD(t *testing.T) {
 			envconfig.PinAliasEnvBlank(t)
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			t.Setenv("CODEX_HOME", t.TempDir())
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 			t.Setenv("AGENTO11Y_AUTO_CODING_AGENT_TAGS", tc.autoTags)
 			t.Setenv("AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES", "repo,branch")
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
@@ -382,6 +384,7 @@ func TestStopPromptRedactionWiring(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 			logger := log.New(io.Discard, "", 0)
 			var gotBody atomic.Value
 			gotBody.Store("")
@@ -434,6 +437,7 @@ func TestStopLocalEndpointAllowsMissingCredentials(t *testing.T) {
 			envconfig.PinAliasEnvBlank(t)
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 			logger := log.New(io.Discard, "", 0)
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 			var gotAuth string
 			var requestCount atomic.Int64
 			server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -463,6 +467,7 @@ func TestStopLocalEndpointAllowsMissingCredentials(t *testing.T) {
 }
 
 func TestStopExportsRolloutTokenUsage(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
@@ -541,6 +546,7 @@ func TestStopExportsRolloutTokenUsage(t *testing.T) {
 // screenshot. Every Stop rereads the rollout from the start, so that line must
 // not cost this turn its usage.
 func TestStopExportsTokenUsageAfterOversizedLine(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
@@ -592,6 +598,7 @@ func TestStopExportsTokenUsageAfterOversizedLine(t *testing.T) {
 }
 
 func TestStopResolvesSubagentParentGeneration(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
@@ -636,6 +643,7 @@ func TestStopResolvesSubagentParentGeneration(t *testing.T) {
 }
 
 func TestStopTagsDesktopOriginator(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
@@ -682,6 +690,7 @@ func TestStopTagsDesktopOriginator(t *testing.T) {
 
 func TestTenantOnlyAuthExports(t *testing.T) {
 	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	logger := log.New(io.Discard, "", 0)
 	var gotAuth, gotTenant string
 	var requestCount atomic.Int64
@@ -732,6 +741,7 @@ func TestExplicitAuthModeExports(t *testing.T) {
 			t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant-1")
 			t.Setenv("SIGIL_AUTH_TOKEN", "test-token")
 			t.Setenv("SIGIL_AUTH_MODE", tc.mode)
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 			logger := log.New(io.Discard, "", 0)
 			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
 			frag := &fragment.Fragment{SessionID: "sess", TurnID: "turn", Model: "gpt-5.5", Prompt: "hello"}
@@ -750,6 +760,7 @@ func TestExplicitAuthModeExports(t *testing.T) {
 func TestStopExportsConversationTitleFromFirstPrompt(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
 	var titles []string
@@ -821,6 +832,7 @@ func TestStopMissingCredentialsDiscardsFragment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			envconfig.PinAliasEnvBlank(t)
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 			t.Setenv("SIGIL_ENDPOINT", tc.endpoint)
 			t.Setenv("SIGIL_AUTH_TENANT_ID", tc.tenant)
 			t.Setenv("SIGIL_AUTH_MODE", tc.mode)
@@ -840,6 +852,7 @@ func TestStopMissingCredentialsDiscardsFragment(t *testing.T) {
 }
 
 func TestStopExportFailureRetainsFragmentAndUsesSDKRetryDefaults(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
@@ -885,6 +898,7 @@ func TestStopExportFailureRetainsFragmentAndUsesSDKRetryDefaults(t *testing.T) {
 // model. A transient ingest hiccup at Stop time would otherwise lose that
 // turn's telemetry 24h later via CleanupStale.
 func TestStopRetriesPendingFragmentsFromPriorTurns(t *testing.T) {
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	logger := log.New(io.Discard, "", 0)
@@ -949,6 +963,7 @@ func TestStopFlushFailurePreservesSweptRetries(t *testing.T) {
 			t.Setenv("XDG_STATE_HOME", t.TempDir())
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 			logger := log.New(io.Discard, "", 0)
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 			var failing atomic.Bool
 			failing.Store(true)
 			var mu sync.Mutex
@@ -1036,6 +1051,7 @@ func TestStopFlushFailurePreservesSweptRetries(t *testing.T) {
 // from disk (subagent link file) and the fragment's TranscriptPath.
 func TestStopRetrySweepPreservesSubagentLinkAndTokenUsage(t *testing.T) {
 	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	t.Setenv("AGENTO11Y_AUTO_CODING_AGENT_TAGS", "true")
 	t.Setenv("AGENTO11Y_USER_ID", "retry@example.test")
@@ -1830,6 +1846,7 @@ func TestAgentNameOverrideGuardAndExport(t *testing.T) {
 			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 			logger := log.New(io.Discard, "", 0)
 
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
 			var guardAgents, guardConversationIDs, exportAgents, exportConversationIDs []string
 			server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.Contains(r.URL.Path, "hooks:evaluate") {
@@ -1907,4 +1924,99 @@ func TestAgentNameOverrideGuardAndExport(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPostToolUseRecordsPushes runs PostToolUse for a push from another
+// checkout, in the default metadata_only mode, and checks the fragment keeps
+// the pushed branch only when repo and branch tagging is on.
+func TestPostToolUseRecordsPushes(t *testing.T) {
+	const sha = "8f0063b6a1c3e5d7f9b1a3c5e7d9f1b3a5c7e9d1"
+	tests := []struct {
+		name string
+		env  map[string]string
+		tool string
+		want string
+	}{
+		{name: "tagging off", tool: "Bash"},
+		{
+			name: "tagging on",
+			env:  map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true"},
+			tool: "Bash",
+			want: "fixture/deploy:feat@" + sha,
+		},
+		{
+			name: "branch names not allowed",
+			env:  map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true", "AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES": "user,repo"},
+			tool: "Bash",
+		},
+		{
+			name: "not a shell call",
+			env:  map[string]string{"AGENTO11Y_AUTO_CODING_AGENT_TAGS": "true"},
+			tool: "apply_patch",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for path, content := range map[string]string{
+				".git/HEAD":                     "ref: refs/heads/feat\n",
+				".git/config":                   "[remote \"origin\"]\n\turl = git@github.com:fixture/deploy.git\n",
+				".git/refs/heads/feat":          sha + "\n",
+				".git/refs/remotes/origin/feat": sha + "\n",
+			} {
+				full := filepath.Join(dir, "deploy", filepath.FromSlash(path))
+				require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+				require.NoError(t, os.WriteFile(full, []byte(content), 0o644))
+			}
+			t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+			envconfig.PinAliasEnvBlank(t)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			logger := log.New(io.Discard, "", 0)
+
+			PostToolUse(Payload{
+				HookEventName: "PostToolUse",
+				SessionID:     "sess",
+				TurnID:        "turn",
+				CWD:           filepath.Join(dir, "deploy"),
+				ToolName:      tt.tool,
+				ToolUseID:     "tool-1",
+				ToolInput:     json.RawMessage(`{"command":"git push -q"}`),
+				ToolResponse:  json.RawMessage(`""`),
+			}, config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}, logger)
+
+			got := fragment.LoadTolerant("sess", "turn", logger)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.want, got.Pushes)
+			assert.Nil(t, got.Tools[0].ToolInput, "metadata_only must still drop the command")
+		})
+	}
+}
+
+// TestPostToolUseRecordsPushesFromOutput checks a push the checkout cannot
+// confirm, here because the call ran outside any checkout, is still read from
+// the push output Codex returns as a JSON string.
+func TestPostToolUseRecordsPushesFromOutput(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("AGENTO11Y_AUTO_CODING_AGENT_TAGS", "true")
+	logger := log.New(io.Discard, "", 0)
+	output, err := json.Marshal("To https://github.com/fixture/deploy.git\n   a24c433d..db64c0ac  HEAD -> feat\n")
+	require.NoError(t, err)
+
+	PostToolUse(Payload{
+		HookEventName: "PostToolUse",
+		SessionID:     "sess",
+		TurnID:        "turn",
+		CWD:           t.TempDir(),
+		ToolName:      "Bash",
+		ToolUseID:     "tool-1",
+		ToolInput:     json.RawMessage(`{"command":"git push origin HEAD"}`),
+		ToolResponse:  output,
+	}, config.Config{ContentCapture: agento11y.ContentCaptureModeMetadataOnly}, logger)
+
+	got := fragment.LoadTolerant("sess", "turn", logger)
+	require.NotNil(t, got)
+	assert.Equal(t, "fixture/deploy:feat@db64c0ac", got.Pushes)
 }

@@ -268,6 +268,8 @@ run = "GOWORK=off go test ./..."
 [tasks."test:go:weavertest"]
 description = "Run the Weaver conformance harness unit tests as standalone module"
 dir = "go/otelgenai/weavertest"
+# The policy tests skip without Weaver. 0.28.0 is the version semantic-conventions-genai v0.1.0 pins.
+tools."github:open-telemetry/weaver" = "0.28.0"
 run = "GOWORK=off go test ./..."
 
 [tasks."test:go:conformance"]
@@ -337,7 +339,7 @@ run = "pnpm --filter @grafana/agento11y run test:ci"
 description = "Run TypeScript/JavaScript SDK core conformance tests"
 depends = ["deps"]
 dir = "js"
-run = "pnpm run test:build && node --test test/conformance.test.mjs"
+run = "pnpm run test:build && node --test test/conformance.test.mjs test/client.agent-run.test.mjs"
 
 [tasks."test:ts:sdk-experiments"]
 description = "Run TypeScript/JavaScript SDK experiments tests"
@@ -395,7 +397,7 @@ run = "uv run --locked --exact --python \"$PYTHON_BIN\" --extra dev --extra otel
 
 [tasks."test:py:sdk-conformance"]
 description = "Run Python SDK core conformance tests"
-run = "uv run --python \"$PYTHON_BIN\" --with '.[dev]' --directory python pytest tests/test_conformance.py"
+run = "uv run --python \"$PYTHON_BIN\" --with '.[dev]' --directory python pytest tests/test_conformance.py tests/test_decisions_conformance.py tests/test_agent_run.py"
 
 [tasks."test:py:sdk-hooks-conformance"]
 description = "Run the Python SDK hook tests: wire fixtures and guard behavior"
@@ -494,7 +496,7 @@ run = "dotnet test tests/Grafana.Agento11y.Tests/Grafana.Agento11y.Tests.csproj 
 [tasks."test:cs:sdk-conformance"]
 description = "Run .NET SDK core conformance tests"
 dir = "dotnet"
-run = "dotnet test tests/Grafana.Agento11y.Tests/Grafana.Agento11y.Tests.csproj -c Release --filter FullyQualifiedName~ConformanceTests"
+run = "dotnet test tests/Grafana.Agento11y.Tests/Grafana.Agento11y.Tests.csproj -c Release --filter \"FullyQualifiedName~ConformanceTests|FullyQualifiedName~AgentRunTests\""
 
 [tasks."test:cs:sdk-openai"]
 description = "Run .NET OpenAI provider helper tests"
@@ -531,7 +533,7 @@ run = "./gradlew --no-daemon :core:test"
 [tasks."test:java:sdk-conformance"]
 description = "Run Java SDK core conformance tests"
 dir = "java"
-run = "./gradlew --no-daemon :core:test --tests 'com.grafana.agento11y.sdk.ConformanceTest'"
+run = "./gradlew --no-daemon :core:test --tests 'com.grafana.agento11y.sdk.ConformanceTest' --tests 'com.grafana.agento11y.sdk.AgentRunTest'"
 
 [tasks."test:java:sdk-openai"]
 description = "Run Java OpenAI provider adapter tests"

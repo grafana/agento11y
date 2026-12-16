@@ -483,6 +483,9 @@ type telemetryInstruments struct {
 	tokenUsage            metric.Int64Histogram
 	timeToFirstToken      metric.Float64Histogram
 	toolCallsPerOperation metric.Int64Histogram
+	decisionAnswers       metric.Int64Counter
+	decisionProbability   metric.Float64Histogram
+	decisionOutcomes      metric.Int64Counter
 }
 
 // NewClient creates a Client, applying defaults for empty config values.
@@ -1000,7 +1003,9 @@ func (c *Client) StartToolExecution(ctx context.Context, start ToolExecutionStar
 		trace.WithAttributes(toolSpanAttributes(seed)...),
 	)
 	span.SetAttributes(toolPrivateSpanAttributes(seed, toolMode)...)
-	setSpanTagAttributes(span, c.config.Tags)
+	// Context tags (WithTag/WithTags) are dimensions on tools as on generations,
+	// so a tag filter keeps a turn's tool calls next to its generations.
+	setSpanTagAttributes(span, mergeTags(c.config.Tags, TagsFromContext(ctx)))
 
 	return callCtx, &ToolExecutionRecorder{
 		client:             c,
@@ -2241,6 +2246,22 @@ func newTelemetryInstruments(meter metric.Meter) (telemetryInstruments, error) {
 	if err != nil {
 		return telemetryInstruments{}, err
 	}
+	out.decisionAnswers, err = meter.Int64Counter(metricDecisionAnswers, metric.WithUnit("{answer}"),
+		metric.WithDescription("Decision answers by question and low-cardinality answer label."))
+	if err != nil {
+		return telemetryInstruments{}, err
+	}
+	out.decisionProbability, err = meter.Float64Histogram(metricDecisionProbability, metric.WithUnit("1"),
+		metric.WithDescription("Probability of each decision answer."),
+		metric.WithExplicitBucketBoundaries(decisionProbabilityBuckets...))
+	if err != nil {
+		return telemetryInstruments{}, err
+	}
+	out.decisionOutcomes, err = meter.Int64Counter(metricDecisionOutcomes, metric.WithUnit("{outcome}"),
+		metric.WithDescription("Decision outcomes, from decision spans and outcome spans."))
+	if err != nil {
+		return telemetryInstruments{}, err
+	}
 	return out, nil
 }
 
@@ -2416,7 +2437,7 @@ func (c *Client) recordToolExecutionMetrics(ctx context.Context, seed ToolExecut
 			attrs = append(attrs, metricStringAttribute("gen_ai.skill.name", skill))
 		}
 	}
-	attrs = append(attrs, c.clientTagMetricAttributes()...)
+	attrs = append(attrs, metricTagAttributes(mergeTags(c.config.Tags, TagsFromContext(ctx)))...)
 	attrs = append(attrs,
 		metricStringAttribute(spanAttrErrorType, errorType),
 		metricStringAttribute(spanAttrErrorCategory, errorCategory),

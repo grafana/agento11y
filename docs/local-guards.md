@@ -161,7 +161,7 @@ Unknown tools or argument shapes can pass without a shell or egress check.
 
 Host hooks determine which calls reach guards and whether returned transforms can be applied.
 For example, Codex guards only its supported Bash, patch, and MCP tool types.
-For host-specific behavior, refer to the guard sections for [Claude Code](../plugins/claude-code/README.md#guards), [Codex](../plugins/codex/README.md#guards), [Copilot](../plugins/copilot/README.md#guards), [Cursor](../plugins/cursor/README.md#guards), [OpenCode](../plugins/opencode/README.md#guards), [pi](../plugins/pi/README.md#guards), and [Vibe](../plugins/vibe/README.md#guards).
+For host-specific behavior, refer to the guard sections for [Claude Code](../plugins/claude-code/README.md#guards), [Codex](../plugins/codex/README.md#guards), [Copilot](../plugins/copilot/README.md#guards), [Grok Build](../plugins/cursor/README.md#guards), [OpenCode](../plugins/opencode/README.md#guards), [pi](../plugins/pi/README.md#guards), and [Vibe](../plugins/vibe/README.md#guards).
 
 ## Local and Cloud decisions
 
@@ -183,6 +183,23 @@ Failures occur at different layers:
 Setting `AGENTO11Y_GUARDS_FAIL_OPEN=false` does not make a broken rules file fail closed.
 The app displays compilation errors.
 `agento11y doctor` reports the resolved file path, errors, and number of locally enforceable rules; it also probes configured endpoints.
+
+## Guard activity
+
+The daemon records each guard verdict that the agent acts on in `~/.local/state/agento11y/local/guards/`, one `YYYY-MM-DD.jsonl` file per UTC day.
+Files are readable only by you (`0600`) in a directory only you can open (`0700`).
+
+A record holds the time, phase, agent name and version, session ID, tool call IDs and names, outcome, who decided (the local guard, Cloud, or neither), rule IDs, evaluator IDs, kinds, and effects, redaction counts per pattern, and latencies.
+It never holds tool input, prompt text, matched values, or any guard's explanation or reason.
+
+The daemon deletes day files older than 365 days when it starts.
+When one daemon forwards a hook request to another, only the forwarding daemon records it.
+
+The top of the **Security** page shows the calls the guards blocked, the calls they redacted, and the calls allowed unchecked, by time, agent, and rule, and the sessions involved.
+A call is unchecked when Cloud gave no verdict and fail-open let it run; local rules still ran and their redactions applied.
+Session detail marks each blocked, redacted, or unchecked tool call; allowed calls carry no mark.
+Verdicts that match no stored tool call are listed under **Guards**, marked "Prompt not recorded" for a prompt and "Input not recorded" for a tool call.
+The tool input shown next to a verdict comes from the stored session, not from the guard log.
 
 ## Test without running a dangerous command
 

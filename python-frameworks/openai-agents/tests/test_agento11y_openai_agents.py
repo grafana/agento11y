@@ -976,6 +976,41 @@ def test_model_objects_and_provider_prefixes_resolve_model_and_provider(
         assert generation.model.name == expected_model
 
 
+def test_model_response_usage_details_map_cache_and_reasoning_tokens() -> None:
+    from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
+
+    exporter = _CapturingExporter()
+    client = _new_client(exporter)
+    hooks = Agento11yOpenAIAgentsRunHooks(agento11y_handler=Agento11yOpenAIAgentsHandler(client=client))
+    context = SimpleNamespace(context={"conversation_id": "conv-usage"})
+    agent = SimpleNamespace(name="assistant", model="gpt-5")
+    usage = Usage(
+        requests=1,
+        input_tokens=100,
+        output_tokens=20,
+        total_tokens=120,
+        input_tokens_details=InputTokensDetails(cached_tokens=30, cache_write_tokens=10),
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=5),
+    )
+    response = ModelResponse(output=[], usage=usage, response_id="resp_usage")
+
+    async def run() -> None:
+        await hooks.on_agent_start(context, agent)
+        await hooks.on_llm_start(context, agent, None, ["hi"])
+        await hooks.on_llm_end(context, agent, response)
+        await hooks.on_agent_end(context, agent, "")
+
+    asyncio.run(run())
+    client.flush()
+    client.shutdown()
+
+    generation = exporter.requests[0].generations[0]
+    assert generation.usage.input_tokens == 100
+    assert generation.usage.cache_read_input_tokens == 30
+    assert generation.usage.cache_write_input_tokens == 10
+    assert generation.usage.reasoning_tokens == 5
+
+
 class _StreamingFakeModel(Model):
     def __init__(self) -> None:
         self.stream_calls = 0

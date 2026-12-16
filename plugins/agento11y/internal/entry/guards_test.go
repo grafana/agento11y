@@ -701,6 +701,8 @@ func TestGuardsEngineParityAndJSON(t *testing.T) {
 			require.NoError(t, err)
 			expected, _, err := engine.EvaluateWithTransform(context.Background(), req)
 			require.NoError(t, err)
+			// Redaction counts stay off the JSON report.
+			expected.Redactions = nil
 			assert.Equal(t, expected, *report.Response)
 			if tc.transformed {
 				require.NotNil(t, report.Response.TransformedInput)

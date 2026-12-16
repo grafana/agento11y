@@ -26,6 +26,7 @@ plugins/agento11y/agento11y
 examples/experiments/go/go
 examples/getting-started/go/go
 examples/getting-started/go-hooks/go-hooks
+examples/getting-started/go-decisions/go-decisions
 
 # dotnet artifacts
 dotnet/**/artifacts/

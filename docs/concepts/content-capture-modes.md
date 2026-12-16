@@ -14,7 +14,7 @@ These modes configure Grafana SDKs and plugins, not third-party OpenTelemetry in
 | `full` | Export all content: generation messages, thinking, system prompts, tool arguments and results, embedding input texts. |
 | `no_tool_content` | Export full generation content. Omit tool-execution arguments and results unless the caller uses the legacy `IncludeContent` opt-in. Matches the pre-`ContentCaptureMode` SDK default. |
 | `metadata_only` | For gRPC/HTTP, preserve structure (message roles, part kinds, tool names, media kind/MIME metadata, model, token usage, timing, IDs) and strip text, tool arguments, tool results, media URLs/data URLs, thinking, system prompts, conversation titles, raw artifacts, tool descriptions, tool input schemas, and detailed error messages. |
-| `full_with_metadata_spans` | Send full content over gRPC/HTTP generation ingest, but omit content fields from OTel spans. With experimental OTel generation export, the SDK upgrades this mode to `full`. |
+| `full_with_metadata_spans` | Send full content over gRPC/HTTP generation ingest, but omit content fields from OTel spans. With OTel generation export (the `agento11y` CLI default; an experimental opt-in in the SDKs), this mode is upgraded to `full`. |
 
 `default` is never written into telemetry. It is the placeholder for "inherit"; the SDK resolves it to one of the four concrete modes before exporting anything.
 
@@ -27,7 +27,7 @@ These modes configure Grafana SDKs and plugins, not third-party OpenTelemetry in
 | `metadata_only` | Structure only. Messages, tool args/results, media URLs/data URLs, thinking, system prompts, conversation titles, artifacts, error text removed. | Content attributes omitted. | Arguments and results omitted. | Input texts omitted. |
 | `full_with_metadata_spans` | Full content. | Content attributes omitted (`agento11y.conversation.title` and related fields). | Arguments and results omitted. Equivalent to `metadata_only` for tool spans because there is no separate gRPC export for tool executions. | Input texts omitted. Equivalent to `metadata_only` for embedding spans for the same reason. |
 
-The matrix above describes gRPC/HTTP generation export with companion spans. Experimental OTel generation export differs as described below.
+The matrix above describes gRPC/HTTP generation export with companion spans. OTel generation export differs as described below.
 
 Embedding input text capture is gated by both the effective capture mode and `EmbeddingCapture.CaptureInput` / `embeddingCapture.captureInput`. Setting the flag does not bypass `metadata_only` or `full_with_metadata_spans`.
 
@@ -41,6 +41,18 @@ Go, Python, and JS export workflow steps through their own gRPC/HTTP ingest chan
 | `metadata_only` | `input_state` and `output_state` are removed. A non-empty `error` is replaced by its category, such as `rate_limit`, `timeout`, or `sdk_error`. Step name, IDs, linked generations, parent steps, timing, tags, and metadata are kept. |
 
 A framework adapter step, such as a LangGraph node captured with `capture_workflow_steps=True`, carries the graph state, which usually includes the conversation messages and tool results. `no_tool_content` does not remove tool results from that state. Use `metadata_only` to keep the state out of the ingest channel. The generation sanitizer does not run on workflow steps.
+
+### Decision spans (experimental)
+
+[Decision spans](./decisions.md) have no export other than the span.
+
+| Mode | Decision span |
+| --- | --- |
+| `full`, `no_tool_content` | `agento11y.decision.input`, question prompts, result reasoning, refusal text, and the call error event are included. |
+| `metadata_only` | Input, prompts, reasoning, refusal text, and the call error event are dropped. A refused answer keeps `"refused": true` with `"refusal": ""`. |
+| `full_with_metadata_spans` | Same as `metadata_only`. With experimental OTel generation export, the SDK resolves this mode to `full`. |
+
+Question keys, roles, subjects, option and level labels, values, probabilities, and distributions are metadata in every mode. They also become metric attributes and stored values, so keep user content out of them.
 
 ### Skill and process attribute privacy
 
@@ -76,11 +88,11 @@ Skill names remain under metric retention even in reduced modes; use stable, non
 See [client metrics](./tool-call-vs-tool-execution.md#client-metrics) for applicability and cardinality.
 The local forwarder also strips the three private attributes from spans and span events in reduced modes.
 
-### Experimental OTel generation export
+### OTel generation export
 
 This SDK/launcher transport option is separate from ingestion of third-party OpenTelemetry GenAI spans. You do not need to enable it to use an existing framework's OTel instrumentation.
 
-OTel generation export sends generations as spans. See the [CLI guide](../../plugins/agento11y/README.md#experimental-otel-generation-export) for setup and supported agents.
+OTel generation export sends generations as spans. See the [CLI guide](../../plugins/agento11y/README.md#generation-transport) for setup and supported agents.
 
 | Selected mode | OTel generation export |
 | --- | --- |
@@ -97,7 +109,7 @@ No capture mode strips user-provided `metadata` or `tags` on a generation, tool 
 
 Capture modes decide *which fields ship*, not what's inside them. To sanitize the fields that do ship (e.g. strip secrets out of assistant text under `full`), use the pre-ingest redactor: `GenerationSanitizer` in Go, `generationSanitizer` in JS/TS, the equivalent in Python.
 
-`full_with_metadata_spans` only protects spans, subject to the Go/Python experimental OTel resolution caveat above. Generation content still flows through the SDK's generation export channel. Use `metadata_only` if you also want the ingest channel to receive no content.
+`full_with_metadata_spans` only protects spans, subject to the OTel resolution caveat above. Generation content still flows through the SDK's generation export channel. Use `metadata_only` if you also want the ingest channel to receive no content.
 
 JS and Java completed debug history is disabled by default (`debugBufferSize: 0`).
 Opt in programmatically with `new Agento11yClient({ debugBufferSize: 64 })` in JS or `new Agento11yClientConfig().setDebugBufferSize(64)` in Java.
@@ -133,6 +145,10 @@ Tool executions:
 - Go, Python, Java, and .NET: per-tool `ContentCapture` / `content_capture` > parent generation's resolved mode (or Python's public capture-mode scope) > resolver return value > client-level setting.
 - JS/TS: per-tool `contentCapture` > resolver return value > client-level setting. The JS SDK does not propagate capture mode through async context.
 
+Decisions (experimental):
+
+- Go and Python: per-decision `ContentCapture` / `content_capture` > parent generation's resolved mode (or Python's `with_content_capture_mode(...)`) > resolver return value > client-level setting. This is the same order as tool executions.
+
 Embeddings:
 
 - All SDKs: resolver return value > client-level setting, then the embedding input-capture flag gates whether input texts can be attached to spans.
@@ -153,7 +169,7 @@ Per-language READMEs include code examples:
 - Java: [`java/README.md`](../../java/README.md)
 - .NET: [`dotnet/README.md`](../../dotnet/README.md)
 
-For coding-agent plugins, the relevant env var is `AGENTO11Y_CONTENT_CAPTURE_MODE`. All plugins (the shared `agento11y` binary used by Claude Code, Codex, Copilot, Cursor, Vibe, and Kiro; Pi via `@grafana/agento11y-pi`; OpenCode via `@grafana/agento11y-opencode`; Hermes via `agento11y-hermes`) accept `full`, `no_tool_content`, `metadata_only`, and `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only` so plugins match the Go envconfig resolver rather than the JS SDK's client-level default of `no_tool_content`.
+For coding-agent plugins, the relevant env var is `AGENTO11Y_CONTENT_CAPTURE_MODE`. All plugins (the shared `agento11y` binary used by Claude Code, Codex, Copilot, Grok Build (formerly Cursor), Vibe, and Kiro; Pi via `@grafana/agento11y-pi`; OpenCode via `@grafana/agento11y-opencode`; Hermes via `agento11y-hermes`) accept `full`, `no_tool_content`, `metadata_only`, and `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only` so plugins match the Go envconfig resolver rather than the JS SDK's client-level default of `no_tool_content`.
 
 Under `metadata_only` and `default`, the coding-agent plugins also leave out their built-in `cwd` tag, because the session's absolute working directory usually contains the OS account name. This is the plugins' rule for a tag they set themselves; the SDK still never strips user-provided tags.
 

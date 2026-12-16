@@ -2,6 +2,7 @@ package local
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -418,7 +419,7 @@ func TestProjectToolSpansSkillNamespaces(t *testing.T) {
 				restarted, err := NewStorage(dir)
 				require.NoError(t, err)
 				for _, reader := range []*Storage{srv.storage, restarted} {
-					got, err := reader.SkillsToolsMetrics(ToolAnalyticsOptions{})
+					got, err := reader.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{})
 					require.NoError(t, err)
 					assert.Equal(t, ToolAnalyticsTotals{Calls: 1, Failures: 1, Tools: 1, DurationSamples: 1}, got.Tools.Totals)
 					if tc.want == "" {
@@ -686,7 +687,7 @@ func TestToolSpansDedupeGloballyAcrossConversationChangesAndRestart(t *testing.T
 
 	restarted, err := NewStorage(storage.Dir())
 	require.NoError(t, err)
-	observations, err := restarted.toolObservations()
+	observations, err := restarted.toolObservations(context.Background())
 	require.NoError(t, err)
 	require.Len(t, observations, 2)
 	assert.Equal(t, "conv-new", observations[0].ConversationID)

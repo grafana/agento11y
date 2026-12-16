@@ -87,6 +87,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		return nil
 	}
 	logger.Printf("dispatch: event=%s", event)
+	payload = hook.Normalize(payload, logger)
 
 	cfg := config.Load(logger)
 
@@ -100,7 +101,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	case "afterAgentResponse":
 		hook.AfterAgentResponse(payload, cfg, logger)
 	case "afterAgentThought":
-		hook.AfterAgentThought(payload, logger)
+		hook.AfterAgentThought(payload, cfg, logger)
 	case "postToolUse":
 		hook.PostToolUse(payload, cfg, logger, false)
 	case "postToolUseFailure":

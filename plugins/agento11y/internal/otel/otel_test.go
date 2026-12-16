@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -557,6 +558,49 @@ func TestSetupAttachesServiceInstanceID(t *testing.T) {
 	}
 	if got := findAttr(metricAttrs, "service.name"); got != "agento11y" {
 		t.Fatalf("metric service.name = %q, want %q", got, "agento11y")
+	}
+}
+
+// TestSetupReadsOptionsEnvironment covers a caller that resolves config.env
+// without writing it to the process environment.
+func TestSetupReadsOptionsEnvironment(t *testing.T) {
+	envconfig.PinAliasEnvBlank(t)
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv(agento11y.EnvEnableExperimentalFeatures, "")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "")
+
+	captured := newOTLPCapture(t)
+	defer captured.server.Close()
+
+	env := map[string]string{
+		"AGENTO11Y_PROTOCOL":                    "otel",
+		"SIGIL_PROTOCOL":                        "otel",
+		agento11y.EnvEnableExperimentalFeatures: "true",
+		"OTEL_SERVICE_NAME":                     "from-config",
+	}
+	ctx := context.Background()
+	providers, err := SetupWithOptions(ctx, "sess-env", Options{
+		Endpoint: captured.server.URL + "/otlp",
+		Headers:  map[string]string{},
+		Lookup:   func(suffix string) (string, string, bool) { return envconfig.LookupMap(env, suffix) },
+		Getenv:   func(key string) string { return env[key] },
+	})
+	if err != nil {
+		t.Fatalf("SetupWithOptions: %v", err)
+	}
+	if providers.GenerationTracerProvider() == nil {
+		t.Fatal("PROTOCOL=otel from Options.Lookup did not build the generation exporter")
+	}
+	_, span := providers.Tracer("test").Start(ctx, "span")
+	span.End()
+	if err := providers.ForceFlush(); err != nil {
+		t.Fatalf("ForceFlush: %v", err)
+	}
+	if err := providers.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if got := findAttr(captured.traceResourceAttrs(t), "service.name"); got != "from-config" {
+		t.Fatalf("trace service.name = %q, want from-config", got)
 	}
 }
 

@@ -2,7 +2,7 @@
 name: setup-coding-agent
 description: >-
   Set up Grafana Agent observability for a coding agent (Claude Code, Codex,
-  Copilot CLI, Cursor, OpenCode, pi, Vibe, Google Antigravity CLI, or experimental Kiro CLI) with the agento11y binary:
+  Copilot CLI, Grok Build (formerly Cursor), OpenCode, pi, Vibe, Google Antigravity, or experimental Kiro CLI) with the agento11y binary:
   install it, save credentials, wire the agent, verify a session reaches
   Grafana Cloud, and diagnose a broken pipeline. Use when the user says "set
   up agento11y", "monitor my coding agent", "agento11y doctor says something
@@ -62,10 +62,10 @@ Branch on these fields. The JSON also reports auto-update state:
 | `analytics.status` | The OTLP metrics and traces pipeline. | `error`: Troubleshooting |
 | `agents[]` | One entry per coding agent, with `install_state` and `on_path`. | target agent `not_installed`: Step 4 |
 
-Cursor is hook-based. `install_state: installed` means every agento11y Cursor
-hook is present in `~/.cursor/hooks.json`; `not_installed` means one or more is
-absent. Run `agento11y cursor install` when the user wants Cursor wired;
-re-running it is safe.
+Grok Build (formerly Cursor) is hook-based; doctor reports it as `grok-build`.
+`install_state: installed` means every agento11y hook is in `~/.cursor/hooks.json`;
+`not_installed` means one or more is absent. Run `agento11y grok-build install`
+when the user wants it wired; re-running it is safe.
 
 `agento11y doctor` exits 1 when conversations, analytics, or config is in
 `error`. The agent list never fails the command: an agent the user does not have
@@ -166,9 +166,9 @@ OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp-gateway-prod-<region>.grafana.net/otlp
 OTEL_EXPORTER_OTLP_HEADERS='Authorization=Basic <base64-value>'
 ```
 
-Without OTLP, default HTTP conversations work but Cloud analytics does not. Local recording and analytics need no Tempo or Cloud credentials. Login rejects placeholders; flags can replace pasted values. A pasted block fills in the form's preferences, such as content capture, guards and automatic tags, which the user can still change, and login saves the block's other settings. Login ignores a pasted auth mode other than `basic`, `AGENTO11Y_HEADERS`, and the guard timeout: guard checks use them and fail open, so any of them could let every tool call through. It also skips a key that chooses what agento11y runs or loads, where it sends anything but the stack's data, the agent name or version, or the user ID, a value that turns off secret redaction, TLS, guards, a fail-closed guard, or updates, or turns usage stats on, a name that is not upper case, and any name it does not know; it saves the rest, names the skipped keys on stderr, and exits 0. A block's endpoint, OTLP endpoint and stack URL must use https unless they are on this machine (see the README). `--env-file <file>` (`-` for a pipe) never prompts: the block and the flags must supply the endpoint, instance ID, and token, and a setting the block leaves out keeps its saved value. Flags beat the block's values, and `--token-stdin` can supply a token the file leaves out. Configure experimental OTel through the environment or `config.env`, as described in the Reference. Existing config keys stay.
+Login ignores the block's `AGENTO11Y_PROTOCOL=http` and `AGENTO11Y_AUTH_MODE=basic` lines, so generations still default to OTel; to keep HTTP, pass `--protocol http` or set `AGENTO11Y_PROTOCOL=http` in `config.env`. Default Go generations require OTLP. Local recording and analytics need no Tempo or Cloud credentials. Login rejects placeholders; flags can replace pasted values. A pasted block fills in the form's preferences, such as content capture, guards and automatic tags, which the user can still change, and login saves the block's other settings. Login ignores a pasted auth mode other than `basic`, `AGENTO11Y_HEADERS`, and the guard timeout: guard checks use them and fail open, so any of them could let every tool call through. It also skips a key that chooses what agento11y runs or loads, where it sends anything but the stack's data, the agent name or version, or the user ID, a value that turns off secret redaction, TLS, guards, a fail-closed guard, or updates, or turns usage stats on, a name that is not upper case, and any name it does not know; it saves the rest, names the skipped keys on stderr, and exits 0. A block's endpoint, OTLP endpoint and stack URL must use https unless they are on this machine (see the README). `--env-file <file>` (`-` for a pipe) never prompts: the block and the flags must supply the endpoint, instance ID, and token, and a setting the block leaves out keeps its saved value. Flags beat the block's values, and `--token-stdin` can supply a token the file leaves out. Default OTel setup also requires a valid OTLP endpoint, saved or supplied by the block or `--otlp-endpoint`. Existing config keys stay.
 
-For default HTTP capture and analytics, one token needs `sigil:write`, `metrics:write`, and `traces:write`. Generated policies can include extra scopes; the HTTP integrations use only these three.
+Cloud OTLP needs `metrics:write` and `traces:write`. HTTP generations, guards, scores, and experiments still need API credentials with `sigil:write`.
 
 ### The flags
 
@@ -182,7 +182,7 @@ printf %s "$TOKEN" | agento11y login \
   --otlp-endpoint https://otlp-gateway-prod-<region>.grafana.net/otlp
 ```
 
-Before writing, login sends one credential-check request and reports the result. On failure it asks whether to save interactively; with nonterminal stdin it writes nothing and exits 1. Pass `--yes` to save regardless or `--no-verify` to skip the check. Preferences have no flags.
+Default OTel setup requires a valid OTLP endpoint. Login checks API credentials and the prospective OTel destination separately before saving. On failure it asks whether to save interactively; with nonterminal stdin it writes nothing and exits 1. `--yes` permits saving after failure; `--no-verify` skips checks. Neither bypasses required fields. Preferences have no flags.
 
 Login writes the resolved config path, retaining `sigil/config.env` under the same config root if only that legacy file exists. You can write it by hand instead:
 
@@ -212,7 +212,7 @@ rules in the Reference.
 | OpenCode | `agento11y opencode` | installs `@grafana/agento11y-opencode`; OpenCode 1.3.13 to 1.x or 2.0.22 to 2.x, other releases are refused; OpenCode 2 sessions get `--standalone` so a private server inherits launcher settings |
 | pi | `agento11y pi` | installs `@grafana/agento11y-pi` |
 | Vibe | `agento11y vibe` | shared Go binary via `hooks.toml` |
-| Google Antigravity CLI | `agento11y agy` | workspace capture, prompt and tool guards, history import |
+| Google Antigravity | `agento11y agy` (desktop only: `agento11y agy install`) | global hooks in `~/.gemini/config/hooks.json` for the CLI and desktop app; guards; CLI history import; reopen the app after install |
 | Kiro CLI 3 (experimental) | `agento11y kiro -- chat` | current workspace hooks; prompts/tools only, no assistant text, model usage, cost, or guards |
 
 After the first `agento11y codex` launch, open `/hooks` inside Codex and trust
@@ -220,18 +220,18 @@ the agento11y hooks. Codex does not export turns until the user completes this
 manual step, and doctor cannot detect whether they did.
 Launch Vibe through `agento11y vibe` to enable experimental hooks in the child process.
 
-**Cursor is the exception.** It is a GUI application with no launcher, so wire
-it directly:
+**Grok Build (formerly Cursor) is the exception.** It is a GUI application with
+no launcher, so wire it directly:
 
 ```sh
-agento11y cursor install     # merges the hook into ~/.cursor/hooks.json
-agento11y cursor uninstall   # removes it
+agento11y grok-build install     # merges the hook into ~/.cursor/hooks.json
+agento11y grok-build uninstall   # removes it
 ```
 
-On macOS and Linux, re-run `agento11y cursor install` after moving the binary;
-Cursor's hook stores its absolute path.
+`agento11y cursor` still works as an alias. On macOS and Linux, re-run
+`agento11y grok-build install` after moving the binary; the hook stores its absolute path.
 
-For managed macOS deployment, after the administrator has placed the connection file for the target user, use `agento11y claude install --json` and `agento11y cursor install`; neither launches a host. `missing_host` for Claude means rerun after Claude Code is installed for that user.
+For managed macOS deployment, after the administrator has placed the connection file for the target user, use `agento11y claude install --json` and `agento11y grok-build install`; neither launches a host. `missing_host` for Claude means rerun after Claude Code is installed for that user.
 
 Arguments after `--` go to the underlying CLI unchanged:
 
@@ -251,26 +251,18 @@ only if they ask; silently shadowing their agent command is surprising.
    user trusted the hooks from `/hooks`. Read launcher stderr for lines starting
    with `agento11y:`.
 
-For local capture, run `agento11y local open`. Check **Sessions** and **Analytics > Overview**. Optionally check **Analytics > Skills** after a recognized skill-load attempt in Claude Code, Pi, or OpenCode. For Cloud, confirm conversations and analytics separately. With default HTTP capture, conversations can arrive while Cloud **Analytics** stays empty. Check OTLP when that happens.
+For local capture, run `agento11y local open`. Check **Sessions** and **Analytics > Overview**. Optionally check **Analytics > Skills** after a recognized skill-load attempt in Claude Code, Pi, or OpenCode. For Cloud, confirm conversations and analytics separately. With HTTP capture, conversations can arrive while Cloud **Analytics** stays empty. Check OTLP when that happens.
 
 ## Troubleshooting
 
-Run `agento11y doctor` first. It is read-only. It validates the required generation settings before probing the selected generation transport and reporting the HTTP status. With an OTLP endpoint configured, it sends separate metrics and traces probes and reports their HTTP statuses. With OTel selected, it checks opt-in and the trace route. A successful OTLP probe verifies transport and authentication, not generation ingestion. Read each probe message; some non-success responses are warnings.
+Run `agento11y doctor` first. It is read-only. It validates generation settings and probes the selected destination. A successful OTLP probe verifies transport and authentication, not generation ingestion. Read each probe message; some non-success responses are warnings.
 
-### The two pipelines
+### Generation and analytics routes
 
-Default HTTP capture uses separate pipelines. Experimental OTel generations share the trace route.
+- Go conversations use the OTLP trace route by default. Explicit HTTP and Pi/OpenCode live capture use `AGENTO11Y_ENDPOINT` and API credentials (`sigil:write`).
+- Analytics uses `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT`. Cloud OTLP needs `metrics:write` and `traces:write`.
 
-- **Conversations** use `AGENTO11Y_ENDPOINT`, `AGENTO11Y_AUTH_TENANT_ID`, and `AGENTO11Y_AUTH_TOKEN` by default (`sigil:write`). With experimental OTel selected, Go producers use the configured OTLP trace route.
-- **Analytics** (the metrics and traces) export over
-  `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, or the vendor-neutral
-  `OTEL_EXPORTER_OTLP_ENDPOINT`. The token needs `metrics:write` and
-  `traces:write`.
-
-If conversations work while analytics stays empty, the OTLP endpoint may be
-unset, the token may lack the metrics or traces scope, or the OTLP export may be
-failing for another reason. Doctor names the missing-endpoint case and probes
-both signals when an endpoint is set.
+With HTTP capture, conversations can work while analytics stays empty. Check the OTLP endpoint and metrics/traces scopes.
 
 ### Reading the report row by row
 
@@ -280,7 +272,7 @@ both signals when an endpoint is set.
 - `file`: the config path and whether it exists.
 - `content capture`: the effective mode and its source. Invalid values fall back to `metadata_only`; the section message names the variable to fix.
 - `guards`: `disabled`, or `enabled` with timeout and Cloud fail-open/closed. **local rules** names `guards.toml`; **local guard checks** reports Cloud relay.
-- Coding agents: one row per agent. `not found on PATH` means doctor cannot find that CLI. `on PATH, plugin not installed` can mean never installed, removed, or installed for another scope. `install state unknown` means the read-only probe could not determine the state. Cursor has no install probe: the human row says `detected <version>` when present; only JSON reports unknown. Installation state does not confirm that the user trusted Codex hooks.
+- Coding agents: one row per agent. `not found on PATH` means doctor cannot find that CLI. `on PATH, plugin not installed` can mean never installed, removed, or installed for another scope. `install state unknown` means the read-only probe could not determine the state. Grok Build has no install probe: the human row says `detected <version>` when present; only JSON reports unknown. Installation state does not confirm that the user trusted Codex hooks.
 
 ### Status codes
 
@@ -326,9 +318,8 @@ All hosts read the resolved config path. The default is `~/.config/agento11y/con
 | `AGENTO11Y_ENDPOINT` | Conversations API URL; Cloud history destination identity even with OTel |
 | `AGENTO11Y_AUTH_TENANT_ID` | Instance ID |
 | `AGENTO11Y_AUTH_TOKEN` | Access-policy token |
-| `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint for metrics, traces, and opt-in OTel generations |
-| `AGENTO11Y_PROTOCOL` | Generation transport: `http` (default) or experimental `otel` |
-| `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES` | `true` enables the OTel experiment; no legacy alias |
+| `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP endpoint for default Go generations, traces, and metrics |
+| `AGENTO11Y_PROTOCOL` | Go generation transport: unset/blank or `otel` selects OTel; `http`, `grpc`, `none` select HTTP |
 | `AGENTO11Y_STACK_URL` | The stack login asks about; builds links only, never ingest |
 | `AGENTO11Y_CONTENT_CAPTURE_MODE` | Which content fields ship (see below) |
 | `AGENTO11Y_TAGS` | `key=value,key=value` attached to every generation |
@@ -347,18 +338,17 @@ Branded keys have older `SIGIL_*` spellings except `AGENTO11Y_STACK_URL` and `AG
 **Local only** writes `AGENTO11Y_LOCAL` and `SIGIL_LOCAL` as true, and both `LOCAL_FORWARD` spellings as false. **Local web UI = Yes** writes all four as true; **No** writes all four as false.
 An explicit `agento11y login` still runs Cloud setup. Doctor reports provenance only for settings in its report.
 
-### Experimental OTel generation export
+### Generation transport
 
-HTTP remains the default. To export generations as OpenTelemetry (OTel) spans, set these values in the environment or `~/.config/agento11y/config.env`:
+The shared Go CLI exports generations as OpenTelemetry (OTel) spans by default. Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and authentication for an endpoint that supports Agent Observability generation ingestion. For HTTP export, run `agento11y login --protocol http`, or set `AGENTO11Y_PROTOCOL=http` in `config.env`.
 
-```dotenv
-AGENTO11Y_PROTOCOL=otel
-AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true
-```
+Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HTTP:
 
-Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and OTLP authentication. Use an endpoint that supports Agent Observability generation ingestion.
+- With the default `metadata_only`, generations omit message and tool-definition documents, including roles. HTTP keeps a reduced structure.
+- `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
+- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
+OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
@@ -372,8 +362,8 @@ every generation the launched session produces, and merges onto (and overrides)
 agento11y claude --tag project=hackathon --tag team=ai -- --resume
 ```
 
-Every CLI launcher accepts it. Cursor has no launcher; set `AGENTO11Y_TAGS` in
-the config file for Cursor sessions.
+Every CLI launcher accepts it. Grok Build has no launcher; set `AGENTO11Y_TAGS`
+in the config file for Grok Build sessions.
 
 ### Automatic tags
 
@@ -385,7 +375,7 @@ it enables all three names.
 
 | Name | Tag key | Resolved from |
 | --- | --- | --- |
-| `user` | `user` | `AGENTO11Y_USER_ID`, then Claude's selected config-directory account file, Codex's `auth.json` email, or Cursor's saved session email before current hook email. Without either, no `user` tag is attached |
+| `user` | `user` | `AGENTO11Y_USER_ID`, then Claude's selected config-directory account file, Codex's `auth.json` email, or Grok Build's saved session email, then current hook email, then the app's signed-in account. Without either, no `user` tag is attached |
 | `repo` | `repo` | Full namespace from the checkout's `origin` remote, or the checkout directory name |
 | `branch` | `git.branch` | Checked-out branch, or a short commit SHA on detached HEAD |
 
@@ -393,8 +383,11 @@ Narrow the list with `AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo`. A key
 already in `AGENTO11Y_TAGS` wins, an unresolved value leaves its key off, and an
 unsupported name is logged and skipped. In Prometheus these arrive as
 `agento11y_tag_user`, `agento11y_tag_repo`, and `agento11y_tag_git_branch`.
+With `repo` and `branch` both enabled, Claude Code generations also carry a
+per-generation `git.pushes` tag (`owner/name:branch@sha` values) naming the
+branches the turn pushed from any checkout. It is never a metric label.
 
-Warn the user before enabling this. For Claude Code, Codex, and Cursor, `user` can be a work email address retained as a Prometheus label.
+Warn the user before enabling this. For Claude Code, Codex, and Grok Build, `user` can be a work email address retained as a Prometheus label.
 Each value combination creates a time series, and branch names are unbounded. Start with `user,repo`.
 Doctor shows repo and branch but cannot read a host's signed-in identity; set `AGENTO11Y_USER_ID` when the user value must be known before launch.
 
@@ -422,7 +415,7 @@ Cloud skill trace visibility requires retained tool and generation spans in Temp
 
 `agento11y <agent> --local`, **Local only**, or **Local web UI = Yes** routes launcher runs and agento11y hooks through the local daemon. The daemon stores full generation content in its JSONL store. It forwards full content only when `AGENTO11Y_CONTENT_CAPTURE_MODE=full`; every other selected mode becomes `metadata_only` for Cloud.
 **Local only** does not forward. **Local web UI = No** sends directly to Cloud without a local copy. `--no-local` uses Cloud once without changing either saved alias family. The launcher prints the viewer URL. Manage the daemon with `agento11y local start|open|status|stop|restart`.
-Local mode is available on every supported platform. A launcher starts the receiver in the same invocation; a saved choice from Cursor install applies to the next hook.
+Local mode is available on every supported platform. A launcher starts the receiver in the same invocation; a saved choice from Grok Build install applies to the next hook.
 With `AGENTO11Y_GUARDS_ENABLED=true`, evaluate `guards.toml` next to `config.env`. `reject = true` blocks on match; `shell_command` is for shell policies. Fail-open is Cloud-only. For pack selection, configuration, and testing, follow `agento11y skills show setup-local-guards`.
 
 Local **Analytics > Skills** counts all retained calls marked with a skill name, including loads, resource reads, commands, and failures. Case and namespace remain distinct. **Tools** and **Skills** overlap; never add their counts together.
@@ -469,16 +462,17 @@ For an offline dry run, use `agento11y guards test 'rm -rf ~/.ssh'`. It does not
 ### History import
 
 Until an import runs, the viewer and Grafana Cloud hold only sessions captured after installation.
-`agento11y history import` backfills sessions `agy`, `claude-code`, `codex`, `cursor`, `opencode`, or `pi` already wrote to disk. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
+`agento11y history import` backfills sessions `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, or `pi` already wrote to disk. Without an agent it imports from every one of them at once; name an agent to import only its history. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
 An import sends generations and backdated trace spans but no metrics, so dashboards built on the `gen_ai.client.*` metrics leave imported history out.
 
 ```sh
+agento11y history import --local                 # every agent with history, into the local store
 agento11y history import claude-code --dry-run   # plan only; no setup or export
 agento11y history import claude-code --local     # import into the local store
 agento11y history import claude-code --no-local  # import into Grafana Cloud
 ```
 
-The import resolves the destination in this order: `--no-local`, `--local`, a true `AGENTO11Y_LOCAL` from shell or `config.env`, then saved Cloud credentials. With none set, an interactive run asks where sessions go; `--no-local` or any valid LOCAL value skips that question. Missing Cloud credentials still starts Cloud setup, without **Local web UI**, because local imports never forward to any recipient.
+The import resolves the destination in this order: `--no-local`, `--local`, a true `AGENTO11Y_LOCAL` from shell or `config.env`, then saved Cloud credentials. With none set, an interactive run asks where sessions go; `--no-local` or any valid LOCAL value skips that question. Missing settings for the selected Cloud transport still start setup, without **Local web UI**, because local imports never forward.
 A noninteractive run never asks: only `--all --yes` imports; otherwise it prints a dry-run plan and exits 0.
 
 Without `--since`, an import selects sessions active during the last 90 days. Each imported turn is recorded in a ledger per agent and destination, so an import into another destination sends the same turns without `--force`. If saved local mode would keep that import local, add `--no-local`.

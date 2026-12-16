@@ -13,14 +13,62 @@ import (
 )
 
 type Transform struct {
+	// ruleID names the rule that owns the patterns. Redaction counts fall back
+	// to it for a pattern without an id.
+	ruleID   string
 	patterns []compiledPattern
 	jsonMode string
 	steps    []*Transform
 }
 
 type compiledPattern struct {
+	id   string
 	re   *regexp.Regexp
 	repl string
+}
+
+// RedactionCount is how many values one pattern of one rule replaced.
+type RedactionCount struct {
+	RuleID    string
+	PatternID string
+	Count     int
+}
+
+// redactionTally accumulates RedactionCounts in first-seen order. A nil tally
+// counts nothing, so the non-counting callers pay only the nil checks.
+type redactionTally struct {
+	counts []RedactionCount
+}
+
+func (t *redactionTally) add(ruleID, patternID string, n int) {
+	if t == nil || n == 0 {
+		return
+	}
+	for i := range t.counts {
+		if t.counts[i].RuleID == ruleID && t.counts[i].PatternID == patternID {
+			t.counts[i].Count += n
+			return
+		}
+	}
+	t.counts = append(t.counts, RedactionCount{RuleID: ruleID, PatternID: patternID, Count: n})
+}
+
+func (t *redactionTally) merge(other *redactionTally) {
+	if t == nil || other == nil {
+		return
+	}
+	for _, c := range other.counts {
+		t.add(c.RuleID, c.PatternID, c.Count)
+	}
+}
+
+// scratch returns a tally that the caller merges into t only when its rewrite
+// is kept, or nil when t counts nothing.
+func (t *redactionTally) scratch() *redactionTally {
+	if t == nil {
+		return nil
+	}
+	return &redactionTally{}
 }
 
 // ApplyTransform applies the compiled patterns to a deep clone of the input and
@@ -45,12 +93,18 @@ func ApplyRelayTransform(in agento11y.HookInput, ct *Transform, logger *log.Logg
 }
 
 func applyTransform(in agento11y.HookInput, ct *Transform, logger *log.Logger, relay bool) (agento11y.HookInput, bool, []string) {
+	return applyTransformCounted(in, ct, logger, relay, nil)
+}
+
+// applyTransformCounted is applyTransform that also adds every replacement it
+// keeps to tally. Counting does not change the output.
+func applyTransformCounted(in agento11y.HookInput, ct *Transform, logger *log.Logger, relay bool, tally *redactionTally) (agento11y.HookInput, bool, []string) {
 	if ct != nil && len(ct.steps) > 0 {
 		out := in
 		changed := false
 		var dropped []string
 		for _, step := range ct.steps {
-			next, ch, drops := applyTransform(out, step, logger, relay)
+			next, ch, drops := applyTransformCounted(out, step, logger, relay, tally)
 			out = next
 			changed = changed || ch
 			dropped = append(dropped, drops...)
@@ -63,32 +117,32 @@ func applyTransform(in agento11y.HookInput, ct *Transform, logger *log.Logger, r
 	}
 	changed := false
 	var dropped []string
-	if s, ch := applyString(out.SystemPrompt, ct); ch {
+	if s, ch := applyString(out.SystemPrompt, ct, tally); ch {
 		out.SystemPrompt = s
 		changed = true
 	}
-	if s, ch := applyString(out.ConversationPreview, ct); ch {
+	if s, ch := applyString(out.ConversationPreview, ct, tally); ch {
 		out.ConversationPreview = s
 		changed = true
 	}
 	for i := range out.Messages {
-		ch, drops := transformMessage(&out.Messages[i], ct, logger, relay)
+		ch, drops := transformMessage(&out.Messages[i], ct, logger, relay, tally)
 		changed = changed || ch
 		dropped = append(dropped, drops...)
 	}
 	for i := range out.Output {
-		ch, drops := transformMessage(&out.Output[i], ct, logger, relay)
+		ch, drops := transformMessage(&out.Output[i], ct, logger, relay, tally)
 		changed = changed || ch
 		dropped = append(dropped, drops...)
 	}
 	for i := range out.Tools {
 		td := &out.Tools[i]
-		if s, ch := applyString(td.Description, ct); ch {
+		if s, ch := applyString(td.Description, ct, tally); ch {
 			td.Description = s
 			changed = true
 		}
 		what := "tools[" + strconv.Itoa(i) + "].input_schema"
-		ns, ch, drop := applyRawJSON(td.InputSchema, ct, logger, what)
+		ns, ch, drop := applyRawJSONCounted(td.InputSchema, ct, logger, what, tally)
 		if ch {
 			td.InputSchema = ns
 			changed = true
@@ -100,13 +154,13 @@ func applyTransform(in agento11y.HookInput, ct *Transform, logger *log.Logger, r
 	return out, changed, dropped
 }
 
-func transformMessage(m *agento11y.Message, ct *Transform, logger *log.Logger, relay bool) (bool, []string) {
+func transformMessage(m *agento11y.Message, ct *Transform, logger *log.Logger, relay bool, tally *redactionTally) (bool, []string) {
 	changed := false
 	var dropped []string
 	for i := range m.Parts {
 		p := &m.Parts[i]
 		if relay {
-			ch, drops := transformRelayPart(p, ct, logger)
+			ch, drops := transformRelayPart(p, ct, logger, tally)
 			changed = changed || ch
 			dropped = append(dropped, drops...)
 			continue
@@ -114,7 +168,7 @@ func transformMessage(m *agento11y.Message, ct *Transform, logger *log.Logger, r
 		switch p.Kind {
 		case agento11y.PartKindText:
 			if p.Text != "" {
-				if ns, ch := applyString(p.Text, ct); ch {
+				if ns, ch := applyString(p.Text, ct, tally); ch {
 					p.Text = ns
 					changed = true
 				}
@@ -126,7 +180,7 @@ func transformMessage(m *agento11y.Message, ct *Transform, logger *log.Logger, r
 			// Media fields are outside the transform's supported field set.
 		case agento11y.PartKindToolCall:
 			if p.ToolCall != nil {
-				ns, ch, drop := applyRawJSON(p.ToolCall.InputJSON, ct, logger, "tool_call.input_json")
+				ns, ch, drop := applyRawJSONCounted(p.ToolCall.InputJSON, ct, logger, "tool_call.input_json", tally)
 				if ch {
 					p.ToolCall.InputJSON = ns
 					changed = true
@@ -140,12 +194,12 @@ func transformMessage(m *agento11y.Message, ct *Transform, logger *log.Logger, r
 				continue
 			}
 			if p.ToolResult.Content != "" {
-				if ns, ch := applyString(p.ToolResult.Content, ct); ch {
+				if ns, ch := applyString(p.ToolResult.Content, ct, tally); ch {
 					p.ToolResult.Content = ns
 					changed = true
 				}
 			}
-			ns, ch, drop := applyRawJSON(p.ToolResult.ContentJSON, ct, logger, "tool_result.content_json")
+			ns, ch, drop := applyRawJSONCounted(p.ToolResult.ContentJSON, ct, logger, "tool_result.content_json", tally)
 			if ch {
 				p.ToolResult.ContentJSON = ns
 				changed = true
@@ -158,19 +212,19 @@ func transformMessage(m *agento11y.Message, ct *Transform, logger *log.Logger, r
 	return changed, dropped
 }
 
-func transformRelayPart(p *agento11y.Part, ct *Transform, logger *log.Logger) (bool, []string) {
+func transformRelayPart(p *agento11y.Part, ct *Transform, logger *log.Logger, tally *redactionTally) (bool, []string) {
 	changed := false
 	var dropped []string
-	if next, ch := applyString(p.Text, ct); ch {
+	if next, ch := applyString(p.Text, ct, tally); ch {
 		p.Text = next
 		changed = true
 	}
-	if next, ch := applyString(p.Thinking, ct); ch {
+	if next, ch := applyString(p.Thinking, ct, tally); ch {
 		p.Thinking = next
 		changed = true
 	}
 	if p.ToolCall != nil {
-		next, ch, drop := applyRawJSON(p.ToolCall.InputJSON, ct, logger, "tool_call.input_json")
+		next, ch, drop := applyRawJSONCounted(p.ToolCall.InputJSON, ct, logger, "tool_call.input_json", tally)
 		if ch {
 			p.ToolCall.InputJSON = next
 			changed = true
@@ -180,11 +234,11 @@ func transformRelayPart(p *agento11y.Part, ct *Transform, logger *log.Logger) (b
 		}
 	}
 	if p.ToolResult != nil {
-		if next, ch := applyString(p.ToolResult.Content, ct); ch {
+		if next, ch := applyString(p.ToolResult.Content, ct, tally); ch {
 			p.ToolResult.Content = next
 			changed = true
 		}
-		next, ch, drop := applyRawJSON(p.ToolResult.ContentJSON, ct, logger, "tool_result.content_json")
+		next, ch, drop := applyRawJSONCounted(p.ToolResult.ContentJSON, ct, logger, "tool_result.content_json", tally)
 		if ch {
 			p.ToolResult.ContentJSON = next
 			changed = true
@@ -194,11 +248,11 @@ func transformRelayPart(p *agento11y.Part, ct *Transform, logger *log.Logger) (b
 		}
 	}
 	if p.Media != nil {
-		if next, ch := applyString(p.Media.URL, ct); ch {
+		if next, ch := applyString(p.Media.URL, ct, tally); ch {
 			p.Media.URL = next
 			changed = true
 		}
-		if next, ch := applyString(p.Media.Name, ct); ch {
+		if next, ch := applyString(p.Media.Name, ct, tally); ch {
 			p.Media.Name = next
 			changed = true
 		}
@@ -211,14 +265,21 @@ func transformRelayPart(p *agento11y.Part, ct *Transform, logger *log.Logger) (b
 // fail and fail-open transport can allow the call. The third return value
 // reports a discarded rewrite. logger may be nil.
 func applyRawJSON(raw json.RawMessage, ct *Transform, logger *log.Logger, what string) (json.RawMessage, bool, bool) {
+	return applyRawJSONCounted(raw, ct, logger, what, nil)
+}
+
+// applyRawJSONCounted counts into a scratch tally and keeps the counts only
+// with the rewrite, so a dropped rewrite counts nothing.
+func applyRawJSONCounted(raw json.RawMessage, ct *Transform, logger *log.Logger, what string, tally *redactionTally) (json.RawMessage, bool, bool) {
 	if len(raw) == 0 || !utf8.Valid(raw) {
 		return raw, false, false
 	}
 	if ct != nil && ct.jsonMode == "strings" {
-		next, changed := applyJSONStrings(raw, ct)
+		next, changed := applyJSONStrings(raw, ct, tally)
 		return next, changed, false
 	}
-	ns, changed := applyString(string(raw), ct)
+	scratch := tally.scratch()
+	ns, changed := applyString(string(raw), ct, scratch)
 	if !changed {
 		return raw, false, false
 	}
@@ -228,17 +289,19 @@ func applyRawJSON(raw json.RawMessage, ct *Transform, logger *log.Logger, what s
 		}
 		return raw, false, true
 	}
+	tally.merge(scratch)
 	return json.RawMessage(ns), true, false
 }
 
 // Decoding the whole document would collapse duplicate keys and change numbers,
 // whitespace, and unrelated escapes.
-func applyJSONStrings(raw json.RawMessage, ct *Transform) (json.RawMessage, bool) {
+func applyJSONStrings(raw json.RawMessage, ct *Transform, tally *redactionTally) (json.RawMessage, bool) {
 	if !json.Valid(raw) {
 		return raw, false
 	}
 	var out strings.Builder
 	copied := 0
+	scratch := tally.scratch()
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '"' {
 			continue
@@ -259,10 +322,12 @@ func applyJSONStrings(raw json.RawMessage, ct *Transform) (json.RawMessage, bool
 		if err := json.Unmarshal(raw[start:i+1], &value); err != nil {
 			return raw, false
 		}
-		next, _ := applyString(value, ct)
+		valueTally := tally.scratch()
+		next, _ := applyString(value, ct, valueTally)
 		if next == value {
 			continue
 		}
+		scratch.merge(valueTally)
 		encoded, _ := json.Marshal(next)
 		out.Write(raw[copied:start])
 		out.Write(encoded)
@@ -272,10 +337,11 @@ func applyJSONStrings(raw json.RawMessage, ct *Transform) (json.RawMessage, bool
 		return raw, false
 	}
 	out.Write(raw[copied:])
+	tally.merge(scratch)
 	return json.RawMessage(out.String()), true
 }
 
-func applyString(s string, ct *Transform) (string, bool) {
+func applyString(s string, ct *Transform, tally *redactionTally) (string, bool) {
 	if s == "" || ct == nil {
 		return s, false
 	}
@@ -288,11 +354,24 @@ func applyString(s string, ct *Transform) (string, bool) {
 		// Literal replacement: admin-provided text must not expand $ / captures.
 		next := p.re.ReplaceAllLiteralString(out, p.repl)
 		if next != out {
+			if tally != nil {
+				// The same non-overlapping matches ReplaceAll replaced. The second
+				// pass runs only for a pattern that changed the text.
+				tally.add(ct.ruleID, p.countID(ct.ruleID), len(p.re.FindAllStringIndex(out, -1)))
+			}
 			changed = true
 			out = next
 		}
 	}
 	return out, changed
+}
+
+// countID is the pattern id redaction counts use, falling back to the rule id.
+func (p compiledPattern) countID(ruleID string) string {
+	if p.id != "" {
+		return p.id
+	}
+	return ruleID
 }
 
 func cloneHookInput(in agento11y.HookInput) agento11y.HookInput {

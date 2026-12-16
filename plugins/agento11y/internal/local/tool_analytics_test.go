@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ func TestToolAnalyticsReconcilesCallsSpansAndCoverage(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	got, err := storage.ToolAnalytics(ToolAnalyticsOptions{Since: lower, Before: upper, Interval: 5 * time.Minute})
+	got, err := storage.ToolAnalytics(context.Background(), ToolAnalyticsOptions{Since: lower, Before: upper, Interval: 5 * time.Minute})
 	require.NoError(t, err)
 	assert.Equal(t, ToolAnalyticsTotals{Calls: 8, Failures: 3, Tools: 4, Sessions: 2, DurationSamples: 4}, got.Totals)
 	assert.Equal(t, ToolAnalyticsCoverage{GenerationCalls: 4, ProjectedSpans: 6, MatchedCalls: 2}, got.Coverage)
@@ -68,7 +69,7 @@ func TestToolAnalyticsReconcilesCallsSpansAndCoverage(t *testing.T) {
 	assert.NotContains(t, toolBucketTimes(got.Buckets), upper, "the upper bound is exclusive")
 
 	workspace := "/repo"
-	filtered, err := storage.ToolAnalytics(ToolAnalyticsOptions{
+	filtered, err := storage.ToolAnalytics(context.Background(), ToolAnalyticsOptions{
 		Since: lower, Before: upper, Workspace: &workspace, Interval: 5 * time.Minute,
 	})
 	require.NoError(t, err)
@@ -89,7 +90,7 @@ func TestToolAnalyticsFoldsToolNamesByCase(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	got, err := storage.ToolAnalytics(ToolAnalyticsOptions{Interval: 5 * time.Minute})
+	got, err := storage.ToolAnalytics(context.Background(), ToolAnalyticsOptions{Interval: 5 * time.Minute})
 	require.NoError(t, err)
 	assert.Equal(t, ToolAnalyticsTotals{Calls: 4, Tools: 1, Sessions: 2, DurationSamples: 1}, got.Totals)
 	require.Len(t, got.Rows, 1)
@@ -116,7 +117,7 @@ func TestToolAnalyticsDropsUnixNanoUnrepresentableTimestampsEverywhere(t *testin
 	})
 	require.NoError(t, err)
 
-	got, err := storage.ToolAnalytics(ToolAnalyticsOptions{Interval: time.Hour})
+	got, err := storage.ToolAnalytics(context.Background(), ToolAnalyticsOptions{Interval: time.Hour})
 	require.NoError(t, err)
 	assert.Equal(t, ToolAnalyticsTotals{Calls: 1, Tools: 1, DurationSamples: 1}, got.Totals)
 	assert.Equal(t, ToolAnalyticsCoverage{ProjectedSpans: 1}, got.Coverage)
@@ -159,7 +160,7 @@ func TestToolAnalyticsUsesLastDuplicateSpanDelivery(t *testing.T) {
 	_, err := storage.appendToolSpans([]toolSpanRecord{first, last})
 	require.NoError(t, err)
 
-	got, err := storage.ToolAnalytics(ToolAnalyticsOptions{})
+	got, err := storage.ToolAnalytics(context.Background(), ToolAnalyticsOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, ToolAnalyticsTotals{Calls: 1, Failures: 1, Tools: 1, DurationSamples: 1}, got.Totals)
 	assert.Equal(t, ToolAnalyticsCoverage{ProjectedSpans: 1}, got.Coverage)
@@ -188,7 +189,7 @@ func TestListConversationsAppliesExactFiltersBeforeLimit(t *testing.T) {
 
 	workspace := "/repo"
 	tool := "Bash"
-	rows, total, err := storage.ListConversations(ConversationListOptions{
+	rows, total, err := storage.ListConversations(context.Background(), ConversationListOptions{
 		Limit: 2, Since: lower, Before: upper, Workspace: &workspace, Tool: &tool, Exact: true,
 	})
 	require.NoError(t, err)
@@ -196,7 +197,7 @@ func TestListConversationsAppliesExactFiltersBeforeLimit(t *testing.T) {
 	assert.Equal(t, []string{"conv-case", "conv-match"}, conversationIDs(rows),
 		"case-folded tool, workspace, and half-open bounds apply before the limit")
 
-	rows, _, err = storage.ListConversations(ConversationListOptions{
+	rows, _, err = storage.ListConversations(context.Background(), ConversationListOptions{
 		Limit: 1, Since: lower, Before: upper, Workspace: &workspace, Exact: true,
 	})
 	require.NoError(t, err)
@@ -204,7 +205,7 @@ func TestListConversationsAppliesExactFiltersBeforeLimit(t *testing.T) {
 		"the newest upper-bound row is removed before pagination")
 
 	blankTool := ""
-	rows, _, err = storage.ListConversations(ConversationListOptions{Tool: &blankTool, Exact: true})
+	rows, _, err = storage.ListConversations(context.Background(), ConversationListOptions{Tool: &blankTool, Exact: true})
 	require.NoError(t, err)
 	assert.Empty(t, rows)
 }

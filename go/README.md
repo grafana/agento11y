@@ -720,6 +720,18 @@ rec.SetResult(agento11y.Generation{
 }, nil)
 ```
 
+## Agent runs
+
+Wrap each agent run (the model calls and tool executions for one input) in an `invoke_agent` span. Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it.
+
+```go
+ctx, run := client.StartAgentRun(ctx, agento11y.AgentRunStart{AgentName: "support-agent", ConversationID: conversationID})
+defer run.End()
+// Start the run's generations and tool executions with ctx.
+```
+
+If the run waits for a person, such as for an approval, record the wait with `run.SetPausedDuration(d)`; Agent Observability then also reports the run without the wait. Call `run.SetCallError(err)` when the run fails. See [agent runs](../docs/concepts/agent-runs.md).
+
 ## Embedding observability
 
 Use `StartEmbedding` for embedding API calls. Embedding recording emits OTel spans and SDK metrics only, and does not enqueue generation export payloads.
@@ -766,6 +778,25 @@ TraceQL examples:
 - `traces{gen_ai.operation.name="embeddings"}`
 - `traces{gen_ai.operation.name="embeddings" && gen_ai.request.model="text-embedding-3-small"}`
 - `traces{gen_ai.operation.name="embeddings" && error.type!=""}`
+
+## Decision spans (experimental)
+
+Use `StartDecision` for a model call that answers structured questions: a predicate, a choice, or a score. Decisions emit OTel spans and SDK metrics only. They need the experimental opt-in, and the Agent Observability backend must support decision spans before you send them to Grafana Cloud. See [Decisions](../docs/concepts/decisions.md) and the runnable [`examples/getting-started/go-decisions/`](../examples/getting-started/go-decisions/).
+
+```go
+ctx, rec := client.StartDecision(ctx, agento11y.DecisionStart{
+	Name:     "agent.followup_gate",
+	Provider: "example-decider",
+	Model:    "decider-1",
+	Questions: []agento11y.DecisionQuestion{
+		{Key: "verdict", Type: agento11y.DecisionChoice, Options: []string{"now", "later", "never"}},
+	},
+})
+defer rec.End()
+rec.SetResult(agento11y.DecisionEnd{
+	Results: []agento11y.DecisionResult{{Key: "verdict", Choice: "later", Probability: new(0.71)}},
+})
+```
 
 ## Provider wrappers
 

@@ -4,7 +4,7 @@
   <img src="../../.github/img/agento11y.gif" alt="agento11y capturing a coding agent session" width="80%" />
 </p>
 
-Monitor the coding agents you already use — Cursor, Claude Code, Codex, Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity CLI, experimental Kiro CLI, and others. Observe usage, cost, tokens, and tools across all of them in one place. Keep sessions on your machine with the local Agent Observability app, or send them to [Grafana Agent Observability](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/).
+Monitor the coding agents you already use — Claude Code, Codex, Grok Build (formerly Cursor), Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity, experimental Kiro CLI, and others. Observe usage, cost, tokens, and tools across all of them in one place. Keep sessions on your machine with the local Agent Observability app, or send them to [Grafana Agent Observability](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/).
 
 ## Quick start
 
@@ -77,16 +77,18 @@ agento11y claude
 | [Codex](https://developers.openai.com/codex) | `agento11y codex` |
 | [ChatGPT desktop (Codex threads)](../codex/README.md#chatgpt-desktop-app) | `agento11y chatgpt install`, then trust the hooks in ChatGPT |
 | [Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli/using-github-copilot-in-the-cli) | `agento11y copilot` |
-| [Cursor](https://cursor.com) | `agento11y cursor install`, then start Cursor |
+| [Grok Build](https://grok.com/product/build) (formerly Cursor) | `agento11y grok-build install`, then start Grok Build |
 | [OpenCode](https://opencode.ai) | `agento11y opencode` |
 | [Pi](https://github.com/earendil-works/pi) | `agento11y pi` |
 | [Vibe](https://github.com/mistralai/vibe) | `agento11y vibe` |
-| [Google Antigravity CLI](../agy/README.md) | `agento11y agy` |
+| [Google Antigravity](../agy/README.md) | `agento11y agy`, or `agento11y agy install` for the desktop app alone |
 | [Kiro CLI 3 (experimental)](../kiro/README.md) | `agento11y kiro -- chat` |
 
-Cursor has no launcher. Run `agento11y cursor install` once, then start Cursor normally. Remove its hooks with `agento11y cursor uninstall`. See also [`cursor/README.md`](../cursor/README.md).
+Grok Build has no launcher. Run `agento11y grok-build install` once, then start Grok Build normally. Remove its hooks with `agento11y grok-build uninstall`. `agento11y cursor` still works as an alias. Generations export with `agent_name` `grok-build` (`cursor` before the rename); set `AGENTO11Y_AGENT_NAME=cursor` to keep the old name. See also [`cursor/README.md`](../cursor/README.md).
 
-The ChatGPT desktop app has no launcher either. It is the Codex app renamed and shares `~/.codex` with the Codex CLI, so `agento11y chatgpt install` registers the same `agento11y-codex` plugin through the Codex CLI bundled inside the app; the standalone `codex` does not need to be on `PATH`. Then open **Settings > Hooks** in ChatGPT and trust the hooks. Only Codex threads are captured. See [ChatGPT desktop app](../codex/README.md#chatgpt-desktop-app). Per-agent notes and glue live under [`plugins/`](../).
+The ChatGPT desktop app has no launcher either. It is the Codex app renamed and shares `~/.codex` with the Codex CLI, so `agento11y chatgpt install` registers the same `agento11y-codex` plugin through the Codex CLI bundled inside the app; the standalone `codex` does not need to be on `PATH`. Then open **Settings > Hooks** in ChatGPT and trust the hooks. Only Codex threads are captured. See [ChatGPT desktop app](../codex/README.md#chatgpt-desktop-app).
+
+The Antigravity CLI and desktop app share `~/.gemini/config/hooks.json`, so `agento11y agy` or `agento11y agy install` captures both from one hook group. See [Google Antigravity](../agy/README.md). Per-agent notes and glue live under [`plugins/`](../).
 
 Kiro capture is workspace-scoped and captures prompts and tools only; assistant text, model usage, and cost are unavailable. See the [Kiro limitations](../kiro/README.md#captured-data-and-limits).
 
@@ -178,6 +180,20 @@ The daemon always stores full session content locally. It forwards full generati
 
 Manage the app with `agento11y local start|open|status|stop|restart`. `agento11y local open` starts the receiver if needed, prints its address, and tries to open the app.
 
+A Go program can host the receiver in its own process with the `github.com/grafana/agento11y/plugins/agento11y/localreceiver` package. Then `agento11y local status` reports the PID of the program that hosts the receiver, and `agento11y local stop` asks that program to stop it.
+
+### Export or copy a session
+
+A session page has three ways to take text out of the app. They differ in what they include:
+
+| Action | What you get | Redaction |
+|--------|--------------|-----------|
+| **Export > Markdown transcript…** | `transcript.md` with each turn's prompt and the top-level agent's replies. It leaves out harness preambles, tool calls and results, reasoning, errors, media, subagent runs, the title and the session ID. | On by default. The app sends only the message strings to its own local receiver, which replaces known secrets and email addresses and returns them. The receiver does not log, store or forward them. Turn off **Redact known secrets and email addresses** to export the original text. |
+| **Export > Download JSON** | `<session-id>.json`, the full diagnostic record. It can include tool inputs, tool results and reasoning. | None. |
+| **Copy** beside a prompt or reply | The complete message, also when the page shows it clipped. A prompt is copied without its folded preamble, and a reply as its original Markdown. | None. |
+
+The Markdown dialog shows the exact file contents before you download it. The download is that preview, even if the session gets new turns while the dialog is open. Redaction only matches known secret formats and email addresses. It can miss names, paths, private code and other secrets, and it can also replace prose that looks like an address. Read the preview before you share the file.
+
 ### Forward to extra destinations
 
 The local daemon can forward each live payload to the existing connection from `config.env`, named `primary`, and up to three extra destinations (four total). `primary` is reserved, even when disabled. This applies only to daemon forwarding; direct export and `--no-local` are unchanged.
@@ -239,6 +255,7 @@ Session summary tiles show generation usage within the selected period for match
 
 For the eight bundled packs, setup steps, blocked and allowed examples, and enforcement limits, refer to [Local guard packs](../../docs/local-guards.md).
 You can select packs in **Security** > **Guards**, or ask your coding agent to follow `agento11y skills show setup-local-guards`.
+The daemon records each verdict without content; for where and what it keeps, refer to [Guard activity](../../docs/local-guards.md#guard-activity).
 
 With `AGENTO11Y_GUARDS_ENABLED=true`, each host POSTs preflight and tool-call checks to the daemon. Put `guards.toml` next to `config.env` (`~/.config/agento11y/guards.toml`). A local deny always denies. `AGENTO11Y_GUARDS_FAIL_OPEN` only applies to Cloud relay failures. The daemon skips rules that cannot compile and still evaluates valid rules. An unknown `action_on_fail` is reported and treated as `deny`. An unreadable, unparsable, or empty file allows every call locally.
 
@@ -297,13 +314,13 @@ Errors take precedence over allow or deny. When some rules compile, their partia
 
 ### History import
 
-The local Agent Observability app starts empty: it only has sessions captured after you installed agento11y. To backfill earlier sessions, prefer the app — a banner on the Sessions page, or Settings → History. Imports run in the background with live progress; you can cancel them, and a cancelled run keeps what it already imported.
+The local Agent Observability app starts empty: it only has sessions captured after you installed agento11y. To backfill earlier sessions, prefer the app — a banner on the Sessions page, or Settings → History. The banner offers every agent whose history you have not imported or dismissed yet, in one import. Settings → History starts on all agents and can also pick one. Imports run in the background with live progress; you can cancel them, and a cancelled run keeps what it already imported.
 
-You can also use the CLI. Supported agents are `agy`, `claude-code`, `codex`, `cursor`, `opencode`, and `pi`. Use `auto` to discover and select sessions across all of them in one import:
+You can also use the CLI. Supported agents are `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, and `pi`. Without an agent, `history import` discovers and selects sessions across all of them in one import; `auto` is the same. Name an agent to import only its history:
 
 ```sh
 # Discover history from every supported agent, choose sessions once, then import.
-agento11y history import auto --local
+agento11y history import --local
 
 # See what would be imported. Nothing is decoded, exported, or stored.
 agento11y history import claude-code --dry-run
@@ -319,7 +336,7 @@ Imported sessions are thinner than live capture — host logs omit fields that l
 
 - **agy** reads Antigravity CLI transcripts. Each model invocation retains its model, token usage and tool calls. Tool execution spans require live capture.
 - **pi** — reads `$PI_CODING_AGENT_DIR/sessions` (default `~/.pi/agent/sessions`). One generation per assistant turn. Missing vs live: compaction/branch-summary generations, system prompt and request controls, full tool schemas, and `git.branch`. Forks import only the fork's own turns; subagent logs are skipped.
-- **cursor** — reads agent-transcript JSONL under `~/.cursor/projects/…/agent-transcripts/` and the older `store.db` under `~/.cursor/chats/…`. Missing vs live: token usage/cost (turns are marked approximate), reliable timestamps on `store.db` sessions, models on transcripts, and tool results on transcripts. Cursor formats can change without notice.
+- **grok-build** (formerly Cursor) — reads agent-transcript JSONL under `~/.grok/agent-host-daemon/projects/…/agent-transcripts/` and `~/.cursor/projects/…/agent-transcripts/`, and the older `store.db` under `~/.cursor/chats/…`. Grok Build copies the `~/.cursor` transcripts into `~/.grok` on first launch; the import reads each session once and keeps the IDs of sessions imported before the move. Missing vs live: token usage/cost (turns are marked approximate), reliable timestamps on `store.db` sessions, and tool results on transcripts. A transcript's model comes from Grok Build's session store (`~/.grok/agent-host-daemon/sessions/<id>/session.sqlite`) and is one model for the whole session; sessions whose store names none show `unknown`. Grok Build formats can change without notice.
 - **opencode**: Reads `opencode*.db` under `$XDG_DATA_HOME/opencode` (default `~/.local/share/opencode`).
   `OPENCODE_DB` adds another database. Absolute values are used as-is. Relative values are resolved under the OpenCode data directory.
   History cannot recover the system prompt, host version, configured agent-name prefix, capture-time Git branch, time to first token, or separate tool spans.
@@ -353,18 +370,17 @@ AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT=https://otlp-gateway-prod-<region>.grafana
 
 Find these values at `https://<your-grafana>.grafana.net/a/grafana-agento11y-app/setup-coding-agent`.
 
-### Experimental OTel generation export
+### Generation transport
 
-HTTP remains the default. To export generations as OpenTelemetry (OTel) spans, set these values in the environment or `~/.config/agento11y/config.env`:
+The shared Go CLI exports generations as OpenTelemetry (OTel) spans by default. Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and authentication for an endpoint that supports Agent Observability generation ingestion. For HTTP export, run `agento11y login --protocol http`, or set `AGENTO11Y_PROTOCOL=http` in `config.env`.
 
-```dotenv
-AGENTO11Y_PROTOCOL=otel
-AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true
-```
+Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HTTP:
 
-Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and OTLP authentication. Use an endpoint that supports Agent Observability generation ingestion.
+- With the default `metadata_only`, generations omit message and tool-definition documents, including roles. HTTP keeps a reduced structure.
+- `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
+- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
+OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
@@ -386,7 +402,7 @@ A plugin can only export fields the host agent passes through to it, so individu
 Scripts and devcontainers can pass the Cloud connection values as flags. Preferences have no flags; set them in the config file or answer the prompt.
 
 ```sh
-agento11y login --endpoint https://agento11y-prod-<region>.grafana.net --tenant <instance-id> --token glc_...
+agento11y login --endpoint https://agento11y-prod-<region>.grafana.net --tenant <instance-id> --token glc_... --otlp-endpoint https://otlp-gateway-prod-<region>.grafana.net/otlp
 ```
 
 | Flag | Meaning |
@@ -395,17 +411,18 @@ agento11y login --endpoint https://agento11y-prod-<region>.grafana.net --tenant 
 | `--tenant id` | instance ID |
 | `--token value` | access-policy token with the `sigil:write` scope |
 | `--token-stdin` | read the token from stdin; requires `--endpoint` and `--tenant`, or an `--env-file` that sets them |
-| `--otlp-endpoint url` | OTLP endpoint for SDK traces and metrics |
+| `--otlp-endpoint url` | OTLP endpoint for default Go generations, traces, and metrics |
+| `--protocol http\|otel` | generation transport to save: `http` writes `AGENTO11Y_PROTOCOL=http` and makes the OTLP endpoint optional; `otel` deletes a saved protocol, so the OTel default applies. It wins over a block's `AGENTO11Y_PROTOCOL` |
 | `--env-file path` | read an environment block from a file, or from stdin when the path is `-`, and save its settings; login names on stderr any key it does not take (see below) |
 | `--no-verify` | write the file without checking the credentials |
 | `--yes` | save even when the check fails |
 
-Passing `--endpoint`, `--tenant`, and a token together skips the value prompts. Login verifies the credentials before it writes the file. If verification fails and stdin is a terminal, login asks whether to save anyway. Pass `--yes` or `--no-verify` so a script never stops there.
+Passing `--endpoint`, `--tenant`, and a token together skips the value prompts. Default OTel setup also requires a valid OTLP endpoint, saved or supplied with `--otlp-endpoint`. Login checks API credentials and the selected OTel destination before saving. `--yes` and `--no-verify` do not bypass required fields. If verification fails and stdin is a terminal, login asks whether to save anyway. Pass `--yes` or `--no-verify` so a script never stops there.
 
 Keep the token out of your shell history with `--token-stdin`:
 
 ```sh
-printf %s "$TOKEN" | agento11y login --endpoint https://agento11y-prod-<region>.grafana.net --tenant <instance-id> --token-stdin
+printf %s "$TOKEN" | agento11y login --endpoint https://agento11y-prod-<region>.grafana.net --tenant <instance-id> --token-stdin --otlp-endpoint https://otlp-gateway-prod-<region>.grafana.net/otlp
 ```
 
 A team can share one environment block instead, as a file or through a password manager. Save the block from the setup page, then pass the file, or pipe it in with `-`:
@@ -415,7 +432,7 @@ agento11y login --env-file team.env
 op document get agento11y-cloud-env | agento11y login --env-file -
 ```
 
-Login takes the settings it knows from the block. The credentials and OTLP lines connect to the stack. The preferences the login form asks about (content capture, session tags, guards, and automatic tags) become the form's answers, so after a paste you see them and can change them before saving. A block cannot preset guards off, fail-open, or the guard timeout, but you can still choose any of them in the form. A block's stack URL is used unless you already chose a stack in that run. Login also saves `AGENTO11Y_PROTOCOL`, `AGENTO11Y_OTEL_AUTH_TOKEN`, `AGENTO11Y_EXPORT_TIMEOUT_MS`, `AGENTO11Y_INSECURE`, `AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_INSECURE`, `AGENTO11Y_REDACT_INPUT_MESSAGES`, `AGENTO11Y_AUTO_UPDATE`, `AGENTO11Y_ANONYMOUS_USAGE_STATS`, `AGENTO11Y_DEBUG`, `AGENTO11Y_THEME`, `AGENTO11Y_USER_ID_SOURCE`, and `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES`, within the limits in the table below, and once the file is written it names each saved key on stderr. The setup page's `AGENTO11Y_PROTOCOL=http` and `AGENTO11Y_AUTH_MODE=basic` lines are the defaults, so they do not replace a saved choice. `AGENTO11Y_OTEL_AUTH_TOKEN` carries the export credential, so like the OTLP headers it is dropped when `--tenant`, `--token`, or `--otlp-endpoint` replaces the block's value, or when the block has no OTLP endpoint of its own. A block chooses the stack its users report to and nothing else that leaves their machines. Login skips these keys, names each one on stderr with its reason, and exits 0:
+Login takes the settings it knows from the block. The credentials and OTLP lines connect to the stack. The preferences the login form asks about (content capture, session tags, guards, and automatic tags) become the form's answers, so after a paste you see them and can change them before saving. A block cannot preset guards off, fail-open, or the guard timeout, but you can still choose any of them in the form. A block's stack URL is used unless you already chose a stack in that run. Login also saves `AGENTO11Y_PROTOCOL`, `AGENTO11Y_OTEL_AUTH_TOKEN`, `AGENTO11Y_EXPORT_TIMEOUT_MS`, `AGENTO11Y_INSECURE`, `AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_INSECURE`, `AGENTO11Y_REDACT_INPUT_MESSAGES`, `AGENTO11Y_AUTO_UPDATE`, `AGENTO11Y_ANONYMOUS_USAGE_STATS`, `AGENTO11Y_DEBUG`, `AGENTO11Y_THEME`, `AGENTO11Y_USER_ID_SOURCE`, and `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES`, within the limits in the table below, and once the file is written it names each saved key on stderr. Login ignores the setup page's `AGENTO11Y_PROTOCOL=http` and `AGENTO11Y_AUTH_MODE=basic` lines, so they do not replace a saved choice or the OTel default. To keep HTTP, pass `--protocol http` or set `AGENTO11Y_PROTOCOL=http` in `config.env`. `AGENTO11Y_OTEL_AUTH_TOKEN` carries the export credential, so like the OTLP headers it is dropped when `--tenant`, `--token`, or `--otlp-endpoint` replaces the block's value, or when the block has no OTLP endpoint of its own. A block chooses the stack its users report to and nothing else that leaves their machines. Login skips these keys, names each one on stderr with its reason, and exits 0:
 
 | Key | Why login skips it |
 |---|---|
@@ -473,6 +490,8 @@ AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo
 
 A key already set in `AGENTO11Y_TAGS` wins, an unresolved value leaves its key off, and an unsupported name is logged and skipped. The allowlist does nothing while the switch is off. Because these are client tags, they arrive in Prometheus as `agento11y_tag_user`, `agento11y_tag_repo`, and `agento11y_tag_git_branch`.
 
+With both `repo` and `branch` enabled, Claude Code, Codex and Grok Build generations also carry a per-generation `git.pushes` tag. It lists the branches that generation's shell commands pushed, wherever the checkout is, as space-separated `owner/name:branch@sha` values. The commit after the `@` is empty when only the push output names the branch, or when the push may still have been running, as with a background command. Split a value at its first `:` and its last `@`, because a branch name can contain `@`. Agent Observability uses it to match a session to its pull requests. It is not a client tag, so it never becomes a metric label. The Claude Code hook reads the pushed checkouts from files when the turn ends, and the Codex and Grok Build hooks as each command finishes, following each push's refspec. A Grok Build call without its own `cwd` is read only from an absolute `cd` in the command or from the push output. Dry runs and pushes that delete branches or send tags are not listed. `agento11y history import` reads the recorded push output instead, for Claude Code and Codex. Grok Build transcripts keep no tool output, so imported Grok Build sessions carry no `git.pushes`.
+
 `agento11y login` asks the same question. Choose On under "Automatic tags" and it opens a checklist of the three values, ticked to match the saved allowlist. A first run ticks all three. Login then writes the switch and the allowlist for you. Choosing Off sets the switch to false and deletes the allowlist.
 
 The setting works whether the session starts through `agento11y <agent>` or through the host agent directly: the installed hooks read it when they build their client.
@@ -501,7 +520,7 @@ agento11y pi install --json
 
 Each command prints one secret-free result with `installed`, `already_installed`, `missing_host`, or `error`. OpenCode reports `error` and changes nothing for a release outside 1.3.13 to 1.x or 2.0.22 to 2.x. Copilot writes its shared user hook file and does not require the Copilot CLI on `PATH`; that file is also read by Copilot Chat in VS Code. OpenCode and pi require their respective CLI to be on the current user's `PATH`; `missing_host` is a successful deferral, so a later run can configure a host installed after the script.
 
-Claude Code provides the same command as `agento11y claude install --json`, and the ChatGPT desktop app as `agento11y chatgpt install --json`, which reports `missing_host` when `/Applications/ChatGPT.app` is absent. A new ChatGPT install still needs its hooks trusted once in the app.
+Claude Code provides the same command as `agento11y claude install --json`, and the ChatGPT desktop app as `agento11y chatgpt install --json`, which reports `missing_host` when `/Applications/ChatGPT.app` is absent. A new ChatGPT install still needs its hooks trusted once in the app. Google Antigravity provides `agento11y agy install --json`, which reports `missing_host` when neither the `agy` CLI nor an Antigravity data directory is found.
 
 #### Fleet reconciliation
 
@@ -544,17 +563,18 @@ Run `agento11y doctor` first. It's a read-only diagnostic that reports both expo
 agento11y doctor
 ```
 
-With default HTTP capture, conversations and analytics use separate pipelines. Experimental OTel generations share the trace route:
+With the default OTel transport, generations and traces share the OTLP trace route.
 
-- **Conversations** (the chat transcripts) use `AGENTO11Y_ENDPOINT` + `AGENTO11Y_AUTH_TENANT_ID` + `AGENTO11Y_AUTH_TOKEN` by default. The token needs `sigil:write`. With experimental OTel selected, Go producers use the configured OTLP trace route instead.
-- **Analytics** (the Agent Observability metrics and traces) export over `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`). The token needs `metrics:write` and `traces:write`.
+- Conversations use OTLP by default. With explicit HTTP or Pi/OpenCode live capture, they use `AGENTO11Y_ENDPOINT` and API credentials (`sigil:write`).
+- Analytics uses `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`). Cloud OTLP credentials need `metrics:write` and `traces:write`.
 
-In OTel mode, doctor checks the selected transport, experimental opt-in, and trace route. A successful probe does not confirm storage in Agent Observability.
+Doctor checks the selected transport and destination. A successful probe does not confirm storage in Agent Observability.
 
-With default HTTP capture, the common failure is conversations showing up while the analytics page stays empty: the OTLP endpoint is unset, or the token lacks the metrics/traces scopes. `agento11y doctor` flags that case explicitly and exits non-zero when a pipeline is broken.
+With HTTP capture, conversations can arrive while analytics stays empty. Check the OTLP endpoint and metrics/traces scopes.
 
-For onboarding checks and unattended rollout, require a complete healthy Cloud
-connection rather than accepting an unconfigured installation:
+Plain `agento11y doctor` exits 1 when a configured pipeline or the config is broken. With nothing configured, it warns, names `agento11y login`, and exits 0.
+For onboarding checks and unattended rollout, `--require-cloud` also fails
+local-only capture and requires a complete, healthy Cloud connection:
 
 ```sh
 agento11y doctor --require-cloud

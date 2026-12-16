@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +44,8 @@ func TestTransformJSONModes(t *testing.T) {
 			assert.Equal(t, tc.want, string(got))
 			assert.Equal(t, tc.input != tc.want, changed)
 			assert.Equal(t, tc.dropped, dropped)
+			counted, _, _ := applyRawJSONCounted(json.RawMessage(tc.input), transform, nil, "test", &redactionTally{})
+			assert.Equal(t, string(got), string(counted), "counting must not change the output")
 		})
 	}
 }
@@ -133,6 +136,8 @@ func TestStringModeAcrossPayloads(t *testing.T) {
 		out, changed, dropped := applyTransform(in, transform, nil, relay)
 		require.True(t, changed)
 		require.Empty(t, dropped)
+		counted, _, _ := applyTransformCounted(in, transform, nil, relay, &redactionTally{})
+		assert.Equal(t, out, counted, "counting must not change the output")
 		assert.Equal(t, "X", out.SystemPrompt)
 		assert.Equal(t, "X", out.ConversationPreview)
 		assert.Equal(t, "X", out.Tools[0].Description)
@@ -152,4 +157,78 @@ func TestStringModeAcrossPayloads(t *testing.T) {
 	after, err := json.Marshal(in)
 	require.NoError(t, err)
 	assert.Equal(t, before, after)
+}
+
+func TestTransformRedactionCounts(t *testing.T) {
+	secrets := make([]TransformPattern, 0, len(redact.Tier1Specs()))
+	for _, spec := range redact.Tier1Specs() {
+		secrets = append(secrets, TransformPattern{ID: spec.ID, Regex: spec.Regex})
+	}
+	const pat1 = "ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // trufflehog:ignore
+	const pat2 = "ghp_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" // trufflehog:ignore
+	for _, tc := range []struct {
+		name  string
+		rules []Rule
+		input string
+		want  []RedactionCount
+	}{
+		{
+			name:  "counts per pattern",
+			rules: []Rule{{RuleID: "pack.secrets", Transform: &TransformConfig{JSONMode: "strings", Patterns: secrets}}},
+			input: `{"command":"echo ` + pat1 + ` AKIAIOSFODNN7EXAMPLE","env":"` + pat2 + `"}`,
+			want: []RedactionCount{
+				{RuleID: "pack.secrets", PatternID: "aws-access-token", Count: 1},
+				{RuleID: "pack.secrets", PatternID: "github-pat", Count: 2},
+			},
+		},
+		{
+			name:  "pattern without id counts under its rule",
+			rules: []Rule{{RuleID: "scrub", Transform: &TransformConfig{Patterns: []TransformPattern{{Regex: `secret`}}}}},
+			input: `{"command":"secret secret"}`,
+			want:  []RedactionCount{{RuleID: "scrub", PatternID: "scrub", Count: 2}},
+		},
+		{
+			name: "counts per rule",
+			rules: []Rule{
+				{RuleID: "a", Transform: &TransformConfig{Patterns: []TransformPattern{{ID: "key", Regex: `alpha`}}}},
+				{RuleID: "b", Priority: 1, Transform: &TransformConfig{Patterns: []TransformPattern{{ID: "key", Regex: `beta`}}}},
+			},
+			input: `{"command":"alpha beta"}`,
+			want: []RedactionCount{
+				{RuleID: "a", PatternID: "key", Count: 1},
+				{RuleID: "b", PatternID: "key", Count: 1},
+			},
+		},
+		{
+			name:  "dropped JSON rewrite counts nothing",
+			rules: []Rule{{RuleID: "broken", Transform: &TransformConfig{Patterns: []TransformPattern{{ID: "quote", Regex: `secret`, Replacement: `broken"`}}}}},
+			input: `{"command":"secret"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw []json.RawMessage
+			for _, rule := range tc.rules {
+				encoded, err := json.Marshal(rule)
+				require.NoError(t, err)
+				raw = append(raw, encoded)
+			}
+			engine := NewRulesEngine(raw, nil)
+			require.Empty(t, engine.Status().Errors)
+			in := agento11y.HookInput{Output: []agento11y.Message{{Role: "assistant", Parts: []agento11y.Part{{
+				Kind:     agento11y.PartKindToolCall,
+				ToolCall: &agento11y.ToolCall{ID: "c1", Name: "Bash", InputJSON: json.RawMessage(tc.input)},
+			}}}}}
+			resp, transform, err := engine.EvaluateWithTransform(context.Background(), agento11y.HookEvaluateRequest{Phase: agento11y.HookPhasePostflight, Input: in})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, resp.Redactions)
+			want, changed, _ := ApplyTransform(in, transform, nil)
+			if !changed {
+				assert.Nil(t, resp.TransformedInput)
+				return
+			}
+			require.NotNil(t, resp.TransformedInput)
+			assert.Equal(t, string(want.Output[0].Parts[0].ToolCall.InputJSON), string(resp.TransformedInput.Output[0].Parts[0].ToolCall.InputJSON))
+			assert.NotContains(t, string(resp.TransformedInput.Output[0].Parts[0].ToolCall.InputJSON), pat1)
+		})
+	}
 }

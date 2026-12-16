@@ -22,7 +22,7 @@ export function SettingsLocalGuardsCard({ data, enabled, busy, error, onChange }
   const compileErrors = (data?.errors || []).filter(Boolean);
 
   return (
-    <SurfaceCard style={{ padding: '4px 20px 12px', marginBottom: 16, background: SURFACE_BG }}>
+    <SurfaceCard id="guard-packs" style={{ padding: '4px 20px 12px', marginBottom: 16, background: SURFACE_BG }}>
       <div
         style={{
           display: 'flex',

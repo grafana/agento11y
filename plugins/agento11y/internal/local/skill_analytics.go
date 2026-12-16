@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"strings"
 	"time"
 )
@@ -22,8 +23,8 @@ type SkillAnalyticsTotals struct {
 	DurationSamples int `json:"duration_samples"`
 }
 
-func (s *Storage) SkillsToolsMetrics(opts ToolAnalyticsOptions) (SkillsToolsMetricsResponse, error) {
-	observations, err := s.toolObservations()
+func (s *Storage) SkillsToolsMetrics(ctx context.Context, opts ToolAnalyticsOptions) (SkillsToolsMetricsResponse, error) {
+	observations, err := s.toolObservations(ctx)
 	if err != nil {
 		return SkillsToolsMetricsResponse{}, err
 	}

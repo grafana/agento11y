@@ -24,8 +24,7 @@ func AfterAgentResponse(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 	ts := p.ResolvedTimestamp()
-	keepText := cfg.ContentCapture == agento11y.ContentCaptureModeFull ||
-		cfg.ContentCapture == agento11y.ContentCaptureModeNoToolContent
+	keepText := keepsAssistantText(cfg.ContentCapture)
 
 	err := fragment.Update(p.ConversationID, p.GenerationID, logger, func(f *fragment.Fragment) bool {
 		fragment.Touch(f, ts)
@@ -69,4 +68,11 @@ func AfterAgentResponse(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 	logger.Printf("afterAgentResponse: appended gen=%s textLen=%d", p.GenerationID, len(p.Text))
+}
+
+// keepsAssistantText reports whether a capture mode exports model output.
+// Assistant text and thinking text share this gate.
+func keepsAssistantText(mode agento11y.ContentCaptureMode) bool {
+	return mode == agento11y.ContentCaptureModeFull ||
+		mode == agento11y.ContentCaptureModeNoToolContent
 }

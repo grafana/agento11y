@@ -213,3 +213,25 @@ func TestBeforeSubmit_TitleWriteKeepsSessionMetadata(t *testing.T) {
 		t.Errorf("WorkspaceRoots = %v; want [/repo]", sess.WorkspaceRoots)
 	}
 }
+
+func TestBeforeSubmit_HeadlessSessionUsesSignedInAccount(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	stubAccountEmail(t, "seat@example.com")
+	logger := log.New(&bytes.Buffer{}, "", 0)
+	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
+
+	BeforeSubmit(context.Background(), io.Discard, Payload{
+		HookEventName:  "beforeSubmitPrompt",
+		ConversationID: "conv",
+		Prompt:         "list go files",
+		CursorVersion:  "headless",
+	}, cfg, logger)
+
+	sess := fragment.LoadSession("conv", logger)
+	if sess == nil {
+		t.Fatal("expected a session")
+	}
+	if sess.UserEmail != "seat@example.com" {
+		t.Errorf("UserEmail = %q; want the signed-in account", sess.UserEmail)
+	}
+}

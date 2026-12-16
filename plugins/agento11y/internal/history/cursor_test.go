@@ -230,6 +230,7 @@ func TestCursorRoots(t *testing.T) {
 			want: []string{
 				filepath.Join("/home/tester", ".cursor", "chats"),
 				filepath.Join("/home/tester", ".cursor", "projects"),
+				filepath.Join("/home/tester", ".grok", "agent-host-daemon", "projects"),
 			},
 		},
 		{
@@ -442,7 +443,7 @@ func TestCursorPreviewTakesTheLastWriteFromTheLog(t *testing.T) {
 	// Discovery decides from the same write whether Cursor is still writing the
 	// session, so the skip that holds back an in-progress session has to see the
 	// log too.
-	d, err := Discover(context.Background(), AgentCursor, imp, DiscoverOptions{
+	d, err := Discover(context.Background(), AgentGrokBuild, imp, DiscoverOptions{
 		Now: func() time.Time { return walMod.Add(time.Minute) },
 	})
 	if err != nil {
@@ -1486,7 +1487,7 @@ func TestCursorDiscoverSurvivesADamagedStore(t *testing.T) {
 	}
 
 	imp := cursorImporterAt(root)
-	d, err := Discover(context.Background(), AgentCursor, imp, DiscoverOptions{
+	d, err := Discover(context.Background(), AgentGrokBuild, imp, DiscoverOptions{
 		Now: func() time.Time { return time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC) },
 	})
 	if err != nil {
@@ -1516,7 +1517,7 @@ func TestCursorDiscoverIgnoresTheSQLiteSiblings(t *testing.T) {
 		}
 	}
 
-	d, err := Discover(context.Background(), AgentCursor, cursorImporterAt(root), DiscoverOptions{})
+	d, err := Discover(context.Background(), AgentGrokBuild, cursorImporterAt(root), DiscoverOptions{})
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -1529,18 +1530,18 @@ func TestCursorDiscoverIgnoresTheSQLiteSiblings(t *testing.T) {
 }
 
 func TestCursorIsRegistered(t *testing.T) {
-	imp, ok := NewImporter(AgentCursor)
+	imp, ok := NewImporter(AgentGrokBuild)
 	if !ok || imp == nil {
 		t.Fatal("no importer registered for cursor")
 	}
-	for _, name := range []string{"cursor", "Cursor", "cursor-agent"} {
+	for _, name := range []string{"cursor", "Cursor", "cursor-agent", "grok-build", "Grok-Build"} {
 		got, ok := Resolve(name)
-		if !ok || got != AgentCursor {
+		if !ok || got != AgentGrokBuild {
 			t.Errorf("Resolve(%q) = %q, %v", name, got, ok)
 		}
 	}
-	spec, ok := Spec(AgentCursor)
-	if !ok || spec.DisplayName != "Cursor" {
+	spec, ok := Spec(AgentGrokBuild)
+	if !ok || spec.DisplayName != "Grok Build (formerly Cursor)" {
 		t.Errorf("Spec = %+v, ok=%v", spec, ok)
 	}
 }

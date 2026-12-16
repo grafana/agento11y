@@ -60,6 +60,39 @@ func TestContextTagsOnGenerationSpanMetricsAndExport(t *testing.T) {
 	}
 }
 
+func TestContextTagsOnToolSpanAndMetrics(t *testing.T) {
+	metricReader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
+	t.Cleanup(func() {
+		_ = meterProvider.Shutdown(context.Background())
+	})
+
+	client, recorder, _ := newTestClient(t, Config{
+		Meter: meterProvider.Meter("agento11y-test"),
+		Tags:  map[string]string{"project": "tools", "origin": "client"},
+	})
+
+	ctx := WithTag(context.Background(), "origin", "workspace/open-in-sidebar")
+	_, toolRec := client.StartToolExecution(ctx, ToolExecutionStart{ToolName: "weather"})
+	toolRec.SetResult(ToolExecutionEnd{Result: map[string]any{"temp": 72}})
+	toolRec.End()
+
+	wantTags := map[string]string{
+		spanAttrTagPrefix + "project": "tools",
+		spanAttrTagPrefix + "origin":  "workspace/open-in-sidebar",
+	}
+
+	attrs := spanAttributeMap(onlyToolSpan(t, recorder.Ended()))
+	for key, want := range wantTags {
+		if got := attrs[key].AsString(); got != want {
+			t.Fatalf("expected %s=%q on tool span, got %q", key, want, got)
+		}
+	}
+
+	collected := collectMetrics(t, metricReader)
+	_ = findHistogramPointForTags(t, findHistogram(t, collected, metricOperationDuration), wantTags)
+}
+
 func TestWithTagAccumulatesAndOverrides(t *testing.T) {
 	ctx := WithTag(context.Background(), "origin", "a")
 	ctx = WithTag(ctx, "surface", "sidebar")

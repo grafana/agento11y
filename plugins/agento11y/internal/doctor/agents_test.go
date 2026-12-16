@@ -87,16 +87,42 @@ func TestDefaultCollectAgents(t *testing.T) {
 	}
 }
 
-func TestCursorProbeUsesHookConfigurationWording(t *testing.T) {
+func TestGrokBuildProbeUsesHookConfigurationWording(t *testing.T) {
 	for _, probe := range agentProbes {
-		if probe.name == "cursor" {
+		if probe.name == "grok-build" {
 			if probe.notInstalledLabel != "not configured" {
-				t.Fatalf("cursor notInstalledLabel = %q, want not configured", probe.notInstalledLabel)
+				t.Fatalf("grok-build notInstalledLabel = %q, want not configured", probe.notInstalledLabel)
 			}
 			return
 		}
 	}
-	t.Fatal("cursor probe missing")
+	t.Fatal("grok-build probe missing")
+}
+
+// An older Grok Build install only has the cursor command from before the
+// rename, so a machine whose PATH has only that name must still report the
+// grok-build row as on PATH.
+func TestProbeAgentFindsAltBin(t *testing.T) {
+	prevLook := lookPath
+	t.Cleanup(func() { lookPath = prevLook })
+
+	var looked []string
+	lookPath = func(name string) (string, error) {
+		looked = append(looked, name)
+		if name == "cursor" {
+			return "/usr/local/bin/cursor", nil
+		}
+		return "", errors.New("not found on PATH")
+	}
+
+	probe := agentProbe{name: "grok-build", bin: "grok-build", altBins: []string{"grokbuild", "cursor"}}
+	a := probeAgent(context.Background(), probe, "9.9.9")
+	if !a.OnPath || a.Health != HealthOK {
+		t.Fatalf("grok-build = %+v, want on PATH through cursor", a)
+	}
+	if got, want := strings.Join(looked, ","), "grok-build,grokbuild,cursor"; got != want {
+		t.Fatalf("looked up %q, want %q", got, want)
+	}
 }
 
 // An AgentStatus built without an install state must not read as a definite

@@ -1,5 +1,6 @@
 """Public exports for the agento11y Python SDK."""
 
+from .agent_run import AgentRunRecorder
 from .cache_diagnostics import (
     CACHE_DIAGNOSTICS_MISS_REASON_KEY,
     CACHE_DIAGNOSTICS_MISSED_INPUT_TOKENS_KEY,
@@ -30,6 +31,19 @@ from .context import (
     with_conversation_id,
     with_conversation_title,
     with_user_id,
+)
+from .decision import (
+    DecisionAnsweredBy,
+    DecisionEnd,
+    DecisionOutcome,
+    DecisionQuestion,
+    DecisionQuestionRole,
+    DecisionQuestionType,
+    DecisionRecorder,
+    DecisionResult,
+    DecisionStart,
+    DecisionValidationError,
+    decision_link,
 )
 from .errors import (
     Agento11yError,
@@ -65,6 +79,7 @@ from .hooks import (
     hook_denied_from_response,
 )
 from .models import (
+    AgentRunStart,
     Artifact,
     ArtifactKind,
     ContentCaptureMode,
@@ -123,6 +138,8 @@ from .redaction import (
 from .validation import validate_embedding_result, validate_embedding_start, validate_generation
 
 __all__ = [
+    "AgentRunRecorder",
+    "AgentRunStart",
     "Artifact",
     "ArtifactKind",
     "AuthConfig",
@@ -141,6 +158,17 @@ __all__ = [
     "ConversationRatingSummary",
     "ConversationRatingValue",
     "CreateExperimentRequest",
+    "DecisionAnsweredBy",
+    "DecisionEnd",
+    "DecisionOutcome",
+    "DecisionQuestion",
+    "DecisionQuestionRole",
+    "DecisionQuestionType",
+    "DecisionRecorder",
+    "DecisionResult",
+    "DecisionStart",
+    "DecisionValidationError",
+    "decision_link",
     "EmbeddingCaptureConfig",
     "EmbeddingResult",
     "EmbeddingStart",

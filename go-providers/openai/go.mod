@@ -6,7 +6,7 @@ toolchain go1.26.11
 
 require (
 	github.com/grafana/agento11y/go v0.2.0
-	github.com/openai/openai-go/v3 v3.29.0
+	github.com/openai/openai-go/v3 v3.42.0
 )
 
 require (

@@ -4,7 +4,7 @@ You are a coding agent. The user wants help with [Grafana Agent observability](h
 
 There are two distinct things this file covers. Pick the path that matches the request before doing anything else.
 
-- Path A, [Monitor a coding agent](#path-a-monitor-a-coding-agent): the user wants telemetry from Claude Code, Codex, Copilot CLI, Cursor, OpenCode, Pi, Vibe, Google Antigravity CLI, or experimental Kiro CLI sent to Grafana Agent observability. They are not changing application code.
+- Path A, [Monitor a coding agent](#path-a-monitor-a-coding-agent): the user wants telemetry from Claude Code, Codex, Copilot CLI, Grok Build (formerly Cursor), OpenCode, Pi, Vibe, Google Antigravity, or experimental Kiro CLI sent to Grafana Agent observability. They are not changing application code.
 - Path B, [Instrument an LLM app or agent](#path-b-instrument-an-llm-app-or-agent): the user wants their own code (an app, agent, framework pipeline) to send generations to Grafana Agent observability.
 
 If you cannot tell, ask one clarifying question and stop.
@@ -82,10 +82,10 @@ A binary older than that command prints `agento11y: unknown agent "skills"` and 
 | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | [`plugins/claude-code/`](https://github.com/grafana/agento11y/tree/main/plugins/claude-code) | Shared `agento11y` Go binary, plugin name `agento11y-claude-code` |
 | [Codex](https://developers.openai.com/codex) | [`plugins/codex/`](https://github.com/grafana/agento11y/tree/main/plugins/codex) | Shared `agento11y` Go binary via hooks |
 | [Copilot CLI](https://docs.github.com/en/copilot/github-copilot-in-the-cli) | [`plugins/copilot/`](https://github.com/grafana/agento11y/tree/main/plugins/copilot) | Shared `agento11y` Go binary via hooks |
-| [Cursor](https://cursor.com) | [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) | Shared `agento11y` Go binary via hooks |
+| [Grok Build](https://grok.com/product/build) (formerly Cursor) | [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) | Shared `agento11y` Go binary via hooks |
 | [OpenCode](https://opencode.ai) | [`plugins/opencode/`](https://github.com/grafana/agento11y/tree/main/plugins/opencode) | Independent npm package `@grafana/agento11y-opencode`, installed by `agento11y opencode`; supports OpenCode 1.3.13 to 1.x and 2.0.22 to 2.x |
 | [Pi](https://github.com/earendil-works/pi) | [`plugins/pi/`](https://github.com/grafana/agento11y/tree/main/plugins/pi) | Independent npm package `@grafana/agento11y-pi` |
-| Google Antigravity CLI | [`plugins/agy/`](https://github.com/grafana/agento11y/tree/main/plugins/agy) | Workspace capture, prompt and tool guards, and history import |
+| Google Antigravity | [`plugins/agy/`](https://github.com/grafana/agento11y/tree/main/plugins/agy) | CLI and desktop capture from one global hook group, prompt and tool guards, CLI history import |
 | [Kiro CLI 3 (experimental)](https://kiro.dev/cli/) | [`plugins/kiro/`](https://github.com/grafana/agento11y/tree/main/plugins/kiro) | Workspace hooks; prompts/tools only, no assistant text, model usage, or cost |
 | [Vibe](https://github.com/mistralai/mistral-vibe) | [`plugins/vibe/`](https://github.com/grafana/agento11y/tree/main/plugins/vibe) | Shared `agento11y` Go binary via `hooks.toml` |
 | [Hermes](https://github.com/NousResearch/hermes-agent) | [`plugins/hermes/`](https://github.com/grafana/agento11y/tree/main/plugins/hermes) | Independent Python package `agento11y-hermes`; use its separate setup guide |
@@ -103,15 +103,15 @@ The script installs to `~/.local/bin`; `go install` puts the binary in `go env G
 
 Launch your agent with `agento11y <agent>`, where `<agent>` is `agy`, `claude`, `codex`, `copilot`, `opencode`, `pi`, `vibe`, or `kiro`. A first launch asks where sessions go, with two options: **Local only**, and **Grafana Cloud**. **Local only** needs no Cloud credentials, starts the local receiver, and does not forward sessions. **Grafana Cloud** continues to the credential questions. Its interactive preferences include **Local web UI**. The question starts on **Yes** by default and remembers an earlier answer. **Yes** keeps a full local copy and forwards a Cloud copy. **No** sends directly to Cloud without a local copy. The launcher asks nothing when local mode is already on (`--local` or `AGENTO11Y_LOCAL=true`) or when stdin is not a terminal. The same destination and local web UI choices are available on every supported platform.
 
-Cursor has no launcher because it is a GUI app. After installing the binary, wire its hooks once with `agento11y cursor install`. The command merges into `~/.cursor/hooks.json`, and asks the same first-run destination question under the same conditions. **Local only** there takes effect on the next Cursor hook, because the install does not start the receiver itself. `agento11y cursor uninstall` removes the hooks. See [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) for details.
+Grok Build (formerly Cursor) has no launcher because it is a GUI app. After installing the binary, wire its hooks once with `agento11y grok-build install` (`agento11y cursor install` still works as an alias). The command merges into `~/.cursor/hooks.json`, which Grok Build still reads, and asks the same first-run destination question under the same conditions. **Local only** there takes effect on the next Grok Build hook, because the install does not start the receiver itself. `agento11y grok-build uninstall` removes the hooks. Generations export with `agent_name` `grok-build`; releases before the rename used `cursor`, so set `AGENTO11Y_AGENT_NAME=cursor` to keep dashboards or guard rules that filter on the old name. See [`plugins/cursor/`](https://github.com/grafana/agento11y/tree/main/plugins/cursor) for details.
 
 To skip the prompt, pass the values as flags:
 
 ```sh
-agento11y login --endpoint <your-agento11y-api-url> --tenant <your-instance-id> --token glc_...
+agento11y login --endpoint <your-agento11y-api-url> --tenant <your-instance-id> --token glc_... --otlp-endpoint <otlp-gateway-url>
 ```
 
-`--endpoint`, `--tenant`, and a token together need no terminal, so this works over SSH, in a devcontainer, and from a script. `--token-stdin` reads the token from stdin instead of the command line and requires the other two flags, or an `--env-file` that sets them. `--env-file <path>` reads an environment block from a file, or from stdin when the path is `-`, for example `op document get <name> | agento11y login --env-file -`, and saves the settings login knows from it, apart from the keys it skips: `AGENTO11Y_BIN`, `AGENTO11Y_LOCAL_WEB_DIR`, and `AGENTO11Y_LOCAL_ALLOWED_HOSTS`, which would let whoever edits a shared block run code on or read the sessions of every machine; `AGENTO11Y_ANONYMOUS_USAGE_STATS_ENDPOINT`, `AGENTO11Y_CONTROL_ENDPOINT`, `AGENTO11Y_GRAFANA_URL`, and `AGENTO11Y_EXPERIMENT_URL_TEMPLATE`, which would send requests or links elsewhere; `AGENTO11Y_AGENT_NAME`, which guard rules and dashboards filter on, `AGENTO11Y_AGENT_VERSION` and `AGENTO11Y_COPILOT_HOOK_SURFACE`, which agento11y works out for each agent, and `AGENTO11Y_USER_ID`, which would give everyone the same user; `AGENTO11Y_AUTH_MODE` other than `basic`, `AGENTO11Y_HEADERS`, and `AGENTO11Y_GUARDS_TIMEOUT_MS`, which guard checks use, so a wrong value could make every check fail open; `AGENTO11Y_REDACT_INPUT_MESSAGES=false`, `AGENTO11Y_INSECURE=true`, `AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE=true`, `OTEL_EXPORTER_OTLP_INSECURE=true`, `AGENTO11Y_GUARDS_ENABLED=false`, `AGENTO11Y_GUARDS_FAIL_OPEN=true`, and `AGENTO11Y_AUTO_UPDATE=false`; an `AGENTO11Y_ANONYMOUS_USAGE_STATS` value that turns usage stats on; setting names that are not upper case, which stderr names only up to their first character outside `A-Z`, `0-9` and `_`; `AGENTO11Y_LOCAL` and `AGENTO11Y_LOCAL_FORWARD`, which login sets itself; and `OTEL_SERVICE_NAME` and any other `AGENTO11Y_` name login does not know, such as a setting a later release adds. Login names each skipped key on stderr and exits 0. A block's endpoint, OTLP endpoint and stack URL must use https unless they are on this machine; login stops before saving anything when one is plain http elsewhere. When login changes the endpoint, the OTLP endpoint or the token, it deletes a saved `AGENTO11Y_HEADERS` and `AGENTO11Y_OTEL_AUTH_TOKEN` unless the same run sets its own. A block that turns guards on sends evaluated messages and tool arguments to the stack whatever the content capture mode. The setup page's default `AGENTO11Y_PROTOCOL=http` and `AGENTO11Y_AUTH_MODE=basic` do not replace a saved choice, and `AGENTO11Y_OTEL_AUTH_TOKEN` is dropped with the OTLP headers when a flag replaces the block's credential or OTLP endpoint. Once the file is written, login names on stderr what it saved and what it refused. It never prompts for a value: the block and the flags must supply the endpoint, instance ID, and token, and a setting the block does not set keeps its saved value, except that turning automatic tags off also deletes the saved names list, as answering No in the form does, so set both automatic tag keys in a team block. A block that sets only the names list turns automatic tags on when no switch is saved. A value the login form would not accept stops login before anything is saved. A block pasted into the login prompt fills in the form's preferences, which you can still change. Flags still win over the block's values. `--otlp-endpoint` sets the OTLP endpoint, `--no-verify` skips the credential check, and `--yes` saves even when that check fails. If the check fails and stdin is a terminal, login still asks whether to save anyway, so pass `--yes` or `--no-verify` in a script that runs under a pty.
+`--endpoint`, `--tenant`, and a token together skip value prompts. Default OTel setup also requires a valid OTLP endpoint, saved or supplied with `--otlp-endpoint`. `--token-stdin` reads the token from stdin instead of the command line and requires the other two flags, or an `--env-file` that sets them. `--env-file <path>` reads an environment block from a file, or from stdin when the path is `-`, for example `op document get <name> | agento11y login --env-file -`, and saves the settings login knows from it, apart from the keys it skips: `AGENTO11Y_BIN`, `AGENTO11Y_LOCAL_WEB_DIR`, and `AGENTO11Y_LOCAL_ALLOWED_HOSTS`, which would let whoever edits a shared block run code on or read the sessions of every machine; `AGENTO11Y_ANONYMOUS_USAGE_STATS_ENDPOINT`, `AGENTO11Y_CONTROL_ENDPOINT`, `AGENTO11Y_GRAFANA_URL`, and `AGENTO11Y_EXPERIMENT_URL_TEMPLATE`, which would send requests or links elsewhere; `AGENTO11Y_AGENT_NAME`, which guard rules and dashboards filter on, `AGENTO11Y_AGENT_VERSION` and `AGENTO11Y_COPILOT_HOOK_SURFACE`, which agento11y works out for each agent, and `AGENTO11Y_USER_ID`, which would give everyone the same user; `AGENTO11Y_AUTH_MODE` other than `basic`, `AGENTO11Y_HEADERS`, and `AGENTO11Y_GUARDS_TIMEOUT_MS`, which guard checks use, so a wrong value could make every check fail open; `AGENTO11Y_REDACT_INPUT_MESSAGES=false`, `AGENTO11Y_INSECURE=true`, `AGENTO11Y_OTEL_EXPORTER_OTLP_INSECURE=true`, `OTEL_EXPORTER_OTLP_INSECURE=true`, `AGENTO11Y_GUARDS_ENABLED=false`, `AGENTO11Y_GUARDS_FAIL_OPEN=true`, and `AGENTO11Y_AUTO_UPDATE=false`; an `AGENTO11Y_ANONYMOUS_USAGE_STATS` value that turns usage stats on; setting names that are not upper case, which stderr names only up to their first character outside `A-Z`, `0-9` and `_`; `AGENTO11Y_LOCAL` and `AGENTO11Y_LOCAL_FORWARD`, which login sets itself; and `OTEL_SERVICE_NAME` and any other `AGENTO11Y_` name login does not know, such as a setting a later release adds. Login names each skipped key on stderr and exits 0. A block's endpoint, OTLP endpoint and stack URL must use https unless they are on this machine; login stops before saving anything when one is plain http elsewhere. When login changes the endpoint, the OTLP endpoint or the token, it deletes a saved `AGENTO11Y_HEADERS` and `AGENTO11Y_OTEL_AUTH_TOKEN` unless the same run sets its own. A block that turns guards on sends evaluated messages and tool arguments to the stack whatever the content capture mode. Login ignores the setup page's `AGENTO11Y_PROTOCOL=http` and `AGENTO11Y_AUTH_MODE=basic`, so they do not replace a saved choice or the OTel default. To keep HTTP, pass `--protocol http` or set `AGENTO11Y_PROTOCOL=http` in `config.env`. `AGENTO11Y_OTEL_AUTH_TOKEN` is dropped with the OTLP headers when a flag replaces the block's credential or OTLP endpoint. Once the file is written, login names on stderr what it saved and what it refused. It never prompts for a value: the block and the flags must supply the endpoint, instance ID, and token, and a setting the block does not set keeps its saved value, except that turning automatic tags off also deletes the saved names list, as answering No in the form does, so set both automatic tag keys in a team block. A block that sets only the names list turns automatic tags on when no switch is saved. A value the login form would not accept stops login before anything is saved. A block pasted into the login prompt fills in the form's preferences, which you can still change. Flags still win over the block's values. Login checks API credentials and the prospective OTel destination separately. `--no-verify` skips checks; `--yes` saves after a failed check. Neither bypasses required fields. Without these flags, a failed check can prompt on a terminal.
 
 Or write the config file by hand:
 
@@ -122,22 +122,21 @@ AGENTO11Y_AUTH_TOKEN=glc_...
 AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT=<otlp-gateway-url>
 ```
 
-To re-enter credentials later, run `agento11y login`. It asks where sessions go first when no destination and no credentials are saved. A rerun with a complete saved Cloud connection first shows its Grafana stack. **Keep this connection** jumps to preferences without changing the connection. **Change connection** opens the Cloud questions. For Grafana Cloud it asks for your Grafana stack and prints that stack's coding-agent setup page (`https://<your-stack>.grafana.net/a/grafana-agento11y-app/setup-coding-agent`), trying to open it in a browser. Paste the environment block from that page into the next field, which is masked because the block carries a token. Login fills the endpoint, tenant ID, token, OTLP endpoint, and OTLP headers from it, and presets the automatic tag answers when the block sets them. It asks for missing values individually, followed by the local web UI, content capture mode, session tags, and guards. The stack is saved as `AGENTO11Y_STACK_URL` so a later run offers it back. It only builds the printed links and is never saved as `AGENTO11Y_ENDPOINT`, which points at a different host. Before writing the file, login sends one request to the endpoint with the credentials and reports what came back. Run `agento11y doctor` to repeat that check later.
+To re-enter credentials later, run `agento11y login`. It asks where sessions go first when no destination and no credentials are saved. A rerun with a complete saved Cloud connection first shows its Grafana stack. **Keep this connection** jumps to preferences without changing the connection. **Change connection** opens the Cloud questions. For Grafana Cloud it asks for your Grafana stack and prints that stack's coding-agent setup page (`https://<your-stack>.grafana.net/a/grafana-agento11y-app/setup-coding-agent`), trying to open it in a browser. Paste the environment block from that page into the next field, which is masked because the block carries a token. Login fills the endpoint, tenant ID, token, OTLP endpoint, and OTLP headers from it, and presets the automatic tag answers when the block sets them. It asks for missing values individually, followed by the local web UI, content capture mode, session tags, and guards. The stack is saved as `AGENTO11Y_STACK_URL` so a later run offers it back. It only builds the printed links and is never saved as `AGENTO11Y_ENDPOINT`, which points at a different host. Before saving, login checks API credentials and, when selected, the prospective OTel destination. Run `agento11y doctor` to check the saved connection later.
 
-## Experimental OTel generation export
+## Generation transport
 
 This launcher transport option is separate from ingestion of third-party OpenTelemetry GenAI spans. Framework OTel instrumentation does not need this option.
 
-HTTP remains the default. To export generations as OpenTelemetry (OTel) spans, set these values in the environment or `~/.config/agento11y/config.env`:
+The shared Go CLI exports generations as OpenTelemetry (OTel) spans by default. Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and authentication for an endpoint that supports Agent Observability generation ingestion. For HTTP export, run `agento11y login --protocol http`, or set `AGENTO11Y_PROTOCOL=http` in `config.env`.
 
-```dotenv
-AGENTO11Y_PROTOCOL=otel
-AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true
-```
+Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HTTP:
 
-Configure `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) and OTLP authentication. Use an endpoint that supports Agent Observability generation ingestion.
+- With the default `metadata_only`, generations omit message and tool-definition documents, including roles. HTTP keeps a reduced structure.
+- `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
+- Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
-OTel export supports Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, and Kiro. Local mode, history imports, and Claude plugin eval imports also support OTel. Pi and OpenCode live plugins still use HTTP.
+OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
@@ -226,7 +225,7 @@ Exits: `0` for completed allow, including warnings or transforms; `1` for comple
 
 ## History import
 
-Use `agento11y history import agy` for Google Antigravity CLI transcripts. `agento11y history import opencode` supports v1 and released v2 databases. Use `--dry-run` to preview without exporting. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations before importing into local storage or Cloud.
+`agento11y history import` imports history from every supported agent at once; name an agent, such as `agento11y history import agy` for Google Antigravity CLI transcripts, to import only its history. `agento11y history import opencode` supports v1 and released v2 databases. Use `--dry-run` to preview without exporting. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations before importing into local storage or Cloud.
 
 ## Content capture
 
@@ -234,9 +233,9 @@ Coding-agent plugins default to `metadata_only`: model, tokens, tool names, reco
 
 Accepted values depend on the plugin surface:
 
-- Claude Code, Codex, Copilot, Cursor, Vibe, Antigravity CLI, Kiro (shared `agento11y` binary), OpenCode (`@grafana/agento11y-opencode`), and Pi (`@grafana/agento11y-pi`): `full`, `no_tool_content`, `metadata_only`, `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only`.
+- Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro (shared `agento11y` binary), OpenCode (`@grafana/agento11y-opencode`), and Pi (`@grafana/agento11y-pi`): `full`, `no_tool_content`, `metadata_only`, `full_with_metadata_spans`. `default` is accepted as an alias for `metadata_only`.
 
-Unknown values fall back to `metadata_only` with a warning. Capture modes choose which fields ship, not whether the shipped fields are scrubbed.
+Unknown values fall back to `metadata_only` with a warning. Direct OTel upgrades `full_with_metadata_spans` to `full`, including content in generation spans. Capture modes choose which fields ship, not whether the shipped fields are scrubbed.
 
 Live skill-load recognition covers native tools in [Claude Code](https://github.com/grafana/agento11y/tree/main/plugins/claude-code#3-verify) and [OpenCode](https://github.com/grafana/agento11y/tree/main/plugins/opencode#3-verify), and catalog-matched instruction reads in [Pi](https://github.com/grafana/agento11y/tree/main/plugins/pi#3-verify). Recognized attempts add `gen_ai.skill.name` to existing tool-execution spans, including failures. They do not prove successful instruction loading or explain later actions. A Claude Code skill loaded inside a `REPL` script (`tools.Skill`) is recognized from the `attributionSkill` that follows the REPL result and marks the `REPL` call's own span. Claude Code and OpenCode retain requested identifiers, not resolved directory basenames; Pi retains catalog names. Validated names remain in reduced modes; secret-like names are omitted. Recognition adds no descriptions, paths, or URIs and changes no payload policy. Recognized attempts also add `gen_ai.skill.name` and `agento11y.tool.execution.kind="load_skill"` to the existing `gen_ai.client.operation.duration` histogram, including failures. Names remain under metric retention even in reduced modes; use stable, nonsensitive names.
 
@@ -268,6 +267,8 @@ Before adding an SDK, check whether the application already emits compatible Gen
 - Capture `gen_ai.input.messages` and `gen_ai.output.messages` as span attributes in the OTel GenAI message format. Content sent only as OTLP logs does not populate conversations.
 - Reuse `gen_ai.conversation.id` across calls in one conversation; without it, grouping falls back to the trace. Set `gen_ai.agent.name` on inference spans.
 - Preserve attributes through collectors and check sampling. Redact sensitive content before export.
+- To fill an agent's catalog prompt and tools, write `gen_ai.system_instructions` and `gen_ai.tool.definitions` as span attributes. Instrumentation writes them only when its content-capture setting puts content on spans. Without a declared `gen_ai.agent.version`, the catalog version falls back to a hash of the system prompt.
+- Agent pages read client metrics, so also configure a meter provider and OTLP metrics exporter with `metrics:write`. The model-call metrics (`gen_ai.client.operation.duration`, `gen_ai.client.token.usage`) must carry `gen_ai.agent.name` and `gen_ai.agent.version` as metric attributes: agent pages filter on the name and group by the version. Semconv instrumentation does not add these attributes, so add them yourself to model-call operations only, not to `execute_tool`. A standalone Go `otelgenai` caller can set `Invocation.MetricAttributes`, or attach `otelhook.New()` with `WithEndHook` and set `Invocation.Vendor` to an `otelhook.Generation` with a unique `ID` per call; the hook then adds both from `AgentName` and `AgentVersion`.
 
 Do not add a second generation exporter for calls already recorded through this path. A framework's OTel exporter is not proof of compatibility; verify its actual span attributes and content. A missing Grafana framework adapter does not mean OTel is unsupported.
 
@@ -325,7 +326,7 @@ To attach custom key/values, pick the mechanism by where it must show up. See [`
 
 Coding-agent plugins (Path A) add one opt-in switch on top: `AGENTO11Y_AUTO_CODING_AGENT_TAGS=true` resolves the session's user, repository, and branch and attaches them as **client tags**, so they do become metric labels (`agento11y_tag_user`, `agento11y_tag_repo`, `agento11y_tag_git_branch`). `AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo` narrows that to some of the names and defaults to all of them; on its own, with the switch off, it does nothing. The switch is off by default, a key already set in `AGENTO11Y_TAGS` wins, and neither variable exists in the SDKs. Two consequences to state before recommending it: the `user` value is commonly a work email address that then lives in Prometheus labels for the metric retention period, and cardinality is the product of users, repositories, and branches, with branch names growing without bound. Suggest `user,repo` before all three.
 
-Coding-agent account discovery is local-only. Claude uses its selected config-directory account file, Codex uses existing `auth.json` email fields, and Cursor uses saved session email before current hook email. Other hosts have no account-email lookup. Discovery makes no provider requests, refreshes no credentials, and runs no host account commands. See [local account identity sources](https://github.com/grafana/agento11y/blob/main/docs/concepts/tags-and-metadata.md#local-account-identity-sources).
+Coding-agent account discovery is local-only. Claude uses its selected config-directory account file, Codex uses existing `auth.json` email fields, and Grok Build uses saved session email, then current hook email, then the email of the account signed in to the app. Other hosts have no account-email lookup. Discovery makes no provider requests, refreshes no credentials, and runs no host account commands. See [local account identity sources](https://github.com/grafana/agento11y/blob/main/docs/concepts/tags-and-metadata.md#local-account-identity-sources).
 
 Automatic user-tag precedence is explicit `TAGS[user]`, explicit `USER_ID`, host account identity, then absent, so an automatic `user` tag is the session's user ID cut to its first 128 characters. Earlier versions fell back to the OS username; set `AGENTO11Y_USER_ID` to keep a `user` label for agents without account identity. An explicit `user` tag stays independent of identity. Disabling automatic tags does not disable account identity. `AGENTO11Y_USER_ID` accepts arbitrary identifiers, including pseudonyms; set the same value across plugins to unify attribution.
 
@@ -363,7 +364,7 @@ Return:
   - non-stream: `SYNC`
   - stream: `STREAM`
 - Raw provider artifacts are default OFF and only enabled for explicit debug opt-in.
-- Set stable `agent_name` and `agent_version` on generations and framework handlers. `agent_version` is optional for generation ingest, but it is required for version-level Performance charts because Agent Observability joins Prometheus metrics by the SDK-emitted `gen_ai.agent.version` label.
+- Set stable `agent_name` and `agent_version` on generations and framework handlers. `agent_version` is optional for generation ingest, but it is required for version-level Performance charts because Agent Observability groups client metrics by the `gen_ai.agent.version` metric label. The Grafana SDK adds that label; on the OpenTelemetry path you add it yourself (see "Choose OpenTelemetry or the Grafana SDK").
 
 ## OTel provider setup for the Grafana SDK
 
@@ -448,11 +449,15 @@ metrics.setGlobalMeterProvider(mp);
 
 | Language | Package | Core methods |
 |----------|---------|--------------|
-| Go | `github.com/grafana/agento11y/go` | `StartGeneration`, `StartStreamingGeneration`, `StartToolExecution`, `StartEmbedding`, `EnqueueWorkflowStep` |
-| Python | `agento11y` | `start_generation`, `start_streaming_generation`, `start_tool_execution`, `start_embedding`, `enqueue_workflow_step` |
-| JS/TS | `@grafana/agento11y` | `startGeneration`, `startStreamingGeneration`, `startToolExecution`, `startEmbedding`, `enqueueWorkflowStep` |
-| Java | `com.grafana.agento11y` | `startGeneration`, `startStreamingGeneration`, `withGeneration`, `withToolExecution` |
-| .NET | `Grafana.Agento11y` | `StartGeneration`, `StartStreamingGeneration`, `StartToolExecution`, `StartEmbedding` |
+| Go | `github.com/grafana/agento11y/go` | `StartAgentRun`, `StartGeneration`, `StartStreamingGeneration`, `StartToolExecution`, `StartEmbedding`, `EnqueueWorkflowStep` |
+| Python | `agento11y` | `start_agent_run`, `start_generation`, `start_streaming_generation`, `start_tool_execution`, `start_embedding`, `enqueue_workflow_step` |
+| JS/TS | `@grafana/agento11y` | `startAgentRun`, `startGeneration`, `startStreamingGeneration`, `startToolExecution`, `startEmbedding`, `enqueueWorkflowStep` |
+| Java | `com.grafana.agento11y` | `withAgentRun`, `startGeneration`, `startStreamingGeneration`, `withGeneration`, `withToolExecution` |
+| .NET | `Grafana.Agento11y` | `StartAgentRun`, `StartGeneration`, `StartStreamingGeneration`, `StartToolExecution`, `StartEmbedding` |
+
+## Agent runs
+
+When the app runs an agent loop (several model calls and tool executions for one user input), wrap each run with the agent run API: Go `ctx, run := client.StartAgentRun(ctx, agento11y.AgentRunStart{AgentName: ...}); defer run.End()`, Python `with client.start_agent_run(AgentRunStart(agent_name=...)):`, JS `await client.startAgentRun({ agentName }, async () => ...)`, Java `client.withAgentRun(new AgentRunStart().setAgentName(...), run -> ...)`, .NET `using (client.StartAgentRun(new AgentRunStart { AgentName = ... })) { ... }`. Start the run's model calls and tool executions inside it, so they become children and inherit its agent and conversation identity. The run is one `invoke_agent` span with no model or content; Agent Observability turns it into the agent latency metric `agento11y_agent_invocation_duration_seconds` and stores no generation for it. If the run waits for a person, such as for a tool approval, record the total wait before ending it (Go `run.SetPausedDuration(d)`, Python `set_paused_duration`, JS `setPausedDurationMs`, Java `setPausedDuration`, .NET `SetPausedDuration`); Agent Observability then reports the run's active duration without it, next to the wall-clock duration. Do not wrap a single model call: the generation span already measures it. See [agent runs](https://github.com/grafana/agento11y/blob/main/docs/concepts/agent-runs.md).
 
 Provider wrappers (use these before hand-instrumenting an SDK call):
 
@@ -526,6 +531,19 @@ The existing `no_tool_content` arguments/results opt-in remains unchanged and do
 SDKs emit the standard skill-name key, not `agento11y.skill.name`; a skill name does not by itself identify a load.
 See [field names and applicability](https://github.com/grafana/agento11y/blob/main/docs/concepts/tool-call-vs-tool-execution.md#api-fields-and-applicability) and [privacy rules](https://github.com/grafana/agento11y/blob/main/docs/concepts/content-capture-modes.md#skill-and-process-attribute-privacy).
 
+## Decision spans (experimental)
+
+Use decision spans for a model call that answers structured questions instead of producing text: a predicate (true or false), a choice (one of 2 to 255 declared options), or a score (one level on a declared scale). Only the Go and Python SDKs have this API.
+
+- Do not enable decision spans unless the user asks for them. They need `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true` (Go also accepts `Config.EnableExperimentalFeatures`), and the Agent Observability backend must support decision spans first. A backend without that support rejects them, and a rejected span can cause other spans in the same export to be dropped.
+- Go: `ctx, rec := client.StartDecision(ctx, agento11y.DecisionStart{...})`, `defer rec.End()`, then `rec.SetResult(agento11y.DecisionEnd{...})` or `rec.SetCallError(err)`. Python: `with client.start_decision(DecisionStart(...)) as rec: rec.set_result(DecisionEnd(...))`.
+- Required start fields: `Name` (low-cardinality, `^[a-z0-9][a-z0-9_.:-]*$`), `Provider`, and 1 to 32 questions. Each question has a `Key`, a `Type`, and a `Role` (`primary` by default, `shadow`, or `auxiliary`).
+- Set `AnsweredBy` to `fallback`, `policy`, or `cache` when the decision model did not answer. Start the fallback model call with the returned context so it becomes a child generation.
+- Link work that the decision starts with `agento11y.DecisionLink(id, spanContext)` (Python `decision_link`). Record late outcomes with `RecordDecisionOutcome` (Python `record_decision_outcome`).
+- Decisions are spans only, so register the tracer and meter providers first. Option and level labels and subjects are metadata in every capture mode and become metric attributes; never put user content in them.
+
+See [decisions](https://github.com/grafana/agento11y/blob/main/docs/concepts/decisions.md) for the API, the span contract, and the metrics.
+
 ## Telemetry fields to prioritize
 
 On generation and tool spans, capture or preserve these when available:
@@ -535,7 +553,7 @@ On generation and tool spans, capture or preserve these when available:
   - `agento11y.generation.id`
   - `gen_ai.conversation.id`
   - `gen_ai.agent.name`
-  - `gen_ai.agent.version` — required for per-version Performance charts; set SDK `agent_version`
+  - `gen_ai.agent.version` — required for per-version Performance charts; set SDK `agent_version`, or on the OpenTelemetry path put it on spans and on model-call client metrics
   - `agento11y.generation.parent_generation_ids`
   - `agento11y.sdk.name`
 - model:

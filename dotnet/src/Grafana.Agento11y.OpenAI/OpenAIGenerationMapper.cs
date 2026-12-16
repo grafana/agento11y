@@ -1008,6 +1008,7 @@ public static class OpenAIGenerationMapper
             OutputTokens = usage.OutputTokenCount,
             TotalTokens = usage.TotalTokenCount,
             CacheReadInputTokens = usage.InputTokenDetails?.CachedTokenCount ?? 0,
+            CacheWriteInputTokens = usage.InputTokenDetails?.CacheWriteTokenCount ?? 0,
             ReasoningTokens = usage.OutputTokenDetails?.ReasoningTokenCount ?? 0,
             InputSemantics = TokenInputSemantics.Inclusive,
         };
@@ -1415,6 +1416,7 @@ public static class OpenAIGenerationMapper
             OutputTokens = usage.OutputTokenCount,
             TotalTokens = usage.TotalTokenCount,
             CacheReadInputTokens = usage.InputTokenDetails?.CachedTokenCount ?? 0,
+            CacheWriteInputTokens = ReadChatCacheWriteTokens(usage.InputTokenDetails),
             ReasoningTokens = usage.OutputTokenDetails?.ReasoningTokenCount ?? 0,
             InputSemantics = TokenInputSemantics.Inclusive,
         };
@@ -1426,6 +1428,16 @@ public static class OpenAIGenerationMapper
 
         return mapped;
     }
+
+    // ChatInputTokenUsageDetails has no cache-write property (OpenAI 2.14.0), so
+    // read prompt_tokens_details.cache_write_tokens from the unmodeled JSON the
+    // SDK keeps in Patch.
+#pragma warning disable SCME0001 // Patch is experimental in System.ClientModel.
+    private static long ReadChatCacheWriteTokens(ChatInputTokenUsageDetails? details)
+    {
+        return details != null && details.Patch.TryGetValue("$.cache_write_tokens"u8, out long value) ? value : 0;
+    }
+#pragma warning restore SCME0001
 
     private static List<Artifact> BuildChatCompletionsArtifactsForRequestResponse(
         OpenAIAgento11yOptions options,

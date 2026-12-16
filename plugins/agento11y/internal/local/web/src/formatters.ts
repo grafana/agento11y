@@ -645,30 +645,6 @@ export function chartGrid(
   };
 }
 
-/** The query bounds the viewer sends the server. */
-interface RequestWindow {
-  limit: number;
-  since?: string;
-  intervalSec?: number;
-}
-
-// requestWindow builds the bounds the viewer sends the server: the page
-// size and range for the conversation list, and the range and bucket
-// interval for the token chart. A fixed range sends a `since` snapped
-// to the same grid the chart draws on; "All" sends neither bound and
-// lets the server pick an interval it reports back.
-export function requestWindow(rangeValue: string, pageSize: number, now = Date.now()): RequestWindow {
-  const range = timeRangeOption(rangeValue);
-  if (range.ms == null) return { limit: pageSize };
-  const bucketMs = chartBucketMs(range.ms);
-  const start = Math.floor((now - range.ms) / bucketMs) * bucketMs;
-  return {
-    limit: pageSize,
-    since: new Date(start).toISOString(),
-    intervalSec: Math.round(bucketMs / 1000),
-  };
-}
-
 /** The bounds every bucket carries, before init()'s counters are merged in. */
 export interface TimeBucket extends TimeSpan {
   t: string;

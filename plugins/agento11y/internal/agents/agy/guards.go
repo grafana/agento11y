@@ -23,8 +23,7 @@ func guardTimeout(cfg envconfig.GuardsConfig) time.Duration {
 	return min(time.Duration(cfg.TimeoutMs)*time.Millisecond+500*time.Millisecond, maxGuardTimeout)
 }
 
-// Guard handles the event named by the installed hook command. This also lets
-// fail-closed installations block malformed input before an event can be decoded.
+// Guard handles prompt and tool events from the global hook group.
 func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, logger *log.Logger) error {
 	cfg := envconfig.ResolveGuards(logger)
 	if !cfg.Enabled {
@@ -38,14 +37,16 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 		}
 		return deny(out, event, "agento11y could not read the Antigravity guard event")
 	}
+	// Guards apply to every Antigravity client that runs the hook group,
+	// whatever its data paths say.
+	if event == "PreInvocation" && e.Invocation != 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, guardTimeout(cfg))
 	defer cancel()
 	name, version := envconfig.ResolveAgentName("agy"), envconfig.ResolveAgentVersion("")
 	provider := mapperutil.InferProvider(e.Model)
 	if event == "PreInvocation" {
-		if e.Invocation != 0 {
-			return nil
-		}
 		r := guard.EvaluatePrompt(ctx, cfg, guard.PromptInput{
 			AgentName: name, AgentVersion: version, ModelProvider: provider, ModelName: e.Model,
 			ConversationID: e.Conversation, Prompt: e.Prompt,
@@ -72,10 +73,11 @@ func Guard(ctx context.Context, event string, stdin io.Reader, out io.Writer, lo
 		}
 		original["command"] = original["CommandLine"]
 		delete(original, "CommandLine")
-		args, err = json.Marshal(original)
+		normalized, err := json.Marshal(original)
 		if err != nil {
 			return err
 		}
+		args = normalized
 		shell = true
 	}
 	r := guard.EvaluateToolCall(ctx, cfg, guard.ToolCallInput{

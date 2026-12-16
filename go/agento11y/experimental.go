@@ -20,6 +20,11 @@ const EnvEnableExperimentalFeatures = "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES"
 // with an evaluator stored in the tenant.
 const FeatureCloudTrialEvaluation = "cloud trial evaluation"
 
+// FeatureDecisions names the experimental decision spans feature:
+// Client.StartDecision and Client.RecordDecisionOutcome. It does not need
+// FeatureOTelGenerationExport.
+const FeatureDecisions = "decisions"
+
 // ExperimentalFeaturesEnabled reports whether EnvEnableExperimentalFeatures is
 // set to a truthy value.
 func ExperimentalFeaturesEnabled() bool {

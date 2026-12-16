@@ -113,8 +113,8 @@ func sdkIngestPath(path string) bool {
 	}
 }
 
-func allowedHostsFromEnv() []string {
-	value, _, ok := envconfig.LookupEnv("LOCAL_ALLOWED_HOSTS")
+func allowedHostsFromEnv(lookupEnv envconfig.Lookup) []string {
+	value, _, ok := lookupEnv("LOCAL_ALLOWED_HOSTS")
 	if !ok {
 		return nil
 	}

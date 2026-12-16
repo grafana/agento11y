@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { localDateStartISO } from '../internal/local/web/src/history-date-picker';
 import {
@@ -6,6 +6,7 @@ import {
   HistoryImportBanner,
   type ImportRunView,
   SettingsHistoryTab,
+  useHistoryImport,
 } from '../internal/local/web/src/settings-screen';
 import type { HistoryOffer, HistoryPlan } from '../internal/local/web/src/types';
 
@@ -133,7 +134,7 @@ describe('HistoryImportBanner', () => {
   });
 
   // Dismissing with no agent silences every offer, which is what "Not now"
-  // means on a banner that shows one agent at a time.
+  // means on a banner that offers every agent at once.
   it('dismisses every offer from Not now', () => {
     const history = historyImport();
     render(<HistoryImportBanner history={history} />);
@@ -414,5 +415,182 @@ describe('SettingsHistoryTab', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
     const refreshedURL = new URL(String(fetchMock.mock.calls[2]?.[0]), 'http://localhost');
     expect(refreshedURL.searchParams.get('since')).toBe(selectedSince);
+  });
+});
+
+describe('importing every agent at once', () => {
+  const codex = offer({ agent: 'codex', display_name: 'Codex', sessions: 3, turns: 20, approx_turns: true });
+
+  it('offers every agent with history in one banner', () => {
+    const history = historyImport({
+      offers: [offer(), codex, offer({ agent: 'pi', display_name: 'Pi', show: false })],
+    });
+    render(<HistoryImportBanner history={history} />);
+    const text = screen.getByText(/wrote 15 sessions/).textContent ?? '';
+    expect(text).toContain('Claude Code and Codex wrote 15 sessions (about 500 turns)');
+    expect(text).not.toContain('Pi');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }));
+    expect(history.start).toHaveBeenCalledWith('', { agents: ['claude', 'codex'] });
+  });
+
+  it('names the agent being imported and its place in the run', () => {
+    const history = historyImport({
+      run: run({
+        agent: '',
+        current_agent: 'codex',
+        selected: 15,
+        sessions: 13,
+        agents: [
+          {
+            agent: 'claude',
+            display_name: 'Claude Code',
+            selected: 12,
+            sessions: 12,
+            imported: 480,
+            skipped: 0,
+            failed: 0,
+          },
+          { agent: 'codex', display_name: 'Codex', selected: 3, sessions: 1, imported: 4, skipped: 0, failed: 0 },
+          { agent: 'pi', display_name: 'Pi', selected: 0, sessions: 0, imported: 0, skipped: 0, failed: 0 },
+        ],
+      }),
+    });
+    render(<HistoryImportBanner history={history} />);
+    expect(screen.getByText('Importing Codex (2 of 2)')).toBeTruthy();
+    expect(screen.getByText('13 of 15 sessions')).toBeTruthy();
+  });
+
+  function allAgentsPlan(): HistoryPlan {
+    return {
+      ...plan('2020-01-10T12:00:00Z', 3),
+      agent: '',
+      agents: [
+        { agent: 'claude-code', display_name: 'Claude Code', sessions: 2, turns: 4, approx_turns: false },
+        { agent: 'codex', display_name: 'Codex', sessions: 1, turns: 2, approx_turns: false },
+        { agent: 'pi', display_name: 'Pi', sessions: 0, turns: 0, approx_turns: false },
+      ],
+    };
+  }
+
+  function multiAgentHistory(overrides: Partial<HistoryImport> = {}): HistoryImport {
+    return settingsHistory({
+      agents: [
+        { id: 'claude-code', display_name: 'Claude Code', aliases: ['claude'] },
+        { id: 'codex', display_name: 'Codex', aliases: [] },
+        { id: 'pi', display_name: 'Pi', aliases: [] },
+      ],
+      ...overrides,
+    });
+  }
+
+  it('starts the Settings tab on every agent and imports them all', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(response(allAgentsPlan()));
+    vi.stubGlobal('fetch', fetchMock);
+    const history = multiAgentHistory();
+    render(<SettingsHistoryTab history={history} />);
+
+    expect(await screen.findByText('3 sessions · 6 turns')).toBeTruthy();
+    const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'http://localhost');
+    expect(url.searchParams.has('agent')).toBe(false);
+    expect(screen.getByRole('button', { name: 'All agents' })).toBeTruthy();
+    expect(screen.getByText('agento11y history import --no-local')).toBeTruthy();
+
+    const byAgent = screen.getByRole('list', { name: 'Sessions by agent' });
+    const rows = within(byAgent)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent);
+    expect(rows).toEqual(['Claude Code · 2 sessions · 4 turns', 'Codex · 1 sessions · 2 turns', 'Pi · nothing found']);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import 3 sessions' }));
+    expect(history.start).toHaveBeenCalledWith('', {});
+  });
+
+  it('tells an agent whose sources could not be read from one with no history', async () => {
+    const warning = 'codex: discovery failed: permission denied';
+    const body = allAgentsPlan();
+    body.warnings = [warning];
+    body.agents = (body.agents || []).map((a) =>
+      a.agent === 'codex' ? { ...a, sessions: 0, turns: 0, warnings: [warning] } : a,
+    );
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(body)));
+    render(<SettingsHistoryTab history={multiAgentHistory()} />);
+
+    const byAgent = await screen.findByRole('list', { name: 'Sessions by agent' });
+    const rows = within(byAgent)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent);
+    expect(rows).toContain('Codex · could not be read (see warnings)');
+    expect(rows).toContain('Pi · nothing found');
+    const warnings = screen.getByRole('list', { name: 'Scan warnings' });
+    expect(within(warnings).getByText(warning)).toBeTruthy();
+  });
+
+  it('keeps a single registered agent selected by name', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response(plan('2020-01-10T12:00:00Z', 1))));
+    render(<SettingsHistoryTab history={settingsHistory()} />);
+    expect(await screen.findByText('1 sessions · 2 turns')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'All agents' })).toBeNull();
+    expect(screen.queryByRole('list', { name: 'Sessions by agent' })).toBeNull();
+  });
+
+  it('breaks a finished run down by agent', () => {
+    vi.stubGlobal('fetch', vi.fn().mockReturnValue(deferred<Response>().promise));
+    const history = multiAgentHistory({
+      run: run({
+        agent: '',
+        status: 'completed',
+        selected: 3,
+        sessions: 3,
+        imported: 5,
+        skipped: 1,
+        agents: [
+          {
+            agent: 'claude-code',
+            display_name: 'Claude Code',
+            selected: 2,
+            sessions: 2,
+            imported: 4,
+            skipped: 0,
+            failed: 0,
+          },
+          { agent: 'codex', display_name: 'Codex', selected: 1, sessions: 1, imported: 1, skipped: 1, failed: 0 },
+          { agent: 'pi', display_name: 'Pi', selected: 0, sessions: 0, imported: 0, skipped: 0, failed: 0 },
+        ],
+      }),
+    });
+    render(<SettingsHistoryTab history={history} />);
+    const list = screen.getByRole('list', { name: 'Import by agent' });
+    const rows = within(list)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent);
+    expect(rows).toEqual([
+      'Claude Code: 4 imported · 0 already imported · 0 failed',
+      'Codex: 1 imported · 1 already imported · 0 failed',
+    ]);
+  });
+});
+
+describe('useHistoryImport', () => {
+  // A run over several agents answers each agent's offer as that agent
+  // finishes, so a run that stops early has still changed the offers.
+  it.each(['completed', 'cancelled', 'failed'])('reloads the offers once a run is %s', async (status) => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) =>
+      Promise.resolve(response(String(input).includes('/offer') ? { offers: [] } : { agents: [] })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const offerCalls = () => fetchMock.mock.calls.filter(([input]) => String(input).includes('/offer')).length;
+
+    const view = renderHook(({ live }) => useHistoryImport(live), {
+      initialProps: { live: null as ImportRunView | null },
+    });
+    await waitFor(() => expect(offerCalls()).toBe(1));
+
+    view.rerender({ live: run({ status: 'running' }) });
+    await act(async () => {});
+    expect(offerCalls()).toBe(1);
+
+    view.rerender({ live: run({ status }) });
+    await waitFor(() => expect(offerCalls()).toBe(2));
   });
 });

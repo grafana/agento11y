@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cursor hook entrypoint for macOS/Linux. Locates the agento11y binary
+# Grok Build (formerly Cursor) hook entrypoint for macOS/Linux. Locates the agento11y binary
 # (or its legacy sigil name) and execs `agento11y cursor hook`.
 #
 # Cursor inherits its parent process's PATH, which on macOS GUI launches is

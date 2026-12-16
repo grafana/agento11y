@@ -1,4 +1,5 @@
-// Package agy captures Google Antigravity CLI sessions through workspace hooks.
+// Package agy captures Google Antigravity CLI and desktop sessions through
+// one hook group in the global Antigravity configuration.
 package agy
 
 import (
@@ -15,6 +16,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agentinstall"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/execpath"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/launcher"
@@ -23,7 +25,18 @@ import (
 
 const group = "agento11y"
 
-func hooksPath() string { return filepath.Join(".agents", "hooks.json") }
+// HookAgent is the internal hook entry point used by the global hook group.
+const HookAgent = "antigravity"
+
+const hookCommand = HookAgent + " hook"
+
+func globalHooksPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve Antigravity home: %w", err)
+	}
+	return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
+}
 
 type commandHook struct {
 	Type    string `json:"type"`
@@ -42,19 +55,21 @@ type toolMatcher struct {
 	Hooks   []commandHook `json:"hooks"`
 }
 
-func desired() (hookGroup, error) {
-	command, err := execpath.HookCommand("agy hook")
+func desiredHooks() (hookGroup, error) {
+	command, err := execpath.HookCommand(hookCommand)
 	handlers := func(cmd string) []commandHook { return []commandHook{{Type: "command", Command: cmd, Timeout: 30}} }
 	tools := func(cmd string) []toolMatcher { return []toolMatcher{{Matcher: ".*", Hooks: handlers(cmd)}} }
 	return hookGroup{
-		PreInvocation: handlers(command + " PreInvocation"), PreToolUse: tools(command + " PreToolUse"),
-		Stop: handlers(command), PostToolUse: tools(command),
+		Stop:          handlers(command),
+		PostToolUse:   tools(command),
+		PreInvocation: handlers(command + " PreInvocation"),
+		PreToolUse:    tools(command + " PreToolUse"),
 	}, err
 }
 
-// owned recognises a group this integration wrote, for any binary path and
-// with or without the guard hooks, and refuses a group someone has edited.
-func owned(raw json.RawMessage) bool {
+// ownsHooks recognises the global hook group for any previous binary path
+// and refuses a group someone has edited.
+func ownsHooks(raw json.RawMessage) bool {
 	var got hookGroup
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -67,13 +82,8 @@ func owned(raw json.RawMessage) bool {
 	tools := func(m []toolMatcher, suffix string) bool {
 		return len(m) == 1 && m[0].Matcher == ".*" && ours(m[0].Hooks, suffix)
 	}
-	if !ours(got.Stop, "agy hook") || !tools(got.PostToolUse, "agy hook") {
-		return false
-	}
-	if got.PreInvocation == nil && got.PreToolUse == nil {
-		return true // installed before guards were added
-	}
-	return ours(got.PreInvocation, "agy hook PreInvocation") && tools(got.PreToolUse, "agy hook PreToolUse")
+	return ours(got.Stop, hookCommand) && tools(got.PostToolUse, hookCommand) &&
+		ours(got.PreInvocation, hookCommand+" PreInvocation") && tools(got.PreToolUse, hookCommand+" PreToolUse")
 }
 
 // ourCommand accepts "<binary> <suffix>" when the binary is one path, bare or
@@ -103,14 +113,13 @@ func matches(raw json.RawMessage, want hookGroup) bool {
 	return dec.Decode(&got) == nil && reflect.DeepEqual(got, want)
 }
 
-func update(remove bool) (bool, error) {
-	path := hooksPath()
-	want, err := desired()
+func updateHooks(path string, remove bool) (bool, error) {
+	want, err := desiredHooks()
 	if err != nil {
 		return false, err
 	}
 	if remove {
-		// Uninstalling from a workspace without hooks must not create .agents.
+		// Uninstalling without a hook file must not create one.
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
@@ -129,7 +138,7 @@ func update(remove bool) (bool, error) {
 		raw, exists := (*groups)[group]
 		if exists {
 			current := matches(raw, want)
-			if !current && !owned(raw) {
+			if !current && !ownsHooks(raw) {
 				return fmt.Errorf("customised %s group in %s", group, path)
 			}
 			if !remove && current {
@@ -156,26 +165,94 @@ func update(remove bool) (bool, error) {
 	return changed, err
 }
 
-func Install() (bool, error) { return update(false) }
-func Uninstall() error       { _, err := update(true); return err }
+// ErrHostNotFound means neither Antigravity client is set up for this user.
+// Managed setup can treat it as a skipped agent, as it does for a missing
+// Claude Code CLI.
+var ErrHostNotFound = errors.New("Antigravity not found")
+
+func init() {
+	agentinstall.Register(agentinstall.Spec{
+		Name:          "agy",
+		Install:       func(context.Context, io.Writer, *log.Logger) (bool, error) { return Install() },
+		IsMissingHost: func(err error) bool { return errors.Is(err, ErrHostNotFound) },
+	})
+}
+
+// Install writes the global hook group for the CLI and desktop app.
+func Install() (bool, error) {
+	path, err := globalHooksPath()
+	if err != nil {
+		return false, err
+	}
+	if !hostPresent(filepath.Dir(filepath.Dir(path))) {
+		return false, fmt.Errorf("%w: install the agy CLI or open the desktop app once, then run this again", ErrHostNotFound)
+	}
+	return updateHooks(path, false)
+}
+
+// Uninstall removes the global hook group.
+func Uninstall() error {
+	path, err := globalHooksPath()
+	if err != nil {
+		return err
+	}
+	_, err = updateHooks(path, true)
+	return err
+}
+
+// hostPresent reports whether the agy CLI is on PATH or either client has
+// created its data directory under gemini.
+func hostPresent(gemini string) bool {
+	if _, err := lookPath("agy"); err == nil {
+		return true
+	}
+	for _, dir := range []string{"antigravity", "antigravity-cli"} {
+		if info, err := os.Stat(filepath.Join(gemini, dir)); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// Status reports whether the global hook group is current.
 func Status(context.Context) (bool, string, error) {
-	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](hooksPath())
+	path, err := globalHooksPath()
+	if err != nil {
+		return false, "", err
+	}
+	groups, _, err := fragmentstore.ReadJSON[map[string]json.RawMessage](path)
 	if err != nil || groups == nil {
 		return false, "", err
 	}
-	want, err := desired()
+	want, err := desiredHooks()
 	if err != nil {
 		return false, "", err
 	}
 	return matches((*groups)[group], want), "", nil
 }
-func Launch(_ context.Context, args []string, env *local.LaunchEnv, _ io.Reader, _, _ io.Writer, _ *log.Logger, _ string) error {
-	bin, err := exec.LookPath("agy")
+
+// lookPath and execFn are test seams, as in the Kiro launcher.
+var (
+	lookPath                   = exec.LookPath
+	execFn   launcher.ExecFunc = launcher.DefaultExec
+)
+
+// Launch installs the global hook group and starts agy. A failed install
+// does not stop the session: like the shared launcher used by Claude Code
+// and Codex, it reports the failure and runs agy without capture.
+func Launch(_ context.Context, args []string, env *local.LaunchEnv, _ io.Reader, _, stderr io.Writer, logger *log.Logger, _ string) error {
+	bin, err := lookPath("agy")
 	if err != nil {
 		return err
 	}
 	if _, err := Install(); err != nil {
-		return err
+		if logger != nil {
+			logger.Printf("install agy hooks: %v", err)
+		}
+		fmt.Fprintf(stderr,
+			"agento11y: install of agento11y hooks for agy failed: %v\n"+
+				"agento11y: continuing without agento11y capture. To retry manually:\n"+
+				"          agento11y agy install\n", err)
 	}
-	return launcher.Exec(launcher.DefaultExec, bin, "agy", args, local.Environ(env))
+	return launcher.Exec(execFn, bin, "agy", args, local.Environ(env))
 }

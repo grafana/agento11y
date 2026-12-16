@@ -125,10 +125,14 @@ export function useHistoryImport(liveRun: ImportRunView | null | undefined): His
   // A run event for the run this hook started replaces its state. An event
   // for another run (a second viewer tab, the CLI) is adopted too: there
   // is one import at a time, so it is the one to show.
+  //
+  // Offers reload once the run stops, however it stopped: a run over several
+  // agents answers each agent's offer as that agent finishes, so a run
+  // cancelled or failed partway has already answered some of them.
   useEffect(() => {
     if (!liveRun) return;
     setRun(liveRun);
-    if (liveRun.status === 'completed') loadOffers();
+    if (liveRun.status && !importRunIsActive(liveRun)) loadOffers();
   }, [liveRun, loadOffers]);
 
   const start = useCallback((agent: string, body: Record<string, unknown> = {}) => {
@@ -216,21 +220,42 @@ function formatImportTurns(offer: Pick<HistoryOffer, 'turns' | 'approx_turns'>):
   return offer.approx_turns ? `about ${count}` : count;
 }
 
+// formatAgentNames joins agent names into a sentence: "A", "A and B",
+// "A, B and C".
+function formatAgentNames(names: string[]): string {
+  if (names.length <= 1) return names[0] || '';
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
 interface HistoryImportBannerProps {
   history: HistoryImport;
   onOpenSettings?: (tab: string) => void;
 }
 
 // HistoryImportBanner offers a backfill when discovery found sessions the
-// store does not have yet. Its text is metadata only: session counts and
-// turn counts, never a prompt or a title.
+// store does not have yet. It offers every agent with such sessions at once,
+// and its one Import button imports them all. Its text is metadata only:
+// session counts and turn counts, never a prompt or a title.
 export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBannerProps) {
-  const offer = (history.offers || []).find((o) => o.show);
+  const offered = (history.offers || []).filter((o) => o.show);
   const run = history.run;
   if (run && importRunIsActive(run)) {
     return <HistoryImportProgress run={run} onCancel={history.cancel} />;
   }
-  if (!offer) return null;
+  if (offered.length === 0) return null;
+  const offer = {
+    names: formatAgentNames(offered.map((o) => o.display_name || o.agent)),
+    sessions: offered.reduce((n, o) => n + (o.sessions || 0), 0),
+    turns: offered.reduce((n, o) => n + (o.turns || 0), 0),
+    approx_turns: offered.some((o) => o.approx_turns),
+  };
+  // One agent is started by name. Several are named in a list, so the run
+  // leaves out agents whose offer was already answered.
+  const [only] = offered;
+  const startImport = () =>
+    only && offered.length === 1
+      ? history.start(only.agent)
+      : history.start('', { agents: offered.map((o) => o.agent) });
   return (
     <div
       style={{
@@ -264,7 +289,7 @@ export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBa
           minWidth: 0,
         }}
       >
-        {offer.display_name} wrote {offer.sessions} session
+        {offer.names} wrote {offer.sessions} session
         {offer.sessions === 1 ? '' : 's'} ({formatImportTurns(offer)}) to this machine in the last 90 days. Importing
         adds the ones this viewer does not have yet, and sends nothing to Grafana Cloud.
       </span>
@@ -282,7 +307,7 @@ export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBa
       <span style={{ flex: 1 }} />
       <button
         type="button"
-        onClick={() => history.start(offer.agent)}
+        onClick={startImport}
         style={{
           flex: 'none',
           background: 'var(--primary-main)',
@@ -333,6 +358,21 @@ export function HistoryImportBanner({ history, onOpenSettings }: HistoryImportBa
       </button>
     </div>
   );
+}
+
+// importRunAgentLabel names what a run is importing: the agent of a
+// single-agent run, or the current agent and its place in a run over
+// several. Agents with nothing selected are not counted, as the run skips
+// them.
+function importRunAgentLabel(run: ImportRunView): string {
+  const agents = run.agents || [];
+  if (agents.length <= 1) return agents[0]?.display_name || run.agent || 'history';
+  const busy = agents.filter((a) => (a.selected || 0) > 0);
+  const index = busy.findIndex((a) => a.agent === run.current_agent);
+  const current = busy[index];
+  if (!current) return 'history';
+  const name = current.display_name || current.agent;
+  return busy.length > 1 ? `${name} (${index + 1} of ${busy.length})` : name;
 }
 
 // importSessionLabel says how far a run has got, in sessions. A run that has
@@ -412,7 +452,7 @@ function HistoryImportProgress({ run, onCancel }: HistoryImportProgressProps) {
           flex: 'none',
         }}
       >
-        Importing {run.agent}
+        Importing {importRunAgentLabel(run)}
       </span>
       <span style={{ fontSize: 12.5, color: 'var(--fg2)', flex: 'none' }}>
         {importSessionLabel(run)}
@@ -1204,7 +1244,8 @@ type ConnectBlockField = 'endpoint' | 'tenantId' | 'token' | 'otlpEndpoint' | 'o
 // recorded, so the feedback strip can name the real cause the way
 // validatePastedBlock does. `placeholders` holds the keys the setup page
 // still renders as <…>, which is what a block copied before the token was
-// created carries; `invalid` holds a URL slot that is not an http(s) URL.
+// created carries; `invalid` holds a URL slot that is not an http(s) URL, or
+// an OTLP endpoint with credentials, a query or a fragment.
 // Reporting either as a missing key would leave the user re-copying the
 // same block.
 export function parseConnectBlock(text: string | null | undefined): ConnectBlock {
@@ -1253,7 +1294,7 @@ export function parseConnectBlock(text: string | null | undefined): ConnectBlock
         report(out.placeholders);
         return;
       }
-      if (field.url && !isHTTPURL(value)) {
+      if (field.url && !(field.name === 'otlpEndpoint' ? isGenerationOTLPURL(value) : isHTTPURL(value))) {
         report(out.invalid);
         return;
       }
@@ -1271,6 +1312,73 @@ function isHTTPURL(value: string): boolean {
   } catch (_) {
     return false;
   }
+}
+
+// URL normalizes malformed input that Go's net/url rejects, so check the
+// original authority and escapes before using its parsed host.
+function isGenerationOTLPURL(value: string): boolean {
+  const match = /^https?:\/\/([^/?#]+)([^?#]*)$/i.exec(value);
+  const authority = match?.[1];
+  if (
+    !authority ||
+    /[\s\\%{}^`|]/.test(authority) ||
+    value.includes('\\') ||
+    [...value].some((character) => character < ' ' || character === '\u007f') ||
+    /%(?![\da-f]{2})/i.test(value) ||
+    authority.includes('@')
+  ) {
+    return false;
+  }
+  const hostPort = /^(\[[^\]]+\]|[^:]+)(?::(\d*))?$/.exec(authority);
+  if (!hostPort) return false;
+  const port = hostPort[2];
+  if (port && (Number(port) < 1 || Number(port) > 65535)) return false;
+  try {
+    return !!new URL(value).hostname;
+  } catch (_) {
+    return false;
+  }
+}
+
+function connectReadinessError(
+  parsed: ConnectBlock,
+  generationProtocol: string | undefined,
+  generationProtocolError: string | undefined,
+  configError: string | null,
+): string | null {
+  if (
+    configError ||
+    typeof generationProtocolError !== 'string' ||
+    generationProtocolError !== '' ||
+    (generationProtocol !== 'otel' && generationProtocol !== 'http')
+  ) {
+    return 'Generation transport status is unavailable or invalid. Run agento11y doctor, correct any configuration errors in config.env, then wait for settings to refresh successfully before connecting.';
+  }
+  if (generationProtocol === 'http') return null;
+  if (!isGenerationOTLPURL(parsed.otlpEndpoint)) {
+    const placeholder = otlpEndpointKey(parsed.placeholders);
+    if (placeholder) {
+      return `OTel requires a valid HTTP(S) OTLP base endpoint, and ${placeholder} is still a placeholder. Fill it in on the setup page, then copy the block again.`;
+    }
+    const invalid = otlpEndpointKey(parsed.invalid);
+    if (invalid) {
+      return `OTel requires a valid HTTP(S) OTLP base endpoint, and ${invalid} is not one: use http(s) without credentials, a query, or a fragment.`;
+    }
+    return 'OTel requires a valid HTTP(S) OTLP base endpoint. Copy a block with OTEL_EXPORTER_OTLP_ENDPOINT. If your stack has no OTLP endpoint, set AGENTO11Y_PROTOCOL=http in config.env and wait for settings to refresh. A pasted AGENTO11Y_PROTOCOL line is ignored.';
+  }
+  const host = new URL(parsed.otlpEndpoint).hostname.toLowerCase();
+  // The daemon can inherit an insecure downgrade that is not exposed in
+  // Settings. Reject loopback even with HTTPS rather than risk a relay loop.
+  if (host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '[::ffff:7f00:1]') {
+    return 'The OTLP endpoint points back to a local receiver and could cause a forwarding loop. Use a non-loopback OTLP endpoint, or set AGENTO11Y_PROTOCOL=http in config.env and wait for settings to refresh.';
+  }
+  return null;
+}
+
+// otlpEndpointKey returns the OTLP endpoint key among keys parseConnectBlock
+// dropped, spelled as the block spells it.
+function otlpEndpointKey(keys: string[]): string | undefined {
+  return keys.find((key) => key.endsWith('OTEL_EXPORTER_OTLP_ENDPOINT'));
 }
 
 // parseBlockValue reads one assignment's value the way internal/dotenv reads
@@ -1382,6 +1490,9 @@ function ConnectStep({ n, title, help, children }: ConnectStepProps) {
 }
 
 interface SettingsConnectFlowProps {
+  generationProtocol: string | undefined;
+  generationProtocolError: string | undefined;
+  configError: string | null;
   savedStackURL: string;
   configPath: string;
   capture: string;
@@ -1399,6 +1510,9 @@ interface SettingsConnectFlowProps {
 // the flow is open: the textarea is controlled, and parseConnectBlock re-runs
 // on every render. Only the feedback strip withholds the token value.
 export function SettingsConnectFlow({
+  generationProtocol,
+  generationProtocolError,
+  configError,
   savedStackURL,
   configPath,
   capture,
@@ -1415,6 +1529,11 @@ export function SettingsConnectFlow({
   const setupHref = setupPageURL(stackUrl);
   const parsed = parseConnectBlock(paste);
   const ok = !!(parsed.endpoint && parsed.tenantId && parsed.token);
+  const readinessError = connectReadinessError(parsed, generationProtocol, generationProtocolError, configError);
+  const ready = ok && !readinessError;
+  // Connect is disabled until a paste anyway; the notice explains it after one.
+  const readinessNotice = paste.trim() !== '' ? readinessError : null;
+  const otlpDropped = !!otlpEndpointKey([...parsed.placeholders, ...parsed.invalid]);
   const missing = [
     !parsed.endpoint && 'AGENTO11Y_ENDPOINT',
     !parsed.tenantId && 'AGENTO11Y_AUTH_TENANT_ID',
@@ -1426,16 +1545,17 @@ export function SettingsConnectFlow({
   // placeholder or a broken URL as a missing key sends the user back for the
   // same block again.
   const detail = ok
-    ? `${urlHost(parsed.endpoint)} · tenant ${parsed.tenantId} · token found ${parsed.otlpEndpoint ? `· OTLP endpoint ${urlHost(parsed.otlpEndpoint)}` : '· no OTLP endpoint'}`
+    ? `${urlHost(parsed.endpoint)} · tenant ${parsed.tenantId} · token found ${parsed.otlpEndpoint ? `· OTLP endpoint ${urlHost(parsed.otlpEndpoint)}` : otlpDropped ? '· OTLP endpoint not usable' : '· no OTLP endpoint'}`
     : parsed.placeholders.length > 0
       ? `${parsed.placeholders.join(', ')} is still a placeholder. Fill it in on the setup page, then copy the block again.`
       : parsed.invalid.length > 0
-        ? `${parsed.invalid.join(', ')} is not an http:// or https:// URL.`
+        ? `${parsed.invalid.join(', ')} requires a valid HTTP(S) URL. OTLP base endpoints cannot include credentials, a query, or a fragment.`
         : `Missing ${missing.join(', ')}. Copy the whole block from the setup page.`;
   // Full forwarding asks first here too. Reaching it from a fresh install
   // takes two clicks otherwise, while the same widening in the connected
   // panel is confirmed.
   const submit = () => {
+    if (!ready) return;
     if (draftMode === 'full') {
       setConfirmFull(true);
       return;
@@ -1669,7 +1789,8 @@ export function SettingsConnectFlow({
         >
           <button
             type="button"
-            disabled={!ok}
+            disabled={!ready}
+            aria-describedby={readinessNotice ? 'connect-readiness-error' : undefined}
             onClick={submit}
             style={{
               height: 32,
@@ -1677,17 +1798,22 @@ export function SettingsConnectFlow({
               borderRadius: 2,
               fontSize: 13,
               fontWeight: 500,
-              background: ok ? 'var(--primary-main)' : 'var(--disabled-control-bg)',
-              border: `1px solid ${ok ? 'var(--primary-main)' : 'transparent'}`,
-              color: ok ? '#fff' : 'var(--fg3)',
-              cursor: ok ? 'pointer' : 'not-allowed',
+              background: ready ? 'var(--primary-main)' : 'var(--disabled-control-bg)',
+              border: `1px solid ${ready ? 'var(--primary-main)' : 'transparent'}`,
+              color: ready ? '#fff' : 'var(--fg3)',
+              cursor: ready ? 'pointer' : 'not-allowed',
               fontFamily: 'var(--fontFamily)',
             }}
           >
             Connect
           </button>
-          {ok && <span style={{ fontSize: 12, color: 'var(--fg3)' }}>Writes config.env and starts forwarding.</span>}
+          {ready && <span style={{ fontSize: 12, color: 'var(--fg3)' }}>Writes config.env and starts forwarding.</span>}
         </div>
+        {readinessNotice && (
+          <div id="connect-readiness-error" style={{ marginTop: 12 }}>
+            <Notice kind="warning">{readinessNotice}</Notice>
+          </div>
+        )}
       </ConnectStep>
 
       {/* An endpoint on its own is a valid configuration (a local collector
@@ -1726,8 +1852,10 @@ export function SettingsConnectFlow({
           otlpEndpoint={parsed.otlpEndpoint}
           managedPrimary={managedPrimary}
           destinations={destinations}
+          readinessError={readinessError || (!ok ? 'Paste a complete connection block before connecting.' : null)}
           onCancel={() => setConfirmFull(false)}
           onConfirm={() => {
+            if (!ready) return;
             setConfirmFull(false);
             onConnect(parsed, 'full');
           }}
@@ -1772,6 +1900,7 @@ function fullContentRecipientError(
 }
 
 interface ConfirmFullContentModalProps extends PrimaryConnection {
+  readinessError?: string | null;
   managedPrimary?: PrimaryConnection;
   destinations?: ForwardDestination[];
   onCancel: () => void;
@@ -1783,6 +1912,7 @@ interface ConfirmFullContentModalProps extends PrimaryConnection {
 // CONTENT_CAPTURE_MODE covers, because the modal is the last thing the user
 // reads before the write.
 function ConfirmFullContentModal({
+  readinessError,
   endpoint,
   otlpEndpoint,
   tenantId,
@@ -1793,11 +1923,9 @@ function ConfirmFullContentModal({
   onCancel,
   onConfirm,
 }: ConfirmFullContentModalProps) {
-  const recipientError = fullContentRecipientError(
-    { endpoint, otlpEndpoint, tenantId, token, tokenCleared },
-    managedPrimary,
-    destinations,
-  );
+  const recipientError =
+    readinessError ||
+    fullContentRecipientError({ endpoint, otlpEndpoint, tenantId, token, tokenCleared }, managedPrimary, destinations);
   const available = !recipientError;
   const effectivePrimary = destinations?.find((d) => d.name === 'primary');
   endpoint = endpoint.trim() || effectivePrimary?.endpoint || '';
@@ -1905,6 +2033,7 @@ interface SettingsCloudTabProps {
   savedTenantId: string;
   savedGuards: string;
   config: ConfigResponse | null;
+  configError: string | null;
   stackUrl: string;
   configured: boolean;
   configPath: string;
@@ -2042,6 +2171,7 @@ function SettingsCloudTab({
   savedTenantId,
   savedGuards,
   config,
+  configError,
   stackUrl,
   configured,
   configPath,
@@ -2058,6 +2188,9 @@ function SettingsCloudTab({
   const showConnect = !configured && !manual;
   const connectFlow = showConnect ? (
     <SettingsConnectFlow
+      generationProtocol={config?.generationProtocol}
+      generationProtocolError={config?.generationProtocolError}
+      configError={configError}
       savedStackURL={stackUrl}
       configPath={configPath}
       capture={form.capture}
@@ -2301,7 +2434,10 @@ function SettingsCloudTab({
                   />
                 )}
               </SettingRow>
-              <SettingRow label="OTLP endpoint" help={<>For SDK traces and metrics.</>}>
+              <SettingRow
+                label="OTLP endpoint"
+                help={<>For generations, traces and metrics. Generations use it unless AGENTO11Y_PROTOCOL=http.</>}
+              >
                 <MonoInput
                   value={form.otlpEndpoint}
                   onChange={(v) => set({ otlpEndpoint: v })}
@@ -2654,7 +2790,13 @@ function historyPlanKey(agent: string, sinceDate: string): string {
   return `${agent}\u0000${sinceDate}`;
 }
 
+// ALL_HISTORY_AGENTS is the agent selector's value for every agent. The API
+// takes no agent for that, so it never reaches a request.
+const ALL_HISTORY_AGENTS = '*';
+
 // Planning reads metadata only, so opening this tab never reads session content.
+// With more than one importer registered, the tab starts on every agent at
+// once, as the banner does.
 export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
   const agents = history.agents || [];
   const [agent, setAgent] = useState('');
@@ -2663,7 +2805,9 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
   const [planRequest, setPlanRequest] = useState<HistoryPlanRequest>({ key: '', status: 'idle' });
   const planSeqRef = useRef(0);
 
-  const selected = agent || agents[0]?.id || '';
+  const offerAll = agents.length > 1;
+  const selected = agent || (offerAll ? ALL_HISTORY_AGENTS : agents[0]?.id || '');
+  const allAgents = selected === ALL_HISTORY_AGENTS;
   const selectionKey = historyPlanKey(selected, sinceDate);
   const currentPlanRequest = planRequest.key === selectionKey ? planRequest : null;
   const plan = currentPlanRequest?.status === 'ready' ? currentPlanRequest.plan : null;
@@ -2682,7 +2826,7 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
       return;
     }
     setPlanRequest({ key, status: 'loading' });
-    const params = new URLSearchParams({ agent: id });
+    const params = new URLSearchParams(id === ALL_HISTORY_AGENTS ? {} : { agent: id });
     const since = localDateStartISO(date);
     if (since) params.set('since', since);
     fetch(`/api/v1/history/plan?${params}`)
@@ -2731,7 +2875,9 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
         <b style={{ fontWeight: 500, color: 'var(--fg2)' }}>Cloud forwarding</b> on the Cloud tab is set to. To send
         past sessions to Grafana Cloud, run{' '}
         <code style={{ fontFamily: 'var(--fontFamilyMonospace)', color: 'var(--fg2)' }}>
-          agento11y history import {selected || '<agent>'} --no-local
+          {allAgents
+            ? 'agento11y history import --no-local'
+            : `agento11y history import ${selected || '<agent>'} --no-local`}
         </code>{' '}
         in a terminal.
       </div>
@@ -2745,10 +2891,13 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
             width: 220,
             display: 'inline-flex',
           }}
-          options={agents.map((item) => ({
-            value: item.id,
-            label: item.display_name || item.id,
-          }))}
+          options={[
+            ...(offerAll ? [{ value: ALL_HISTORY_AGENTS, label: 'All agents' }] : []),
+            ...agents.map((item) => ({
+              value: item.id,
+              label: item.display_name || item.id,
+            })),
+          ]}
         />
       </SettingRow>
       <SettingRow label="Start date">
@@ -2784,6 +2933,57 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
           )}
         </div>
       </SettingRow>
+      {allAgents && plan?.agents && plan.agents.length > 0 && !loadingPlan && !planError && (
+        <SettingRow label="By agent" help={<>Each agent keeps its own record of what it already imported.</>}>
+          <ul
+            aria-label="Sessions by agent"
+            style={{
+              listStyle: 'none',
+              margin: 0,
+              padding: 0,
+              fontSize: 12.5,
+              lineHeight: 1.7,
+              textAlign: 'right',
+            }}
+          >
+            {plan.agents.map((item) => {
+              // An agent that found nothing because its sources could not be
+              // read says so, rather than looking like one with no history.
+              const unreadable = item.sessions === 0 && !!item.warnings?.length;
+              return (
+                <li
+                  key={item.agent}
+                  style={{
+                    color: unreadable ? 'var(--warning-text)' : item.sessions > 0 ? 'var(--fg2)' : 'var(--fg3)',
+                  }}
+                >
+                  {item.display_name || item.agent}
+                  {' · '}
+                  {item.sessions > 0
+                    ? `${formatInteger(item.sessions)} sessions · ${item.approx_turns ? 'about ' : ''}${formatInteger(item.turns)} turns`
+                    : unreadable
+                      ? 'could not be read (see warnings)'
+                      : 'nothing found'}
+                </li>
+              );
+            })}
+          </ul>
+        </SettingRow>
+      )}
+      {!!plan?.warnings?.length && !loadingPlan && (
+        <div style={{ padding: '0 0 12px' }}>
+          <Notice kind="warning" title="Scan warnings">
+            <ul
+              aria-label="Scan warnings"
+              style={{ margin: 0, paddingLeft: 20, fontSize: 12, overflowWrap: 'anywhere' }}
+            >
+              {plan.warnings.map((warning, index) => (
+                <li key={index}>{warning}</li>
+              ))}
+            </ul>
+          </Notice>
+        </div>
+      )}
       <SettingRow
         label="Import"
         help={<>Re-running an import skips turns already recorded, so it is safe to repeat.</>}
@@ -2797,7 +2997,7 @@ export function SettingsHistoryTab({ history }: SettingsHistoryTabProps) {
               if (!plan) return;
               setStarting(true);
               const body = sinceDate ? { since: plan.since } : {};
-              void history.start(selected, body).finally(() => setStarting(false));
+              void history.start(allAgents ? '' : selected, body).finally(() => setStarting(false));
             }}
           >
             {starting ? 'Starting…' : `Import ${sessions.length} sessions`}
@@ -2866,6 +3066,18 @@ function HistoryImportStatus({ run }: HistoryImportStatusProps) {
             </span>
           </div>
         )}
+        {!importRunIsActive(run) && (run.agents?.length || 0) > 1 && (
+          <ul aria-label="Import by agent" style={{ margin: '4px 0 0', paddingLeft: 0, listStyle: 'none', ...detail }}>
+            {(run.agents || [])
+              .filter((a) => (a.selected || 0) > 0)
+              .map((a) => (
+                <li key={a.agent}>
+                  {a.display_name || a.agent}: {formatInteger(a.imported || 0)} imported ·{' '}
+                  {formatInteger(a.skipped || 0)} already imported · {formatInteger(a.failed || 0)} failed
+                </li>
+              ))}
+          </ul>
+        )}
         {run.error && <div style={{ fontSize: 12 }}>{run.error}</div>}
       </Notice>
       {!!run.warnings?.length && (
@@ -2898,6 +3110,7 @@ interface SettingsTabPanelsProps {
   addTag: () => void;
   removeTag: (index: number) => void;
   config: ConfigResponse | null;
+  configError: string | null;
   stackUrl: string;
   configured: boolean;
   configPath: string;
@@ -2920,6 +3133,7 @@ function SettingsTabPanels({
   addTag,
   removeTag,
   config,
+  configError,
   stackUrl,
   configured,
   configPath,
@@ -2940,6 +3154,7 @@ function SettingsTabPanels({
           savedTenantId={savedTenantId}
           savedGuards={savedGuards}
           config={config}
+          configError={configError}
           stackUrl={stackUrl}
           configured={configured}
           configPath={configPath}
@@ -2966,6 +3181,7 @@ function SettingsTabPanels({
 interface SettingsSecurityViewProps {
   activeSection: 'settings' | 'security';
   onOpenSecurity?: () => void;
+  onOpenConversation?: (c: { id: string }) => void;
   history: HistoryImport;
   config: ConfigResponse | null;
   configError: string | null;
@@ -2982,6 +3198,7 @@ interface SettingsSecurityViewProps {
 export function SettingsSecurityView({
   activeSection,
   onOpenSecurity,
+  onOpenConversation,
   history,
   config,
   configError,
@@ -3154,7 +3371,10 @@ export function SettingsSecurityView({
 
   const pageStyle = { paddingBottom: 110 };
   if (!form) {
-    if (activeSection === 'security') return <SecurityView localGuards={null} configError={configError} />;
+    // Both Security returns render SecurityView at the root, so GuardActivity
+    // keeps its state when the config arrives.
+    if (activeSection === 'security')
+      return <SecurityView localGuards={null} configError={configError} onOpenConversation={onOpenConversation} />;
     return (
       <PageShell maxWidth={1400} style={pageStyle}>
         {configError ? (
@@ -3411,6 +3631,7 @@ export function SettingsSecurityView({
     return (
       <SecurityView
         configError={configError}
+        onOpenConversation={onOpenConversation}
         localGuards={{
           data: guardsData,
           enabled: guardsEnabledPending ?? saved?.guards !== 'off',
@@ -3463,6 +3684,7 @@ export function SettingsSecurityView({
             addTag={addTag}
             removeTag={removeTag}
             config={liveConfig}
+            configError={configError}
             stackUrl={config?.stackUrl || ''}
             configured={cloudConfigured(saved)}
             configPath={path}

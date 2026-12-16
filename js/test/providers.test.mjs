@@ -343,7 +343,7 @@ test('openai responses wrapper maps strict request/response and records SYNC mod
           input_tokens: 80,
           output_tokens: 20,
           total_tokens: 100,
-          input_tokens_details: { cached_tokens: 2 },
+          input_tokens_details: { cached_tokens: 2, cache_write_tokens: 4 },
           output_tokens_details: { reasoning_tokens: 3 },
         },
       }),
@@ -351,6 +351,10 @@ test('openai responses wrapper maps strict request/response and records SYNC mod
   });
 
   assert.equal(generation.mode, 'SYNC');
+  assert.equal(generation.usage.inputTokens, 80);
+  assert.equal(generation.usage.cacheReadInputTokens, 2);
+  assert.equal(generation.usage.cacheWriteInputTokens, 4);
+  assert.equal(generation.usage.inputSemantics, 'inclusive');
   assert.equal(generation.model.provider, 'openai');
   assert.equal(generation.model.name, 'gpt-5');
   assert.equal(generation.maxTokens, 256);
@@ -744,6 +748,67 @@ test('anthropic usage sums cache buckets into inclusive input and marks semantic
   assert.equal(generation.usage.cacheWriteInputTokens, 10);
   assert.equal(generation.usage.totalTokens, 160);
   assert.equal(generation.usage.inputSemantics, 'inclusive');
+});
+
+test('openai usage maps cache_write_tokens into cacheWriteInputTokens inside inclusive input', () => {
+  const chat = openai.chat.completions.fromRequestResponse(
+    { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+    {
+      id: 'chatcmpl-cache',
+      model: 'gpt-5',
+      object: 'chat.completion',
+      created: 0,
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        total_tokens: 120,
+        prompt_tokens_details: { cached_tokens: 30, cache_write_tokens: 10 },
+      },
+    },
+  );
+  // OpenAI counts both cache buckets inside prompt_tokens, so input stays as reported.
+  assert.equal(chat.usage.inputTokens, 100);
+  assert.equal(chat.usage.cacheReadInputTokens, 30);
+  assert.equal(chat.usage.cacheWriteInputTokens, 10);
+  assert.equal(chat.usage.totalTokens, 120);
+  assert.equal(chat.usage.inputSemantics, 'inclusive');
+
+  const responseUsage = {
+    input_tokens: 80,
+    output_tokens: 20,
+    total_tokens: 100,
+    input_tokens_details: {
+      cached_tokens: 10,
+      cache_write_tokens: 12,
+      cache_write_tokens_details: { ttl_30m_tokens: 12, ttl_12h_tokens: 0 },
+    },
+    output_tokens_details: { reasoning_tokens: 3 },
+  };
+  const response = {
+    id: 'resp-cache',
+    object: 'response',
+    model: 'gpt-5',
+    output: [],
+    status: 'completed',
+    usage: responseUsage,
+  };
+  const streamed = openai.responses.fromStream(
+    { model: 'gpt-5', input: 'hi', stream: true },
+    { events: [{ type: 'response.completed', sequence_number: 1, response }] },
+  );
+  assert.equal(streamed.usage.inputTokens, 80);
+  assert.equal(streamed.usage.cacheReadInputTokens, 10);
+  assert.equal(streamed.usage.cacheWriteInputTokens, 12);
+  assert.equal(streamed.usage.inputSemantics, 'inclusive');
+
+  // Payloads from before OpenAI reported cache writes leave the field unset.
+  const legacy = openai.responses.fromRequestResponse(
+    { model: 'gpt-5', input: 'hi' },
+    { ...response, usage: { ...responseUsage, input_tokens_details: { cached_tokens: 2 } } },
+  );
+  assert.equal(legacy.usage.cacheReadInputTokens, 2);
+  assert.equal(legacy.usage.cacheWriteInputTokens, undefined);
 });
 
 test('anthropic provider namespace explicitly has no embeddings surface', () => {
@@ -1244,7 +1309,7 @@ test('openai chat stream wrapper derives usage, stop reason and response id from
               prompt_tokens: 12,
               completion_tokens: 3,
               total_tokens: 15,
-              prompt_tokens_details: { cached_tokens: 4 },
+              prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
             },
           },
         ],
@@ -1260,6 +1325,7 @@ test('openai chat stream wrapper derives usage, stop reason and response id from
   assert.equal(generation.usage.outputTokens, 3);
   assert.equal(generation.usage.totalTokens, 15);
   assert.equal(generation.usage.cacheReadInputTokens, 4);
+  assert.equal(generation.usage.cacheWriteInputTokens, 6);
   assert.equal(generation.output[0].content, 'Hello there');
 });
 

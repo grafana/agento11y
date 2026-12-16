@@ -26,6 +26,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/useragent"
@@ -172,7 +173,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	contentMode := envconfig.ResolveContentMode(logger)
 	skipPromptRedaction := !envconfig.ResolveRedactInput(logger)
 
-	hookCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	hookCtx, cancel := context.WithTimeout(ctx, hookExportTimeout)
 	defer cancel()
 	hookCtx = agento11y.WithUserID(hookCtx, userID)
 
@@ -215,24 +216,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		observeTools(&st, item.path, item.raw, item.readPos, subFiles)
 	}
 	resolvePendingToolChildren(&st, subFiles)
-	lines, safeOffset := mapper.Coalesce(afterOffset(raw, st.Offset))
-	rawCount := len(afterOffset(raw, st.Offset))
-	parentReady := rawCount > 0 && safeOffset > st.Offset
-	switch {
-	case parentReady:
-		logger.Printf("read %d raw lines", rawCount)
-		logger.Printf("coalesced to %d lines, safe offset=%d", len(lines), safeOffset)
-	case rawCount > 0:
-		logger.Printf("read %d raw lines", rawCount)
-		logger.Printf("no completed assistant turn yet; keeping offset=%d", st.Offset)
-		lines = nil
-	default:
-		// Parent already exported; background and nested subagent files may
-		// still have new turns (or SessionEnd still has a trailing turn).
-		logger.Printf("no new parent turns; checking subagent transcripts")
-		lines = nil
-	}
-
 	var r *redact.Redactor
 	if contentMode != agento11y.ContentCaptureModeMetadataOnly {
 		r = redact.New()
@@ -248,24 +231,12 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		SkipPromptRedaction: skipPromptRedaction,
 		TitleDropped:        contentMode == agento11y.ContentCaptureModeMetadataOnly,
 		ContentCapture:      contentMode,
-		GenerationSources:   map[int]transcript.Line{},
 	}
-
-	var parentGens []agento11y.Generation
-	if parentReady {
-		lines = subagent.DropCoveredSidechain(lines, subFiles, input.TranscriptPath)
-		opts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(subFiles))
-		parentGens, _ = mapper.Process(lines, &st, opts, r)
+	if autotag.PushesEnabled(nil, logger) {
+		// The Stop hook runs at the end of the turn, right after the turn's
+		// pushes, so the checkouts still show them.
+		opts.PushedRefs = gitbranch.PushedRefsOrOutput
 	}
-	parents := associateTools(&st, input.TranscriptPath, opts.GenerationSources, parentGens)
-	rememberToolChildren(&st, resolvedAgentName)
-	subGens, subParents := liveSubagentGens(input, raw, lines, parentGens, subFiles, reads, &st, opts, r, logger)
-	parents = append(parents, subParents...)
-	gens := make([]agento11y.Generation, 0, len(parentGens)+len(subGens))
-	gens = append(gens, parentGens...)
-	gens = append(gens, subGens...)
-
-	logger.Printf("produced %d generations", len(gens))
 
 	cfg := agento11y.Config{
 		GenerationExport: exportConfig(endpoint, tenantID, authToken),
@@ -310,59 +281,121 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		rememberRecordedMetrics(input.SessionID, clients.keys(otelProviders.MetricsDeliveredAt()), logger)
 	}
 	t0 := time.Now()
+	sessionEnd := strings.TrimSpace(input.HookEventName) == "SessionEnd"
+	var exported int
 
-	for i, gen := range gens {
-		var parentContext trace.SpanContext
-		recordClient, recorded := clients.forRecord(generationRecordKey(gen.ID))
-		err := emit.Record(hookCtx, recordClient, generationStart(gen), gen, nil, func(genCtx context.Context) {
-			parentContext = trace.SpanContextFromContext(genCtx)
-		})
-		// The recorder records metrics when it ends, even when it then fails.
-		recorded()
-		if err != nil {
-			logger.Printf("enqueue: %v", err)
-			if protocol == agento11y.GenerationExportProtocolOTel {
-				withdrawReadyLinkedMarks(&st)
-				emitPendingTools(hookCtx, clients, &st, contentMode, r)
-				exportFailed()
-				return nil
-			}
-			continue
+	// Export the unexported transcript one chunk at a time, saving the offset
+	// after each, until it is done or half the hook's budget is spent. A long
+	// prompt fits in one hook; a backlog too big for one continues on the next.
+	for {
+		unexported := afterOffset(raw, st.Offset)
+		lines, safeOffset, partial := coalesceChunk(unexported, maxTurnsPerHook)
+		rawCount := len(unexported)
+		parentReady := rawCount > 0 && safeOffset > st.Offset
+		switch {
+		case parentReady:
+			logger.Printf("read %d raw lines", rawCount)
+			logger.Printf("coalesced to %d lines, safe offset=%d", len(lines), safeOffset)
+		case rawCount > 0:
+			logger.Printf("read %d raw lines", rawCount)
+			logger.Printf("no completed assistant turn yet; keeping offset=%d", st.Offset)
+			lines = nil
+		default:
+			// Parent already exported; background and nested subagent files may
+			// still have new turns (or SessionEnd still has a trailing turn).
+			logger.Printf("no new parent turns; checking subagent transcripts")
+			lines = nil
 		}
-		// Record invokes the callback before validation. Failed records must not
-		// make their pending tools ready, even if a span context was captured.
-		captureToolParent(parents[i], parentContext)
-	}
-	withdrawReadyLinkedMarks(&st)
-	emitPendingTools(hookCtx, clients, &st, contentMode, r)
 
-	if err := clients.flush(hookCtx); err != nil {
-		logger.Printf("flush: %v", err)
-		exportFailed()
-		return nil
-	}
+		chunkOpts := opts
+		chunkOpts.GenerationSources = map[int]transcript.Line{}
+		var parentGens []agento11y.Generation
+		if parentReady {
+			lines = subagent.DropCoveredSidechain(lines, subFiles, input.TranscriptPath)
+			chunkOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(subFiles))
+			parentGens, _ = mapper.Process(lines, &st, chunkOpts, r)
+		}
+		parents := associateTools(&st, input.TranscriptPath, chunkOpts.GenerationSources, parentGens)
+		rememberToolChildren(&st, resolvedAgentName)
+		chunkReads := reads
+		if partial {
+			// A subagent whose spawning turn is still in a later chunk has no
+			// parent generation to link to yet, and the first write wins.
+			chunkReads = spawnedSubagentReads(reads, &st)
+		}
+		subGens, subParents := liveSubagentGens(input, raw, lines, parentGens, subFiles, chunkReads, &st, chunkOpts, r, logger)
+		parents = append(parents, subParents...)
+		gens := make([]agento11y.Generation, 0, len(parentGens)+len(subGens))
+		gens = append(gens, parentGens...)
+		gens = append(gens, subGens...)
 
+		logger.Printf("produced %d generations", len(gens))
+
+		for i, gen := range gens {
+			var parentContext trace.SpanContext
+			recordClient, recorded := clients.forRecord(generationRecordKey(gen.ID))
+			err := emit.Record(hookCtx, recordClient, generationStart(gen), gen, nil, func(genCtx context.Context) {
+				parentContext = trace.SpanContextFromContext(genCtx)
+			})
+			// The recorder records metrics when it ends, even when it then fails.
+			recorded()
+			if err != nil {
+				logger.Printf("enqueue: %v", err)
+				if protocol == agento11y.GenerationExportProtocolOTel {
+					withdrawReadyLinkedMarks(&st)
+					emitPendingTools(hookCtx, clients, &st, contentMode, r)
+					exportFailed()
+					return nil
+				}
+				continue
+			}
+			// Record invokes the callback before validation. Failed records must not
+			// make their pending tools ready, even if a span context was captured.
+			captureToolParent(parents[i], parentContext)
+		}
+		withdrawReadyLinkedMarks(&st)
+		emitPendingTools(hookCtx, clients, &st, contentMode, r)
+
+		if err := clients.flush(hookCtx); err != nil {
+			logger.Printf("flush: %v", err)
+			exportFailed()
+			return nil
+		}
+		exported += len(gens)
+
+		more := partial && nextChunkAllowed(hookCtx)
+		if parentReady {
+			st.Offset = safeOffset
+		}
+		// Every record sent again this time is now exported.
+		st.MetricsRecorded = nil
+		pruneToolSpawns(&st, input.TranscriptPath)
+		if sessionEnd && !more {
+			st.Tools.Pending = nil
+			st.Tools.Spawns = nil
+			st.Tools.CompletedChildren = nil
+		}
+		// Save before the OTel flush, and after every chunk. The generations
+		// are exported, so a slow trace or metric flush, the process being
+		// killed, or a later chunk failing must not cost the checkpoint: the
+		// next hook would send this chunk again and its fresh meter would
+		// count the chunk's tokens a second time.
+		if err := state.Save(input.SessionID, st); err != nil {
+			logger.Printf("save state: %v", err)
+		}
+		if !more {
+			if partial {
+				logger.Printf("backlog: exported through offset=%d of %d, the next hook continues", st.Offset, readPos)
+			}
+			break
+		}
+	}
 	if otelProviders != nil {
 		if err := otelProviders.ForceFlush(); err != nil {
 			logger.Printf("otel flush: %v", err)
 		}
 	}
-
-	if parentReady {
-		st.Offset = safeOffset
-	}
-	// Every record sent again this time is now exported.
-	st.MetricsRecorded = nil
-	pruneToolSpawns(&st, input.TranscriptPath)
-	if strings.TrimSpace(input.HookEventName) == "SessionEnd" {
-		st.Tools.Pending = nil
-		st.Tools.Spawns = nil
-		st.Tools.CompletedChildren = nil
-	}
-	if err := state.Save(input.SessionID, st); err != nil {
-		logger.Printf("save state: %v", err)
-	}
-	logger.Printf("done: %d generations in %s", len(gens), time.Since(t0))
+	logger.Printf("done: %d generations in %s", exported, time.Since(t0))
 	return nil
 }
 
@@ -459,6 +492,72 @@ func readTranscriptSettled(ctx context.Context, path string, offset int64, stop 
 	}
 	lines, safe := mapper.Coalesce(raw)
 	return lines, safe, len(raw), titles
+}
+
+// hookExportTimeout bounds one Stop or SessionEnd export: reading the
+// transcript, mapping it, and sending the generations. It is a var so tests
+// can shorten it.
+var hookExportTimeout = 10 * time.Second
+
+// maxTurnsPerHook bounds how many assistant turns of the session transcript
+// one chunk exports. A session whose offset fell far behind (one that runs for
+// weeks, or an older binary that never saved its checkpoint) can hold
+// thousands of turns. Exporting all of them at once can overflow the SDK queue
+// or run out the hook's 10 s budget before the export finishes, so the offset
+// never advances and every Stop sends the same backlog again. The hook exports
+// bounded chunks and saves the offset after each, so a chunk that finishes is
+// never sent again. It is a var so tests can shrink it.
+var maxTurnsPerHook = 200
+
+// nextChunkAllowed reports whether the hook starts another chunk: only while
+// at least half its budget is left, so the chunk can finish and save before
+// the deadline. It is a var so tests can export one chunk per hook.
+var nextChunkAllowed = func(hookCtx context.Context) bool {
+	deadline, ok := hookCtx.Deadline()
+	return !ok || time.Until(deadline) > hookExportTimeout/2
+}
+
+// coalesceChunk is mapper.Coalesce over at most maxTurns assistant turns of
+// raw. The cut falls just before an assistant line that starts a new request,
+// so every fragment and tool_result of the last kept turn is inside the chunk
+// and Coalesce picks the safe offset as it does for a whole read. If the chunk
+// holds no complete turn (a tool_result far behind its call), it doubles until
+// one completes or the chunk is all of raw. partial reports that turns after
+// the returned offset were left for a later hook.
+func coalesceChunk(raw []transcript.Line, maxTurns int) (lines []transcript.Line, safeOffset int64, partial bool) {
+	for n := max(maxTurns, 1); ; n *= 2 {
+		cut := turnChunkEnd(raw, n)
+		if cut == len(raw) {
+			lines, safeOffset = mapper.Coalesce(raw)
+			return lines, safeOffset, false
+		}
+		if lines, safeOffset = mapper.Coalesce(raw[:cut]); safeOffset > 0 {
+			return lines, safeOffset, true
+		}
+	}
+}
+
+// turnChunkEnd returns the index of the assistant line that starts turn
+// maxTurns+1 of raw, or len(raw) when raw has no more turns than that. Lines
+// sharing a request ID count as one turn.
+func turnChunkEnd(raw []transcript.Line, maxTurns int) int {
+	var (
+		turns   int
+		request string
+	)
+	for i, line := range raw {
+		if line.Type != "assistant" {
+			continue
+		}
+		if line.RequestID == "" || line.RequestID != request {
+			turns++
+			if turns > maxTurns {
+				return i
+			}
+		}
+		request = line.RequestID
+	}
+	return len(raw)
 }
 
 // A test seam for transient I/O faults. Each accepted batch feeds both consumers.

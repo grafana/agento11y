@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,7 +115,7 @@ func TestListConversations_Aggregates(t *testing.T) {
 
 	// The order comes from the file modification time, which each append
 	// above stamped with the newest activity it carried.
-	got, _, err := s.ListConversations(ConversationListOptions{})
+	got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	if err != nil {
 		t.Fatalf("ListConversations: %v", err)
 	}
@@ -304,7 +306,7 @@ func TestToolUsagePairsCallsAndResults(t *testing.T) {
 			for i, generation := range tc.generations {
 				writeGen(t, s, "conv-tools", "g"+strconv.Itoa(i+1), generation, "2026-05-21T10:00:00Z")
 			}
-			rows, err := s.ToolUsage(ConversationListOptions{})
+			rows, err := s.ToolUsage(context.Background(), ConversationListOptions{})
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			assert.Equal(t, "conv-tools", rows[0].ID)
@@ -355,7 +357,7 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 
 	since := mustParse(t, "2026-05-21T10:00:00Z")
 	before := mustParse(t, "2026-05-21T11:00:00Z")
-	rows, matched, aggregate, err := s.ConversationMetrics(ConversationListOptions{Limit: 1, Since: since, Before: before})
+	rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), ConversationListOptions{Limit: 1, Since: since, Before: before})
 	require.NoError(t, err)
 	assert.Equal(t, 3, matched, "coverage is counted before the limit")
 	assert.Equal(t, 4, aggregate.Calls, "aggregate is calculated before the limit")
@@ -418,7 +420,7 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 	assert.Equal(t, rows[0].StartedAt, rows[0].LastActivity)
 
 	workspace := "/repo"
-	rows, matched, aggregate, err = s.ConversationMetrics(ConversationListOptions{Since: since, Before: before, Workspace: &workspace})
+	rows, matched, aggregate, err = s.ConversationMetrics(context.Background(), ConversationListOptions{Since: since, Before: before, Workspace: &workspace})
 	require.NoError(t, err)
 	assert.Equal(t, 1, matched)
 	require.Len(t, rows, 1)
@@ -472,13 +474,13 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 	}}, aggregate.BranchRows)
 
 	blank := ""
-	rows, matched, _, err = s.ConversationMetrics(ConversationListOptions{Since: since, Before: before, Workspace: &blank})
+	rows, matched, _, err = s.ConversationMetrics(context.Background(), ConversationListOptions{Since: since, Before: before, Workspace: &blank})
 	require.NoError(t, err)
 	assert.Equal(t, 1, matched)
 	require.Len(t, rows, 1)
 	assert.Equal(t, "conv-unknown", rows[0].ID)
 
-	previous, matched, previousAggregate, err := s.ConversationMetrics(ConversationListOptions{
+	previous, matched, previousAggregate, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
 		Since: mustParse(t, "2026-05-21T09:00:00Z"), Before: since, Workspace: &workspace,
 	})
 	require.NoError(t, err)
@@ -556,19 +558,20 @@ func TestConversationFacetFilters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := tc.opts
 			opts.Since, opts.Before, opts.Exact = since, before, true
-			listed, _, err := s.ListConversations(opts)
+			listed, _, err := s.ListConversations(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(listed), "list")
 
-			rows, matched, aggregate, err := s.ConversationMetrics(opts)
+			rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(rows), "metrics")
 			assert.Equal(t, len(tc.want), matched, "matched count")
 			assert.Equal(t, len(tc.want), aggregate.Calls, "aggregate covers the matched set only")
+			assertTokenPointsMatchMetrics(t, s, opts)
 		})
 	}
 
-	rows, matched, aggregate, err := s.ConversationMetrics(ConversationListOptions{
+	rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
 		Limit: 1, Since: since, Before: before,
 	})
 	require.NoError(t, err)
@@ -579,7 +582,7 @@ func TestConversationFacetFilters(t *testing.T) {
 
 	// A facet cuts a candidate before it counts toward the limit, so the page
 	// reaches conversations the unfiltered page would have truncated away.
-	listed, _, err := s.ListConversations(ConversationListOptions{Limit: 1, MinSubagents: 1})
+	listed, _, err := s.ListConversations(context.Background(), ConversationListOptions{Limit: 1, MinSubagents: 1})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-pi-sub"}, summaryIDs(listed))
 }
@@ -609,23 +612,112 @@ func TestConversationFacetsSelectOneSetAcrossQueries(t *testing.T) {
 		Status: "err",
 		Exact:  true,
 	}
-	listed, _, err := s.ListConversations(opts)
+	listed, _, err := s.ListConversations(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Empty(t, summaryIDs(listed), "the errored generation is outside the period")
 
-	rows, matched, _, err := s.ConversationMetrics(opts)
+	rows, matched, _, err := s.ConversationMetrics(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Empty(t, summaryIDs(rows))
 	assert.Equal(t, 0, matched)
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+		Since: opts.Since, Before: opts.Before, Status: opts.Status, Interval: time.Hour,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, points, "the chart excludes the session the list and totals exclude")
 
 	opts.Status = ""
-	listed, _, err = s.ListConversations(opts)
+	listed, _, err = s.ListConversations(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-err-old"}, summaryIDs(listed))
-	rows, matched, _, err = s.ConversationMetrics(opts)
+	rows, matched, _, err = s.ConversationMetrics(context.Background(), opts)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"conv-err-old"}, summaryIDs(rows))
 	assert.Equal(t, 1, matched)
+	assertTokenPointsMatchMetrics(t, s, opts)
+}
+
+// assertTokenPointsMatchMetrics checks that the token chart sums to the
+// Sessions totals for the same filters. The metrics request has a row limit
+// of one, because the totals and the chart must both cover every match.
+func assertTokenPointsMatchMetrics(t *testing.T, s *Storage, opts ConversationListOptions) {
+	t.Helper()
+	opts.Limit = 1
+	_, _, aggregate, err := s.ConversationMetrics(context.Background(), opts)
+	require.NoError(t, err)
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+		Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace,
+		Agent: opts.Agent, Model: opts.Model, Status: opts.Status, MinSubagents: opts.MinSubagents,
+		Interval: time.Minute,
+	})
+	require.NoError(t, err)
+	var total TokenBuckets
+	byModel := map[string]TokenBuckets{}
+	calls := 0
+	for _, p := range points {
+		total = total.plus(p.TokenBuckets)
+		byModel[p.Model] = byModel[p.Model].plus(p.TokenBuckets)
+		calls += p.Calls
+	}
+	assert.Equal(t, aggregate.TokenBuckets, total, "chart total")
+	assert.Equal(t, aggregate.TokenBucketsByModel, byModel, "chart series per model")
+	assert.Equal(t, aggregate.Calls, calls, "chart calls")
+}
+
+// A model or subagent filter selects sessions, and the chart then counts all
+// of their in-period usage, as the totals do. Counting only the selected
+// model's calls would leave the chart below the totals beside it.
+func TestTokenUsagePointsCountWholeSessions(t *testing.T) {
+	s := newStorage(t)
+	for _, seed := range []struct {
+		conv, gen, agent, model, when, callError string
+		tokens                                   int64
+	}{
+		{conv: "mixed", gen: "g1", agent: "pi", model: "claude-opus-5", when: "2026-08-21T10:00:00Z", tokens: 100},
+		{conv: "mixed", gen: "g2", agent: "pi/explore", model: "claude-haiku-4-5", when: "2026-08-21T10:05:00Z", tokens: 20},
+		{conv: "mixed", gen: "g0", agent: "pi", model: "claude-opus-5", when: "2026-08-21T08:00:00Z", tokens: 5000, callError: "old failure"},
+		{conv: "haiku", gen: "g1", agent: "codex", model: "claude-haiku-4-5", when: "2026-08-21T10:10:00Z", tokens: 7, callError: "boom"},
+		{conv: "opus", gen: "g1", agent: "claude-code", model: "claude-opus-5", when: "2026-08-21T10:20:00Z", tokens: 3},
+		{conv: "late", gen: "g1", agent: "pi", model: "claude-opus-5", when: "2026-08-21T11:00:00Z", tokens: 900},
+	} {
+		writeGen(t, s, seed.conv, seed.gen, agento11y.Generation{
+			AgentName: seed.agent,
+			Model:     agento11y.ModelRef{Name: seed.model},
+			StartedAt: mustParse(t, seed.when),
+			Usage:     agento11y.TokenUsage{InputTokens: seed.tokens},
+			CallError: seed.callError,
+		}, seed.when)
+	}
+	since := mustParse(t, "2026-08-21T10:00:00Z")
+	before := mustParse(t, "2026-08-21T11:00:00Z")
+	for _, tc := range []struct {
+		name string
+		opts ConversationListOptions
+		want int64
+	}{
+		{name: "no filter", want: 130},
+		{name: "model keeps the other model in a matching session", opts: ConversationListOptions{Model: "claude-opus-5"}, want: 123},
+		{name: "subagents keep the parent agent's usage", opts: ConversationListOptions{MinSubagents: 1}, want: 120},
+		{name: "an error outside the period does not select the session", opts: ConversationListOptions{Status: "err"}, want: 7},
+		{name: "combined filters", opts: ConversationListOptions{Agent: "pi", Model: "claude-haiku-4-5", Status: "ok"}, want: 120},
+		{name: "no match", opts: ConversationListOptions{Agent: "codex", Status: "ok"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := tc.opts
+			opts.Since, opts.Before, opts.Exact = since, before, true
+			assertTokenPointsMatchMetrics(t, s, opts)
+			points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+				Since: since, Before: before, Agent: opts.Agent, Model: opts.Model,
+				Status: opts.Status, MinSubagents: opts.MinSubagents, Interval: time.Hour,
+			})
+			require.NoError(t, err)
+			var total int64
+			for _, p := range points {
+				total += p.FreshInput
+			}
+			assert.Equal(t, tc.want, total)
+		})
+	}
 }
 
 // A skills-and-tools drill-down can select a reconciled tool call inside the
@@ -668,11 +760,11 @@ func TestConversationMetricsToolCallOutsideItsGeneration(t *testing.T) {
 			if tc.skill {
 				opts.Tool, opts.Skill = nil, &skill
 			}
-			listed, _, err := s.ListConversations(opts)
+			listed, _, err := s.ListConversations(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(listed), "list")
 
-			rows, matched, aggregate, err := s.ConversationMetrics(opts)
+			rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, summaryIDs(rows), "metrics")
 			assert.Equal(t, len(tc.want), matched)
@@ -756,14 +848,14 @@ func TestConversationSkillIdentityAndTimestampEligibility(t *testing.T) {
 			if !tc.unbounded {
 				opts.Since, opts.Before = lower, upper
 			}
-			listed, _, err := s.ListConversations(opts)
+			listed, _, err := s.ListConversations(context.Background(), opts)
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tc.want, summaryIDs(listed), "list")
-			rows, matched, _, err := s.ConversationMetrics(opts)
+			rows, matched, _, err := s.ConversationMetrics(context.Background(), opts)
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tc.want, summaryIDs(rows), "metrics")
 			assert.Equal(t, len(tc.want), matched)
-			analytics, err := s.SkillsToolsMetrics(ToolAnalyticsOptions{Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace})
+			analytics, err := s.SkillsToolsMetrics(context.Background(), ToolAnalyticsOptions{Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace})
 			require.NoError(t, err)
 			sessions := 0
 			for _, row := range analytics.Skills.Rows {
@@ -803,12 +895,12 @@ func TestConversationSkillFiltersBeforeLimits(t *testing.T) {
 	require.NoError(t, err)
 	for _, limit := range []int{1, 200} {
 		opts := ConversationListOptions{Limit: limit, Skill: &skill, Workspace: &repo, Since: lower, Before: lower.Add(time.Hour), Exact: true}
-		listed, total, err := s.ListConversations(opts)
+		listed, total, err := s.ListConversations(context.Background(), opts)
 		require.NoError(t, err)
 		assert.Equal(t, matches+3, total)
 		require.Len(t, listed, limit)
 		assert.Equal(t, "conv-204", listed[0].ID, "newer nonmatches do not consume the limit")
-		rows, matched, aggregate, err := s.ConversationMetrics(opts)
+		rows, matched, aggregate, err := s.ConversationMetrics(context.Background(), opts)
 		require.NoError(t, err)
 		require.Len(t, rows, limit)
 		assert.Equal(t, summaryIDs(listed), summaryIDs(rows))
@@ -847,12 +939,12 @@ func TestToolUsagePeriodClippingAttributesResultsToCalls(t *testing.T) {
 	}, resultAt.Format(time.RFC3339))
 
 	workspace := "/repo"
-	rows, err := s.ToolUsage(ConversationListOptions{Since: callAt, Before: resultAt, Workspace: &workspace})
+	rows, err := s.ToolUsage(context.Background(), ConversationListOptions{Since: callAt, Before: resultAt, Workspace: &workspace})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Equal(t, []ToolUsage{{Name: "Bash", Calls: 1, Failures: 1}}, rows[0].Tools)
 
-	rows, err = s.ToolUsage(ConversationListOptions{Since: resultAt, Before: resultAt.Add(time.Hour), Workspace: &workspace})
+	rows, err = s.ToolUsage(context.Background(), ConversationListOptions{Since: resultAt, Before: resultAt.Add(time.Hour), Workspace: &workspace})
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "the result generation still matches the conversation period")
 	assert.Empty(t, rows[0].Tools, "the matched result is attributed to the earlier call timestamp")
@@ -865,7 +957,7 @@ func TestToolUsagePeriodClippingAttributesResultsToCalls(t *testing.T) {
 		}}}},
 	}, resultAt.Format(time.RFC3339))
 	orphanWorkspace := "/orphan"
-	rows, err = s.ToolUsage(ConversationListOptions{
+	rows, err = s.ToolUsage(context.Background(), ConversationListOptions{
 		Since: resultAt, Before: resultAt.Add(time.Hour), Workspace: &orphanWorkspace,
 	})
 	require.NoError(t, err)
@@ -892,7 +984,7 @@ func TestConversationQueriesUseLatestGenerationRecord(t *testing.T) {
 		Usage:       agento11y.TokenUsage{InputTokens: 12, OutputTokens: 8, TotalTokens: 20},
 	}, "2026-05-21T10:00:02Z")
 
-	summaries, _, err := s.ListConversations(ConversationListOptions{})
+	summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, summaries, 1)
 	assert.Equal(t, 1, summaries[0].Calls)
@@ -904,6 +996,121 @@ func TestConversationQueriesUseLatestGenerationRecord(t *testing.T) {
 	require.Len(t, detail.Generations, 1)
 	assert.Equal(t, "g1", detail.Generations[0].GenerationID)
 	assert.Equal(t, int64(20), detail.Generations[0].TotalTokens)
+}
+
+func TestListConversationsLastCaptureAt(t *testing.T) {
+	type record struct {
+		id         string
+		started    string
+		completed  string
+		receivedAt string
+		imported   bool
+	}
+	cases := []struct {
+		name         string
+		records      []record
+		wantCapture  string // empty: omitted
+		wantActivity string
+	}{
+		{
+			name:         "captured call",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"}},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+		{
+			name:         "imports only",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z", imported: true}},
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+		{
+			name: "history arrives after a captured call",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g2", started: "2026-05-21T11:00:00Z", completed: "2026-05-21T11:00:05Z", receivedAt: "2026-05-21T11:00:06Z", imported: true},
+			},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T11:00:05Z",
+		},
+		{
+			name: "out of order appends take the latest call",
+			records: []record{
+				{id: "g2", started: "2026-05-21T10:01:00Z", completed: "2026-05-21T10:01:05Z", receivedAt: "2026-05-21T10:01:06Z"},
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:02:00Z"},
+			},
+			wantCapture:  "2026-05-21T10:01:05Z",
+			wantActivity: "2026-05-21T10:01:05Z",
+		},
+		{
+			name:         "started after completed",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:09Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantCapture:  "2026-05-21T10:00:09Z",
+			wantActivity: "2026-05-21T10:00:09Z",
+		},
+		{
+			name:         "only a start time",
+			records:      []record{{id: "g1", started: "2026-05-21T10:00:00Z", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantCapture:  "2026-05-21T10:00:00Z",
+			wantActivity: "2026-05-21T10:00:00Z",
+		},
+		{
+			name:         "untimed call ignores the receipt time",
+			records:      []record{{id: "g1", receivedAt: "2026-05-21T10:00:10Z"}},
+			wantActivity: "2026-05-21T10:00:10Z",
+		},
+		{
+			name: "untimed call after a timed one",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g2", receivedAt: "2026-05-21T10:05:00Z"},
+			},
+			wantCapture:  "2026-05-21T10:00:05Z",
+			wantActivity: "2026-05-21T10:05:00Z",
+		},
+		{
+			name: "a later import record replaces the captured one",
+			records: []record{
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:00:06Z"},
+				{id: "g1", started: "2026-05-21T10:00:00Z", completed: "2026-05-21T10:00:05Z", receivedAt: "2026-05-21T10:10:00Z", imported: true},
+			},
+			wantActivity: "2026-05-21T10:00:05Z",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			for _, r := range tc.records {
+				gen := agento11y.Generation{AgentName: "pi", Model: agento11y.ModelRef{Provider: "anthropic", Name: "claude-opus-4-7"}}
+				if r.started != "" {
+					gen.StartedAt = mustParse(t, r.started)
+				}
+				if r.completed != "" {
+					gen.CompletedAt = mustParse(t, r.completed)
+				}
+				if r.imported {
+					gen.Metadata = map[string]any{history.MetaBackfill: true}
+				}
+				writeGen(t, s, "conv", r.id, gen, r.receivedAt)
+			}
+
+			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, mustParse(t, tc.wantActivity), got[0].LastActivity.UTC())
+
+			var wire map[string]any
+			raw, err := json.Marshal(got[0])
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(raw, &wire))
+			if tc.wantCapture == "" {
+				assert.True(t, got[0].LastCaptureAt.IsZero(), "last_capture_at = %v", got[0].LastCaptureAt)
+				assert.NotContains(t, wire, "last_capture_at")
+				return
+			}
+			assert.Equal(t, mustParse(t, tc.wantCapture), got[0].LastCaptureAt.UTC())
+			assert.Equal(t, tc.wantCapture, wire["last_capture_at"])
+		})
+	}
 }
 
 // TestListConversations_LimitAndEmpty covers the limit knob and the
@@ -934,7 +1141,7 @@ func TestListConversations_LimitAndEmpty(t *testing.T) {
 					CompletedAt: mustParse(t, "2026-05-21T10:00:01Z").Add(time.Duration(i) * time.Minute),
 				}, "2026-05-21T10:00:01Z")
 			}
-			got, _, err := s.ListConversations(ConversationListOptions{Limit: tc.limit})
+			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{Limit: tc.limit})
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
@@ -1001,7 +1208,7 @@ func TestListConversations_BoundedPage(t *testing.T) {
 				}
 			}
 
-			got, _, err := s.ListConversations(tc.opts)
+			got, _, err := s.ListConversations(context.Background(), tc.opts)
 			if tc.wantErr {
 				require.Error(t, err)
 				return
@@ -1053,7 +1260,7 @@ func TestListConversations_SkipsMessageTrees(t *testing.T) {
 				Generation:     json.RawMessage(gen),
 			}))
 
-			got, _, err := s.ListConversations(ConversationListOptions{})
+			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 			require.NoError(t, err)
 			require.Len(t, got, 1)
 			assert.Equal(t, "conv-big", got[0].ID)
@@ -1063,7 +1270,7 @@ func TestListConversations_SkipsMessageTrees(t *testing.T) {
 			assert.Equal(t, []string{"claude-sonnet-4"}, got[0].Models)
 			assert.Equal(t, "/repo", got[0].Workspace)
 
-			period, matched, _, err := s.ConversationMetrics(ConversationListOptions{
+			period, matched, _, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
 				Since:  mustParse(t, "2026-08-03T10:00:00Z"),
 				Before: mustParse(t, "2026-08-03T11:00:00Z"),
 			})
@@ -1133,7 +1340,7 @@ func TestListAndDetailUseCacheAwareTotalFallback(t *testing.T) {
 		},
 	}, "2026-05-21T10:00:02Z")
 
-	summaries, _, err := s.ListConversations(ConversationListOptions{})
+	summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, summaries, 1)
 	assert.Equal(t, int64(365365), summaries[0].TotalTokens)
@@ -1496,9 +1703,9 @@ func TestConversationDetail_InputOutputPassThrough(t *testing.T) {
 // inside input_tokens, so both are carved back out whatever the provider
 // is named. Without the marker the provider-name heuristic decides:
 // Anthropic keeps cache tokens separate from input; OpenAI, Gemini, and
-// codex fold cache_read into input; OpenAI and codex also nest reasoning
-// in output while Gemini keeps thoughts additive; unknown providers
-// default to "separate" on both axes.
+// codex fold cache_read into input; OpenAI and codex also fold
+// cache_write into input and nest reasoning in output while Gemini keeps
+// thoughts additive; unknown providers default to "separate" on both axes.
 func TestDisjointTokenUsage(t *testing.T) {
 	cases := []struct {
 		name                                                 string
@@ -1517,6 +1724,27 @@ func TestDisjointTokenUsage(t *testing.T) {
 			provider:   "openai",
 			usage:      agento11y.TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadInputTokens: 30, ReasoningTokens: 10},
 			freshInput: 70, cacheRead: 30, cacheWrite: 0, output: 40, reasoning: 10,
+		},
+		{
+			// OpenAI counts cache writes inside prompt/input tokens, so
+			// unmarked usage carves them out as well: 100 - 64 - 16 = 20.
+			name:       "openai carves cache_write out of input",
+			provider:   "openai",
+			usage:      agento11y.TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadInputTokens: 64, CacheWriteInputTokens: 16},
+			freshInput: 20, cacheRead: 64, cacheWrite: 16, output: 50, reasoning: 0,
+		},
+		{
+			name:       "azure carves cache_write out of input",
+			provider:   "azure",
+			usage:      agento11y.TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadInputTokens: 30, CacheWriteInputTokens: 20},
+			freshInput: 50, cacheRead: 30, cacheWrite: 20, output: 50, reasoning: 0,
+		},
+		{
+			// Gemini reports no cache writes; a stray value stays standalone.
+			name:       "gemini keeps cache_write additive",
+			provider:   "gemini",
+			usage:      agento11y.TokenUsage{InputTokens: 80, OutputTokens: 20, CacheReadInputTokens: 20, CacheWriteInputTokens: 10},
+			freshInput: 60, cacheRead: 20, cacheWrite: 10, output: 20, reasoning: 0,
 		},
 		{
 			name:       "gemini fully cached prompt leaves zero fresh input",
@@ -1771,18 +1999,18 @@ func TestInputSemanticsMarkerSurvivesTheStore(t *testing.T) {
 			assert.Equal(t, tc.wantBuckets, detail.Generations[0].TokenBuckets, "detail buckets")
 			assert.Equal(t, tc.wantTotal, detail.Generations[0].TotalTokens, "detail total")
 
-			summaries, _, err := s.ListConversations(ConversationListOptions{})
+			summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 			require.NoError(t, err)
 			require.Len(t, summaries, 1)
 			assert.Equal(t, tc.wantBuckets, summaries[0].TokenBuckets, "list buckets")
 			assert.Equal(t, tc.wantTotal, summaries[0].TotalTokens, "list total")
 
-			points, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+			points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 			require.NoError(t, err)
 			require.Len(t, points, 1)
 			assert.Equal(t, tc.wantBuckets, points[0].TokenBuckets, "chart buckets")
 
-			hits, err := s.SearchConversations("semantics", 10)
+			hits, err := s.SearchConversations(context.Background(), "semantics", 10)
 			require.NoError(t, err)
 			require.Len(t, hits, 1)
 			assert.Equal(t, tc.wantBuckets, hits[0].TokenBuckets, "search buckets")
@@ -1838,7 +2066,7 @@ func TestTokenUsagePoints(t *testing.T) {
 	}, "2300-01-01T00:00:01Z")
 
 	// One-minute buckets keep every seeded generation in its own bucket.
-	points, interval, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Minute})
+	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Minute})
 	require.NoError(t, err)
 	assert.Equal(t, time.Minute, interval)
 	require.Len(t, points, 4, "only the unplaceable generation should be dropped")
@@ -1894,7 +2122,7 @@ func TestTokenUsagePointsBeforeAndWorkspace(t *testing.T) {
 	since := mustParse(t, "2026-05-21T10:00:00Z")
 	before := mustParse(t, "2026-05-21T11:00:00Z")
 	repo := "/repo"
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: &repo, Interval: time.Hour,
 	})
 	require.NoError(t, err)
@@ -1902,7 +2130,7 @@ func TestTokenUsagePointsBeforeAndWorkspace(t *testing.T) {
 	assert.Equal(t, int64(10), points[0].FreshInput, "before is exclusive and other workspaces are excluded")
 
 	blank := ""
-	points, _, err = s.TokenUsagePoints(TokenUsageOptions{
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since: since, Before: before, Workspace: &blank, Interval: time.Hour,
 	})
 	require.NoError(t, err)
@@ -1930,16 +2158,16 @@ func TestTokenUsagePointsAgentUsesPeriodClippedSummary(t *testing.T) {
 	since := mustParse(t, "2026-05-21T10:00:00Z")
 	before := mustParse(t, "2026-05-21T11:00:00Z")
 
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{Since: since, Before: before, Agent: "codex", Interval: time.Hour})
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "codex", Interval: time.Hour})
 	require.NoError(t, err)
 	assert.Empty(t, points, "codex ran only before the window, so the facet excludes the conversation")
 
-	points, _, err = s.TokenUsagePoints(TokenUsageOptions{Since: since, Before: before, Agent: "claude-code", Interval: time.Hour})
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "claude-code", Interval: time.Hour})
 	require.NoError(t, err)
 	require.Len(t, points, 1)
 	assert.Equal(t, int64(10), points[0].FreshInput)
 
-	points, _, err = s.TokenUsagePoints(TokenUsageOptions{Agent: "codex", Interval: time.Hour})
+	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Agent: "codex", Interval: time.Hour})
 	require.NoError(t, err)
 	var total int64
 	for _, p := range points {
@@ -1968,7 +2196,7 @@ func TestTokenUsagePoints_InvertedTimestampsStayInRange(t *testing.T) {
 	require.NoError(t, err)
 	assert.WithinDuration(t, started, info.ModTime(), time.Second, "the stamp follows started_at")
 
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since:    started.Add(-time.Minute),
 		Interval: time.Hour,
 	})
@@ -1976,7 +2204,7 @@ func TestTokenUsagePoints_InvertedTimestampsStayInRange(t *testing.T) {
 	require.Len(t, points, 1)
 	assert.Equal(t, int64(5), points[0].FreshInput)
 
-	summaries, _, err := s.ListConversations(ConversationListOptions{Since: started.Add(-time.Minute)})
+	summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{Since: started.Add(-time.Minute)})
 	require.NoError(t, err)
 	require.Len(t, summaries, 1, "the list keeps the conversation its own bound covers")
 }
@@ -2068,7 +2296,7 @@ func TestTokenUsagePoints_Buckets(t *testing.T) {
 					Usage:     agento11y.TokenUsage{InputTokens: sd.in, OutputTokens: sd.out},
 				}, sd.when)
 			}
-			points, interval, err := s.TokenUsagePoints(tc.opts)
+			points, interval, err := s.TokenUsagePoints(context.Background(), tc.opts)
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantInterval, interval)
 			assert.Equal(t, tc.wantPoints, points)
@@ -2121,7 +2349,7 @@ func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
 		require.Equal(t, perConv, written)
 	}
 
-	points, interval, err := s.TokenUsagePoints(TokenUsageOptions{
+	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since:    start,
 		Interval: time.Hour,
 	})
@@ -2147,7 +2375,7 @@ func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
 // no points and no error before any conversations exist.
 func TestTokenUsagePoints_EmptyStore(t *testing.T) {
 	s := newStorage(t)
-	points, interval, err := s.TokenUsagePoints(TokenUsageOptions{})
+	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, points)
 	assert.Equal(t, 10*time.Second, interval, "an empty range derives the finest bucket")
@@ -2188,7 +2416,7 @@ func TestListConversations_WorkspaceFacets(t *testing.T) {
 		Tags:        map[string]string{"cwd": "/other/repo"},
 	}, "2026-05-21T11:00:01Z")
 
-	got, _, err := s.ListConversations(ConversationListOptions{})
+	got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 
@@ -2249,6 +2477,296 @@ func TestConversationDetail_SubagentTreeAndThinking(t *testing.T) {
 	child := byID["child-1"]
 	assert.False(t, child.ThinkingEnabled)
 	assert.Equal(t, []string{"parent-1"}, child.ParentGenerationIDs, "child links back to its spawning generation")
+	assert.Equal(t, []string{"child-1"}, got.ChildGenerationIDs)
+}
+
+// TestConversationDetail_ChildGenerationIDs covers the children the viewer
+// cannot see in a generation: a sidechain that only the subagent tag marks.
+// Records are written out of order; the list follows display order.
+func TestConversationDetail_ChildGenerationIDs(t *testing.T) {
+	type rec struct {
+		id, agent, started string
+		tags               map[string]string
+	}
+	cases := []struct {
+		name string
+		gens []rec
+		want []string
+	}{
+		{
+			name: "tag-only and suffixed children in display order",
+			gens: []rec{
+				{id: "tagged", agent: "claude-code", started: "2026-05-21T10:00:04Z", tags: map[string]string{"subagent": "true"}},
+				{id: "root", agent: "claude-code", started: "2026-05-21T10:00:00Z"},
+				{id: "suffixed", agent: "claude-code/Explore", started: "2026-05-21T10:00:02Z"},
+				{id: "not-a-child", agent: "claude-code", started: "2026-05-21T10:00:06Z", tags: map[string]string{"subagent": "false"}},
+			},
+			want: []string{"suffixed", "tagged"},
+		},
+		{
+			name: "no children",
+			gens: []rec{
+				{id: "root", agent: "pi", started: "2026-05-21T10:00:00Z"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			for _, g := range tc.gens {
+				writeGen(t, s, "conv-C", g.id, agento11y.Generation{
+					AgentName: g.agent,
+					StartedAt: mustParse(t, g.started),
+					Tags:      g.tags,
+				}, g.started)
+			}
+			got, err := s.ConversationDetail("conv-C")
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got.ChildGenerationIDs)
+			body, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want != nil, strings.Contains(string(body), `"child_generation_ids"`))
+		})
+	}
+}
+
+// TestConversationDetail_Resume covers which recorded identity and directory
+// the detail response offers for a resume command. Records are written in the
+// listed order, which is not always chronological.
+func TestConversationDetail_Resume(t *testing.T) {
+	const (
+		piID     = "01a1b6bf-e6c8-7627-a64e-26fbc210f69f"
+		claudeID = "9F3C2A10-4B7E-4D21-9C5A-0E8F6D1B2C3A"
+	)
+	type rec struct {
+		agent    string
+		tags     map[string]string
+		metadata map[string]any
+		started  string
+	}
+	unavailable := func(reason string) *ResumeInfo {
+		return &ResumeInfo{Status: "unavailable", Reason: reason}
+	}
+	cwd := func(dir string) map[string]string { return map[string]string{"cwd": dir} }
+	cases := []struct {
+		name   string
+		convID string
+		recs   []rec
+		want   *ResumeInfo
+	}{
+		{
+			name:   "pi root with one directory",
+			convID: piID,
+			recs:   []rec{{agent: "pi", tags: cwd("/work/it's here")}},
+			want:   &ResumeInfo{Status: "ready", Agent: "pi", SessionID: piID, CWD: "/work/it's here"},
+		},
+		{
+			name:   "claude root keeps the id spelling and ignores child directories",
+			convID: claudeID,
+			recs: []rec{
+				{agent: "claude-code/explore", tags: cwd("/work/child"), started: "2026-05-21T09:00:00Z"},
+				{agent: "claude-code", tags: cwd("/work/repo"), started: "2026-05-21T10:00:00Z"},
+				{agent: "claude-code", tags: map[string]string{"cwd": "/work/sidechain", "subagent": "true"}},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "claude-code", SessionID: claudeID, CWD: "/work/repo"},
+		},
+		{
+			name:   "out-of-order records with one directory and approximate timestamps",
+			convID: piID,
+			recs: []rec{
+				{agent: "pi", tags: cwd("/work/repo"), started: "2026-05-21T10:05:00Z"},
+				{agent: "pi", started: "2026-05-21T10:05:00Z"},
+				{agent: "pi", tags: cwd("/work/repo"), started: "2026-05-21T10:00:00Z"},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "pi", SessionID: piID, CWD: "/work/repo"},
+		},
+		{
+			name:   "pi fork keeps its own session id",
+			convID: piID,
+			recs: []rec{{agent: "pi", tags: cwd("/work/repo"), metadata: map[string]any{
+				"pi.fork.parent_session_id":    "11111111-2222-4333-8444-555555555555",
+				"pi.fork.parent_generation_id": "g-parent",
+			}}},
+			want: &ResumeInfo{Status: "ready", Agent: "pi", SessionID: piID, CWD: "/work/repo"},
+		},
+		{
+			name:   "conflicting root directories regardless of timestamps",
+			convID: piID,
+			recs: []rec{
+				{agent: "pi", tags: cwd("/work/b"), started: "2026-05-21T11:00:00Z"},
+				{agent: "pi", tags: cwd("/work/a"), started: "2026-05-21T10:00:00Z"},
+			},
+			want: unavailable("conflicting_workspace"),
+		},
+		{
+			name:   "claude root that cd'd into subfolders keeps the enclosing directory",
+			convID: claudeID,
+			recs: []rec{
+				{agent: "claude-code", tags: cwd("/work/repo/web/src"), started: "2026-05-21T09:00:00Z"},
+				{agent: "claude-code", tags: cwd("/work/repo"), started: "2026-05-21T11:00:00Z"},
+				{agent: "claude-code", tags: cwd("/work/repo/go"), started: "2026-05-21T10:00:00Z"},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "claude-code", SessionID: claudeID, CWD: "/work/repo"},
+		},
+		{
+			name:   "root directory nested under the filesystem root",
+			convID: piID,
+			recs: []rec{
+				{agent: "pi", tags: cwd("/work")},
+				{agent: "pi", tags: cwd("/")},
+			},
+			want: &ResumeInfo{Status: "ready", Agent: "pi", SessionID: piID, CWD: "/"},
+		},
+		{
+			name:   "sibling with a shared name prefix is not nested",
+			convID: piID,
+			recs: []rec{
+				{agent: "pi", tags: cwd("/work/repo")},
+				{agent: "pi", tags: cwd("/work/repo-old")},
+			},
+			want: unavailable("conflicting_workspace"),
+		},
+		{
+			name:   "nested directories plus an unrelated one",
+			convID: piID,
+			recs: []rec{
+				{agent: "pi", tags: cwd("/work/repo")},
+				{agent: "pi", tags: cwd("/work/repo/sub")},
+				{agent: "pi", tags: cwd("/tmp")},
+			},
+			want: unavailable("conflicting_workspace"),
+		},
+		{
+			name:   "missing root directory even when a child recorded one",
+			convID: claudeID,
+			recs: []rec{
+				{agent: "claude-code"},
+				{agent: "claude-code/general-purpose", tags: cwd("/work/child")},
+			},
+			want: unavailable("missing_workspace"),
+		},
+		{
+			name:   "relative directory",
+			convID: piID,
+			recs:   []rec{{agent: "pi", tags: cwd("work/repo")}},
+			want:   unavailable("invalid_workspace"),
+		},
+		{
+			name:   "windows directory",
+			convID: piID,
+			recs:   []rec{{agent: "pi", tags: cwd(`C:\work\repo`)}},
+			want:   unavailable("invalid_workspace"),
+		},
+		{
+			name:   "directory with a newline",
+			convID: piID,
+			recs:   []rec{{agent: "pi", tags: cwd("/work/a\nrm -rf ~")}},
+			want:   unavailable("invalid_workspace"),
+		},
+		{
+			name:   "directory with a line separator",
+			convID: piID,
+			recs:   []rec{{agent: "pi", tags: cwd("/work/a\u2028b")}},
+			want:   unavailable("invalid_workspace"),
+		},
+		{
+			name:   "synthetic import id",
+			convID: "histconv-0123456789abcdef",
+			recs:   []rec{{agent: "claude-code", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "custom non-uuid id",
+			convID: "my-session",
+			recs:   []rec{{agent: "pi", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "unhyphenated uuid",
+			convID: "01a1b6bfe6c87627a64e26fbc210f69f",
+			recs:   []rec{{agent: "pi", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "shortened id",
+			convID: "01a1b6bf",
+			recs:   []rec{{agent: "pi", tags: cwd("/work/repo")}},
+			want:   unavailable("unsupported_id"),
+		},
+		{
+			name:   "mixed root agents",
+			convID: piID,
+			recs: []rec{
+				{agent: "pi", tags: cwd("/work/repo")},
+				{agent: "claude-code", tags: cwd("/work/repo")},
+			},
+			want: unavailable("ambiguous_agent"),
+		},
+		{
+			name:   "supported root with another host's child",
+			convID: piID,
+			recs: []rec{
+				{agent: "pi", tags: cwd("/work/repo")},
+				{agent: "claude-code/explore"},
+			},
+			want: unavailable("ambiguous_agent"),
+		},
+		{
+			name:   "unsupported root with a supported child",
+			convID: piID,
+			recs: []rec{
+				{agent: "codex", tags: cwd("/work/repo")},
+				{agent: "pi/explore"},
+			},
+			want: unavailable("ambiguous_agent"),
+		},
+		{
+			name:   "child-only records",
+			convID: claudeID,
+			recs: []rec{
+				{agent: "claude-code/explore", tags: cwd("/work/repo")},
+				{agent: "claude-code", tags: map[string]string{"cwd": "/work/repo", "subagent": "true"}},
+			},
+			want: unavailable("missing_root"),
+		},
+		{
+			name:   "unsupported agent omits resume",
+			convID: piID,
+			recs:   []rec{{agent: "codex", tags: cwd("/work/repo")}},
+		},
+		{
+			name:   "agent names are matched exactly",
+			convID: claudeID,
+			recs:   []rec{{agent: "Claude-Code", tags: cwd("/work/repo")}},
+		},
+		{
+			name:   "records without an agent name omit resume",
+			convID: piID,
+			recs:   []rec{{tags: cwd("/work/repo")}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			for i, r := range tc.recs {
+				started := r.started
+				if started == "" {
+					started = "2026-05-21T10:00:00Z"
+				}
+				writeGen(t, s, tc.convID, "g-"+strconv.Itoa(i), agento11y.Generation{
+					AgentName: r.agent,
+					Tags:      r.tags,
+					Metadata:  r.metadata,
+					StartedAt: mustParse(t, started),
+				}, started)
+			}
+			got, err := s.ConversationDetail(tc.convID)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got.Resume)
+		})
+	}
 }
 
 // TestConversationDetail_MediaPartsPreserved checks that media message
@@ -2304,7 +2822,7 @@ func TestReadsReportSkippedLines(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	convs, total, err := s.ListConversations(ConversationListOptions{})
+	convs, total, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	require.Len(t, convs, 1)
 	assert.Equal(t, 1, total)
@@ -2315,7 +2833,7 @@ func TestReadsReportSkippedLines(t *testing.T) {
 	require.NotNil(t, detail)
 	assert.Len(t, detail.Generations, 1)
 
-	points, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Minute})
+	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Minute})
 	require.NoError(t, err)
 	assert.Len(t, points, 1)
 
@@ -2323,13 +2841,13 @@ func TestReadsReportSkippedLines(t *testing.T) {
 	// summaries. The count describes the store, so a cache hit reports it
 	// again instead of reporting zero. The detail read has no cache, so it
 	// scans the file again and reports its own count twice.
-	again, _, err := s.ListConversations(ConversationListOptions{})
+	again, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, convs, again)
 	againDetail, err := s.ConversationDetail("conv-A")
 	require.NoError(t, err)
 	assert.Equal(t, detail, againDetail)
-	againPoints, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Minute})
+	againPoints, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Minute})
 	require.NoError(t, err)
 	assert.Equal(t, points, againPoints)
 
@@ -2348,14 +2866,14 @@ func TestReadsReportSkippedLines(t *testing.T) {
 func TestReadsShareOneDecodePerFile(t *testing.T) {
 	list := func(t *testing.T, s *Storage) {
 		t.Helper()
-		convs, _, err := s.ListConversations(ConversationListOptions{})
+		convs, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 		require.NoError(t, err)
 		require.Len(t, convs, 1)
 		assert.Equal(t, int64(10), convs[0].InputTokens)
 	}
 	tokens := func(t *testing.T, s *Storage) {
 		t.Helper()
-		points, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+		points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 		require.NoError(t, err)
 		require.Len(t, points, 1)
 		assert.Equal(t, TokenBuckets{FreshInput: 10, Output: 3}, points[0].TokenBuckets)
@@ -2396,7 +2914,7 @@ func TestTokenUsagePointsFollowAppends(t *testing.T) {
 			Usage:     agento11y.TokenUsage{InputTokens: 4, OutputTokens: 1},
 		}, "2026-08-03T10:00:01Z")
 	}
-	before, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+	before, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 	require.NoError(t, err)
 	require.Len(t, before, 1)
 	assert.Equal(t, TokenBuckets{FreshInput: 8, Output: 2}, before[0].TokenBuckets)
@@ -2408,9 +2926,93 @@ func TestTokenUsagePointsFollowAppends(t *testing.T) {
 		Usage:     agento11y.TokenUsage{InputTokens: 13, OutputTokens: 2},
 	}, "2026-08-03T10:30:01Z")
 
-	after, _, err := s.TokenUsagePoints(TokenUsageOptions{Interval: time.Hour})
+	after, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
 	require.NoError(t, err)
 	require.Len(t, after, 1)
 	assert.Equal(t, TokenBuckets{FreshInput: 21, Output: 4}, after[0].TokenBuckets)
 	assert.Equal(t, []string{"conv-A"}, *decoded, "the untouched conversation stays cached")
+}
+
+// seedPagedConversations writes n one-generation conversations named
+// conv-000, conv-001, ... Every tie consecutive conversations share one file
+// modification time, and every matchEvery-th one runs agent "pi" in /repo
+// while the rest run "claude-code" in /other.
+func seedPagedConversations(t *testing.T, s *Storage, base time.Time, n, tie, matchEvery int) {
+	t.Helper()
+	for i := range n {
+		id := "conv-" + strconv.Itoa(1000 + i)[1:]
+		agent, cwd := "claude-code", "/other"
+		if i%matchEvery == 0 {
+			agent, cwd = "pi", "/repo"
+		}
+		at := base.Add(time.Duration(i) * time.Second)
+		writeGen(t, s, id, "g-"+id, agento11y.Generation{
+			AgentName:   agent,
+			Model:       agento11y.ModelRef{Name: "m"},
+			StartedAt:   at,
+			CompletedAt: at,
+			Tags:        map[string]string{"cwd": cwd},
+		}, at.Format(time.RFC3339Nano))
+		setConversationModTime(t, s, id, base.Add(time.Duration(i/tie)*time.Minute))
+	}
+}
+
+func TestListConversationsPage(t *testing.T) {
+	base := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	repo := "/repo"
+	for _, tc := range []struct {
+		name       string
+		sessions   int
+		tie        int
+		matchEvery int
+		opts       ConversationListOptions
+		wantPages  []int
+	}{
+		{name: "empty store", opts: ConversationListOptions{Limit: 200}, wantPages: []int{0}},
+		{name: "one full page", sessions: 200, opts: ConversationListOptions{Limit: 200}, wantPages: []int{200}},
+		{name: "one row past a page", sessions: 201, opts: ConversationListOptions{Limit: 200}, wantPages: []int{200, 1}},
+		{name: "three pages", sessions: 401, opts: ConversationListOptions{Limit: 200}, wantPages: []int{200, 200, 1}},
+		{
+			name: "tied modification times break on id", sessions: 7, tie: 3,
+			opts: ConversationListOptions{Limit: 2}, wantPages: []int{2, 2, 2, 1},
+		},
+		{
+			name: "sparse facet counts only matches", sessions: 30, tie: 2, matchEvery: 7,
+			opts: ConversationListOptions{Limit: 2, Agent: "pi"}, wantPages: []int{2, 2, 1},
+		},
+		{
+			name: "sparse exact workspace and period", sessions: 30, matchEvery: 7,
+			opts: ConversationListOptions{
+				Limit: 2, Exact: true, Workspace: &repo,
+				Since: base.Add(7 * time.Second), Before: base.Add(time.Minute),
+			},
+			wantPages: []int{2, 2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStorage(t)
+			seedPagedConversations(t, s, base, tc.sessions, max(tc.tie, 1), max(tc.matchEvery, 1))
+			unpaged := tc.opts
+			unpaged.Limit = 0
+			want, _, err := s.ListConversations(context.Background(), unpaged)
+			require.NoError(t, err)
+
+			var got []string
+			var sizes []int
+			opts := tc.opts
+			for range len(tc.wantPages) + 1 {
+				page, next, total, err := s.ListConversationsPage(context.Background(), opts)
+				require.NoError(t, err)
+				assert.Equal(t, tc.sessions, total)
+				sizes = append(sizes, len(page))
+				got = append(got, summaryIDs(page)...)
+				if next == nil {
+					break
+				}
+				opts.After = next
+			}
+			assert.Equal(t, tc.wantPages, sizes)
+			assert.Equal(t, summaryIDs(want), got, "pages return every match once, in list order")
+		})
+	}
 }

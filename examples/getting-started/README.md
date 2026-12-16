@@ -26,6 +26,14 @@ Minimal, self-contained examples that make a real LLM call and record the genera
 | TypeScript | `[typescript-hooks/](typescript-hooks/)`   | OpenAI       | Preflight   |
 
 
+### Decision spans (experimental)
+
+
+| Language | Directory                            | LLM provider          |
+| -------- | ------------------------------------ | --------------------- |
+| Go       | `[go-decisions/](go-decisions/)`     | None (simulated)      |
+
+
 ### Multi-agent dependency graph
 
 

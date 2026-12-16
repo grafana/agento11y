@@ -40,7 +40,9 @@ values come from `SampleFromSpan`, which converts an OTLP `tracepb.Span`.
 - link attribute: `link[N]/<attribute>`
 
 Both need the `weaver` binary on `PATH` and report `ErrNotInstalled` when it is
-missing. The repository runs two pinned combinations:
+missing. The policy tests in this module skip without Weaver;
+`test:go:weavertest` pins Weaver 0.28.0. The repository runs two pinned
+combinations:
 
 | Task | GenAI registry commit | Weaver | Signals |
 | --- | --- | --- | --- |
@@ -65,10 +67,22 @@ GenAI registry. It also promotes `undefined_enum_variant` to a violation, so an
 operation name outside the registry fails the check.
 
 `Setup` generates `coverage-model.json` from the pinned registry with the
-pinned Weaver binary. Both runners load that model with the registry's content
-schemas as advice data. The model keeps the three selected tool execution kinds in
-`tool_execution_kinds`, keyed by registry ID, separate from base `spans`.
+pinned Weaver binary. It also writes `weavertest-registry.json`, which sets
+`structured_content` when the manifest `schema_url` starts with
+`https://opentelemetry.io/schemas/semconv-genai` (semantic-conventions-genai
+v0.1.0 and later). Both runners load these files with the registry's content
+schemas as advice data. The model keeps the selected tool execution kinds in
+`tool_execution_kinds`, keyed by registry ID, separate from base `spans`. It
+selects the IDs from before v0.1.0 (`gen_ai.execute_tool.load_skill.internal`)
+and from v0.1.0 (`gen_ai.execute_tool.load_skill`).
 Skill/process attributes do not become requirements for generic tools.
+
+v0.1.0 renamed the span types, for example `gen_ai.inference.client` to
+`gen_ai.client.inference` and `gen_ai.execute_tool.internal` to
+`gen_ai.execute_tool`. The span policy keeps a table of candidate span types for
+each operation and span kind, with the v0.1.0 name first, and uses the first one
+the coverage model holds. Registries from before and after the rename get the
+same attribute and span-kind checks.
 
 Exported tool spans have no execution-kind discriminator. The name policy accepts
 the standard forms without inferring an execution kind from attributes or tool names.
@@ -81,8 +95,19 @@ The policies add what the registry cannot express on its own:
 - `genai_span_validation.rego`: registry-derived attribute and span-kind
   expectations, plus explicit operation classification and span-name rules.
 - `span_validation.rego`: span status and `error.type` invariants.
-- `genai_content_validation.rego`: string-valued captured content against the
-  GenAI registry's JSON schemas.
+- `genai_content_validation.rego`: captured content against the GenAI
+  registry's JSON schemas. When `structured_content` is set, a string-valued
+  content attribute is a `genai_content_not_structured` violation and gets no
+  other content finding.
+
+`SampleFromSpan` encodes an OTLP kvlist value as a JSON object, and an empty
+value inside one as `null`. It accepts a kvlist only in the content attributes
+the policy checks. For any other attribute, and for a kvlist with a repeated
+key, it returns an error. Only `LiveCheck` checks the objects inside structured
+values. Weaver's OTLP receiver, which `Start` uses, drops kvlist values. A
+kvlist attribute reaches the policy as null and gets no finding. An array loses
+its kvlist items, and the policy checks the rest: an array of kvlists passes an
+array schema and fails an object schema.
 
 Weaver's OTLP receiver does not retain original structured log values in its
 report. Tests that need to compare those values must use an in-memory log
@@ -90,6 +115,7 @@ recorder beside the Weaver exporter.
 
 The two GenAI-specific policy files start from
 `open-telemetry/opentelemetry-python-genai` at commit
-`8d11494c5417d13a1007f1546f1f16d5cae558df`. This copy drops that repository's
+`8d11494c5417d13a1007f1546f1f16d5cae558df`. The structured-value content rule
+comes from commit `771329d0048c61b916b8a7fc009dfd3b0771845d`. This copy drops that repository's
 handwritten operation allowlist, because Weaver checks operation values against
 the pinned registry instead.

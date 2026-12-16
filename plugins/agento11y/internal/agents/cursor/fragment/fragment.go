@@ -47,6 +47,14 @@ type AssistantSegment struct {
 	Timestamp string `json:"timestamp,omitempty"`
 }
 
+// ThinkingSegment is one completed thinking block from afterAgentThought, in
+// arrival order. It is stored only in the content modes that keep assistant
+// text.
+type ThinkingSegment struct {
+	Text      string `json:"text"`
+	Timestamp string `json:"timestamp,omitempty"`
+}
+
 // TokenCounts are observed in afterAgentResponse and stop. Stop's counts
 // reflect the full turn (including cache + tool rounds) and overwrite any
 // earlier afterAgentResponse counts.
@@ -66,10 +74,15 @@ type Fragment struct {
 	UserPrompt      string             `json:"userPrompt,omitempty"`
 	TokenUsage      *TokenCounts       `json:"tokenUsage,omitempty"`
 	ThinkingPresent bool               `json:"thinkingPresent,omitempty"`
+	Thinking        []ThinkingSegment  `json:"thinking,omitempty"`
 	StartedAt       string             `json:"startedAt,omitempty"`
 	LastEventAt     string             `json:"lastEventAt,omitempty"`
 	Model           string             `json:"model,omitempty"`
 	Provider        string             `json:"provider,omitempty"`
+	// Pushes is the autotag.KeyPushes value for the branches this turn's
+	// Shell calls pushed. postToolUse works it out as each call ends, because
+	// tool input and output are kept only in full mode.
+	Pushes string `json:"pushes,omitempty"`
 
 	// PendingStop is set by handleStop before it tries to emit. If emission
 	// fails the fragment stays on disk with this set so sessionEnd can replay
@@ -98,6 +111,10 @@ type Session struct {
 	IsBackgroundAgent bool     `json:"isBackgroundAgent,omitempty"`
 	ConversationTitle string   `json:"conversationTitle,omitempty"`
 	StartedAt         string   `json:"startedAt,omitempty"`
+	// OpenGenerationID is the turn beforeSubmitPrompt opened and stop has not
+	// closed yet. Grok Build sends tool hooks with the conversation ID as their
+	// generation_id; see hook.Normalize.
+	OpenGenerationID string `json:"openGenerationId,omitempty"`
 }
 
 // MaxSessionTitleLen caps a conversation title in bytes.

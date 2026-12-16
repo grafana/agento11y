@@ -430,7 +430,9 @@ def test_workflow_export_is_rejected(telemetry):
 
 def test_discarded_generation_ends_its_span_unrecorded(telemetry):
     provider, exporter = telemetry
-    client = new_client(provider)
+    reader = InMemoryMetricReader()
+    meter_provider = MeterProvider(metric_readers=[reader])
+    client = new_client(provider, meter_provider=meter_provider)
     rec = client.start_generation(seed(id="discarded"))
     rec.set_result(Generation(output=[assistant_text_message("never sent")]))
 
@@ -441,7 +443,17 @@ def test_discarded_generation_ends_its_span_unrecorded(telemetry):
     assert rec.err() is None
     (span,) = exporter.get_finished_spans()
     assert span.attributes["agento11y.record"] == "false"
-    assert span.status.status_code is not StatusCode.ERROR
+    assert span.status.status_code == StatusCode.OK
     assert not any(
         key.startswith(("gen_ai.input", "gen_ai.output", "agento11y.generation.")) for key in span.attributes
     )
+    metrics = reader.get_metrics_data()
+    points = [
+        point
+        for resource in (metrics.resource_metrics if metrics else [])
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        for point in metric.data.data_points
+    ]
+    assert points == []
+    meter_provider.shutdown()

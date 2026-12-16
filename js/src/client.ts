@@ -32,6 +32,9 @@ import {
   conversationIdFromContext,
   conversationTitleFromContext,
   userIdFromContext,
+  withAgentName,
+  withAgentVersion,
+  withConversationId,
 } from './context.js';
 import { createDefaultGenerationExporter } from './exporters/default.js';
 import { evaluateHook as evaluateHookImpl } from './hooks.js';
@@ -40,6 +43,8 @@ import type {
   Agento11yLogger,
   Agento11ySdkConfig,
   Agento11ySdkConfigInput,
+  AgentRunRecorder,
+  AgentRunStart,
   ContentCaptureMode,
   ConversationRating,
   ConversationRatingInput,
@@ -101,6 +106,7 @@ import {
 
 const spanAttrGenerationID = 'agento11y.generation.id';
 const spanAttrSDKName = 'agento11y.sdk.name';
+const spanAttrRecord = 'agento11y.record';
 const spanAttrFrameworkRunID = 'agento11y.framework.run_id';
 const spanAttrFrameworkThreadID = 'agento11y.framework.thread_id';
 const spanAttrFrameworkParentRunID = 'agento11y.framework.parent_run_id';
@@ -448,6 +454,60 @@ export class Agento11yClient {
       return recorder;
     }
     return runWithRecorder(recorder, callback);
+  }
+
+  /**
+   * Starts an `invoke_agent` span for one agent run.
+   *
+   * With a callback, the callback runs with the run span active and with the run's agent name,
+   * agent version, and conversation ID in the context, so generations and tool executions it
+   * starts are children of the run and inherit its identity. The span carries no provider,
+   * model, or content: Agent Observability does not store it as a generation, and records the
+   * run's duration as `agento11y_agent_invocation_duration_seconds`. The span sets
+   * `agento11y.record=true`, so Grafana Cloud forwards it to Agent Observability.
+   */
+  startAgentRun(start?: AgentRunStart): AgentRunRecorder;
+  startAgentRun<TResult>(start: AgentRunStart, callback: RecorderCallback<AgentRunRecorder, TResult>): Promise<TResult>;
+  startAgentRun<TResult>(
+    start: AgentRunStart = {},
+    callback?: RecorderCallback<AgentRunRecorder, TResult>,
+  ): AgentRunRecorder | Promise<TResult> {
+    this.assertOpen();
+    const seed = this.resolveAgentRunStart(start);
+    const startedAt = start.startedAt ?? this.internalNow();
+    const span = this.tracer.startSpan(agentRunSpanName(seed.agentName), {
+      kind: SpanKind.INTERNAL,
+      startTime: startedAt,
+      attributes: agentRunSpanAttributes(seed),
+    });
+    setTagSpanAttributes(span, this.config.tags);
+    const recorder = new AgentRunRecorderImpl(this, span);
+    if (callback === undefined) {
+      return recorder;
+    }
+    const { agentName, agentVersion, conversationId } = seed;
+    let run = () => runWithRecorder(recorder, callback);
+    if (notEmpty(conversationId)) {
+      const inner = run;
+      run = () => withConversationId(conversationId, inner);
+    }
+    if (notEmpty(agentVersion)) {
+      const inner = run;
+      run = () => withAgentVersion(agentVersion, inner);
+    }
+    if (notEmpty(agentName)) {
+      const inner = run;
+      run = () => withAgentName(agentName, inner);
+    }
+    return context.with(trace.setSpan(context.active(), span), run);
+  }
+
+  private resolveAgentRunStart(start: AgentRunStart): AgentRunStart {
+    const agentName = firstNonBlank(start.agentName, agentNameFromContext(), this.internalAgentName()) ?? undefined;
+    const agentVersion =
+      firstNonBlank(start.agentVersion, agentVersionFromContext(), this.internalAgentVersion()) ?? undefined;
+    const conversationId = firstNonBlank(start.conversationId, conversationIdFromContext()) ?? undefined;
+    return { agentName, agentVersion, conversationId };
   }
 
   /**
@@ -2123,6 +2183,93 @@ class ToolExecutionRecorderImpl implements ToolExecutionRecorder {
   getError(): Error | undefined {
     return this.localError;
   }
+}
+
+const agentRunOperation = 'invoke_agent';
+// The error message is never recorded: it can carry the user's input or the model's answer.
+const agentRunErrorType = 'agent_run_error';
+// The time, in seconds, a run was paused waiting for a person. Agent Observability leaves it out of the run's
+// active duration.
+const spanAttrAgentRunPausedDuration = 'agento11y.agent_run.paused_duration';
+
+class AgentRunRecorderImpl implements AgentRunRecorder {
+  private ended = false;
+  private callError?: Error;
+  private pausedDurationMs = 0;
+
+  constructor(
+    private readonly client: Agento11yClient,
+    private readonly span: Span,
+  ) {}
+
+  setCallError(error: unknown): void {
+    if (this.ended) {
+      return;
+    }
+    this.callError = asError(error);
+  }
+
+  setPausedDurationMs(durationMs: number): void {
+    if (this.ended) {
+      return;
+    }
+    this.pausedDurationMs = durationMs;
+  }
+
+  end(): void {
+    if (this.ended) {
+      return;
+    }
+    this.ended = true;
+    if (Number.isFinite(this.pausedDurationMs) && this.pausedDurationMs > 0) {
+      this.span.setAttribute(spanAttrAgentRunPausedDuration, this.pausedDurationMs / 1000);
+    }
+    if (this.callError !== undefined) {
+      const category = errorCategoryFromError(this.callError, true);
+      this.span.setAttribute(spanAttrErrorType, agentRunErrorType);
+      this.span.setAttribute(spanAttrErrorCategory, category);
+      this.span.setStatus({ code: SpanStatusCode.ERROR, message: category });
+    } else {
+      this.span.setStatus({ code: SpanStatusCode.OK });
+    }
+    this.span.end(this.client.internalNow());
+  }
+
+  getError(): Error | undefined {
+    return undefined;
+  }
+}
+
+function firstNonBlank(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed !== undefined && trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function agentRunSpanName(agentName: string | undefined): string {
+  return notEmpty(agentName) ? `${agentRunOperation} ${agentName}` : agentRunOperation;
+}
+
+function agentRunSpanAttributes(seed: AgentRunStart): Record<string, string> {
+  const attributes: Record<string, string> = {
+    [spanAttrOperationName]: agentRunOperation,
+    [spanAttrRecord]: 'true',
+    [spanAttrSDKName]: sdkName,
+  };
+  if (notEmpty(seed.agentName)) {
+    attributes[spanAttrAgentName] = seed.agentName;
+  }
+  if (notEmpty(seed.agentVersion)) {
+    attributes[spanAttrAgentVersion] = seed.agentVersion;
+  }
+  if (notEmpty(seed.conversationId)) {
+    attributes[spanAttrConversationID] = seed.conversationId;
+  }
+  return attributes;
 }
 
 class NoopToolExecutionRecorder implements ToolExecutionRecorder {

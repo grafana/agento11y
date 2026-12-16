@@ -235,3 +235,33 @@ func TestDetectCollisions(t *testing.T) {
 		})
 	}
 }
+
+// Grok Build was imported as "cursor" before the rename. Its generation IDs,
+// ledger keys, and ledger paths must stay the ones that name produced, or a
+// re-import after upgrading sends every turn again.
+func TestGrokBuildKeepsCursorKeys(t *testing.T) {
+	ref := SourceRef{
+		Agent:      AgentGrokBuild,
+		SessionID:  "session-1",
+		SourcePath: "/home/u/.cursor/projects/p/agent-transcripts/session-1/session-1.jsonl",
+		TurnIndex:  2,
+	}
+	legacy := ref
+	legacy.Agent = "cursor"
+
+	if ref.GenerationID() != legacy.GenerationID() {
+		t.Errorf("GenerationID = %q, want the cursor-era %q", ref.GenerationID(), legacy.GenerationID())
+	}
+	if ref.Identity() != legacy.Identity() {
+		t.Errorf("Identity = %q, want the cursor-era %q", ref.Identity(), legacy.Identity())
+	}
+	if got, want := ledgerPath(AgentGrokBuild, "local"), ledgerPath("cursor", "local"); got != want {
+		t.Errorf("ledgerPath = %q, want %q", got, want)
+	}
+	if got, want := legacyLedgerPath(AgentGrokBuild), legacyLedgerPath("cursor"); got != want {
+		t.Errorf("legacyLedgerPath = %q, want %q", got, want)
+	}
+	if got := LiveAgentName(AgentGrokBuild); got != "grok-build" {
+		t.Errorf("LiveAgentName = %q, want grok-build", got)
+	}
+}
