@@ -173,7 +173,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	contentMode := envconfig.ResolveContentMode(logger)
 	skipPromptRedaction := !envconfig.ResolveRedactInput(logger)
 
-	hookCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	hookCtx, cancel := context.WithTimeout(ctx, hookExportTimeout)
 	defer cancel()
 	hookCtx = agento11y.WithUserID(hookCtx, userID)
 
@@ -216,13 +216,17 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		observeTools(&st, item.path, item.raw, item.readPos, subFiles)
 	}
 	resolvePendingToolChildren(&st, subFiles)
-	lines, safeOffset := mapper.Coalesce(afterOffset(raw, st.Offset))
-	rawCount := len(afterOffset(raw, st.Offset))
+	unexported := afterOffset(raw, st.Offset)
+	lines, safeOffset, partial := coalesceChunk(unexported, maxTurnsPerHook)
+	rawCount := len(unexported)
 	parentReady := rawCount > 0 && safeOffset > st.Offset
 	switch {
 	case parentReady:
 		logger.Printf("read %d raw lines", rawCount)
 		logger.Printf("coalesced to %d lines, safe offset=%d", len(lines), safeOffset)
+		if partial {
+			logger.Printf("backlog: exporting through offset=%d of %d, the next hook continues", safeOffset, readPos)
+		}
 	case rawCount > 0:
 		logger.Printf("read %d raw lines", rawCount)
 		logger.Printf("no completed assistant turn yet; keeping offset=%d", st.Offset)
@@ -346,12 +350,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		return nil
 	}
 
-	if otelProviders != nil {
-		if err := otelProviders.ForceFlush(); err != nil {
-			logger.Printf("otel flush: %v", err)
-		}
-	}
-
 	if parentReady {
 		st.Offset = safeOffset
 	}
@@ -363,8 +361,17 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		st.Tools.Spawns = nil
 		st.Tools.CompletedChildren = nil
 	}
+	// Save before the OTel flush. The generations are exported, so a slow
+	// trace or metric flush, or the process being killed during it, must not
+	// cost the checkpoint: the next hook would send this chunk again and its
+	// fresh meter would count the chunk's tokens a second time.
 	if err := state.Save(input.SessionID, st); err != nil {
 		logger.Printf("save state: %v", err)
+	}
+	if otelProviders != nil {
+		if err := otelProviders.ForceFlush(); err != nil {
+			logger.Printf("otel flush: %v", err)
+		}
 	}
 	logger.Printf("done: %d generations in %s", len(gens), time.Since(t0))
 	return nil
@@ -463,6 +470,64 @@ func readTranscriptSettled(ctx context.Context, path string, offset int64, stop 
 	}
 	lines, safe := mapper.Coalesce(raw)
 	return lines, safe, len(raw), titles
+}
+
+// hookExportTimeout bounds one Stop or SessionEnd export: reading the
+// transcript, mapping it, and sending the generations. It is a var so tests
+// can shorten it.
+var hookExportTimeout = 10 * time.Second
+
+// maxTurnsPerHook bounds how many assistant turns of the session transcript
+// one hook exports. A session whose offset fell far behind (a long-lived
+// conductor, or an older binary that never saved its checkpoint) can hold
+// thousands of turns. Exporting all of them can overflow the SDK queue or run
+// out the hook's 10 s budget before the export finishes, so the offset never
+// advances and every Stop sends the same backlog again. A bounded chunk
+// finishes, saves its offset, and leaves the rest to the next hook. It is a
+// var so tests can shrink it.
+var maxTurnsPerHook = 200
+
+// coalesceChunk is mapper.Coalesce over at most maxTurns assistant turns of
+// raw. The cut falls just before an assistant line that starts a new request,
+// so every fragment and tool_result of the last kept turn is inside the chunk
+// and Coalesce picks the safe offset as it does for a whole read. If the chunk
+// holds no complete turn (a tool_result far behind its call), it doubles until
+// one completes or the chunk is all of raw. partial reports that turns after
+// the returned offset were left for a later hook.
+func coalesceChunk(raw []transcript.Line, maxTurns int) (lines []transcript.Line, safeOffset int64, partial bool) {
+	for n := max(maxTurns, 1); ; n *= 2 {
+		cut := turnChunkEnd(raw, n)
+		if cut == len(raw) {
+			lines, safeOffset = mapper.Coalesce(raw)
+			return lines, safeOffset, false
+		}
+		if lines, safeOffset = mapper.Coalesce(raw[:cut]); safeOffset > 0 {
+			return lines, safeOffset, true
+		}
+	}
+}
+
+// turnChunkEnd returns the index of the assistant line that starts turn
+// maxTurns+1 of raw, or len(raw) when raw has no more turns than that. Lines
+// sharing a request ID count as one turn.
+func turnChunkEnd(raw []transcript.Line, maxTurns int) int {
+	var (
+		turns   int
+		request string
+	)
+	for i, line := range raw {
+		if line.Type != "assistant" {
+			continue
+		}
+		if line.RequestID == "" || line.RequestID != request {
+			turns++
+			if turns > maxTurns {
+				return i
+			}
+		}
+		request = line.RequestID
+	}
+	return len(raw)
 }
 
 // A test seam for transient I/O faults. Each accepted batch feeds both consumers.
