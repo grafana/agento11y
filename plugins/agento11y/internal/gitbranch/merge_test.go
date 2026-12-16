@@ -324,6 +324,51 @@ func TestStatusAtDeletedBranch(t *testing.T) {
 	}
 }
 
+func TestStatusAtBranchWithoutOwnCommits(t *testing.T) {
+	dir := initRepo(t)
+	// Pushed right after `git checkout -b`, so the recorded head is the
+	// default branch's commit. The branch was then deleted without a merge.
+	early := gitOut(t, dir, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(dir, "later"), []byte("later\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, dir, "add", "later")
+	gitRun(t, dir, "commit", "-m", "later on main")
+	tip := gitOut(t, dir, "rev-parse", "HEAD")
+
+	got := InspectMerges(dir)
+	for name, head := range map[string]string{"older default commit": early, "default tip": tip} {
+		if s := got.StatusAt("abandoned", head); s != MergeClosed {
+			t.Errorf("%s: StatusAt = %q, want %q", name, s, MergeClosed)
+		}
+	}
+}
+
+func TestStatusAtCommitCapStaysClosed(t *testing.T) {
+	dir := initRepo(t)
+	got := InspectMerges(dir)
+	got.LimitCommitChecks(time.Now().Add(-time.Second))
+	if s := got.StatusAt("gone", gitOut(t, dir, "rev-parse", "HEAD")); s != MergeClosed {
+		t.Fatalf("capped status = %q, want %q", s, MergeClosed)
+	}
+}
+
+func TestGitAnswered(t *testing.T) {
+	requireGit(t)
+	dir := initRepo(t)
+	_, err := gitOutput(dir, "rev-parse", "--verify", "--quiet", "deadbee^{commit}")
+	if !gitAnswered(err) {
+		t.Fatalf("missing commit: gitAnswered(%v) = false, want true", err)
+	}
+	_, err = gitOutputBy(time.Now().Add(-time.Second), dir, "rev-parse", "HEAD")
+	if err == nil || gitAnswered(err) {
+		t.Fatalf("past deadline: err = %v, want an unanswered error", err)
+	}
+	if gitAnswered(nil) {
+		t.Fatal("gitAnswered(nil) = true")
+	}
+}
+
 func TestStatusAtPastCommitBudgetStaysClosed(t *testing.T) {
 	r := &RepoMerges{
 		Default:     "main",

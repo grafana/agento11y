@@ -3,6 +3,7 @@ package gitbranch
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -54,8 +55,16 @@ type RepoMerges struct {
 	patchSince time.Time
 	patchUntil time.Time
 	workUntil  time.Time
-	// commitUntil is commitLanded's deadline, set by its first call.
+	// commitUntil is commitLanded's deadline, set by its first call, and
+	// commitCap is the caller's limit on it (see LimitCommitChecks).
 	commitUntil time.Time
+	commitCap   time.Time
+}
+
+// LimitCommitChecks makes StatusAt's commit checks stop by deadline, if that
+// comes before their own commitWorkBudget.
+func (r *RepoMerges) LimitCommitChecks(deadline time.Time) {
+	r.commitCap = deadline
 }
 
 // InspectMerges reads merge ancestry for workspace. Missing git, a missing
@@ -153,7 +162,14 @@ func (r *RepoMerges) StatusAt(branch, head string) string {
 // commitLanded reports whether commit is on the default branch. A commit git
 // cannot find, from a clone other than this workspace or one gc removed, or an
 // abbreviation that names several, is not landed: that is the closed branch
-// Status reported.
+// Status reported. Every git call stops at commitUntil, and one that git did
+// not answer, because it ran out of time or failed to start, leaves the
+// result unknown.
+//
+// A commit on the default branch's own first-parent history did not land
+// with the branch: the branch was pushed before it had commits of its own.
+// That reads as closed, and so does a branch fast-forwarded into the default
+// branch, which pull request merges on GitHub never do.
 func (r *RepoMerges) commitLanded(head string) (landed bool, known bool) {
 	key := "\x00" + head
 	if v, ok := r.landed[key]; ok {
@@ -161,34 +177,70 @@ func (r *RepoMerges) commitLanded(head string) (landed bool, known bool) {
 	}
 	if r.commitUntil.IsZero() {
 		r.commitUntil = time.Now().Add(commitWorkBudget)
-	}
-	if past(r.commitUntil) {
-		return false, false
+		if !r.commitCap.IsZero() && r.commitCap.Before(r.commitUntil) {
+			r.commitUntil = r.commitCap
+		}
 	}
 	if r.landed == nil {
 		r.landed = map[string]bool{}
 	}
-	out, err := gitOutput(r.workspace, "rev-parse", "--verify", "--quiet", head+"^{commit}")
+	settle := func(v bool) (bool, bool) {
+		r.landed[key] = v
+		return v, true
+	}
+	out, err := gitOutputBy(r.commitUntil, r.workspace, "rev-parse", "--verify", "--quiet", head+"^{commit}")
 	commit := strings.TrimSpace(out)
-	if err != nil || commit == "" {
-		r.landed[key] = false
-		return false, true
+	switch {
+	case gitAnswered(err) || (err == nil && commit == ""):
+		return settle(false)
+	case err != nil:
+		return false, false
 	}
-	base, err := gitOutput(r.workspace, "merge-base", r.mergedInto, commit)
-	if err != nil {
-		r.landed[key] = false
-		return false, true
+	base, err := gitOutputBy(r.commitUntil, r.workspace, "merge-base", r.mergedInto, commit)
+	switch {
+	case gitAnswered(err):
+		return settle(false)
+	case err != nil:
+		return false, false
 	}
-	if strings.TrimSpace(base) == commit || r.cherryLanded(commit) {
-		r.landed[key] = true
-		return true, true
+	if strings.TrimSpace(base) == commit {
+		own, ok := r.firstParentOfDefault(commit)
+		if !ok {
+			return false, false
+		}
+		return settle(!own)
+	}
+	if r.cherryLanded(commit, r.commitUntil) {
+		return settle(true)
 	}
 	ok, done := r.squashPatchLanded(commit, r.commitUntil)
 	if !done {
 		return false, false
 	}
-	r.landed[key] = ok
-	return ok, true
+	return settle(ok)
+}
+
+// firstParentOfDefault reports whether commit, an ancestor of the default
+// branch, lies on its first-parent history rather than arriving through a
+// merge. Walking the default branch's first parents back toward commit, the
+// oldest step that descends from commit has commit as its first parent only
+// in the first case.
+func (r *RepoMerges) firstParentOfDefault(commit string) (onHistory bool, ok bool) {
+	out, err := gitOutputBy(r.commitUntil, r.workspace,
+		"rev-list", "--first-parent", "--ancestry-path", "--reverse", commit+".."+r.mergedInto)
+	if err != nil {
+		return false, false
+	}
+	oldest, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	if oldest == "" {
+		// commit is the default branch's tip.
+		return true, true
+	}
+	parent, err := gitOutputBy(r.commitUntil, r.workspace, "rev-parse", "--verify", "--quiet", oldest+"^1")
+	if err != nil {
+		return false, false
+	}
+	return strings.TrimSpace(parent) == commit, true
 }
 
 // equivalentOnDefault reports whether branch has already landed on the default
@@ -213,7 +265,7 @@ func (r *RepoMerges) equivalentOnDefault(branch string) (landed bool, known bool
 	if _, ok := r.refs[branch]; !ok {
 		ref = "origin/" + branch
 	}
-	if r.cherryLanded(ref) {
+	if r.cherryLanded(ref, r.workUntil) {
 		r.landed[branch] = true
 		return true, true
 	}
@@ -225,8 +277,8 @@ func (r *RepoMerges) equivalentOnDefault(branch string) (landed bool, known bool
 	return ok, true
 }
 
-func (r *RepoMerges) cherryLanded(ref string) bool {
-	out, err := gitOutput(r.workspace, "cherry", r.mergedInto, ref)
+func (r *RepoMerges) cherryLanded(ref string, deadline time.Time) bool {
+	out, err := gitOutputBy(deadline, r.workspace, "cherry", r.mergedInto, ref)
 	if err != nil {
 		return false
 	}
@@ -248,14 +300,14 @@ func (r *RepoMerges) squashPatchLanded(ref string, deadline time.Time) (landed b
 	if past(deadline) {
 		return false, false
 	}
-	ids, err := gitPatchIDs(r.workspace, "diff", r.mergedInto+"..."+ref)
+	ids, err := gitPatchIDsBy(deadline, r.workspace, "diff", r.mergedInto+"..."+ref)
 	if err != nil || len(ids) != 1 {
 		return false, err == nil
 	}
 	if past(deadline) {
 		return false, false
 	}
-	tipRaw, err := gitOutput(r.workspace, "log", "-1", "--format=%ct", ref)
+	tipRaw, err := gitOutputBy(deadline, r.workspace, "log", "-1", "--format=%ct", ref)
 	if err != nil {
 		return false, true
 	}
@@ -289,7 +341,7 @@ func (r *RepoMerges) loadMainPatchIDs(since, until, deadline time.Time) bool {
 	if !r.patchUntil.IsZero() && until.Before(r.patchUntil) {
 		until = r.patchUntil
 	}
-	ids, err := gitPatchIDs(r.workspace,
+	ids, err := gitPatchIDsBy(deadline, r.workspace,
 		"log", "--first-parent", "-p", "--reverse", "-n", squashLogLimit,
 		"--since="+since.Format(time.RFC3339),
 		"--until="+until.Format(time.RFC3339),
@@ -383,8 +435,10 @@ func refShortNames(workspace string, mergedOnly bool, mergedInto string) (map[st
 	return names, nil
 }
 
-func gitPatchIDs(workspace string, gitArgs ...string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+// gitPatchIDsBy pipes a git command into `git patch-id --stable`, within 4s
+// or by deadline when that is sooner.
+func gitPatchIDsBy(deadline time.Time, workspace string, gitArgs ...string) ([]string, error) {
+	ctx, cancel := gitContext(deadline, 4*time.Second)
 	defer cancel()
 	gitCmd := exec.CommandContext(ctx, "git", append([]string{"-C", workspace}, gitArgs...)...)
 	gitCmd.Env = append(gitCmd.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
@@ -424,7 +478,12 @@ func gitPatchIDs(workspace string, gitArgs ...string) ([]string, error) {
 }
 
 func gitOutput(workspace string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+	return gitOutputBy(time.Time{}, workspace, args...)
+}
+
+// gitOutputBy runs git within gitTimeout, or by deadline when that is sooner.
+func gitOutputBy(deadline time.Time, workspace string, args ...string) (string, error) {
+	ctx, cancel := gitContext(deadline, gitTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", workspace}, args...)...)
 	cmd.Env = append(cmd.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
@@ -433,4 +492,22 @@ func gitOutput(workspace string, args ...string) (string, error) {
 	cmd.Stderr = nil
 	err := cmd.Run()
 	return stdout.String(), err
+}
+
+// gitContext times one git call out after limit, or at deadline when that is
+// sooner. A deadline already past cancels the call before it starts.
+func gitContext(deadline time.Time, limit time.Duration) (context.Context, context.CancelFunc) {
+	end := time.Now().Add(limit)
+	if !deadline.IsZero() && deadline.Before(end) {
+		end = deadline
+	}
+	return context.WithDeadline(context.Background(), end)
+}
+
+// gitAnswered reports whether err is git's own failing exit status, such as a
+// commit it could not find, rather than a call that timed out, was killed, or
+// never started.
+func gitAnswered(err error) bool {
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	return ok && exitErr.ExitCode() > 0
 }
