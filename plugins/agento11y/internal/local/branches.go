@@ -107,8 +107,12 @@ func aggregateBranches(rows []ConversationSummary, repos workspaceRepos) []Branc
 				branch.LastActivity = row.LastActivity
 			}
 			// The row's head is its latest push across sessions, not the push
-			// of its most recently active session.
-			if target.head != "" && (branch.Head == "" || !target.headAt.Before(headAt[key])) {
+			// of its most recently active session. A latest push recorded
+			// without a commit leaves the head empty: an earlier commit could
+			// be the branch point, and merge status then reads the branch by
+			// name. A session that joined the row pushed nothing, so its zero
+			// time never wins.
+			if !target.headAt.IsZero() && !target.headAt.Before(headAt[key]) {
 				branch.Head = target.head
 				headAt[key] = target.headAt
 			}
@@ -198,8 +202,8 @@ func (f branchRowFilter) matches(sum ConversationSummary) bool {
 
 // branchRows builds the branch row filter for opts. With a Branch, it first
 // collects the pushes of every session the request would count without it:
-// the same workspace, period and facets. A Repo without a Branch, or an empty
-// one, which no pushed row has, names no pushed row.
+// the same workspace, period, facets and tool or skill match. A Repo without
+// a Branch, or an empty one, which no pushed row has, names no pushed row.
 func (s *Storage) branchRows(ctx context.Context, opts ConversationListOptions, repos workspaceRepos) (branchRowFilter, error) {
 	f := branchRowFilter{branch: opts.Branch, pushed: pushedBranches{}, repos: repos}
 	if opts.Branch == nil {
@@ -208,12 +212,22 @@ func (s *Storage) branchRows(ctx context.Context, opts ConversationListOptions, 
 	if opts.Repo != nil {
 		f.repo = *opts.Repo
 	}
+	executions := opts.Tool != nil || opts.Skill != nil
+	var toolMatches map[string]toolMatch
+	if executions {
+		var err error
+		if toolMatches, err = s.conversationExecutionMatches(ctx, opts); err != nil {
+			return f, err
+		}
+	}
 	files, err := s.conversationFiles()
 	if err != nil {
 		return f, err
 	}
 	for _, file := range files {
-		if !opts.Since.IsZero() && file.modTime.Before(opts.Since) {
+		// As in ConversationMetrics, a tool sidecar can be newer than its
+		// conversation file, so a tool or skill scope reads every file.
+		if !opts.Since.IsZero() && !executions && file.modTime.Before(opts.Since) {
 			break
 		}
 		if err := ctx.Err(); err != nil {
@@ -223,7 +237,18 @@ func (s *Storage) branchRows(ctx context.Context, opts ConversationListOptions, 
 		if err != nil {
 			return f, err
 		}
-		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !opts.facetsMatch(entry, nil) {
+		if !entry.ok || !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
+			continue
+		}
+		var match *toolMatch
+		if executions {
+			m, ok := toolMatches[file.id]
+			if !ok {
+				continue
+			}
+			match = &m
+		}
+		if !opts.facetsMatch(entry, match) {
 			continue
 		}
 		f.pushed.add(withPeriodPushes(entry, opts.Since, opts.Before))

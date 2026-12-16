@@ -508,12 +508,13 @@ func (s *Storage) conversationObservationMatches(ctx context.Context, since, bef
 // out-of-period usage.
 func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummary {
 	return ConversationSummary{
-		ID:                  entry.summary.ID,
-		Title:               entry.summary.Title,
-		Workspace:           entry.summary.Workspace,
-		Branch:              entry.summary.Branch,
+		ID:        entry.summary.ID,
+		Title:     entry.summary.Title,
+		Workspace: entry.summary.Workspace,
+		Branch:    entry.summary.Branch,
+		// No generation is in the period, so neither is a push: branch rows
+		// follow only the pushes of the period, as withPeriodPushes does.
 		repo:                entry.summary.repo,
-		pushes:              entry.summary.pushes,
 		Status:              "ok",
 		StartedAt:           match.first,
 		LastActivity:        match.last,

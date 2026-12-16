@@ -432,7 +432,9 @@ type pushTouch struct {
 // into refs. A repo and branch keep their first position and take the commit
 // of their latest push, because that is the commit its pull request shows.
 // Records need not be in time order, since imports keep the source order. A
-// push recorded without a commit keeps the commit another push confirmed.
+// latest push recorded without a commit, from a background push or push
+// output that named none, clears the commit: an earlier one can be the branch
+// point rather than what the pull request merged.
 func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
 	for v := range strings.FieldsSeq(value) {
 		ref, ok := gitbranch.ParseRef(v)
@@ -445,7 +447,7 @@ func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
 		switch {
 		case i < 0:
 			refs = append(refs, sessionPush{Ref: ref, At: at})
-		case ref.SHA != "" && (refs[i].SHA == "" || !at.Before(refs[i].At)):
+		case !at.Before(refs[i].At):
 			refs[i].SHA, refs[i].At = ref.SHA, at
 		}
 	}

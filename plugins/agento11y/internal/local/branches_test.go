@@ -195,9 +195,12 @@ func TestAddPushes(t *testing.T) {
 		push("o/b", "feat", sha2, t2),
 	}, refs)
 
-	assert.Equal(t, []sessionPush{push("o/a", "feat", sha1, t1)},
+	assert.Equal(t, []sessionPush{push("o/a", "feat", "", t2)},
 		addPushes(addPushes(nil, "o/a:feat@"+sha1, t1), "o/a:feat@", t2),
-		"a push without a commit keeps the one another push confirmed")
+		"a later push without a commit clears the earlier one, which can be the branch point")
+	assert.Equal(t, []sessionPush{push("o/a", "feat", sha1, t2)},
+		addPushes(addPushes(nil, "o/a:feat@"+sha1, t2), "o/a:feat@", t1),
+		"an earlier push without a commit, read later, keeps the newer commit")
 	assert.Equal(t, []sessionPush{push("o/a", "feat", sha2, t2)},
 		addPushes(addPushes(nil, "o/a:feat@"+sha2, t2), "o/a:feat@"+sha1, t1),
 		"an earlier push read later does not replace the latest commit")
@@ -223,6 +226,70 @@ func TestAggregateBranchesHeadIsTheLatestPush(t *testing.T) {
 
 // TestBranchRowFilterMatchesAggregateRows opens every row aggregateBranches
 // makes and checks that its drill-down selects exactly the sessions it counts.
+func TestAggregateBranchesLatestPushWithoutCommitClearsHead(t *testing.T) {
+	pushedAt := mustParse(t, "2026-12-01T10:00:00Z")
+	got := aggregateBranches([]ConversationSummary{
+		// Pushed the branch point right after creating the branch.
+		{Branch: "main", pushes: []sessionPush{
+			{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat", SHA: strings.Repeat("1", 40)}, At: pushedAt},
+		}},
+		// Pushed the work later, in the background, so no commit is known.
+		{Branch: "main", pushes: []sessionPush{
+			{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat"}, At: pushedAt.Add(time.Hour)},
+		}},
+		// Joined the row without pushing.
+		{Branch: "feat", repo: "acme/app"},
+	}, nil)
+	require.Len(t, got, 1)
+	assert.Equal(t, 3, got[0].Sessions)
+	assert.Empty(t, got[0].Head, "the branch point is not what the pull request merged")
+}
+
+func TestToolCallOnlySummaryHasNoPushes(t *testing.T) {
+	entry := &fileSummary{summary: ConversationSummary{
+		Branch: "main",
+		pushes: []sessionPush{{Ref: gitbranch.Ref{Repo: "acme/app", Branch: "feat"}}},
+	}}
+	assert.Empty(t, toolCallOnlySummary(entry, toolMatch{}).pushes,
+		"a session with no generation in the period made no push in it")
+}
+
+// TestBranchDrilldownFollowsTheToolScope keeps a push from a session the tool
+// filter leaves out from moving another session to a pushed row.
+func TestBranchDrilldownFollowsTheToolScope(t *testing.T) {
+	s := newStorage(t)
+	at := mustParse(t, "2026-08-21T10:00:00Z")
+	writeGen(t, s, "bash-user", "g1", agento11y.Generation{
+		AgentName: "claude-code", StartedAt: at, Usage: agento11y.TokenUsage{InputTokens: 10},
+		Tags: map[string]string{"cwd": "/src/app", "git.branch": "feat", "repo": "acme/app"},
+		Output: []agento11y.Message{{Role: agento11y.RoleAssistant, Parts: []agento11y.Part{{
+			Kind: agento11y.PartKindToolCall, ToolCall: &agento11y.ToolCall{ID: "c1", Name: "Bash"},
+		}}}},
+	}, at.Format(time.RFC3339Nano))
+	writeGen(t, s, "pusher", "g2", agento11y.Generation{
+		AgentName: "claude-code", StartedAt: at.Add(time.Minute), Usage: agento11y.TokenUsage{InputTokens: 20},
+		Tags: map[string]string{"cwd": "/src/app", "git.branch": "main", "git.pushes": "acme/app:feat@"},
+	}, at.Add(time.Minute).Format(time.RFC3339Nano))
+
+	bash, branch, workspace := "Bash", "feat", "/src/app"
+	scope := ConversationListOptions{Since: at.Add(-time.Hour), Before: at.Add(time.Hour), Tool: &bash, Exact: true}
+	_, _, aggregate, err := s.ConversationMetrics(context.Background(), scope)
+	require.NoError(t, err)
+	require.Len(t, aggregate.BranchRows, 1)
+	assert.Empty(t, aggregate.BranchRows[0].Repo, "only the Bash session is counted, and it pushed nothing")
+	assert.Equal(t, workspace, aggregate.BranchRows[0].Workspace)
+
+	drill := scope
+	drill.Branch, drill.Workspace = &branch, &workspace
+	rows, matched, _, err := s.ConversationMetrics(context.Background(), drill)
+	require.NoError(t, err)
+	assert.Equal(t, 1, matched)
+	assert.Equal(t, []string{"bash-user"}, summaryIDs(rows))
+	listed, _, err := s.ListConversations(context.Background(), drill)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"bash-user"}, summaryIDs(listed))
+}
+
 func TestBranchRowFilterMatchesAggregateRows(t *testing.T) {
 	app := fakeCheckout(t, "acme/app")
 	deploy := fakeCheckout(t, "acme/deploy")
