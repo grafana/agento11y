@@ -216,28 +216,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		observeTools(&st, item.path, item.raw, item.readPos, subFiles)
 	}
 	resolvePendingToolChildren(&st, subFiles)
-	unexported := afterOffset(raw, st.Offset)
-	lines, safeOffset, partial := coalesceChunk(unexported, maxTurnsPerHook)
-	rawCount := len(unexported)
-	parentReady := rawCount > 0 && safeOffset > st.Offset
-	switch {
-	case parentReady:
-		logger.Printf("read %d raw lines", rawCount)
-		logger.Printf("coalesced to %d lines, safe offset=%d", len(lines), safeOffset)
-		if partial {
-			logger.Printf("backlog: exporting through offset=%d of %d, the next hook continues", safeOffset, readPos)
-		}
-	case rawCount > 0:
-		logger.Printf("read %d raw lines", rawCount)
-		logger.Printf("no completed assistant turn yet; keeping offset=%d", st.Offset)
-		lines = nil
-	default:
-		// Parent already exported; background and nested subagent files may
-		// still have new turns (or SessionEnd still has a trailing turn).
-		logger.Printf("no new parent turns; checking subagent transcripts")
-		lines = nil
-	}
-
 	var r *redact.Redactor
 	if contentMode != agento11y.ContentCaptureModeMetadataOnly {
 		r = redact.New()
@@ -253,29 +231,12 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		SkipPromptRedaction: skipPromptRedaction,
 		TitleDropped:        contentMode == agento11y.ContentCaptureModeMetadataOnly,
 		ContentCapture:      contentMode,
-		GenerationSources:   map[int]transcript.Line{},
 	}
 	if autotag.PushesEnabled(nil, logger) {
 		// The Stop hook runs at the end of the turn, right after the turn's
 		// pushes, so the checkouts still show them.
 		opts.PushedRefs = gitbranch.PushedRefsOrOutput
 	}
-
-	var parentGens []agento11y.Generation
-	if parentReady {
-		lines = subagent.DropCoveredSidechain(lines, subFiles, input.TranscriptPath)
-		opts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(subFiles))
-		parentGens, _ = mapper.Process(lines, &st, opts, r)
-	}
-	parents := associateTools(&st, input.TranscriptPath, opts.GenerationSources, parentGens)
-	rememberToolChildren(&st, resolvedAgentName)
-	subGens, subParents := liveSubagentGens(input, raw, lines, parentGens, subFiles, reads, &st, opts, r, logger)
-	parents = append(parents, subParents...)
-	gens := make([]agento11y.Generation, 0, len(parentGens)+len(subGens))
-	gens = append(gens, parentGens...)
-	gens = append(gens, subGens...)
-
-	logger.Printf("produced %d generations", len(gens))
 
 	cfg := agento11y.Config{
 		GenerationExport: exportConfig(endpoint, tenantID, authToken),
@@ -320,60 +281,119 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		rememberRecordedMetrics(input.SessionID, clients.keys(otelProviders.MetricsDeliveredAt()), logger)
 	}
 	t0 := time.Now()
+	sessionEnd := strings.TrimSpace(input.HookEventName) == "SessionEnd"
+	var exported int
 
-	for i, gen := range gens {
-		var parentContext trace.SpanContext
-		recordClient, recorded := clients.forRecord(generationRecordKey(gen.ID))
-		err := emit.Record(hookCtx, recordClient, generationStart(gen), gen, nil, func(genCtx context.Context) {
-			parentContext = trace.SpanContextFromContext(genCtx)
-		})
-		// The recorder records metrics when it ends, even when it then fails.
-		recorded()
-		if err != nil {
-			logger.Printf("enqueue: %v", err)
-			if protocol == agento11y.GenerationExportProtocolOTel {
-				emitPendingTools(hookCtx, clients, &st, contentMode, r)
-				exportFailed()
-				return nil
-			}
-			continue
+	// Export the unexported transcript one chunk at a time, saving the offset
+	// after each, until it is done or half the hook's budget is spent. A long
+	// prompt fits in one hook; a backlog too big for one continues on the next.
+	for {
+		unexported := afterOffset(raw, st.Offset)
+		lines, safeOffset, partial := coalesceChunk(unexported, maxTurnsPerHook)
+		rawCount := len(unexported)
+		parentReady := rawCount > 0 && safeOffset > st.Offset
+		switch {
+		case parentReady:
+			logger.Printf("read %d raw lines", rawCount)
+			logger.Printf("coalesced to %d lines, safe offset=%d", len(lines), safeOffset)
+		case rawCount > 0:
+			logger.Printf("read %d raw lines", rawCount)
+			logger.Printf("no completed assistant turn yet; keeping offset=%d", st.Offset)
+			lines = nil
+		default:
+			// Parent already exported; background and nested subagent files may
+			// still have new turns (or SessionEnd still has a trailing turn).
+			logger.Printf("no new parent turns; checking subagent transcripts")
+			lines = nil
 		}
-		// Record invokes the callback before validation. Failed records must not
-		// make their pending tools ready, even if a span context was captured.
-		captureToolParent(parents[i], parentContext)
-	}
-	emitPendingTools(hookCtx, clients, &st, contentMode, r)
 
-	if err := clients.flush(hookCtx); err != nil {
-		logger.Printf("flush: %v", err)
-		exportFailed()
-		return nil
-	}
+		chunkOpts := opts
+		chunkOpts.GenerationSources = map[int]transcript.Line{}
+		var parentGens []agento11y.Generation
+		if parentReady {
+			lines = subagent.DropCoveredSidechain(lines, subFiles, input.TranscriptPath)
+			chunkOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(subFiles))
+			parentGens, _ = mapper.Process(lines, &st, chunkOpts, r)
+		}
+		parents := associateTools(&st, input.TranscriptPath, chunkOpts.GenerationSources, parentGens)
+		rememberToolChildren(&st, resolvedAgentName)
+		chunkReads := reads
+		if partial {
+			// A subagent whose spawning turn is still in a later chunk has no
+			// parent generation to link to yet, and the first write wins.
+			chunkReads = spawnedSubagentReads(reads, &st)
+		}
+		subGens, subParents := liveSubagentGens(input, raw, lines, parentGens, subFiles, chunkReads, &st, chunkOpts, r, logger)
+		parents = append(parents, subParents...)
+		gens := make([]agento11y.Generation, 0, len(parentGens)+len(subGens))
+		gens = append(gens, parentGens...)
+		gens = append(gens, subGens...)
 
-	if parentReady {
-		st.Offset = safeOffset
-	}
-	// Every record sent again this time is now exported.
-	st.MetricsRecorded = nil
-	pruneToolSpawns(&st, input.TranscriptPath)
-	if strings.TrimSpace(input.HookEventName) == "SessionEnd" {
-		st.Tools.Pending = nil
-		st.Tools.Spawns = nil
-		st.Tools.CompletedChildren = nil
-	}
-	// Save before the OTel flush. The generations are exported, so a slow
-	// trace or metric flush, or the process being killed during it, must not
-	// cost the checkpoint: the next hook would send this chunk again and its
-	// fresh meter would count the chunk's tokens a second time.
-	if err := state.Save(input.SessionID, st); err != nil {
-		logger.Printf("save state: %v", err)
+		logger.Printf("produced %d generations", len(gens))
+
+		for i, gen := range gens {
+			var parentContext trace.SpanContext
+			recordClient, recorded := clients.forRecord(generationRecordKey(gen.ID))
+			err := emit.Record(hookCtx, recordClient, generationStart(gen), gen, nil, func(genCtx context.Context) {
+				parentContext = trace.SpanContextFromContext(genCtx)
+			})
+			// The recorder records metrics when it ends, even when it then fails.
+			recorded()
+			if err != nil {
+				logger.Printf("enqueue: %v", err)
+				if protocol == agento11y.GenerationExportProtocolOTel {
+					emitPendingTools(hookCtx, clients, &st, contentMode, r)
+					exportFailed()
+					return nil
+				}
+				continue
+			}
+			// Record invokes the callback before validation. Failed records must not
+			// make their pending tools ready, even if a span context was captured.
+			captureToolParent(parents[i], parentContext)
+		}
+		emitPendingTools(hookCtx, clients, &st, contentMode, r)
+
+		if err := clients.flush(hookCtx); err != nil {
+			logger.Printf("flush: %v", err)
+			exportFailed()
+			return nil
+		}
+		exported += len(gens)
+
+		more := partial && nextChunkAllowed(hookCtx)
+		if parentReady {
+			st.Offset = safeOffset
+		}
+		// Every record sent again this time is now exported.
+		st.MetricsRecorded = nil
+		pruneToolSpawns(&st, input.TranscriptPath)
+		if sessionEnd && !more {
+			st.Tools.Pending = nil
+			st.Tools.Spawns = nil
+			st.Tools.CompletedChildren = nil
+		}
+		// Save before the OTel flush, and after every chunk. The generations
+		// are exported, so a slow trace or metric flush, the process being
+		// killed, or a later chunk failing must not cost the checkpoint: the
+		// next hook would send this chunk again and its fresh meter would
+		// count the chunk's tokens a second time.
+		if err := state.Save(input.SessionID, st); err != nil {
+			logger.Printf("save state: %v", err)
+		}
+		if !more {
+			if partial {
+				logger.Printf("backlog: exported through offset=%d of %d, the next hook continues", st.Offset, readPos)
+			}
+			break
+		}
 	}
 	if otelProviders != nil {
 		if err := otelProviders.ForceFlush(); err != nil {
 			logger.Printf("otel flush: %v", err)
 		}
 	}
-	logger.Printf("done: %d generations in %s", len(gens), time.Since(t0))
+	logger.Printf("done: %d generations in %s", exported, time.Since(t0))
 	return nil
 }
 
@@ -478,14 +498,22 @@ func readTranscriptSettled(ctx context.Context, path string, offset int64, stop 
 var hookExportTimeout = 10 * time.Second
 
 // maxTurnsPerHook bounds how many assistant turns of the session transcript
-// one hook exports. A session whose offset fell far behind (one that runs for
+// one chunk exports. A session whose offset fell far behind (one that runs for
 // weeks, or an older binary that never saved its checkpoint) can hold
-// thousands of turns. Exporting all of them can overflow the SDK queue or run
-// out the hook's 10 s budget before the export finishes, so the offset never
-// advances and every Stop sends the same backlog again. A bounded chunk
-// finishes, saves its offset, and leaves the rest to the next hook. It is a
-// var so tests can shrink it.
+// thousands of turns. Exporting all of them at once can overflow the SDK queue
+// or run out the hook's 10 s budget before the export finishes, so the offset
+// never advances and every Stop sends the same backlog again. The hook exports
+// bounded chunks and saves the offset after each, so a chunk that finishes is
+// never sent again. It is a var so tests can shrink it.
 var maxTurnsPerHook = 200
+
+// nextChunkAllowed reports whether the hook starts another chunk: only while
+// at least half its budget is left, so the chunk can finish and save before
+// the deadline. It is a var so tests can export one chunk per hook.
+var nextChunkAllowed = func(hookCtx context.Context) bool {
+	deadline, ok := hookCtx.Deadline()
+	return !ok || time.Until(deadline) > hookExportTimeout/2
+}
 
 // coalesceChunk is mapper.Coalesce over at most maxTurns assistant turns of
 // raw. The cut falls just before an assistant line that starts a new request,

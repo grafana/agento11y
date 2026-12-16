@@ -1,9 +1,11 @@
 package claudecode
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -73,8 +75,25 @@ func exportedIDs(exports [][]exportedGeneration) []string {
 	return ids
 }
 
+// oneChunkPerHook makes every hook stop after one chunk, as a hook short of
+// time does, so a test can check what a later hook picks up.
+func oneChunkPerHook(t *testing.T) {
+	t.Helper()
+	old := nextChunkAllowed
+	nextChunkAllowed = func(context.Context) bool { return false }
+	t.Cleanup(func() { nextChunkAllowed = old })
+}
+
+func setMaxTurnsPerHook(t *testing.T, n int) {
+	t.Helper()
+	old := maxTurnsPerHook
+	maxTurnsPerHook = n
+	t.Cleanup(func() { maxTurnsPerHook = old })
+}
+
 // A chunked export maps the transcript into the same generations as one read
-// of the whole backlog, each sent once.
+// of the whole backlog, each sent once, whether the chunks share one hook or
+// each get their own.
 func TestHook_ChunkedBacklogMatchesSingleRead(t *testing.T) {
 	envconfig.PinAliasEnvBlank(t)
 	url, exports := startGenerationExportServer(t)
@@ -84,6 +103,10 @@ func TestHook_ChunkedBacklogMatchesSingleRead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
 	writeBacklogTranscript(t, path, sessionID, 9)
 	input := hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	if runs := drainHooks(t, input, exports); runs != 1 {
@@ -95,24 +118,129 @@ func TestHook_ChunkedBacklogMatchesSingleRead(t *testing.T) {
 		t.Fatalf("single read exported %d generations, want 14: %v", len(want), want)
 	}
 
-	old := maxTurnsPerHook
-	maxTurnsPerHook = 2
-	t.Cleanup(func() { maxTurnsPerHook = old })
-	*exports = nil
+	setMaxTurnsPerHook(t, 2)
+	for _, tc := range []struct {
+		name     string
+		oneChunk bool
+		hooks    int
+	}{
+		{name: "chunks in one hook", hooks: 1},
+		{name: "one chunk per hook", oneChunk: true, hooks: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.oneChunk {
+				oneChunkPerHook(t)
+			}
+			*exports = nil
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			if runs := drainHooks(t, input, exports); runs != tc.hooks {
+				t.Fatalf("chunked export took %d hooks, want %d", runs, tc.hooks)
+			}
+			if len(*exports) < 7 {
+				t.Fatalf("sent %d export requests, want one per chunk of 2", len(*exports))
+			}
+			// Equal sorted lists also rule out a chunk sending a generation twice.
+			if got := exportedIDs(*exports); !slices.Equal(got, want) {
+				t.Fatalf("chunked export = %v, want the single read's %v", got, want)
+			}
+			if got := state.Load(sessionID).Offset; got != info.Size() {
+				t.Fatalf("offset = %d after the backlog drained, want the transcript size %d", got, info.Size())
+			}
+		})
+	}
+}
+
+// SessionEnd is the last hook a session gets, so it exports every chunk the
+// budget allows rather than leaving turns for a hook that never comes.
+func TestHook_SessionEndExportsWholeBacklog(t *testing.T) {
+	envconfig.PinAliasEnvBlank(t)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	if runs := drainHooks(t, input, exports); runs != 7 {
-		t.Fatalf("chunked export took %d hooks, want 7 for 14 generations 2 at a time", runs)
+	url, exports := startGenerationExportServer(t)
+	setHookExportEnv(t, url)
+	setMaxTurnsPerHook(t, 2)
+
+	const sessionID = "backlog-end-session"
+	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
+	writeBacklogTranscript(t, path, sessionID, 5)
+	runHookForTest(t, hookInput{HookEventName: "SessionEnd", SessionID: sessionID, TranscriptPath: path})
+
+	// 5 answers plus 3 tool calls.
+	if got := exportedIDs(*exports); len(got) != 8 {
+		t.Fatalf("SessionEnd exported %d of 8 generations: %v", len(got), got)
 	}
-	if got := exportedIDs(*exports); !slices.Equal(got, want) {
-		// Equal sorted lists also rule out a chunk sending a generation twice.
-		t.Fatalf("chunked export = %v, want the single read's %v", got, want)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
+}
+
+// A subagent spawned by a turn in a later chunk waits for that chunk. Mapped
+// earlier, its first generation would be exported without the parent link and
+// never sent again.
+func TestHook_ChunkedBacklogKeepsSubagentParent(t *testing.T) {
+	envconfig.PinAliasEnvBlank(t)
+	url, exports := startGenerationExportServer(t)
+	setHookExportEnv(t, url)
+	t.Setenv("SIGIL_CONTENT_CAPTURE_MODE", "metadata_only")
+
+	const sessionID = "084e2f13-b8e9-4971-801e-4b2d6334ceec"
+	const agentID = "a18f9a9d9f1f3d28e"
+	dir := t.TempDir()
+	transcriptPath := filepath.Join(dir, sessionID+".jsonl")
+	subDir := filepath.Join(dir, sessionID, "subagents")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := state.Load(sessionID).Offset; got != info.Size() {
-		t.Fatalf("offset = %d after the backlog drained, want the transcript size %d", got, info.Size())
+	parent := strings.Join([]string{
+		buildHookUserJSONL(sessionID, "first"),
+		buildHookAssistantJSONL(sessionID, "req-a", "end_turn", "a", 5),
+		buildHookUserJSONL(sessionID, "second"),
+		buildHookAssistantJSONL(sessionID, "req-b", "end_turn", "b", 5),
+		buildHookUserJSONL(sessionID, "investigate"),
+		buildHookAssistantLineAt(sessionID, "req-parent", "tool_use", hookFixtureTimestamp, []any{map[string]any{
+			"type": "tool_use", "id": "agent_1", "name": "Agent",
+			"input": map[string]any{"subagent_type": "general-purpose", "description": "look around"},
+		}}, 7),
+		buildHookToolResultJSONL(sessionID, "agent_1", "agentId: "+agentID+"\nTranscript dir: "+subDir+"\nfound it"),
+		buildHookAssistantJSONL(sessionID, "req-done", "end_turn", "done", 5),
+	}, "\n") + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(parent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := strings.Join([]string{
+		buildHookUserJSONL(sessionID, "look around"),
+		buildHookSidechainAssistantJSONL(sessionID, "req-side", agentID, "general-purpose", "found it", 40),
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(subDir, "agent-"+agentID+".jsonl"), []byte(sub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	input := hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: transcriptPath}
+
+	subagentParents := func() map[string][]string {
+		out := map[string][]string{}
+		for _, batch := range *exports {
+			for _, gen := range subagentExports(batch) {
+				out[gen.ID] = append(out[gen.ID], strings.Join(gen.ParentGenerationIDs, ","))
+			}
+		}
+		return out
+	}
+
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	drainHooks(t, input, exports)
+	want := subagentParents()
+	if len(want) != 1 {
+		t.Fatalf("single read exported subagent generations %v, want one", want)
+	}
+	for id, parents := range want {
+		if len(parents) != 1 || parents[0] == "" {
+			t.Fatalf("single read exported subagent %s with parents %v, want one link", id, parents)
+		}
+	}
+
+	setMaxTurnsPerHook(t, 1)
+	oneChunkPerHook(t)
+	*exports = nil
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	drainHooks(t, input, exports)
+	if got := subagentParents(); !maps.EqualFunc(got, want, slices.Equal) {
+		t.Fatalf("chunked export sent subagent generations %v, want %v", got, want)
 	}
 }
 
@@ -195,9 +323,10 @@ func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
 	// Exporting the whole backlog in one hook takes longer than the hook's
 	// budget, as it does for a session thousands of turns behind. Each chunk
 	// fits.
-	oldTurns, oldTimeout := maxTurnsPerHook, hookExportTimeout
-	maxTurnsPerHook, hookExportTimeout = 3, time.Second
-	t.Cleanup(func() { maxTurnsPerHook, hookExportTimeout = oldTurns, oldTimeout })
+	setMaxTurnsPerHook(t, 3)
+	oldTimeout := hookExportTimeout
+	hookExportTimeout = time.Second
+	t.Cleanup(func() { hookExportTimeout = oldTimeout })
 
 	const sessionID = "backlog-metric-session"
 	path := filepath.Join(t.TempDir(), sessionID+".jsonl")
@@ -205,10 +334,10 @@ func TestHook_BacklogDrainCountsTokensOnce(t *testing.T) {
 	input := hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path}
 
 	logs := runHookForTest(t, input)
-	if !strings.Contains(logs, "backlog: exporting through") {
+	if !strings.Contains(logs, "backlog: exported through") {
 		t.Fatalf("first hook did not report a partial backlog:\n%s", logs)
 	}
-	// 12 generations 3 at a time, then one Stop with nothing left.
+	// 12 generations 3 at a time; the first hook already ran out of time.
 	for range 4 {
 		runHookForTest(t, input)
 	}
