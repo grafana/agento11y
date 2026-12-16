@@ -478,8 +478,8 @@ func readTranscriptSettled(ctx context.Context, path string, offset int64, stop 
 var hookExportTimeout = 10 * time.Second
 
 // maxTurnsPerHook bounds how many assistant turns of the session transcript
-// one hook exports. A session whose offset fell far behind (a long-lived
-// conductor, or an older binary that never saved its checkpoint) can hold
+// one hook exports. A session whose offset fell far behind (one that runs for
+// weeks, or an older binary that never saved its checkpoint) can hold
 // thousands of turns. Exporting all of them can overflow the SDK queue or run
 // out the hook's 10 s budget before the export finishes, so the offset never
 // advances and every Stop sends the same backlog again. A bounded chunk
