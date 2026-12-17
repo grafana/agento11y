@@ -1,8 +1,13 @@
 import { useState } from 'react';
 import { Notice, SURFACE_BG, SurfaceCard } from './notices';
+import { isPlainLeftClick } from './routing';
 import { Mono } from './settings-model';
 import { Icon } from './shell';
-import type { GuardPack, GuardsFile } from './types';
+import type { GuardPack, GuardsFile, ReplayCommand } from './types';
+
+export function replayPath(pack?: string) {
+  return pack ? `/security/replay?pack=${encodeURIComponent(pack)}` : '/security/replay';
+}
 
 export interface LocalGuardsUpdate {
   enabled?: boolean;
@@ -15,9 +20,19 @@ export interface SettingsLocalGuardsProps {
   busy: boolean;
   error: string | null;
   onChange: (body: LocalGuardsUpdate) => void;
+  commands?: Record<string, ReplayCommand[]>;
+  onOpenReplay?: (pack?: string) => void;
 }
 
-export function SettingsLocalGuardsCard({ data, enabled, busy, error, onChange }: SettingsLocalGuardsProps) {
+export function SettingsLocalGuardsCard({
+  data,
+  enabled,
+  busy,
+  error,
+  onChange,
+  commands,
+  onOpenReplay,
+}: SettingsLocalGuardsProps) {
   const packs = data?.packs || [];
   const compileErrors = (data?.errors || []).filter(Boolean);
 
@@ -32,7 +47,7 @@ export function SettingsLocalGuardsCard({ data, enabled, busy, error, onChange }
           padding: '16px 0 2px',
         }}
       >
-        <div style={{ minWidth: 0 }}>
+        <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span
               style={{
@@ -102,31 +117,39 @@ export function SettingsLocalGuardsCard({ data, enabled, busy, error, onChange }
           </Notice>
         </div>
       )}
-      {enabled &&
-        packs.map((pack) => (
-          <PackRow
-            key={pack.id}
-            pack={pack}
-            disabled={busy}
-            onToggle={(on) => onChange({ packs: { [pack.id]: on } })}
-          />
-        ))}
+      {packs.map((pack) => (
+        <PackRow
+          key={pack.id}
+          pack={pack}
+          commands={commands?.[pack.id]}
+          disabled={busy}
+          onToggle={enabled ? (on) => onChange({ packs: { [pack.id]: on } }) : undefined}
+          onOpenReplay={onOpenReplay}
+        />
+      ))}
     </SurfaceCard>
   );
 }
 
 function PackRow({
   pack,
+  commands,
   disabled,
   onToggle,
+  onOpenReplay,
 }: {
   pack: GuardPack;
+  commands?: ReplayCommand[];
   disabled: boolean;
-  onToggle: (enabled: boolean) => void;
+  onToggle?: (enabled: boolean) => void;
+  onOpenReplay?: (pack?: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const deny = pack.kind === 'deny';
-  const preview = pack.preview || [];
+  const excluded = pack.excluded ?? [];
+  const preview = excluded.length
+    ? (commands ?? []).filter((command) => !excluded.includes(command.id)).map((command) => command.label)
+    : (pack.preview ?? []);
   const previewId = `pack-preview-${pack.id}`;
   return (
     <div
@@ -140,10 +163,11 @@ function PackRow({
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'flex-start',
-          gap: 32,
+          gap: '12px 24px',
+          flexWrap: 'wrap',
         }}
       >
-        <div style={{ minWidth: 0 }}>
+        <div style={{ minWidth: 0, flex: '1 1 260px', overflowWrap: 'anywhere' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Icon name={deny ? 'ban' : 'shield'} size={14} style={{ color: 'var(--fg2)' }} />
             <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--fg1)' }}>{pack.title}</div>
@@ -183,7 +207,15 @@ function PackRow({
           >
             {pack.description}
           </div>
-          {pack.detail && (
+          {excluded.length > 0 ? (
+            <div style={{ color: 'var(--fg2)', marginTop: 6, fontSize: 12, lineHeight: 1.5 }}>
+              Excluded from this pack:{' '}
+              <Mono>
+                {excluded.map((id) => commands?.find((command) => command.id === id)?.label ?? id).join('; ')}
+              </Mono>
+              <div>Turning this pack off and back on restores all its commands.</div>
+            </div>
+          ) : pack.detail ? (
             <div
               style={{
                 fontSize: 11.5,
@@ -194,14 +226,37 @@ function PackRow({
             >
               {pack.detail}
             </div>
+          ) : null}
+          {pack.readOnly && (
+            <div style={{ color: 'var(--fg2)', marginTop: 6, fontSize: 12 }}>
+              Guard Replay can’t edit this pack. Check its definition in <Mono>guards.toml</Mono>.
+            </div>
           )}
         </div>
-        <Switch
-          label={pack.title}
-          checked={pack.enabled}
-          disabled={disabled}
-          onToggle={() => onToggle(!pack.enabled)}
-        />
+        {!onToggle && pack.enabled && <span style={{ fontSize: 12, color: 'var(--fg2)' }}>Selected, guards off</span>}
+        {!pack.enabled && !pack.readOnly && (
+          <a
+            href={replayPath(pack.id)}
+            aria-label={`Try in Guard Replay: ${pack.title}`}
+            onClick={(event) => {
+              if (!onOpenReplay || !isPlainLeftClick(event)) return;
+              event.preventDefault();
+              onOpenReplay(pack.id);
+            }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 13, color: 'var(--fg-link)' }}
+          >
+            <Icon name="play" size={14} />
+            Try in Guard Replay
+          </a>
+        )}
+        {onToggle && (
+          <Switch
+            label={pack.title}
+            checked={pack.enabled}
+            disabled={disabled}
+            onToggle={() => onToggle(!pack.enabled)}
+          />
+        )}
       </div>
       {open && preview.length > 0 && (
         <ul

@@ -23,7 +23,8 @@ Local-only mode avoids that relay, but local mode still stores full session cont
 Back up a hand-edited `guards.toml` before changing packs.
 Pack updates preserve custom rules but remove TOML comments and formatting.
 
-For manual setup:
+To try packs before you save them, [replay recorded tool calls](#replay-recorded-tool-calls).
+To change packs immediately, follow these steps:
 
 1. Run `agento11y local open` to open the local app.
 1. Open **Security** > **Guards**, then turn on **Enable guards**.
@@ -49,6 +50,90 @@ If the rules file cannot be parsed, disabling guards leaves that file unchanged.
 
 Restart the coding agent after changing guard enablement or its destination.
 Changes to pack rules take effect on the daemon's next check without a daemon restart.
+
+## Replay recorded tool calls
+
+Use **Guard Replay** (experimental) to check which recorded calls your proposed rules would block, redact, or allow.
+A replay runs no tools, contacts no Cloud service, and changes neither your settings nor [Guard activity](#guard-activity).
+Replay masks known secrets in previews even if you leave **Secret redaction** off.
+
+To compare a draft with your saved configuration, follow these steps:
+
+1. Run `agento11y local open`.
+1. Open **Security** > **Guard Replay**.
+   To add one inactive pack to the draft, select **Try in Guard Replay** beside that pack instead.
+1. Choose 7, 30 (default), or 90 days. Use **Projects** and **Coding agents** to narrow the comparison.
+1. Select the packs to try under **Proposed configuration**.
+   If guards are off, selecting a pack previews enabling guards, including existing rules. The live switch stays off.
+1. Select **Run replay**.
+1. Inspect a call under **Calls with a different decision** to compare both decisions and find the matching rule.
+   When available, select **Open conversation** to check what the agent was trying to do.
+
+### Interpret the comparison
+
+Replay compares your saved settings (**Current**) with the draft (**Proposed**) on the same calls from local session history.
+The results can differ from live verdicts. Replay includes calls the host never submitted to guards.
+With **Guards off**, calls from newly launched agents pass through unchecked.
+
+- **Blocked** means the local rules ask the host to stop the call.
+- **Redacted** means the local rules return rewritten arguments. The host might still use the original arguments.
+- **Allowed** means the local rules neither block nor rewrite the call.
+- **Could not evaluate** counts calls that Replay couldn't compare reliably. Some hosts omit, mask, or truncate arguments or leave out context a rule needs.
+
+Replay skips prompt checks, including **High-risk prompt triage**.
+Cloud rules can still affect live calls, but Replay doesn't test them.
+
+Check newly allowed calls as well as newly blocked ones.
+The blocked total stays the same if the draft allows one previously blocked call and blocks one previously allowed call.
+
+### Exclude a command from a pack
+
+Expand the command list for **Git safety**, **Destructive commands**, **Permissions**, or **Disk wipe**.
+For example, clear **git push --force, -f** under **Git safety** to exclude both spellings.
+The pack still checks `git push +<ref>`.
+
+You can also select **Allow git push --force, -f in proposed config** when you inspect a block for that command.
+The exclusion applies to all matching calls in that pack. Other rules can still block the same call.
+
+Command counts can overlap and include excluded commands.
+Select **Run replay** again to check which decisions change.
+
+After you apply the draft, **Security** > **Guards** lists the exclusions saved in `guards.toml`.
+Clearing every command turns the pack off.
+Selecting all commands or turning the pack off and back on restores the shipped pack without exclusions.
+
+Replay treats hand-edited packs it doesn't recognize as read-only.
+
+### Apply a draft
+
+Replay filters don't limit enforcement to the projects, agents, or dates you selected.
+You can review stale results, but you need a current replay of the exact draft to apply it.
+Replay must evaluate at least one call. You can apply the change even if no recorded decisions change.
+
+To save the reviewed changes, follow these steps:
+
+1. Select **Review and apply**.
+1. Check the pack changes, exclusions, calls Replay couldn't evaluate, and affected sessions.
+   Back up a hand-edited `guards.toml` first. Saving pack changes removes comments and formatting.
+1. If guards are off, confirm that you want to enable them and activate any existing rules.
+1. If enabling guards starts forwarding live checks to Cloud, confirm that you want to send the evaluated content.
+   For checks that local rules allow, this includes messages and tool arguments even with `metadata_only` capture.
+1. Confirm any changes to prompt checks that Replay couldn't test.
+1. Select **Apply and enforce** to save the changes, or **Cancel** to leave both files unchanged.
+
+The daemon uses saved pack changes on its next check. If you enabled guards, restart the coding agent.
+To turn guards off, use **Security** > **Guards**. This removes all known packs.
+
+### Recover from a failed replay or save
+
+- If the scan reaches a limit, shorten the time range or select fewer projects or agents. Replay accepts up to 50,000 calls.
+- If no calls qualify or Replay can't evaluate any, widen the range or clear filters. You can also [test saved rules offline](#test-without-running-a-dangerous-command).
+- If you edit the draft, change the scope, or get a warning that recorded calls changed, run the comparison again.
+- If results expire, run the comparison again. The daemon keeps masked results in memory for up to 10 minutes of inactivity.
+- If saved rules, guard enablement, or forwarding settings change, reload the starting configuration, repeat your edits, and replay before applying.
+- If the daemon saves `guards.toml` but can't update `config.env`, the rules are on disk and guards remain off.
+  Check the packs and **Enable guards** in **Security** > **Guards**. Don't resubmit the old draft.
+  After fixing the write error, use **Preview enabling guards** to replay the remaining change.
 
 ## Choose packs
 
@@ -195,7 +280,7 @@ It never holds tool input, prompt text, matched values, or any guard's explanati
 The daemon deletes day files older than 365 days when it starts.
 When one daemon forwards a hook request to another, only the forwarding daemon records it.
 
-The top of the **Security** page shows the calls the guards blocked, the calls they redacted, and the calls allowed unchecked, by time, agent, and rule, and the sessions involved.
+**Security** > **Guard activity** shows blocked, redacted, and unchecked calls by time, agent, and rule, along with the affected sessions.
 A call is unchecked when Cloud gave no verdict and fail-open let it run; local rules still ran and their redactions applied.
 Session detail marks each blocked, redacted, or unchecked tool call; allowed calls carry no mark.
 Verdicts that match no stored tool call are listed under **Guards**, marked "Prompt not recorded" for a prompt and "Input not recorded" for a tool call.

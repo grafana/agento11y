@@ -276,6 +276,26 @@ action_on_fail = "deny"
 
 `agento11y doctor` reports the file path, compile errors, and how many rules can enforce locally.
 
+#### Replay recorded tool calls
+
+Open **Security** > **Guard Replay** (experimental) in the local app to try packs without changing the live switches.
+Choose a time range and packs, then select **Run replay**.
+Inspect changed calls to compare your saved rules with the draft.
+
+Replay runs no tools, contacts no Cloud service, and adds nothing to Guard activity.
+It skips prompt checks and includes calls the host never checked. Cloud rules can still affect live calls.
+
+You can exclude a command from a pack and replay again. Other rules can still block it.
+Turning the pack off and back on removes saved exclusions.
+
+Select **Review and apply** to check the changes, including any untested prompt rules or future Cloud forwarding.
+Select **Apply and enforce** to save the reviewed draft. Replay filters don't restrict enforcement.
+Pack changes apply on the next daemon check. Restart the coding agent if you enabled guards.
+
+If results expire or saved settings change, replay before applying. Replay must evaluate at least one call.
+If the daemon saves `guards.toml` but can't enable guards in `config.env`, check both settings in **Security** > **Guards** before replaying.
+For coverage limits and recovery steps, refer to [Replay recorded tool calls](../../docs/local-guards.md#replay-recorded-tool-calls).
+
 #### Test local guards offline
 
 `agento11y guards test` evaluates saved local policy even when host guard requests are disabled. It does not execute the submitted command, contact endpoints, start a daemon, or write files. A local dry run does not predict host enforcement or Cloud decisions.

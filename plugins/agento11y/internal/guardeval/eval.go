@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/grafana/agento11y/go/agento11y"
 )
@@ -24,6 +25,21 @@ const (
 	// compile, so a misspelled phase is reported rather than silently inert.
 	hookPhasePreflight = string(agento11y.HookPhasePreflight)
 )
+
+// ReplayEvidence records which rules rewrote the input, even if a later rule
+// denied the call. Indeterminate means replay cannot rely on the live verdict.
+type ReplayEvidence struct {
+	Transforms    []string
+	Indeterminate bool
+}
+
+type replayEvidenceKey struct{}
+
+// WithReplayEvidence lets EvaluateWithTransform fill e without adding fields to
+// the hook response. Concurrent evaluations must use separate evidence values.
+func WithReplayEvidence(ctx context.Context, e *ReplayEvidence) context.Context {
+	return context.WithValue(ctx, replayEvidenceKey{}, e)
+}
 
 // evaluateWithTransform selects rules by exact phase and optional match, then
 // evaluates them in order. It applies each rule's transform, tool filter, and
@@ -43,6 +59,17 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 	phase := strings.ToLower(strings.TrimSpace(string(req.Phase)))
 	if phase == "" {
 		phase = hookPhasePostflight
+	}
+
+	evidence, _ := ctx.Value(replayEvidenceKey{}).(*ReplayEvidence)
+	if evidence != nil {
+		*evidence = ReplayEvidence{}
+		if err := ctx.Err(); err != nil {
+			return Response{}, nil, err
+		}
+		if phase == hookPhasePostflight && !completeReplayInput(req.Input) {
+			evidence.Indeterminate = true
+		}
 	}
 
 	original := req.Input
@@ -97,16 +124,27 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 		if rule.phase != phase {
 			continue
 		}
-		if !matchRule(rule.match, req.Context) {
-			continue
-		}
 		// A rule with no enforceable action locally is skipped. That covers rules
 		// that only reference cloud evaluator_ids and rules whose only evaluators
 		// are Cloud-only kinds (heuristic, llm_judge, prompt_guard), which the local
 		// engine does not run. The skip is only visible when AGENTO11Y_DEBUG=true
 		// (the daemon logger is io.Discard otherwise).
 		if !ruleEnforceable(rule) {
-			logger.Printf("local guards: skipping rule %q: nothing enforceable locally (no tool_filter, transform, or deterministic evaluator)", rule.id)
+			if matchRule(rule.match, req.Context, nil) {
+				logger.Printf("local guards: skipping rule %q: nothing enforceable locally (no tool_filter, transform, or deterministic evaluator)", rule.id)
+			}
+			continue
+		}
+		if evidence != nil && !evidence.Indeterminate && len(rule.match) > 0 {
+			var selector ReplayEvidence
+			matched := matchRule(rule.match, req.Context, &selector)
+			if selector.Indeterminate && rule.canAffectReplay(original, working) {
+				evidence.Indeterminate = true
+			}
+			if !matched {
+				continue
+			}
+		} else if !matchRule(rule.match, req.Context, nil) {
 			continue
 		}
 
@@ -115,6 +153,9 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 			working = next
 			appliedTransforms = append(appliedTransforms, rule.transform)
 			if changed {
+				if evidence != nil {
+					evidence.Transforms = append(evidence.Transforms, rule.id)
+				}
 				anyTransform = true
 				if transformRuleID == "" {
 					transformRuleID = rule.id
@@ -123,6 +164,9 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 			// Report a dropped redaction in the response because the original value
 			// remains even though the rule is active.
 			for _, what := range dropped {
+				if evidence != nil {
+					evidence.Indeterminate = true
+				}
 				he := rule.evaluation("transform", false)
 				he.Reason = fmt.Sprintf("%s could not redact %s: the rewritten value is not valid JSON, so the original is unchanged", rule.label(), what)
 				out = append(out, he)
@@ -145,7 +189,7 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 		// Inline evaluators read the original input. Only deterministic kinds
 		// compile, so this loop never calls a model or network service.
 		for _, ev := range rule.evaluators {
-			ran, passed, explanation := runEvaluator(ev, original)
+			ran, passed, explanation := runEvaluator(ev, original, evidence)
 			if !ran {
 				continue
 			}
@@ -208,16 +252,71 @@ func ruleEnforceable(rule CompiledRule) bool {
 	return rule.filter != nil || rule.transform != nil || len(rule.evaluators) > 0
 }
 
-// matchRule reports whether every condition in a rule's match block holds. A
-// rule with no match block reads every call. See glob.go for the pattern
-// syntax.
-func matchRule(match []compiledMatch, ctx agento11y.HookContext) bool {
+func completeReplayInput(in agento11y.HookInput) bool {
+	found := false
+	for _, message := range in.Output {
+		for _, part := range message.Parts {
+			tc := part.ToolCall
+			if tc == nil {
+				continue
+			}
+			found = true
+			raw := bytes.TrimSpace(tc.InputJSON)
+			if strings.TrimSpace(tc.Name) == "" || !utf8.Valid(raw) || !json.Valid(raw) || bytes.Equal(raw, []byte("null")) {
+				return false
+			}
+		}
+	}
+	return found
+}
+
+// A missing selector matters only if the rule could rewrite or decide this call.
+// Probe the same inputs as the live checks without applying the rule to the result.
+func (r CompiledRule) canAffectReplay(original, working agento11y.HookInput) bool {
+	if r.transform != nil {
+		if _, changed, dropped := ApplyTransform(working, r.transform, nil); changed || len(dropped) != 0 {
+			return true
+		}
+	}
+	if r.effect == EffectWarn {
+		return false
+	}
+	if blocked, _ := checkToolFilter(original, r.filter); blocked {
+		return true
+	}
+	var probe ReplayEvidence
+	for _, ev := range r.evaluators {
+		ran, passed, _ := runEvaluator(ev, original, &probe)
+		if probe.Indeterminate || (ran && !passed) {
+			return true
+		}
+	}
+	return false
+}
+
+// A known mismatch excludes the rule even if another field was not recorded.
+// Keep the live match result for missing values: a glob can match an empty string.
+func matchRule(match []compiledMatch, ctx agento11y.HookContext, evidence *ReplayEvidence) bool {
+	matched, missing := true, false
 	for _, condition := range match {
-		if !condition.values.matchAny(condition.contextValue(ctx)) {
+		value := condition.contextValue(ctx)
+		ok := condition.values.matchAny(value)
+		if evidence != nil && condition.unavailable(value) {
+			missing = true
+			matched = matched && ok
+		} else if !ok {
 			return false
 		}
 	}
-	return true
+	if missing {
+		evidence.Indeterminate = true
+	}
+	return matched
+}
+
+func (m compiledMatch) unavailable(value string) bool {
+	value = strings.TrimSpace(value)
+	return value == "" || (m.field != matchTag && strings.EqualFold(value, "unknown"))
 }
 
 // contextValue reads the field this condition matches on. A field the request

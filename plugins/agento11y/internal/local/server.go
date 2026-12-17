@@ -73,6 +73,7 @@ type Server struct {
 	mux       *http.ServeMux
 	forward   *forwardLoader
 	hub       *eventHub
+	replays   replayRuns
 	shutdown  func()
 	// eventPingInterval overrides defaultEventPingInterval for tests; zero
 	// uses the default.
@@ -171,6 +172,7 @@ func (s *Server) useEnv(env map[string]string) {
 // of holding the HTTP shutdown deadline. Safe to call more than once.
 func (s *Server) Close() {
 	s.cancel()
+	s.replays.clear()
 	s.hub.closeAll()
 }
 
@@ -225,6 +227,8 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /settings/{$}", s.handleIndex)
 	mux.HandleFunc("GET /security", s.handleIndex)
 	mux.HandleFunc("GET /security/{$}", s.handleIndex)
+	mux.HandleFunc("GET /security/replay", s.handleIndex)
+	mux.HandleFunc("GET /security/replay/{$}", s.handleIndex)
 	mux.HandleFunc("GET /analytics", s.handleIndex)
 	mux.HandleFunc("GET /analytics/{$}", s.handleIndex)
 	mux.HandleFunc("GET /assets/app.css", s.handleAppCSS)
@@ -250,6 +254,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("PATCH /api/v1/config", s.handlePatchConfig)
 	mux.HandleFunc("GET /api/v1/guards", s.handleGetGuards)
 	mux.HandleFunc("PUT /api/v1/guards", s.handlePutGuards)
+	mux.HandleFunc("POST /api/v1/guards:replay", s.handleGuardReplay)
 	mux.HandleFunc("GET /api/v1/guards/events", s.handleGuardEvents)
 	mux.HandleFunc("GET /api/v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleConversationDetail(w, r, r.PathValue("id"))

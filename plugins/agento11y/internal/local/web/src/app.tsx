@@ -33,6 +33,7 @@ import {
   IMPORT_REFRESH_DEBOUNCE_MS,
   type OpenTarget,
   REFRESH_DEBOUNCE_MS,
+  replayRouteActive,
   type SessionDrilldown,
   securityRouteActive,
   sessionDrilldownFromLocation,
@@ -42,6 +43,7 @@ import {
   usePersistedState,
   workspaceFromLocation,
 } from './routing';
+import { replayPath } from './settings-local-guards';
 import {
   applyDocumentTheme,
   documentThemePreference,
@@ -89,10 +91,25 @@ export interface ListSort {
 }
 
 interface DetailReturnState {
-  view?: 'analytics' | 'conversations' | 'security';
+  view?: 'analytics' | 'conversations' | 'security' | 'replay';
   workspace?: string | null;
   returnPath?: string;
 }
+
+function settingsSectionFromLocation(): 'settings' | 'security' | 'replay' | null {
+  if (settingsRouteActive()) return 'settings';
+  if (securityRouteActive()) return 'security';
+  if (replayRouteActive()) return 'replay';
+  return null;
+}
+
+const VIEW_LABELS = {
+  analytics: 'Analytics',
+  conversations: 'Sessions',
+  replay: 'Guard Replay',
+  security: 'Security',
+  settings: 'Settings',
+};
 
 const ANALYTICS_LIST_SIZE = 2000;
 const HEAVIEST_INITIAL_LIMIT = 64;
@@ -321,8 +338,7 @@ export function App() {
   const [settingsThemePreview, setSettingsThemePreview] = useState<ThemePreference | null>(null);
   const [shortcutTheme, setShortcutTheme] = useState<ThemePreference | null>(null);
   const [selectedID, setSelectedID] = useState(conversationIDFromPath);
-  const [showSettings, setShowSettings] = useState(settingsRouteActive);
-  const [showSecurity, setShowSecurity] = useState(securityRouteActive);
+  const [settingsSection, setSettingsSection] = useState(settingsSectionFromLocation);
   const [showAnalytics, setShowAnalytics] = useState(analyticsRouteActive);
   const [analyticsTab, setAnalyticsTab] = useState<AnalyticsTab>(analyticsTabFromLocation);
   const [mcpToolsOnly, setMcpToolsOnly] = useState(false);
@@ -550,15 +566,10 @@ export function App() {
     };
   }, [loadConfig]);
 
-  const view = showSecurity
-    ? 'security'
-    : showSettings
-      ? 'settings'
-      : showAnalytics
-        ? 'analytics'
-        : selectedID
-          ? 'conversation'
-          : 'conversations';
+  const view = settingsSection ?? (showAnalytics ? 'analytics' : selectedID ? 'conversation' : 'conversations');
+  const detailReturnState = window.history.state as DetailReturnState | null;
+  const visitingReplayCall = view === 'conversation' && detailReturnState?.view === 'replay';
+  const mountedSection = visitingReplayCall ? 'replay' : settingsSection;
   const selected = selectedID
     ? conversations.find((c) => c.id === selectedID) || summaryFromDetail(detail, selectedID)
     : null;
@@ -642,15 +653,11 @@ export function App() {
   }, [workspace]);
 
   const pageTitle =
-    view === 'security'
-      ? 'Security · agento11y local'
-      : view === 'settings'
-        ? 'Settings · agento11y local'
-        : view === 'analytics'
-          ? 'Analytics · agento11y local'
-          : view === 'conversation' && selected
-            ? `${selected.title || selected.id} · agento11y local`
-            : 'agento11y · local';
+    view === 'conversations'
+      ? 'agento11y · local'
+      : view === 'conversation'
+        ? `${selected?.title || selectedID} · agento11y local`
+        : `${VIEW_LABELS[view]} · agento11y local`;
   useEffect(() => {
     document.title = pageTitle;
   }, [pageTitle]);
@@ -659,8 +666,8 @@ export function App() {
   // response, which is otherwise up to 30s old, and the panel it picks
   // depends on whether a connection is saved.
   useEffect(() => {
-    if (view === 'settings' || view === 'security') loadConfig();
-  }, [view, loadConfig]);
+    if (settingsSection) loadConfig();
+  }, [settingsSection, loadConfig]);
 
   // fetchList is driven from four sources (mount, a range change, an SSE
   // flush, the 60s backstop), so a slower older response could otherwise
@@ -1525,15 +1532,13 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       const nextSelectedID = conversationIDFromPath();
-      const nextSettings = settingsRouteActive();
-      const nextSecurity = securityRouteActive();
+      const nextSection = settingsSectionFromLocation();
       const nextAnalytics = analyticsRouteActive();
-      if (!nextSelectedID && !nextSettings && !nextSecurity && !nextAnalytics && view !== 'conversations') {
+      if (!nextSelectedID && !nextSection && !nextAnalytics && view !== 'conversations') {
         resetSessionFacets();
       }
       setSelectedID(nextSelectedID);
-      setShowSettings(nextSettings);
-      setShowSecurity(nextSecurity);
+      setSettingsSection(nextSection);
       setShowAnalytics(nextAnalytics);
       setSettingsTab(settingsTabFromLocation());
       setAnalyticsTab(analyticsTabFromLocation());
@@ -1684,49 +1689,48 @@ export function App() {
   }, [view]);
 
   const openConv = (c: OpenTarget) => {
-    setShowSecurity(false);
     const returnState: DetailReturnState = {
-      view: view === 'analytics' ? 'analytics' : view === 'security' ? 'security' : 'conversations',
+      view: view === 'analytics' || view === 'security' || view === 'replay' ? view : 'conversations',
       workspace: view === 'conversations' ? workspace : null,
       returnPath: `${window.location.pathname}${window.location.search}`,
     };
-    window.history.pushState(returnState, '', conversationPath(c.id, c.generation_id));
-    setShowSettings(false);
+    window.history.pushState(returnState, '', conversationPath(c.id, c.generation_id, c.ordinal, c.record_version));
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(c.id);
   };
   const goConversations = () => {
-    setShowSecurity(false);
     window.history.pushState({}, '', conversationsPath());
     resetSessionFacets();
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
     setWorkspace(null);
     setSessionDrilldown(null);
   };
+  const detailOrigin = detailReturnState?.view ?? 'conversations';
+  const returnWorkspace = detailReturnState?.workspace ?? null;
+  const detailBackHref =
+    detailReturnState?.returnPath ||
+    {
+      analytics: analyticsPath('overview'),
+      security: '/security',
+      replay: replayPath(),
+      conversations: conversationsPath(returnWorkspace),
+    }[detailOrigin];
   const backFromDetail = () => {
-    setShowSecurity(false);
-    const state = window.history.state as DetailReturnState | null;
-    setShowSettings(false);
+    window.history.pushState({}, '', detailBackHref);
     setSelectedID(null);
-    if (state?.view === 'security') {
-      // The query string carries the Security filters.
-      window.history.pushState({}, '', state.returnPath || '/security');
+    if (detailOrigin === 'security' || detailOrigin === 'replay') {
       setShowAnalytics(false);
-      setShowSecurity(true);
+      setSettingsSection(detailOrigin);
       return;
     }
-    if (state?.view === 'analytics') {
-      const path = state.returnPath || analyticsPath('overview');
-      window.history.pushState({}, '', path);
+    if (detailOrigin === 'analytics') {
       setAnalyticsTab(analyticsTabFromLocation());
       setShowAnalytics(true);
       return;
     }
-    const returnWorkspace = state?.workspace ?? null;
-    const path = state?.returnPath || conversationsPath(returnWorkspace);
-    window.history.pushState({}, '', path);
     resetSessionFacets();
     setShowAnalytics(false);
     const filters = sessionDrilldownFromLocation();
@@ -1735,9 +1739,8 @@ export function App() {
     if (filters) resetForDrilldown(filters);
   };
   const goAnalytics = () => {
-    setShowSecurity(false);
     window.history.pushState({}, '', analyticsPath('overview'));
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(true);
     setAnalyticsTab('overview');
     setSelectedID(null);
@@ -1747,38 +1750,35 @@ export function App() {
     setAnalyticsTab(tab);
   };
   const openSessionDrilldown = (filters: SessionDrilldown) => {
-    setShowSecurity(false);
     window.history.pushState({}, '', sessionDrilldownPath(filters));
     resetForDrilldown(filters);
     setTimeRange(analyticsRange);
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
     setWorkspace(filters.workspace);
     setSessionDrilldown(filters);
   };
   const openAnalyticsBucket = (span: TimeSpan) => {
-    setShowSecurity(false);
     window.history.pushState({}, '', conversationsPath(analyticsWorkspace));
     resetSessionFacets();
     setAgentFilter(analyticsAgent);
     setTimeRange(analyticsRange);
     setWorkspace(analyticsWorkspace);
     setBucketSel(span);
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
     setSessionDrilldown(null);
   };
   const openAnalyticsWorkspace = (path: string) => {
-    setShowSecurity(false);
     window.history.pushState({}, '', conversationsPath(path));
     resetSessionFacets();
     setAgentFilter(analyticsAgent);
     setTimeRange(analyticsRange);
     setWorkspace(path);
     setBucketSel(null);
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
     setSessionDrilldown(null);
@@ -1799,18 +1799,20 @@ export function App() {
     window.history.pushState({}, '', '/security');
     setSelectedID(null);
     setShowAnalytics(false);
-    setShowSettings(false);
-    setShowSecurity(true);
+    setSettingsSection('security');
+  };
+  const goReplay = (pack?: string) => {
+    window.history.pushState({}, '', replayPath(pack));
+    setSettingsSection('replay');
   };
   // goSettings is also the nav tab's onClick, which passes an event, so
   // anything that is not a tab id opens the Cloud tab.
   const goSettings = (tab?: string | ReactMouseEvent<HTMLAnchorElement>) => {
-    setShowSecurity(false);
     const next = typeof tab === 'string' && SETTINGS_TAB_IDS.has(tab) ? tab : 'cloud';
     window.history.pushState({}, '', settingsPath(next));
     setSelectedID(null);
     setShowAnalytics(false);
-    setShowSettings(true);
+    setSettingsSection('settings');
     setSettingsTab(next);
   };
   const selectSettingsTab = (tab: string) => {
@@ -1826,11 +1828,10 @@ export function App() {
       if (typeof el.select === 'function') el.select();
     };
     if (viewRef.current !== 'conversations') {
-      setShowSecurity(false);
       window.history.pushState({}, '', conversationsPath());
       resetSessionFacets();
       setSelectedID(null);
-      setShowSettings(false);
+      setSettingsSection(null);
       setShowAnalytics(false);
       setWorkspace(null);
       setSessionDrilldown(null);
@@ -1849,7 +1850,7 @@ export function App() {
         return;
       }
       if (themeShortcutToggles(e, themeShortcutRef.current)) {
-        if ((view === 'settings' || view === 'security') && settingsThemePreview !== null) return;
+        if (mountedSection && settingsThemePreview !== null) return;
         e.preventDefault();
         toggleTheme();
         return;
@@ -1861,7 +1862,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focusConversationSearch, settingsThemePreview, toggleTheme, view]);
+  }, [focusConversationSearch, mountedSection, settingsThemePreview, toggleTheme]);
 
   const tabs = [
     {
@@ -1889,17 +1890,7 @@ export function App() {
       onClick: goSettings,
     },
   ];
-  const activeTab = view === 'security' || view === 'settings' || view === 'analytics' ? view : 'conversations';
-  const detailReturnState = window.history.state as DetailReturnState | null;
-  const detailReturnsToAnalytics = detailReturnState?.view === 'analytics';
-  const detailReturnsToSecurity = detailReturnState?.view === 'security';
-  const detailBackHref =
-    detailReturnState?.returnPath ||
-    (detailReturnsToAnalytics
-      ? analyticsPath('overview')
-      : detailReturnsToSecurity
-        ? '/security'
-        : conversationsPath(detailReturnState?.workspace ?? null));
+  const activeTab = view === 'replay' ? 'security' : view === 'conversation' ? 'conversations' : view;
 
   return (
     <div
@@ -1920,21 +1911,21 @@ export function App() {
           minHeight: 0,
         }}
       >
-        {(view === 'settings' || view === 'security') && (
-          <SettingsSecurityView
-            activeSection={view}
-            onOpenSecurity={goSecurity}
-            onOpenConversation={openConv}
-            history={history}
-            config={config}
-            configError={configErr}
-            activeSettingsTab={settingsTab}
-            onSelectTab={selectSettingsTab}
-            onConfig={applyConfig}
-            onConfigWriteStart={beginConfigWrite}
-            onThemePreview={setSettingsThemePreview}
-          />
-        )}
+        <SettingsSecurityView
+          activeSection={mountedSection}
+          visitingReplayCall={visitingReplayCall}
+          onOpenSecurity={goSecurity}
+          onOpenReplay={goReplay}
+          onOpenConversation={openConv}
+          history={history}
+          config={config}
+          configError={configErr}
+          activeSettingsTab={settingsTab}
+          onSelectTab={selectSettingsTab}
+          onConfig={applyConfig}
+          onConfigWriteStart={beginConfigWrite}
+          onThemePreview={setSettingsThemePreview}
+        />
         {view === 'analytics' && (
           <AnalyticsPage
             stats={
@@ -2094,7 +2085,7 @@ export function App() {
             loading={loadingDetail}
             error={errDetail}
             backHref={detailBackHref}
-            backLabel={detailReturnsToAnalytics ? 'Analytics' : detailReturnsToSecurity ? 'Security' : 'Sessions'}
+            backLabel={VIEW_LABELS[detailOrigin]}
             onBack={backFromDetail}
           />
         )}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"reflect"
+	"sync"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/guardeval"
 )
@@ -61,15 +62,43 @@ func refreshStoredPackRule(rule guardeval.Rule) (guardeval.Rule, error) {
 	return rules[0], nil
 }
 
-func upgradeLegacyPackRules(raw []json.RawMessage) []json.RawMessage {
-	var legacy []json.RawMessage
+// The engine compares raw fields because decoding a Rule can drop unknown fields
+// inside typed tables. Replay receives decoded Rules, including private metadata.
+type releasedPackDefinition struct {
+	fields map[string]any
+	rule   guardeval.Rule
+}
+
+var releasedPackDefinitions = sync.OnceValue(func() map[string][]releasedPackDefinition {
+	byID := make(map[string][]releasedPackDefinition)
 	for _, snapshot := range releasedGuardPacks {
 		rules, err := guardeval.ParseRules(snapshot)
 		if err != nil {
-			return raw
+			return nil
 		}
-		legacy = append(legacy, rules...)
+		for _, item := range rules {
+			var def releasedPackDefinition
+			if json.Unmarshal(item, &def.fields) != nil || json.Unmarshal(item, &def.rule) != nil {
+				return nil
+			}
+			id := def.rule.RuleID
+			byID[id] = append(byID[id], def)
+		}
 	}
+	return byID
+})
+
+func isReleasedPackRule(rule guardeval.Rule) bool {
+	for _, previous := range releasedPackDefinitions()[rule.RuleID] {
+		if reflect.DeepEqual(rule, previous.rule) {
+			return true
+		}
+	}
+	return false
+}
+
+func upgradeLegacyPackRules(raw []json.RawMessage) []json.RawMessage {
+	legacy := releasedPackDefinitions()
 	out := append([]json.RawMessage(nil), raw...)
 	for i, item := range raw {
 		var fields map[string]any
@@ -83,13 +112,9 @@ func upgradeLegacyPackRules(raw []json.RawMessage) []json.RawMessage {
 			}
 		}
 		delete(fields, "enabled")
-		for _, previous := range legacy {
-			var expected map[string]any
-			if json.Unmarshal(previous, &expected) != nil || !reflect.DeepEqual(fields, expected) {
-				continue
-			}
-			id, ok := fields["rule_id"].(string)
-			if !ok {
+		id, _ := fields["rule_id"].(string)
+		for _, previous := range legacy[id] {
+			if !reflect.DeepEqual(fields, previous.fields) {
 				continue
 			}
 			pack, ok := packIDFromRule(id)

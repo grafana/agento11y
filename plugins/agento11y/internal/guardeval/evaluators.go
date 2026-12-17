@@ -118,8 +118,8 @@ func compileEvaluator(spec EvaluatorSpec) (*compiledEvaluator, error) {
 //
 // Only compileEvaluator's regex branch builds a compiledEvaluator, so this runs
 // the patterns without asking which kind it holds.
-func runEvaluator(ce *compiledEvaluator, in agento11y.HookInput) (ran, passed bool, explanation string) {
-	if ce.target == evalTargetShellCommand && shellCommandTooLong(in, ce.shell) {
+func runEvaluator(ce *compiledEvaluator, in agento11y.HookInput, evidence *ReplayEvidence) (ran, passed bool, explanation string) {
+	if ce.target == evalTargetShellCommand && shellCommandTooLong(in, ce.shell, evidence) {
 		// Too long to read safely, so no pattern can clear it.
 		return true, false, "shell command is too long to judge"
 	}
@@ -130,6 +130,9 @@ func runEvaluator(ce *compiledEvaluator, in agento11y.HookInput) (ran, passed bo
 		// so it must not fail here: a required-pattern rule would otherwise deny
 		// every unrelated request.
 		return false, true, ""
+	}
+	if evidence != nil && (ce.target == evalTargetInput || ce.target == evalTargetSystemPrompt) && strings.TrimSpace(subjects[0]) == "" {
+		evidence.Indeterminate = true
 	}
 
 	matched := false

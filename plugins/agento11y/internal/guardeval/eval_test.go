@@ -295,7 +295,7 @@ func TestMatchRule(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			compiled, err := compileMatch(tc.match)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, matchRule(compiled, ctx))
+			assert.Equal(t, tc.want, matchRule(compiled, ctx, nil))
 		})
 	}
 }
