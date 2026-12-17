@@ -1,0 +1,1572 @@
+{
+  "stats": {
+    "elapsed": "18m 42s",
+    "agents": 11,
+    "subagents": 10,
+    "depth": 3,
+    "peak": 5,
+    "peakWorking": 2,
+    "tokens": "1.4M",
+    "cost": "$6.71",
+    "avoidCost": "$0.76",
+    "avoidTok": "162.6k"
+  },
+  "findings": {
+    "cascadeTok": "133.2k",
+    "cascadeCost": "$0.64",
+    "cascadeDelay": "29s",
+    "sessionReaders": 5,
+    "archReaders": 2,
+    "redTok": "52.6k",
+    "redCost": "$0.23",
+    "dupAgents": 6,
+    "editA": "15:41",
+    "editB": "16:19",
+    "editGap": "38s"
+  },
+  "ticks": [
+    {
+      "left": "0.000%",
+      "label": "0:00"
+    },
+    {
+      "left": "16.043%",
+      "label": "3:00"
+    },
+    {
+      "left": "32.086%",
+      "label": "6:00"
+    },
+    {
+      "left": "48.128%",
+      "label": "9:00"
+    },
+    {
+      "left": "64.171%",
+      "label": "12:00"
+    },
+    {
+      "left": "80.214%",
+      "label": "15:00"
+    },
+    {
+      "left": "96.257%",
+      "label": "18:00"
+    }
+  ],
+  "segments": [
+    {
+      "left": "0.000%",
+      "width": "0.713%",
+      "workH": "4px",
+      "waitH": "0px",
+      "label": "0:00 to 0:08: 1 running, 1 working"
+    },
+    {
+      "left": "0.713%",
+      "width": "0.357%",
+      "workH": "8px",
+      "waitH": "4px",
+      "label": "0:08 to 0:12: 3 running, 2 working"
+    },
+    {
+      "left": "1.070%",
+      "width": "10.606%",
+      "workH": "12px",
+      "waitH": "4px",
+      "label": "0:12 to 2:11: 4 running, 3 working"
+    },
+    {
+      "left": "11.676%",
+      "width": "1.604%",
+      "workH": "8px",
+      "waitH": "4px",
+      "label": "2:11 to 2:29: 3 running, 2 working"
+    },
+    {
+      "left": "13.280%",
+      "width": "0.624%",
+      "workH": "4px",
+      "waitH": "4px",
+      "label": "2:29 to 2:36: 2 running, 1 working"
+    },
+    {
+      "left": "13.904%",
+      "width": "1.248%",
+      "workH": "4px",
+      "waitH": "0px",
+      "label": "2:36 to 2:50: 1 running, 1 working"
+    },
+    {
+      "left": "15.152%",
+      "width": "1.248%",
+      "workH": "8px",
+      "waitH": "4px",
+      "label": "2:50 to 3:04: 3 running, 2 working"
+    },
+    {
+      "left": "16.399%",
+      "width": "1.337%",
+      "workH": "8px",
+      "waitH": "8px",
+      "label": "3:04 to 3:19: 4 running, 2 working"
+    },
+    {
+      "left": "17.736%",
+      "width": "18.093%",
+      "workH": "8px",
+      "waitH": "12px",
+      "label": "3:19 to 6:42: 5 running, 2 working"
+    },
+    {
+      "left": "35.829%",
+      "width": "34.403%",
+      "workH": "4px",
+      "waitH": "12px",
+      "label": "6:42 to 13:08: 4 running, 1 working"
+    },
+    {
+      "left": "70.232%",
+      "width": "1.070%",
+      "workH": "4px",
+      "waitH": "8px",
+      "label": "13:08 to 13:20: 3 running, 1 working"
+    },
+    {
+      "left": "71.301%",
+      "width": "1.070%",
+      "workH": "4px",
+      "waitH": "4px",
+      "label": "13:20 to 13:32: 2 running, 1 working"
+    },
+    {
+      "left": "72.371%",
+      "width": "1.604%",
+      "workH": "4px",
+      "waitH": "0px",
+      "label": "13:32 to 13:50: 1 running, 1 working"
+    },
+    {
+      "left": "73.975%",
+      "width": "16.756%",
+      "workH": "8px",
+      "waitH": "4px",
+      "label": "13:50 to 16:58: 3 running, 2 working"
+    },
+    {
+      "left": "90.731%",
+      "width": "3.030%",
+      "workH": "4px",
+      "waitH": "4px",
+      "label": "16:58 to 17:32: 2 running, 1 working"
+    },
+    {
+      "left": "93.761%",
+      "width": "0.713%",
+      "workH": "4px",
+      "waitH": "0px",
+      "label": "17:32 to 17:40: 1 running, 1 working"
+    },
+    {
+      "left": "94.474%",
+      "width": "4.456%",
+      "workH": "4px",
+      "waitH": "4px",
+      "label": "17:40 to 18:30: 2 running, 1 working"
+    },
+    {
+      "left": "98.930%",
+      "width": "1.070%",
+      "workH": "4px",
+      "waitH": "0px",
+      "label": "18:30 to 18:42: 1 running, 1 working"
+    }
+  ],
+  "rows": [
+    {
+      "name": "main",
+      "solid": "var(--role-main)",
+      "line": "var(--role-main-line)",
+      "left": "0.000%",
+      "width": "100.000%",
+      "works": [
+        {
+          "left": "0.000%",
+          "width": "0.713%"
+        },
+        {
+          "left": "13.904%",
+          "width": "1.248%"
+        },
+        {
+          "left": "72.371%",
+          "width": "1.604%"
+        },
+        {
+          "left": "93.761%",
+          "width": "0.713%"
+        },
+        {
+          "left": "98.930%",
+          "width": "1.070%"
+        }
+      ],
+      "wall": "18m 42s",
+      "labLeft": "0.713%",
+      "labWidth": "auto",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "19px",
+          "height": "13px",
+          "width": "1px"
+        }
+      ],
+      "dotLeft": "3px",
+      "marks": [],
+      "tip": "main: 0:00 to 18:42 (18m 42s), thin while waiting on a subagent",
+      "tok": "150k",
+      "tokW": "42.421%",
+      "cost": "$1.80",
+      "aria": "main, main session, 0:00 to 18:42, 150k tokens, $1.80. Inspect it."
+    },
+    {
+      "name": "Map auth session flow",
+      "solid": "var(--viz-blue)",
+      "line": "var(--role-explore-line)",
+      "left": "0.713%",
+      "width": "13.191%",
+      "works": [
+        {
+          "left": "0.713%",
+          "width": "13.191%"
+        }
+      ],
+      "wall": "2m 28s",
+      "labLeft": "13.904%",
+      "labWidth": "auto",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [
+        {
+          "left": "3.030%",
+          "label": "Map auth session flow read internal/auth/session.go and docs/architecture.md at 0:34"
+        }
+      ],
+      "tip": "Map auth session flow: 0:08 to 2:36 (2m 28s)",
+      "tok": "113.8k",
+      "tokW": "32.183%",
+      "cost": "$0.18",
+      "aria": "Map auth session flow, explore, 0:08 to 2:36, 113.8k tokens, $0.18. Inspect it."
+    },
+    {
+      "name": "Find session tests",
+      "solid": "var(--viz-blue)",
+      "line": "var(--role-explore-line)",
+      "left": "0.713%",
+      "width": "10.963%",
+      "works": [
+        {
+          "left": "0.713%",
+          "width": "10.963%"
+        }
+      ],
+      "wall": "2m 3s",
+      "labLeft": "11.676%",
+      "labWidth": "auto",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [],
+      "tip": "Find session tests: 0:08 to 2:11 (2m 3s)",
+      "tok": "76k",
+      "tokW": "21.493%",
+      "cost": "$0.12",
+      "aria": "Find session tests, explore, 0:08 to 2:11, 76k tokens, $0.12. Inspect it."
+    },
+    {
+      "name": "Find Session callers",
+      "solid": "var(--viz-blue)",
+      "line": "var(--role-explore-line)",
+      "left": "1.070%",
+      "width": "12.210%",
+      "works": [
+        {
+          "left": "1.070%",
+          "width": "12.210%"
+        }
+      ],
+      "wall": "2m 17s",
+      "labLeft": "13.280%",
+      "labWidth": "auto",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [
+        {
+          "left": "4.635%",
+          "label": "Find Session callers read docs/architecture.md at 0:52"
+        }
+      ],
+      "tip": "Find Session callers: 0:12 to 2:29 (2m 17s)",
+      "tok": "96.2k",
+      "tokW": "27.206%",
+      "cost": "$0.15",
+      "aria": "Find Session callers, explore, 0:12 to 2:29, 96.2k tokens, $0.15. Inspect it."
+    },
+    {
+      "name": "Refactor auth sessions",
+      "solid": "var(--viz-orange)",
+      "line": "var(--role-pass-line)",
+      "left": "15.152%",
+      "width": "57.219%",
+      "works": [
+        {
+          "left": "15.152%",
+          "width": "1.248%"
+        },
+        {
+          "left": "71.301%",
+          "width": "1.070%"
+        }
+      ],
+      "wall": "10m 42s",
+      "labLeft": "16.399%",
+      "labWidth": "auto",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        },
+        {
+          "left": "18px",
+          "top": "19px",
+          "height": "13px",
+          "width": "1px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [
+        {
+          "left": "15.865%",
+          "label": "Refactor auth sessions read internal/auth/session.go at 2:58"
+        }
+      ],
+      "tip": "Refactor auth sessions: 2:50 to 13:32 (10m 42s), thin while waiting on a subagent",
+      "tok": "70.6k",
+      "tokW": "19.966%",
+      "cost": "$0.34",
+      "aria": "Refactor auth sessions, delegated everything, 2:50 to 13:32, 70.6k tokens, $0.34. Inspect it."
+    },
+    {
+      "name": "Refactor auth session store",
+      "solid": "var(--viz-orange)",
+      "line": "var(--role-pass-line)",
+      "left": "16.399%",
+      "width": "54.902%",
+      "works": [
+        {
+          "left": "16.399%",
+          "width": "1.337%"
+        },
+        {
+          "left": "70.232%",
+          "width": "1.070%"
+        }
+      ],
+      "wall": "10m 16s",
+      "labLeft": "17.736%",
+      "labWidth": "auto",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "18px",
+          "top": "0px",
+          "height": "16px",
+          "width": "1px"
+        },
+        {
+          "left": "18px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        },
+        {
+          "left": "30px",
+          "top": "19px",
+          "height": "13px",
+          "width": "1px"
+        }
+      ],
+      "dotLeft": "27px",
+      "marks": [
+        {
+          "left": "17.023%",
+          "label": "Refactor auth session store read internal/auth/session.go at 3:11"
+        }
+      ],
+      "tip": "Refactor auth session store: 3:04 to 13:20 (10m 16s), thin while waiting on a subagent",
+      "tok": "62.6k",
+      "tokW": "17.704%",
+      "cost": "$0.30",
+      "aria": "Refactor auth session store, delegated everything, 3:04 to 13:20, 62.6k tokens, $0.30. Inspect it."
+    },
+    {
+      "name": "Refactor session store",
+      "solid": "var(--viz-green)",
+      "line": "var(--role-work-line)",
+      "left": "17.736%",
+      "width": "52.496%",
+      "works": [
+        {
+          "left": "17.736%",
+          "width": "52.496%"
+        }
+      ],
+      "wall": "9m 49s",
+      "labLeft": "17.736%",
+      "labWidth": "52.496%",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "30px",
+          "top": "0px",
+          "height": "16px",
+          "width": "1px"
+        },
+        {
+          "left": "30px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "39px",
+      "marks": [
+        {
+          "left": "18.360%",
+          "label": "Refactor session store read internal/auth/session.go at 3:26"
+        }
+      ],
+      "tip": "Refactor session store: 3:19 to 13:08 (9m 49s)",
+      "tok": "353.6k",
+      "tokW": "100.000%",
+      "cost": "$1.70",
+      "aria": "Refactor session store, did the work, 3:19 to 13:08, 353.6k tokens, $1.70. Inspect it."
+    },
+    {
+      "name": "Update auth docs",
+      "solid": "var(--viz-green)",
+      "line": "var(--role-work-line)",
+      "left": "15.152%",
+      "width": "20.677%",
+      "works": [
+        {
+          "left": "15.152%",
+          "width": "20.677%"
+        }
+      ],
+      "wall": "3m 52s",
+      "labLeft": "15.152%",
+      "labWidth": "20.677%",
+      "labShift": "none",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [],
+      "tip": "Update auth docs: 2:50 to 6:42 (3m 52s)",
+      "tok": "70k",
+      "tokW": "19.796%",
+      "cost": "$0.34",
+      "aria": "Update auth docs, did the work, 2:50 to 6:42, 70k tokens, $0.34. Inspect it."
+    },
+    {
+      "name": "Update API handlers",
+      "solid": "var(--viz-green)",
+      "line": "var(--role-work-line)",
+      "left": "73.975%",
+      "width": "16.756%",
+      "works": [
+        {
+          "left": "73.975%",
+          "width": "16.756%"
+        }
+      ],
+      "wall": "3m 8s",
+      "labLeft": "73.975%",
+      "labWidth": "auto",
+      "labShift": "translateX(-100%)",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [
+        {
+          "left": "83.868%",
+          "label": "Update API handlers edited pkg/api/handler.go at 15:41"
+        }
+      ],
+      "tip": "Update API handlers: 13:50 to 16:58 (3m 8s)",
+      "tok": "146.8k",
+      "tokW": "41.516%",
+      "cost": "$0.70",
+      "aria": "Update API handlers, did the work, 13:50 to 16:58, 146.8k tokens, $0.70. Inspect it."
+    },
+    {
+      "name": "Add session expiry errors",
+      "solid": "var(--viz-green)",
+      "line": "var(--role-work-line)",
+      "left": "73.975%",
+      "width": "19.786%",
+      "works": [
+        {
+          "left": "73.975%",
+          "width": "19.786%"
+        }
+      ],
+      "wall": "3m 42s",
+      "labLeft": "73.975%",
+      "labWidth": "auto",
+      "labShift": "translateX(-100%)",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "32px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [
+        {
+          "left": "75.045%",
+          "label": "Add session expiry errors read internal/auth/session.go at 14:02"
+        },
+        {
+          "left": "87.255%",
+          "label": "Add session expiry errors edited pkg/api/handler.go at 16:19"
+        }
+      ],
+      "tip": "Add session expiry errors: 13:50 to 17:32 (3m 42s)",
+      "tok": "166.7k",
+      "tokW": "47.144%",
+      "cost": "$0.80",
+      "aria": "Add session expiry errors, did the work, 13:50 to 17:32, 166.7k tokens, $0.80. Inspect it."
+    },
+    {
+      "name": "Run test suite",
+      "solid": "var(--viz-green)",
+      "line": "var(--role-work-line)",
+      "left": "94.474%",
+      "width": "4.456%",
+      "works": [
+        {
+          "left": "94.474%",
+          "width": "4.456%"
+        }
+      ],
+      "wall": "50s",
+      "labLeft": "94.474%",
+      "labWidth": "auto",
+      "labShift": "translateX(-100%)",
+      "guides": [
+        {
+          "left": "6px",
+          "top": "0px",
+          "height": "16px",
+          "width": "1px"
+        },
+        {
+          "left": "6px",
+          "top": "16px",
+          "height": "1px",
+          "width": "9px"
+        }
+      ],
+      "dotLeft": "15px",
+      "marks": [],
+      "tip": "Run test suite: 17:40 to 18:30 (50s)",
+      "tok": "57k",
+      "tokW": "16.120%",
+      "cost": "$0.27",
+      "aria": "Run test suite, did the work, 17:40 to 18:30, 57k tokens, $0.27. Inspect it."
+    }
+  ],
+  "focus": {
+    "cascade": [
+      {
+        "name": "main",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Map auth session flow",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Find session tests",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Find Session callers",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Refactor auth sessions",
+        "bg": "var(--warning-hover)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Refactor auth session store",
+        "bg": "var(--action-selected)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Refactor session store",
+        "bg": "var(--warning-hover)",
+        "opacity": 1,
+        "marks": [0.3]
+      },
+      {
+        "name": "Update auth docs",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Update API handlers",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Add session expiry errors",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3, 0.3]
+      },
+      {
+        "name": "Run test suite",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      }
+    ],
+    "reads": [
+      {
+        "name": "main",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Map auth session flow",
+        "bg": "var(--warning-hover)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Find session tests",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Find Session callers",
+        "bg": "var(--warning-hover)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Refactor auth sessions",
+        "bg": "var(--warning-hover)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Refactor auth session store",
+        "bg": "var(--warning-hover)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Refactor session store",
+        "bg": "var(--action-selected)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Update auth docs",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Update API handlers",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Add session expiry errors",
+        "bg": "var(--warning-hover)",
+        "opacity": 1,
+        "marks": [1, 0.3]
+      },
+      {
+        "name": "Run test suite",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      }
+    ],
+    "edits": [
+      {
+        "name": "main",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Map auth session flow",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Find session tests",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Find Session callers",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Refactor auth sessions",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Refactor auth session store",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Refactor session store",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": [0.3]
+      },
+      {
+        "name": "Update auth docs",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      },
+      {
+        "name": "Update API handlers",
+        "bg": "var(--error-hover)",
+        "opacity": 1,
+        "marks": [1]
+      },
+      {
+        "name": "Add session expiry errors",
+        "bg": "var(--action-selected)",
+        "opacity": 1,
+        "marks": [0.3, 1]
+      },
+      {
+        "name": "Run test suite",
+        "bg": "transparent",
+        "opacity": 0.3,
+        "marks": []
+      }
+    ]
+  },
+  "panels": [
+    {
+      "name": "main",
+      "agent": "claude-code",
+      "model": "opus-4-7",
+      "depth": 0,
+      "swatch": "var(--role-main)",
+      "isPass": false,
+      "hasDup": false,
+      "hasEdit": false,
+      "spawnText": "the main session",
+      "ran": "0:00 → 18:42",
+      "wall": "18m 42s",
+      "own": "150k",
+      "total": "1.4M",
+      "cost": "$1.80",
+      "receivedLabel": "Your request",
+      "prompt": "Refactor session handling in internal/auth to use the new token store. Keep the public API stable and make sure the tests pass.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Ran the session and started 8 subagents directly. Those started 2 more.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "18k",
+          "share": "12%",
+          "bar": "34.615%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read ×5",
+          "value": "41k",
+          "share": "27%",
+          "bar": "78.846%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Subagent results ×8",
+          "value": "52k",
+          "share": "35%",
+          "bar": "100.000%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Bash ×2",
+          "value": "9k",
+          "share": "6%",
+          "bar": "17.308%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "30k",
+          "share": "20%",
+          "bar": "57.692%",
+          "color": "var(--role-main)"
+        }
+      ],
+      "subNote": "The agents it started used another 1.2M tokens, not counted here."
+    },
+    {
+      "name": "Map auth session flow",
+      "agent": "explore",
+      "model": "haiku-4-5",
+      "depth": 1,
+      "swatch": "var(--viz-blue)",
+      "isPass": false,
+      "hasDup": true,
+      "hasEdit": false,
+      "spawnText": "started by “main” at 0:08",
+      "ran": "0:08 → 2:36",
+      "wall": "2m 28s",
+      "own": "113.8k",
+      "total": "113.8k",
+      "cost": "$0.18",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Map how sessions are created, refreshed and stored in internal/auth. List every file that touches the Session struct.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Read-only research: 11 reads and 12 searches, returned to main. Other agents later read internal/auth/session.go and docs/architecture.md again.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "9k",
+          "share": "8%",
+          "bar": "16.667%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read internal/auth/session.go",
+          "value": "11.6k",
+          "share": "10%",
+          "bar": "21.481%",
+          "color": "var(--warning-main)"
+        },
+        {
+          "label": "Read docs/architecture.md",
+          "value": "6.2k",
+          "share": "5%",
+          "bar": "11.481%",
+          "color": "var(--warning-main)"
+        },
+        {
+          "label": "Read ×9",
+          "value": "54k",
+          "share": "47%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Grep ×12",
+          "value": "19k",
+          "share": "17%",
+          "bar": "35.185%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "14k",
+          "share": "12%",
+          "bar": "25.926%",
+          "color": "var(--viz-blue)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    },
+    {
+      "name": "Find session tests",
+      "agent": "explore",
+      "model": "haiku-4-5",
+      "depth": 1,
+      "swatch": "var(--viz-blue)",
+      "isPass": false,
+      "hasDup": false,
+      "hasEdit": false,
+      "spawnText": "started by “main” at 0:08",
+      "ran": "0:08 → 2:11",
+      "wall": "2m 3s",
+      "own": "76k",
+      "total": "76k",
+      "cost": "$0.12",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Find the tests that cover session refresh and expiry, and how they are run.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Research: 7 reads, 6 searches and 1 command, returned to main.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "9k",
+          "share": "12%",
+          "bar": "21.951%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read ×7",
+          "value": "41k",
+          "share": "54%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Grep ×6",
+          "value": "9k",
+          "share": "12%",
+          "bar": "21.951%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Bash",
+          "value": "6k",
+          "share": "8%",
+          "bar": "14.634%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "11k",
+          "share": "14%",
+          "bar": "26.829%",
+          "color": "var(--viz-blue)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    },
+    {
+      "name": "Find Session callers",
+      "agent": "explore",
+      "model": "haiku-4-5",
+      "depth": 1,
+      "swatch": "var(--viz-blue)",
+      "isPass": false,
+      "hasDup": true,
+      "hasEdit": false,
+      "spawnText": "started by “main” at 0:12",
+      "ran": "0:12 → 2:29",
+      "wall": "2m 17s",
+      "own": "96.2k",
+      "total": "96.2k",
+      "cost": "$0.15",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Find every caller of auth.Session outside internal/auth and note how each one uses it.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Read-only research: 9 reads and 15 searches, returned to main. It re-read docs/architecture.md, which another agent had already read.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "9k",
+          "share": "9%",
+          "bar": "19.149%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read docs/architecture.md",
+          "value": "6.2k",
+          "share": "6%",
+          "bar": "13.191%",
+          "color": "var(--warning-main)"
+        },
+        {
+          "label": "Read ×8",
+          "value": "47k",
+          "share": "49%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Grep ×15",
+          "value": "22k",
+          "share": "23%",
+          "bar": "46.809%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "12k",
+          "share": "12%",
+          "bar": "25.532%",
+          "color": "var(--viz-blue)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    },
+    {
+      "name": "Refactor auth sessions",
+      "agent": "general-purpose",
+      "model": "sonnet-4",
+      "depth": 1,
+      "swatch": "var(--viz-orange)",
+      "isPass": true,
+      "hasDup": true,
+      "hasEdit": false,
+      "spawnText": "started by “main” at 2:50",
+      "ran": "2:50 → 13:32",
+      "wall": "10m 42s",
+      "own": "70.6k",
+      "total": "486.8k",
+      "cost": "$0.34",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go.",
+      "handoffLabel": "Handed to “Refactor auth session store” at 3:04",
+      "handoffText": "Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go, middleware.go.",
+      "handoffChanged": ["middleware.go."],
+      "simLabel": "97% the same as the assignment it received. Only the highlighted words are new.",
+      "verdict": "Made no edits and ran no commands. It spent 70.6k tokens on context and reads, then handed the assignment to “Refactor auth session store” with 97% of the wording unchanged, and waited 10m 16s for it. It re-read internal/auth/session.go, which another agent had already read.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "14k",
+          "share": "20%",
+          "bar": "36.842%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read internal/auth/session.go",
+          "value": "11.6k",
+          "share": "16%",
+          "bar": "30.526%",
+          "color": "var(--warning-main)"
+        },
+        {
+          "label": "Read ×6",
+          "value": "38k",
+          "share": "54%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "7k",
+          "share": "10%",
+          "bar": "18.421%",
+          "color": "var(--viz-orange)"
+        }
+      ],
+      "subNote": "The agents it started used another 416.2k tokens, not counted here."
+    },
+    {
+      "name": "Refactor auth session store",
+      "agent": "general-purpose",
+      "model": "sonnet-4",
+      "depth": 2,
+      "swatch": "var(--viz-orange)",
+      "isPass": true,
+      "hasDup": true,
+      "hasEdit": false,
+      "spawnText": "started by “Refactor auth sessions” at 3:04",
+      "ran": "3:04 → 13:20",
+      "wall": "10m 16s",
+      "own": "62.6k",
+      "total": "416.2k",
+      "cost": "$0.30",
+      "receivedLabel": "Assignment from “Refactor auth sessions”",
+      "prompt": "Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go, middleware.go.",
+      "handoffLabel": "Handed to “Refactor session store” at 3:19",
+      "handoffText": "Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go, middleware.go. Start with store.go.",
+      "handoffChanged": ["Start", "with", "store.go."],
+      "simLabel": "93% the same as the assignment it received. Only the highlighted words are new.",
+      "verdict": "Made no edits and ran no commands. It spent 62.6k tokens on context and reads, then handed the assignment to “Refactor session store” with 93% of the wording unchanged, and waited 9m 49s for it. It re-read internal/auth/session.go, which another agent had already read.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "14k",
+          "share": "22%",
+          "bar": "45.161%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read internal/auth/session.go",
+          "value": "11.6k",
+          "share": "19%",
+          "bar": "37.419%",
+          "color": "var(--warning-main)"
+        },
+        {
+          "label": "Read ×5",
+          "value": "31k",
+          "share": "50%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "6k",
+          "share": "10%",
+          "bar": "19.355%",
+          "color": "var(--viz-orange)"
+        }
+      ],
+      "subNote": "The agents it started used another 353.6k tokens, not counted here."
+    },
+    {
+      "name": "Refactor session store",
+      "agent": "general-purpose",
+      "model": "sonnet-4",
+      "depth": 3,
+      "swatch": "var(--viz-green)",
+      "isPass": false,
+      "hasDup": true,
+      "hasEdit": false,
+      "spawnText": "started by “Refactor auth session store” at 3:19",
+      "ran": "3:19 → 13:08",
+      "wall": "9m 49s",
+      "own": "353.6k",
+      "total": "353.6k",
+      "cost": "$1.70",
+      "receivedLabel": "Assignment from “Refactor auth session store”",
+      "prompt": "Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go, middleware.go. Start with store.go.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Did the work itself: 9 edits and 4 commands. It re-read internal/auth/session.go, which another agent had already read.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "14k",
+          "share": "4%",
+          "bar": "10.606%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read internal/auth/session.go",
+          "value": "11.6k",
+          "share": "3%",
+          "bar": "8.788%",
+          "color": "var(--warning-main)"
+        },
+        {
+          "label": "Read ×13",
+          "value": "88k",
+          "share": "25%",
+          "bar": "66.667%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Edit ×9",
+          "value": "61k",
+          "share": "17%",
+          "bar": "46.212%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Bash ×4",
+          "value": "47k",
+          "share": "13%",
+          "bar": "35.606%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "132k",
+          "share": "37%",
+          "bar": "100.000%",
+          "color": "var(--viz-green)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    },
+    {
+      "name": "Update auth docs",
+      "agent": "general-purpose",
+      "model": "sonnet-4",
+      "depth": 1,
+      "swatch": "var(--viz-green)",
+      "isPass": false,
+      "hasDup": false,
+      "hasEdit": false,
+      "spawnText": "started by “main” at 2:50",
+      "ran": "2:50 → 6:42",
+      "wall": "3m 52s",
+      "own": "70k",
+      "total": "70k",
+      "cost": "$0.34",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Update docs/auth.md to describe the token store and the new refresh flow.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Did the work itself: 2 edits.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "14k",
+          "share": "20%",
+          "bar": "53.846%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read ×4",
+          "value": "26k",
+          "share": "37%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Edit ×2",
+          "value": "9k",
+          "share": "13%",
+          "bar": "34.615%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "21k",
+          "share": "30%",
+          "bar": "80.769%",
+          "color": "var(--viz-green)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    },
+    {
+      "name": "Update API handlers",
+      "agent": "general-purpose",
+      "model": "sonnet-4",
+      "depth": 1,
+      "swatch": "var(--viz-green)",
+      "isPass": false,
+      "hasDup": false,
+      "hasEdit": true,
+      "spawnText": "started by “main” at 13:50",
+      "ran": "13:50 → 16:58",
+      "wall": "3m 8s",
+      "own": "146.8k",
+      "total": "146.8k",
+      "cost": "$0.70",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Update the pkg/api handlers to read sessions through the token store.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Did the work itself: 4 edits and 2 commands. Its edit of pkg/api/handler.go may have been overwritten by “Add session expiry errors” 38s later.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "14k",
+          "share": "10%",
+          "bar": "29.787%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read ×7",
+          "value": "47k",
+          "share": "32%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Edit pkg/api/handler.go",
+          "value": "6.8k",
+          "share": "5%",
+          "bar": "14.468%",
+          "color": "var(--error-text)"
+        },
+        {
+          "label": "Edit ×3",
+          "value": "14k",
+          "share": "10%",
+          "bar": "29.787%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Bash ×2",
+          "value": "18k",
+          "share": "12%",
+          "bar": "38.298%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "47k",
+          "share": "32%",
+          "bar": "100.000%",
+          "color": "var(--viz-green)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    },
+    {
+      "name": "Add session expiry errors",
+      "agent": "general-purpose",
+      "model": "sonnet-4",
+      "depth": 1,
+      "swatch": "var(--viz-green)",
+      "isPass": false,
+      "hasDup": true,
+      "hasEdit": true,
+      "spawnText": "started by “main” at 13:50",
+      "ran": "13:50 → 17:32",
+      "wall": "3m 42s",
+      "own": "166.7k",
+      "total": "166.7k",
+      "cost": "$0.80",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Return a clear error from pkg/api when a session has expired.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Did the work itself: 3 edits and 2 commands. It re-read internal/auth/session.go, which another agent had already read. It edited pkg/api/handler.go 38s after “Update API handlers” did, from a copy read before that edit.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "14k",
+          "share": "8%",
+          "bar": "26.923%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read internal/auth/session.go",
+          "value": "11.6k",
+          "share": "7%",
+          "bar": "22.308%",
+          "color": "var(--warning-main)"
+        },
+        {
+          "label": "Read ×8",
+          "value": "52k",
+          "share": "31%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Edit pkg/api/handler.go",
+          "value": "7.1k",
+          "share": "4%",
+          "bar": "13.654%",
+          "color": "var(--error-text)"
+        },
+        {
+          "label": "Edit ×2",
+          "value": "9k",
+          "share": "5%",
+          "bar": "17.308%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Bash ×2",
+          "value": "21k",
+          "share": "13%",
+          "bar": "40.385%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "52k",
+          "share": "31%",
+          "bar": "100.000%",
+          "color": "var(--viz-green)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    },
+    {
+      "name": "Run test suite",
+      "agent": "general-purpose",
+      "model": "sonnet-4",
+      "depth": 1,
+      "swatch": "var(--viz-green)",
+      "isPass": false,
+      "hasDup": false,
+      "hasEdit": false,
+      "spawnText": "started by “main” at 17:40",
+      "ran": "17:40 → 18:30",
+      "wall": "50s",
+      "own": "57k",
+      "total": "57k",
+      "cost": "$0.27",
+      "receivedLabel": "Assignment from “main”",
+      "prompt": "Run go test ./... and report any failures with the failing test names.",
+      "handoffLabel": "",
+      "handoffText": "",
+      "handoffChanged": [],
+      "simLabel": "",
+      "verdict": "Did the work itself: 3 commands.",
+      "breakdown": [
+        {
+          "label": "Context",
+          "value": "14k",
+          "share": "25%",
+          "bar": "48.276%",
+          "color": "var(--tool-neutral)"
+        },
+        {
+          "label": "Read ×2",
+          "value": "8k",
+          "share": "14%",
+          "bar": "27.586%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Bash ×3",
+          "value": "29k",
+          "share": "51%",
+          "bar": "100.000%",
+          "color": "var(--fg3)"
+        },
+        {
+          "label": "Output and reasoning",
+          "value": "6k",
+          "share": "11%",
+          "bar": "20.690%",
+          "color": "var(--viz-green)"
+        }
+      ],
+      "subNote": "It started no subagents."
+    }
+  ]
+}

@@ -176,6 +176,18 @@
       --spark-green: rgba(115,191,105,0.4);
       --spark-neutral: rgba(204,204,220,0.2);
       --spark-neutral-peak: rgba(204,204,220,0.38);
+
+      --role-main: #9aa1ab;
+      --role-main-line: rgba(204,204,220,0.4);
+      --role-explore-line: rgba(87,148,242,0.55);
+      --role-work-line: rgba(115,191,105,0.55);
+      --role-pass-line: rgba(255,152,48,0.6);
+      --track-working: rgba(115,191,105,0.75);
+      --track-waiting: rgba(204,204,220,0.18);
+      --card-hover: rgba(204,204,220,0.04);
+      --diff-bg: rgba(245,183,61,0.16);
+      --bar-label-fg: #111217;
+      --bar-label-dur: rgba(17,18,23,0.62);
     }
 
     :root[data-theme='light'],
@@ -324,6 +336,19 @@
       --spark-green: rgba(86,166,75,0.45);
       --spark-neutral: rgba(36,41,46,0.20);
       --spark-neutral-peak: rgba(36,41,46,0.42);
+
+      /* Lighter than the handover's #6b7075 so the dark bar label keeps its contrast. */
+      --role-main: #8e949c;
+      --role-main-line: rgba(36,41,46,0.35);
+      --role-explore-line: rgba(50,116,217,0.55);
+      --role-work-line: rgba(86,166,75,0.55);
+      --role-pass-line: rgba(255,120,10,0.6);
+      --track-working: rgba(86,166,75,0.75);
+      --track-waiting: rgba(36,41,46,0.14);
+      --card-hover: rgba(36,41,46,0.035);
+      --diff-bg: rgba(255,153,0,0.16);
+      --bar-label-fg: #0B0C0E;
+      --bar-label-dur: rgba(11,12,14,0.66);
     }
 
     html, body, #root { height: 100%; }
@@ -1164,6 +1189,10 @@
       white-space: nowrap;
     }
     .session-cost-top svg { flex: none; color: var(--fg3); }
+    /* Inline styles set the row and card backgrounds, so hover needs !important. */
+    .subagent-row:not([aria-pressed='true']):hover { background: var(--row-hover) !important; }
+    .subagent-finding[aria-pressed='false']:hover { background: var(--card-hover) !important; }
+    .subagent-finding:hover .subagent-finding-cta { color: var(--fg-max) !important; }
     .session-cost-breakdown {
       display: flex;
       flex-direction: column;

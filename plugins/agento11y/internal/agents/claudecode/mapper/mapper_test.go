@@ -1549,9 +1549,13 @@ func TestProcess_ToolResultContentFormats(t *testing.T) {
 }
 
 func TestToolInputJSON(t *testing.T) {
+	longPrompt := `"description":"Audit","prompt":"look glc_abcdefghijklmnopqrstuvwx ` + strings.Repeat("here ", 1000) + `"`
+	longSpawn := json.RawMessage(`{` + longPrompt + `,"run_in_background":true}`)
 	tests := []struct {
-		name string
-		raw  json.RawMessage
+		name       string
+		tool       string
+		raw        json.RawMessage
+		wantPrefix string
 	}{
 		{name: "nil"},
 		{name: "empty", raw: json.RawMessage{}},
@@ -1561,17 +1565,35 @@ func TestToolInputJSON(t *testing.T) {
 		{name: "invalid JSON", raw: json.RawMessage(`not JSON`)},
 		{name: "secret", raw: json.RawMessage(`{"token":"glc_abcdefghijklmnopqrstuvwx","api_key":"kR7fQ2wLmZ9xTb4vNc1JhY6s"}`)},
 		{name: "oversized UTF-8", raw: json.RawMessage(`"` + strings.Repeat("é", maxToolInputLen) + `"`)},
+		{name: "long agent prompt", tool: "Agent", raw: longSpawn, wantPrefix: `{"run_in_background":true,"description":"Audit","prompt":"look `},
+		{name: "long task prompt", tool: "Task", raw: longSpawn, wantPrefix: `{"run_in_background":true,"description":"Audit","prompt":"look `},
+		{name: "foreground", tool: "Agent", raw: json.RawMessage(`{` + longPrompt + `,"run_in_background":false}`), wantPrefix: `{"run_in_background":false,`},
+		{name: "no flag", tool: "Agent", raw: json.RawMessage(`{` + longPrompt + `}`)},
+		{name: "other tool", tool: "Bash", raw: longSpawn},
+		{name: "short prompt", tool: "Agent", raw: json.RawMessage(`{"prompt":"check","run_in_background":true}`)},
 		{name: "redact before truncation", raw: json.RawMessage(`{"text":"` + strings.Repeat("x", maxToolInputLen-20) + `glc_abcdefghijklmnopqrstuvwx"}`)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, r := range []*redact.Redactor{nil, redact.New()} {
-				want := truncateJSON(tt.raw, maxToolInputLen, r)
-				got := ToolInputJSON(tt.raw, r)
-				if !reflect.DeepEqual(got, want) {
+				block := transcript.ContentBlock{Type: "tool_use", ID: "call", Name: tt.tool, Input: tt.raw}
+				got := ToolInputJSON(block, r)
+				if tt.wantPrefix != "" {
+					var cut string
+					if err := json.Unmarshal(got, &cut); err != nil {
+						t.Fatal(err)
+					}
+					prefix, truncated := strings.CutSuffix(cut, " [truncated]")
+					if !truncated || len(prefix) != maxToolInputLen || !strings.HasPrefix(prefix, tt.wantPrefix) {
+						t.Errorf("unexpected truncated spawn input (%d bytes): %.80s", len(cut), cut)
+					}
+					if r != nil && strings.Contains(prefix, "glc_abcdefghijklmnopqrstuvwx") {
+						t.Error("spawn prompt was not redacted")
+					}
+				} else if !reflect.DeepEqual(got, truncateJSON(transcript.ContentBlock{Input: tt.raw}, maxToolInputLen, r)) {
 					t.Errorf("ToolInputJSON differs from existing input redaction/truncation")
 				}
-				output := buildOutput([]transcript.ContentBlock{{Type: "tool_use", ID: "call", Input: tt.raw}}, r)
+				output := buildOutput([]transcript.ContentBlock{block}, r)
 				if !reflect.DeepEqual(output[0].Parts[0].ToolCall.InputJSON, got) {
 					t.Error("generation output and exported helper differ")
 				}
@@ -1671,7 +1693,7 @@ func TestTruncateJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := truncateJSON(tt.input, tt.maxLen, nil)
+			result := truncateJSON(transcript.ContentBlock{Input: tt.input}, tt.maxLen, nil)
 			if tt.wantUnchanged && string(result) != string(tt.input) {
 				t.Errorf("input was modified: %s", result)
 			}

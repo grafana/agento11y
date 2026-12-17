@@ -42,6 +42,18 @@ export function conversationPath(id: string, generationID?: string, ordinal?: nu
   return `${path}#${encodeURIComponent(generationID)}${call}${record}`;
 }
 
+export type ConversationView = 'transcript' | 'subagents';
+
+export function conversationViewPath(id: string, view: ConversationView) {
+  const path = `/conversations/${encodeURIComponent(id)}`;
+  return view === 'subagents' ? `${path}?view=subagents` : path;
+}
+
+export function conversationViewFromLocation(): ConversationView {
+  if (typeof window === 'undefined') return 'transcript';
+  return new URLSearchParams(window.location.search).get('view') === 'subagents' ? 'subagents' : 'transcript';
+}
+
 export function conversationsPath(workspace: string | null = null) {
   if (workspace == null) return '/';
   return `/?workspace=${encodeURIComponent(workspace)}`;
