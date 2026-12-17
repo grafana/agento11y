@@ -147,9 +147,9 @@ func exportCompaction(p Payload, cfg config.Config, in mapper.CompactionInputs, 
 	logger.Printf("preCompact: emitted compaction gen=%s reason=%v", id, mapped.Generation.Metadata[mapper.MetaCompactionReason])
 }
 
-// pendingCompactionFor describes the compaction in for the session: its
-// the turn its chain follows, which that turn must never claim, and the turn
-// in progress when it happened.
+// pendingCompactionFor describes compaction in for the session: the turn its
+// chain follows, which that turn must never claim, and the turn in progress
+// when it happened.
 func pendingCompactionFor(in mapper.CompactionInputs, at string) fragment.PendingCompaction {
 	pc := fragment.PendingCompaction{ID: mapper.CompactionID(in), At: at, OpenTurnID: openTurnAtCompaction(in)}
 	s := in.Session
