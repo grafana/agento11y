@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.60.1] - 2026-12-17
+
+### Bug Fixes
+
+- **plugins/agento11y**: import Claude Code skill loads (#1349)
+
 ## [0.60.0] - 2026-12-17
 
 ### Features
