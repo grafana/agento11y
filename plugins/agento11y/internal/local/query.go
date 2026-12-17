@@ -58,6 +58,12 @@ type ConversationSummary struct {
 	// Both stay off the JSON payload; language_rows is the client contract.
 	languageFiles     map[string]int
 	unclassifiedFiles int
+	// repo is the first recorded repo tag. pushes holds the branches the
+	// session's generations pushed (the git.pushes tag), one per repo and
+	// branch in first-push order, each with its newest known commit. Branch
+	// rows use both; neither is on the JSON payload.
+	repo   string
+	pushes []sessionPush
 }
 
 // ConversationMetricsAggregate contains exact KPI totals across every
@@ -90,11 +96,18 @@ type WorkspaceAggregate struct {
 	LastActivity        time.Time               `json:"last_activity"`
 }
 
-// BranchAggregate is one (workspace, branch) group in conversation metrics.
-// The same branch name in two workspaces stays two rows.
+// BranchAggregate is one branch group in conversation metrics. A branch a
+// session pushed is keyed by Repo and Name, whichever checkout pushed it, and
+// Workspace is a local checkout of that repo to read merge status in. Any
+// other branch is keyed by Workspace and Name, so the same branch name in two
+// workspaces stays two rows. See aggregateBranches.
 type BranchAggregate struct {
-	Name                string                  `json:"name"`
-	Workspace           string                  `json:"workspace,omitempty"`
+	Name      string `json:"name"`
+	Repo      string `json:"repo,omitempty"`
+	Workspace string `json:"workspace,omitempty"`
+	// Head is the newest commit a session pushed to the branch, when the
+	// push recorded one. Merge status uses it once the branch is deleted.
+	Head                string                  `json:"head,omitempty"`
 	Sessions            int                     `json:"sessions"`
 	TokenBuckets        TokenBuckets            `json:"token_buckets"`
 	TokenBucketsByModel map[string]TokenBuckets `json:"token_buckets_by_model"`
@@ -193,6 +206,16 @@ type ConversationListOptions struct {
 	// pointer to the empty string selects conversations whose lifetime cwd is
 	// unknown.
 	Workspace *string
+	// Branch selects the sessions behind one Analytics branch row, with the
+	// same scope and presence rule as Workspace: exact and case-sensitive, and
+	// a pointer to the empty string selects sessions without a recorded
+	// branch. Without Repo it is a workspace row: the session's recorded
+	// git.branch, for sessions that pushed nothing. With Repo it is a pushed
+	// row: see branchRowFilter.
+	Branch *string
+	// Repo names a pushed branch row's repo, as `owner/name`. It applies only
+	// with Branch.
+	Repo *string
 	// Tool keeps conversations with a matching observation, ignoring capitalization.
 	// ConversationMetrics always applies it; ListConversations applies it only
 	// when Exact is true. A non-nil pointer to an empty string matches no valid
@@ -205,7 +228,7 @@ type ConversationListOptions struct {
 	// Order selects the metrics row order. "tokens" uses tokens in the
 	// requested time range, counted once. Empty keeps newest activity first.
 	Order string
-	// Exact applies the workspace, tool/skill, and half-open generation-time filters
+	// Exact applies the workspace, branch, tool/skill, and half-open generation-time filters
 	// before Limit. The plain list leaves this false to retain its bounded
 	// file-order fast path.
 	Exact bool
@@ -347,6 +370,10 @@ func (s *Storage) ListConversationsPage(ctx context.Context, opts ConversationLi
 // listConversations returns up to limit matching rows and the file each came
 // from. limit ≤ 0 is unbounded.
 func (s *Storage) listConversations(ctx context.Context, opts ConversationListOptions, limit int) ([]ConversationSummary, []conversationFile, int, error) {
+	branchRows, err := s.branchRows(ctx, opts, workspaceRepos{})
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, nil, 0, err
@@ -393,7 +420,7 @@ func (s *Storage) listConversations(ctx context.Context, opts ConversationListOp
 		}
 		var matchedTool *toolMatch
 		if opts.Exact {
-			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
+			if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(withPeriodPushes(entry, opts.Since, opts.Before)) {
 				continue
 			}
 			if opts.Tool != nil || opts.Skill != nil {
@@ -481,10 +508,13 @@ func (s *Storage) conversationObservationMatches(ctx context.Context, since, bef
 // out-of-period usage.
 func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummary {
 	return ConversationSummary{
-		ID:                  entry.summary.ID,
-		Title:               entry.summary.Title,
-		Workspace:           entry.summary.Workspace,
-		Branch:              entry.summary.Branch,
+		ID:        entry.summary.ID,
+		Title:     entry.summary.Title,
+		Workspace: entry.summary.Workspace,
+		Branch:    entry.summary.Branch,
+		// No generation is in the period, so neither is a push: branch rows
+		// follow only the pushes of the period, as withPeriodPushes does.
+		repo:                entry.summary.repo,
 		Status:              "ok",
 		StartedAt:           match.first,
 		LastActivity:        match.last,
@@ -510,6 +540,12 @@ func toolCallOnlySummary(entry *fileSummary, match toolMatch) ConversationSummar
 // with zero usage and the call times as its bounds, so the list and these
 // totals still count one set.
 func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationListOptions) ([]ConversationSummary, int, ConversationMetricsAggregate, error) {
+	// One cache serves the branch row filter and the aggregate's branch rows.
+	repos := workspaceRepos{}
+	branchRows, err := s.branchRows(ctx, opts, repos)
+	if err != nil {
+		return nil, 0, ConversationMetricsAggregate{}, err
+	}
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, ConversationMetricsAggregate{}, err
@@ -552,7 +588,7 @@ func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationList
 			}
 			summary = toolCallOnlySummary(entry, match)
 		}
-		if opts.matchesFacets(summary) {
+		if opts.matchesFacets(summary) && branchRows.matches(summary) {
 			out = append(out, summary)
 		}
 	}
@@ -570,14 +606,16 @@ func (s *Storage) ConversationMetrics(ctx context.Context, opts ConversationList
 		return out[i].ID < out[j].ID
 	})
 	matched := len(out)
-	aggregate := aggregateConversationMetrics(out)
+	aggregate := aggregateConversationMetrics(out, repos)
 	if opts.Limit > 0 && len(out) > opts.Limit {
 		out = out[:opts.Limit]
 	}
 	return out, matched, aggregate, nil
 }
 
-func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetricsAggregate {
+// aggregateConversationMetrics totals rows. repos caches the checkout reads of
+// the branch rows; nil starts an empty cache.
+func aggregateConversationMetrics(rows []ConversationSummary, repos workspaceRepos) ConversationMetricsAggregate {
 	aggregate := ConversationMetricsAggregate{
 		AgentHosts:          []string{},
 		TokenBucketsByModel: map[string]TokenBuckets{},
@@ -588,7 +626,6 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 	agents := map[string]struct{}{}
 	models := map[string]struct{}{}
 	workspaces := map[string]*WorkspaceAggregate{}
-	branches := map[string]*BranchAggregate{}
 	for _, row := range rows {
 		aggregate.Calls += row.Calls
 		if row.Status == "err" {
@@ -626,27 +663,6 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 		if row.LastActivity.After(workspace.LastActivity) {
 			workspace.LastActivity = row.LastActivity
 		}
-		branchKey := row.Workspace + "\x00" + row.Branch
-		branch := branches[branchKey]
-		if branch == nil {
-			branch = &BranchAggregate{
-				Name:                row.Branch,
-				Workspace:           row.Workspace,
-				TokenBucketsByModel: map[string]TokenBuckets{},
-			}
-			branches[branchKey] = branch
-		}
-		branch.Sessions++
-		branch.TokenBuckets = branch.TokenBuckets.plus(row.TokenBuckets)
-		for model, buckets := range row.TokenBucketsByModel {
-			branch.TokenBucketsByModel[model] = branch.TokenBucketsByModel[model].plus(buckets)
-		}
-		if !row.StartedAt.IsZero() && !row.LastActivity.IsZero() && !row.LastActivity.Before(row.StartedAt) {
-			branch.DurationSeconds += row.LastActivity.Sub(row.StartedAt).Seconds()
-		}
-		if row.LastActivity.After(branch.LastActivity) {
-			branch.LastActivity = row.LastActivity
-		}
 	}
 	aggregate.AgentHosts = sortedKeys(agents)
 	aggregate.Agents = len(aggregate.AgentHosts)
@@ -662,21 +678,14 @@ func aggregateConversationMetrics(rows []ConversationSummary) ConversationMetric
 		}
 		return aggregate.WorkspaceRows[i].Path < aggregate.WorkspaceRows[j].Path
 	})
-	for _, branch := range branches {
-		aggregate.BranchRows = append(aggregate.BranchRows, *branch)
-	}
-	sort.Slice(aggregate.BranchRows, func(i, j int) bool {
-		if !aggregate.BranchRows[i].LastActivity.Equal(aggregate.BranchRows[j].LastActivity) {
-			return aggregate.BranchRows[i].LastActivity.After(aggregate.BranchRows[j].LastActivity)
-		}
-		if aggregate.BranchRows[i].Name != aggregate.BranchRows[j].Name {
-			return aggregate.BranchRows[i].Name < aggregate.BranchRows[j].Name
-		}
-		return aggregate.BranchRows[i].Workspace < aggregate.BranchRows[j].Workspace
-	})
+	aggregate.BranchRows = aggregateBranches(rows, repos)
 	return aggregate
 }
 
+// annotateBranchMergeStatus fills MergeStatus in two passes. The first reads
+// every row by name. The second checks the pushed commit of each row the first
+// found closed, which can need several git calls per branch, so it runs only
+// after every open branch had its turn, and within its own time limit.
 func annotateBranchMergeStatus(rows []BranchAggregate) {
 	stop := time.Now().Add(12 * time.Second)
 	byWorkspace := map[string]*gitbranch.RepoMerges{}
@@ -692,6 +701,39 @@ func annotateBranchMergeStatus(rows []BranchAggregate) {
 		}
 		rows[i].MergeStatus = state.Status(rows[i].Name)
 	}
+	stop = time.Now().Add(4 * time.Second)
+	for _, state := range byWorkspace {
+		state.LimitCommitChecks(stop)
+	}
+	for _, i := range commitCheckOrder(rows, byWorkspace) {
+		if time.Now().After(stop) {
+			break
+		}
+		rows[i].MergeStatus = byWorkspace[rows[i].Workspace].StatusAt(rows[i].Name, rows[i].Head)
+	}
+}
+
+// commitCheckOrder lists the rows whose pushed commit the second pass checks,
+// grouped by workspace in the order each first appears, newest first within
+// it. A workspace's commit budget is a deadline from its first check, so its
+// checks run back to back rather than interleaved with other workspaces'.
+func commitCheckOrder(rows []BranchAggregate, states map[string]*gitbranch.RepoMerges) []int {
+	var workspaces []string
+	byWorkspace := map[string][]int{}
+	for i, row := range rows {
+		if row.MergeStatus != gitbranch.MergeClosed || row.Head == "" || states[row.Workspace] == nil {
+			continue
+		}
+		if _, ok := byWorkspace[row.Workspace]; !ok {
+			workspaces = append(workspaces, row.Workspace)
+		}
+		byWorkspace[row.Workspace] = append(byWorkspace[row.Workspace], i)
+	}
+	var order []int
+	for _, workspace := range workspaces {
+		order = append(order, byWorkspace[workspace]...)
+	}
+	return order
 }
 
 // ToolUsage returns period-clipped per-conversation tool totals. When Tool and
@@ -774,6 +816,8 @@ func clippedConversationSummary(entry *fileSummary, since, before time.Time) (Co
 		Title:     entry.summary.Title,
 		Workspace: entry.summary.Workspace,
 		Branch:    entry.summary.Branch,
+		repo:      entry.summary.repo,
+		pushes:    periodPushes(entry.pushTouches, since, before),
 		Status:    "ok",
 	}
 	agents := map[string]struct{}{}
@@ -1022,6 +1066,10 @@ type TokenUsageOptions struct {
 	// Workspace filters by the conversation's lifetime cwd when non-nil. The
 	// empty string selects conversations with no known cwd.
 	Workspace *string
+	// Branch and Repo select the sessions behind one branch row, as the
+	// ConversationListOptions fields of the same names do.
+	Branch *string
+	Repo   *string
 	// Agent, Model, Status and MinSubagents select sessions with the rules of
 	// the ConversationListOptions fields of the same names. A selected session
 	// contributes all of its in-period usage, including models other than
@@ -1085,6 +1133,13 @@ var tokenUsageIntervals = []time.Duration{
 // allocate the whole store's usage on every request, to produce a response
 // that newTokenUsageBuckets bounds by the bucket count.
 func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) ([]TokenUsagePoint, time.Duration, error) {
+	branchRows, err := s.branchRows(ctx, ConversationListOptions{
+		Since: opts.Since, Before: opts.Before, Workspace: opts.Workspace, Branch: opts.Branch, Repo: opts.Repo,
+		Agent: opts.Agent, Model: opts.Model, Status: opts.Status, MinSubagents: opts.MinSubagents,
+	}, workspaceRepos{})
+	if err != nil {
+		return nil, 0, err
+	}
 	files, err := s.conversationFiles()
 	if err != nil {
 		return nil, 0, err
@@ -1116,7 +1171,7 @@ func (s *Storage) TokenUsagePoints(ctx context.Context, opts TokenUsageOptions) 
 		// file left with no point is skipped rather than ending the walk: a copy
 		// or restore that rewrote modification times orders the files by
 		// something other than their activity.
-		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) {
+		if !workspaceMatches(entry.summary.Workspace, opts.Workspace) || !branchRows.matches(withPeriodPushes(entry, opts.Since, opts.Before)) {
 			continue
 		}
 		if !facets.facetsMatch(entry, nil) {

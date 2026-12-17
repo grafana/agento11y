@@ -96,6 +96,34 @@ func readLiveSubagentFiles(files []string, parent string, st *state.Session, log
 	return reads, readErr
 }
 
+// spawnedSubagentReads keeps the subagent transcripts whose spawning parent
+// turn has been mapped, so their first generation can link to it. The hook
+// uses it while parent turns remain for a later chunk: a subagent mapped
+// before its spawn is exported unlinked, and its offset moves past the
+// generation that needed the link.
+func spawnedSubagentReads(reads []liveSubagentRead, st *state.Session) []liveSubagentRead {
+	var out []liveSubagentRead
+	for _, item := range reads {
+		if st.SubagentParents[subagent.FileKey(item.path)] != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// parentTurnIDs lists the generation IDs of the session transcript's own
+// assistant lines in raw. Sidechain copies of a subagent that has its own
+// transcript are left out, as the parent mapping leaves them out.
+func parentTurnIDs(raw []transcript.Line, files []string, path string) []string {
+	var ids []string
+	for _, line := range subagent.DropCoveredSidechain(raw, files, path) {
+		if line.Type == "assistant" {
+			ids = append(ids, mapper.GenerationID(line))
+		}
+	}
+	return ids
+}
+
 // liveSubagentGens incrementally maps sibling and nested subagent transcripts
 // and attaches new turns to the parent session. Each file resumes from the
 // byte offset stored in st so a background agent that keeps writing after its
@@ -119,6 +147,10 @@ func liveSubagentGens(input *hookInput, parentRaw, parentLines []transcript.Line
 	}
 	st.Tools.CompletedChildren = blockingDone
 	ids := subagent.NewIDs()
+	// Every parent turn of the read, not only the chunk mapped now. A parent
+	// turn in a later chunk is exported after this subagent, and the first
+	// write of an ID wins, so taking its ID here would lose that turn.
+	ids.Reserve(parentTurnIDs(parentRaw, files, input.TranscriptPath))
 	ids.Observe(parentGens)
 	mapped := []subagent.Transcript{{Path: input.TranscriptPath, Lines: parentLines, Gens: parentGens}}
 	sources := []map[int]transcript.Line{nil}

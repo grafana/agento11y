@@ -538,6 +538,26 @@ func (u *IDs) Observe(gens []agento11y.Generation) {
 	}
 }
 
+// Reserve records IDs the way [IDs.Observe] records generations, for parent
+// turns that are exported in a later chunk or were exported by an earlier
+// hook, so a subagent turn does not take one of their IDs.
+func (u *IDs) Reserve(ids []string) {
+	if u == nil {
+		return
+	}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if u.seen[id] == 0 {
+			u.seen[id] = 1
+		}
+		if _, ok := u.current[id]; !ok {
+			u.current[id] = id
+		}
+	}
+}
+
 // Unique renames the duplicate IDs in one transcript's turns, continuing from
 // the transcripts already seen. A parent link always names an earlier turn, so
 // the first turn under an ID keeps it and every repeat takes a suffixed one.

@@ -2,7 +2,7 @@ import type { Dispatch, SetStateAction } from 'react';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { formatAgo, formatTokens } from './formatters';
 import { SurfaceCard } from './notices';
-import { conversationPath, highlightTerms, isPlainLeftClick, SEARCH_DEBOUNCE_MS } from './routing';
+import { conversationPath, highlightTerms, isPlainLeftClick, type OpenTarget, SEARCH_DEBOUNCE_MS } from './routing';
 import { AgentPill, Icon, ModelPill } from './shell';
 import type { SearchHit, SearchResponse } from './types';
 
@@ -30,7 +30,7 @@ function SearchResultRow({ hit, now, query, selected, onSelect, onOpen }: Search
   const matchCount = hit.match_count || 0;
   return (
     <a
-      href={conversationPath(hit.id)}
+      href={conversationPath(hit.id, hit.generation_id)}
       onMouseEnter={onSelect}
       onFocus={(e) => {
         onSelect();
@@ -280,7 +280,7 @@ interface ConversationSearchPanelProps {
   setSelectedIndex: Dispatch<SetStateAction<number>>;
   retry: () => void;
   now: number;
-  onOpen: (conv: { id: string; title?: string }) => void;
+  onOpen: (conv: OpenTarget) => void;
 }
 
 export function ConversationSearchPanel({
@@ -383,7 +383,7 @@ export function ConversationSearchPanel({
               query={query}
               selected={selectedIndex === i}
               onSelect={() => setSelectedIndex(i)}
-              onOpen={(h) => onOpen({ id: h.id, title: h.title })}
+              onOpen={onOpen}
             />
           ))}
         </Fragment>

@@ -21,8 +21,17 @@ export function conversationIDFromPath() {
   }
 }
 
-export function conversationPath(id: string) {
-  return `/conversations/${encodeURIComponent(id)}`;
+/** The conversation fields a caller needs to open one. */
+export interface OpenTarget {
+  id: string;
+  title?: string;
+  /** The generation whose turn the detail view scrolls to. */
+  generation_id?: string;
+}
+
+export function conversationPath(id: string, generationID?: string) {
+  const path = `/conversations/${encodeURIComponent(id)}`;
+  return generationID ? `${path}#${encodeURIComponent(generationID)}` : path;
 }
 
 export function conversationsPath(workspace: string | null = null) {
@@ -56,6 +65,62 @@ export function executionSessionFiltersFromLocation(): ExecutionSessionFilters |
     since: params.get('since') || undefined,
     before: params.get('before') || undefined,
   };
+}
+
+// BranchSessionFilters opens the sessions behind one Analytics branch row. The
+// agent and window are those of the Analytics request that produced the row,
+// so a link opened later still names the same set. An empty name is the
+// unknown branch. A row for a pushed branch names its repo instead of a
+// workspace, because its sessions can come from any checkout.
+export interface BranchSessionFilters {
+  kind: 'branch';
+  name: string;
+  workspace: string | null;
+  repo?: string;
+  agent: string | null;
+  since?: string;
+  before?: string;
+}
+
+// workspace is the Analytics workspace scope, which a pushed branch row keeps
+// because its sessions are not tied to one workspace of their own.
+export type AnalyticsResultScope = Pick<BranchSessionFilters, 'agent' | 'since' | 'before'> &
+  Partial<Pick<BranchSessionFilters, 'workspace'>>;
+
+export type SessionDrilldown = ExecutionSessionFilters | BranchSessionFilters;
+
+export function branchSessionsPath(filters: BranchSessionFilters) {
+  const params = new URLSearchParams();
+  if (filters.workspace != null) params.set('workspace', filters.workspace);
+  if (filters.repo) params.set('repo', filters.repo);
+  params.set('branch', filters.name);
+  if (filters.agent) params.set('agent', filters.agent);
+  if (filters.since) params.set('since', filters.since);
+  if (filters.before) params.set('before', filters.before);
+  return `/?${params}`;
+}
+
+export function branchSessionFiltersFromLocation(): BranchSessionFilters | null {
+  if (typeof window === 'undefined' || window.location.pathname.replace(/\/$/, '') !== '') return null;
+  const params = new URLSearchParams(window.location.search);
+  if (!params.has('branch') || params.has('tool') || params.has('skill')) return null;
+  return {
+    kind: 'branch',
+    name: params.get('branch') ?? '',
+    workspace: params.has('workspace') ? (params.get('workspace') ?? '') : null,
+    ...(params.get('repo') ? { repo: params.get('repo') ?? '' } : {}),
+    agent: params.get('agent') || null,
+    since: params.get('since') || undefined,
+    before: params.get('before') || undefined,
+  };
+}
+
+export function sessionDrilldownPath(drilldown: SessionDrilldown) {
+  return drilldown.kind === 'branch' ? branchSessionsPath(drilldown) : executionSessionsPath(drilldown);
+}
+
+export function sessionDrilldownFromLocation(): SessionDrilldown | null {
+  return executionSessionFiltersFromLocation() ?? branchSessionFiltersFromLocation();
 }
 
 export function workspaceFromLocation() {

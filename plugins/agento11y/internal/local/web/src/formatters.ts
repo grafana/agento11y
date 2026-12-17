@@ -433,30 +433,44 @@ export function conversationCost(
 ): number | null {
   const b = c?.token_buckets;
   if (!b) return null;
-  const model = (c.models || [])[0];
-  let inRate: number, outRate: number, cacheReadRate: number, cacheWriteRate: number;
+  const rates = modelTokenRates((c.models || [])[0], prices);
+  if (!rates) return null;
+  return sumTokenBuckets(tokenBucketCosts(b, rates));
+}
+
+// modelTokenRates is the USD per million tokens for each disjoint bucket at
+// one model's rates: the catalog entry by exact or canonical ID, then the
+// bundled table. Reasoning bills at the output rate. A catalog entry with no
+// input rate prices to NaN.
+export function modelTokenRates(model: string | null | undefined, prices: ModelPrices | null): TokenBuckets | null {
   const live = liveModelCost(prices, model);
   if (live) {
-    // A catalog entry with no input rate prices to NaN.
-    inRate = live.input ?? Number.NaN;
-    outRate = live.output != null ? live.output : (live.input ?? Number.NaN);
-    cacheReadRate = live.cache_read != null ? live.cache_read : (live.input ?? Number.NaN) * 0.1;
-    cacheWriteRate = live.cache_write != null ? live.cache_write : (live.input ?? Number.NaN) * 1.25;
-  } else {
-    const p = modelPrice(model);
-    if (!p) return null;
-    inRate = p.in;
-    outRate = p.out;
-    cacheReadRate = p.in * 0.1;
-    cacheWriteRate = p.in * 1.25;
+    const input = live.input ?? Number.NaN;
+    const output = live.output ?? input;
+    return {
+      fresh_input: input,
+      cache_read: live.cache_read ?? input * 0.1,
+      cache_write: live.cache_write ?? input * 1.25,
+      output,
+      reasoning: output,
+    };
   }
-  return (
-    ((b.fresh_input || 0) * inRate +
-      (b.cache_read || 0) * cacheReadRate +
-      (b.cache_write || 0) * cacheWriteRate +
-      ((b.output || 0) + (b.reasoning || 0)) * outRate) /
-    1e6
-  );
+  const p = modelPrice(model);
+  if (!p) return null;
+  return { fresh_input: p.in, cache_read: p.in * 0.1, cache_write: p.in * 1.25, output: p.out, reasoning: p.out };
+}
+
+/** Unrounded USD per bucket for the given token counts and per-MTok rates. */
+export function tokenBucketCosts(buckets: Partial<TokenBuckets>, rates: TokenBuckets): TokenBuckets {
+  const costs = {} as TokenBuckets;
+  for (const s of TOKEN_SERIES) costs[s.key] = ((buckets[s.key] || 0) * rates[s.key]) / 1e6;
+  return costs;
+}
+
+export function sumTokenBuckets(buckets: Partial<TokenBuckets>): number {
+  let sum = 0;
+  for (const s of TOKEN_SERIES) sum += buckets[s.key] || 0;
+  return sum;
 }
 
 export interface CostEstimate {
@@ -521,6 +535,24 @@ export function formatCost(usd: number | null | undefined): string {
   if (usd < 0.01) return '<$0.01';
   if (usd < 1000) return `$${usd.toFixed(2).replace(/\.00$/, '')}`;
   return `$${(usd / 1000).toFixed(1)}k`;
+}
+
+// The epsilon keeps float error from flooring an exact amount one step down:
+// 0.29 * 100 is 28.999999999999996.
+function floorFixed(value: number, digits: number): string {
+  const scale = 10 ** digits;
+  return (Math.floor(value * scale + 1e-9) / scale).toFixed(digits);
+}
+
+// A partial estimate is a lower bound, so it rounds down and never uses
+// formatCost's "<$0.01".
+export function formatCostEstimate(estimate: CostEstimate): string {
+  const { value } = estimate;
+  if (value == null) return '—';
+  if (estimate.complete) return formatCost(value);
+  if (value < 0.01) return `≥$${floorFixed(value, 4).replace(/\.?0+$/, '')}`;
+  if (value < 1000) return `≥$${floorFixed(value, 2).replace(/\.00$/, '')}`;
+  return `≥$${floorFixed(value / 1000, 1)}k`;
 }
 
 // List-price token math, not the provider invoice: subscriptions and

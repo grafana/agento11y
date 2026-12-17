@@ -40,7 +40,7 @@ var searchDecodeSem = make(chan struct{}, maxConcurrentSearchDecodes)
 // what ConversationSummary exposes so the viewer can reuse the existing
 // row idiom (agent/model pills, last_activity, total_tokens, status) and
 // adds search-specific extras: a contextual snippet, the per-conversation
-// match count, and the first matching generation id so a future detail
+// match count, and the first matching generation id so the detail
 // view can deep-link into the matched turn.
 type SearchHit struct {
 	ID           string       `json:"id"`
