@@ -37,7 +37,7 @@ type capturedRecord struct {
 func stubExporter() (*Exporter, *[]capturedRecord) {
 	var captured []capturedRecord
 	e := &Exporter{
-		Record: func(_ context.Context, start agento11y.GenerationStart, gen agento11y.Generation, callErr error) error {
+		Record: func(_ context.Context, start agento11y.GenerationStart, gen agento11y.Generation, callErr error, _ []SkillLoad) error {
 			captured = append(captured, capturedRecord{start: start, gen: gen, err: callErr})
 			return nil
 		},
@@ -250,7 +250,7 @@ func TestExporterSurfacesACallError(t *testing.T) {
 func TestExporterDoesNotFlushPerTurn(t *testing.T) {
 	records, confirms := 0, 0
 	e := &Exporter{
-		Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error) error {
+		Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error, []SkillLoad) error {
 			records++
 			return nil
 		},
@@ -308,7 +308,7 @@ func TestExporterSurfacesFailures(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := &Exporter{
-				Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error) error {
+				Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error, []SkillLoad) error {
 					return tt.recordErr
 				},
 				Confirm: func(context.Context) error { return tt.confirmErr },
