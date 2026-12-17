@@ -202,6 +202,12 @@ func ensureRunning(ctx context.Context, dir string, logger *log.Logger, start fu
 	if s, err := LoadStatus(dir); err != nil {
 		return nil, err
 	} else if s != nil && pidAlive(s.PID) {
+		// A receiver this process may not signal, such as one outside its
+		// sandbox, serves other sessions too. A missed health check here
+		// must not shut it down.
+		if !pidSignalable(s.PID) && serveLockHeld(dir) {
+			return nil, fmt.Errorf("receiver in pid %d does not answer %s/healthz, and this process may not signal it", s.PID, s.Endpoint)
+		}
 		if _, err := Stop(dir); err != nil {
 			return nil, err
 		}
@@ -306,6 +312,14 @@ func Stop(dir string) (bool, error) {
 		return false, err
 	}
 	if s == nil {
+		return false, nil
+	}
+	// A process that refuses the probe may belong to another user or sit
+	// outside a sandbox, where ps may not read it either. Without serve.lock
+	// held, no receiver serves dir, so its PID was reused and the record is
+	// stale.
+	if !pidSignalable(s.PID) && !serveLockHeld(dir) {
+		_ = removeStaleStatus(dir, *s)
 		return false, nil
 	}
 	proc, err := openDaemonProcess(*s)

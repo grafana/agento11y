@@ -513,13 +513,9 @@ func TestStop_HostShutdownGetsNoReply(t *testing.T) {
 // outside its sandbox. kill(pid, 0) fails with EPERM for it, which means the
 // process exists, so status reports it and EnsureRunning starts nothing.
 func TestEnsureRunning_ReusesAReceiverItMayNotSignal(t *testing.T) {
-	// PID 1 is init or launchd, which belongs to root. Inside a PID
-	// namespace, such as a container or bubblewrap, it can be the caller's.
-	const pid = 1
-	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.EPERM) {
-		t.Skipf("kill(%d, 0) returned %v, not EPERM", pid, err)
-	}
+	pid := unsignalablePID(t)
 	assert.True(t, pidAlive(pid))
+	assert.False(t, pidSignalable(pid))
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -541,4 +537,66 @@ func TestEnsureRunning_ReusesAReceiverItMayNotSignal(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, status)
 	assert.Equal(t, recorded, *status)
+}
+
+// TestEnsureRunning_ReplacesAStaleRecordItMayNotSignal records a dead receiver
+// whose PID now belongs to a process this test may not signal. serve.lock is
+// free, so no receiver serves the store: EnsureRunning starts one without
+// asking ps, which a sandbox or hidepid may block, about the PID.
+func TestEnsureRunning_ReplacesAStaleRecordItMayNotSignal(t *testing.T) {
+	pid := unsignalablePID(t)
+	withProcessCommandLine(t, func(int) (string, error) {
+		return "", errors.New("ps blocked")
+	})
+	dir := t.TempDir()
+	require.NoError(t, SaveStatus(dir, Status{PID: pid, Port: 1, Endpoint: "http://127.0.0.1:1"}))
+
+	started := Status{PID: os.Getpid(), Port: 2, Endpoint: "http://127.0.0.1:2"}
+	status, err := ensureRunning(context.Background(), dir, nil, func(context.Context, string, *log.Logger) (*Status, error) {
+		return &started, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, started, *status)
+	_, err = os.Stat(filepath.Join(dir, StatusFile))
+	assert.ErrorIs(t, err, os.ErrNotExist, "the stale record should be removed")
+}
+
+// TestEnsureRunning_LeavesAReceiverItMayNotSignal records a receiver that holds
+// serve.lock but misses its health check, in a process this test may not
+// signal. Other sessions may still use it, so EnsureRunning reports the miss
+// instead of stopping it, and keeps the record.
+func TestEnsureRunning_LeavesAReceiverItMayNotSignal(t *testing.T) {
+	pid := unsignalablePID(t)
+	withProcessCommandLine(t, func(int) (string, error) {
+		t.Fatal("EnsureRunning tried to identify the receiver for Stop")
+		return "", nil
+	})
+	dir := t.TempDir()
+	lock, err := acquireServeLock(dir)
+	require.NoError(t, err)
+	t.Cleanup(lock.Release)
+	recorded := Status{PID: pid, Port: 1, Endpoint: "http://127.0.0.1:1"}
+	require.NoError(t, SaveStatus(dir, recorded))
+
+	_, err = ensureRunning(context.Background(), dir, nil, func(context.Context, string, *log.Logger) (*Status, error) {
+		t.Fatal("EnsureRunning started a second receiver")
+		return nil, nil
+	})
+	require.ErrorContains(t, err, "may not signal it")
+	status, err := LoadStatus(dir)
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	assert.Equal(t, recorded, *status)
+}
+
+// unsignalablePID returns a live PID this test may not signal. PID 1 is init
+// or launchd, which belongs to root. Inside a PID namespace, such as a
+// container or bubblewrap, it can be the caller's, and the test skips.
+func unsignalablePID(t *testing.T) int {
+	t.Helper()
+	const pid = 1
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.EPERM) {
+		t.Skipf("kill(%d, 0) returned %v, not EPERM", pid, err)
+	}
+	return pid
 }
