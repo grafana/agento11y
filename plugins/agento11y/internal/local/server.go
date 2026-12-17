@@ -75,6 +75,10 @@ type Server struct {
 	hub       *eventHub
 	replays   replayRuns
 	shutdown  func()
+	// healthKey answers /healthz challenges. startServer sets it before the
+	// listener serves and never changes it, so reads take no lock. Empty
+	// leaves challenges unanswered.
+	healthKey string
 	// eventPingInterval overrides defaultEventPingInterval for tests; zero
 	// uses the default.
 	eventPingInterval time.Duration
@@ -432,11 +436,16 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, dir, ext, c
 	_, _ = w.Write(body)
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(w, http.StatusOK, map[string]any{
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{
 		"status":       "ok",
 		"capabilities": []string{localhealth.OTelGenerationCapability},
-	})
+	}
+	challenge := r.URL.Query().Get(healthChallengeParam)
+	if s.healthKey != "" && challenge != "" && len(challenge) <= maxHealthChallenge {
+		body["proof"] = healthProof(s.healthKey, challenge)
+	}
+	s.writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, _ *http.Request) {
