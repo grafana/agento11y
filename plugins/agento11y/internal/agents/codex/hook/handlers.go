@@ -624,10 +624,6 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 	deadline, _ := ctx.Deadline()
 	scanCtx, stopScan := context.WithDeadline(ctx, deadline.Add(-sessionEndTimeout/2))
 	defer stopScan()
-	compactions := scanSessionCompactions(scanCtx, p.SessionID, frag.TranscriptPath, cfg, 0, "", logger)
-	if len(compactions) == 0 {
-		return
-	}
 	protocol, err := envconfig.ResolveGenerationTransport()
 	if err != nil {
 		logger.Printf("sessionEnd: generation transport: %v", err)
@@ -638,6 +634,10 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		if !config.HasCredentials() {
 			return
 		}
+	}
+	compactions := scanSessionCompactions(scanCtx, p.SessionID, frag.TranscriptPath, cfg, 0, "", logger)
+	if len(compactions) == 0 {
+		return
 	}
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
 	if providers != nil {
