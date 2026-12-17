@@ -11,13 +11,16 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/grafana/agento11y/go/agento11y"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/mapper"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/skilldetect"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/subagent"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
@@ -83,6 +86,9 @@ type hookInput struct {
 	ToolInput      json.RawMessage `json:"tool_input,omitempty"`
 	ToolUseID      string          `json:"tool_use_id,omitempty"`
 	Prompt         string          `json:"prompt,omitempty"`
+	// Source is how SessionStart says the session began (startup, resume,
+	// clear, compact).
+	Source string `json:"source,omitempty"`
 }
 
 // Hook reads a single Claude Code hook payload from stdin, processes it, and
@@ -118,6 +124,9 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	switch strings.TrimSpace(input.HookEventName) {
 	case "SessionStart":
 		st.Model = strings.TrimSpace(input.Model)
+		if input.Source == "clear" && st.StartSource == "" {
+			st.StartSource = input.Source
+		}
 		if err := state.Save(input.SessionID, st); err != nil {
 			logger.Printf("save state: %v", err)
 		}
@@ -200,6 +209,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	}
 	initToolState(&st, input.TranscriptPath, subFiles)
 	stop := strings.TrimSpace(input.HookEventName) == "Stop"
+	sessionEnd := strings.TrimSpace(input.HookEventName) == "SessionEnd"
 	readFrom := toolReadOffset(&st, input.TranscriptPath, st.Offset)
 	raw, readPos, titles, err := readLiveSettled(hookCtx, input.TranscriptPath, readFrom, st.Offset, stop, logger)
 	if err != nil {
@@ -281,7 +291,6 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		rememberRecordedMetrics(input.SessionID, clients.keys(otelProviders.MetricsDeliveredAt()), logger)
 	}
 	t0 := time.Now()
-	sessionEnd := strings.TrimSpace(input.HookEventName) == "SessionEnd"
 	var exported int
 
 	// Export the unexported transcript one chunk at a time, saving the offset
@@ -309,10 +318,13 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 
 		chunkOpts := opts
 		chunkOpts.GenerationSources = map[int]transcript.Line{}
+		chunkOpts.CompactionsBefore = chunkCompactionsBefore(raw, safeOffset, st.Offset, sessionEnd && !partial)
 		var parentGens []agento11y.Generation
-		if parentReady {
+		if mapsChunk(parentReady, sessionEnd, titles) {
+			chunkOpts.Titles.Compactions = subagent.DropCoveredCompactions(titles.Compactions, subFiles, input.TranscriptPath)
 			lines = subagent.DropCoveredSidechain(lines, subFiles, input.TranscriptPath)
 			chunkOpts.SuppressSyntheticSubagentToolCallIDs = subagent.SyntheticToolCallIDs(lines, subagent.RefsForFiles(subFiles))
+			mapper.RestoreLastTurn(input.TranscriptPath, &st, chunkOpts)
 			parentGens, _ = mapper.Process(lines, &st, chunkOpts, r)
 		}
 		parents := associateTools(&st, input.TranscriptPath, chunkOpts.GenerationSources, parentGens)
@@ -378,6 +390,9 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 			st.Tools.Pending = nil
 			st.Tools.Spawns = nil
 			st.Tools.CompletedChildren = nil
+			// SubagentLastGenerations, SubagentLastModels and SubagentLastAgents
+			// stay, like SubagentOffsets: a resumed session can read on in a
+			// subagent transcript, and a compaction there links to its last turn.
 		}
 		// Save before the OTel flush, and after every chunk. The generations
 		// are exported, so a slow trace or metric flush, the process being
@@ -498,6 +513,31 @@ func readTranscriptSettled(ctx context.Context, path string, offset int64, stop 
 	return lines, safe, len(raw), titles
 }
 
+// mapsChunk reports whether a chunk's parent lines go through the mapper:
+// when they hold a whole turn, and at SessionEnd also for compactions alone,
+// since a /compact right before /exit has no turn after it.
+func mapsChunk(parentReady, sessionEnd bool, titles transcript.Titles) bool {
+	return parentReady || sessionEnd && len(titles.Compactions) > 0
+}
+
+// chunkCompactionsBefore is the offset before which one export chunk sends
+// compactions. Covered sidechain lines are dropped from the chunk, yet the
+// offset moves to safeOffset, so compactions up to it go out now; later ones
+// wait for the chunk that holds the turns around them.
+//
+// lastRead is the last chunk of SessionEnd, the session's last read: a
+// /compact right before /exit or /clear has no later turn to carry it out. A
+// compaction behind a turn the read still holds waits with that turn, so the
+// two keep their order. The read can start before the saved offset to replay
+// lines for a tracked tool; turns there were exported already and are not
+// held.
+func chunkCompactionsBefore(raw []transcript.Line, safeOffset, offset int64, lastRead bool) int64 {
+	if lastRead {
+		return firstHeldTurn(raw, max(safeOffset, offset))
+	}
+	return safeOffset
+}
+
 // hookExportTimeout bounds one Stop or SessionEnd export: reading the
 // transcript, mapping it, and sending the generations. It is a var so tests
 // can shorten it.
@@ -585,6 +625,10 @@ func readLiveSettled(ctx context.Context, path string, offset, generationOffset 
 		settled := len(mappingRaw) == 0 || !tailNeedsSettle(mappingRaw[len(mappingRaw)-1], safeOffset)
 		if stop {
 			settled = settled && endsTurn(coalesced)
+		} else if settled && len(mappingRaw) > 1 && mappingRaw[len(mappingRaw)-1].EndOffset > safeOffset {
+			// A local command needs no reply, but it can follow an assistant
+			// turn still being flushed. Wait only for that turn.
+			settled = firstHeldTurn(mappingRaw, safeOffset) == math.MaxInt64
 		}
 		if settled || !time.Now().Before(deadline) {
 			if err != nil {
@@ -630,7 +674,7 @@ func endsTurn(lines []transcript.Line) bool {
 //     the prompt belongs to a *future* turn, so the current event already has
 //     all it needs and must not block on it.
 func tailNeedsSettle(last transcript.Line, safeOffset int64) bool {
-	if last.EndOffset == safeOffset {
+	if last.EndOffset == safeOffset || last.IsCompactSummary {
 		return false
 	}
 	if last.Type == "assistant" {
@@ -643,15 +687,51 @@ func tailNeedsSettle(last transcript.Line, safeOffset int64) bool {
 		// an assistant turn that is mid-flush behind it.
 		return true
 	}
-	_, blocks, err := transcript.ParseUserContent(msg.Content)
+	text, blocks, err := transcript.ParseUserContent(msg.Content)
 	if err == nil {
+		if isInterruptMarker(text) {
+			return false
+		}
 		for _, b := range blocks {
 			if b.Type == "tool_result" {
-				return true
+				return len(blocks) != 1 || !isInterruptMarker(b.Content())
+			}
+			if len(blocks) == 1 && b.Type == "text" && isInterruptMarker(b.Text) {
+				return false
 			}
 		}
 	}
+	// Local commands (/compact, /exit, /clear) and compact summaries get no
+	// answer from the model, so there is nothing to wait for. Waiting here
+	// would spend SessionEnd's short hook budget after /compact then /exit,
+	// and the compaction it is about to export would be cut off.
+	if localCommandRecord(text, blocks) {
+		return false
+	}
 	return safeOffset == 0
+}
+
+// localCommandRecord reports whether a user line is the output or caveat
+// Claude Code writes around a local command, or the command line of one of
+// the local commands that end or reset a session's context: /compact, /clear
+// and /exit run in Claude Code and get no answer from the model. Other slash
+// commands, skills among them, go to the model and are not local.
+func localCommandRecord(text string, blocks []transcript.UserContentBlock) bool {
+	name, _ := skilldetect.SlashCommandInBlocks(text, blocks)
+	switch name {
+	case "compact", "clear", "exit":
+		return true
+	}
+	isOutput := func(s string) bool {
+		s = strings.TrimSpace(s)
+		return strings.HasPrefix(s, "<local-command-stdout>") || strings.HasPrefix(s, "<local-command-stderr>") || strings.HasPrefix(s, "<local-command-caveat>")
+	}
+	if isOutput(text) {
+		return true
+	}
+	return slices.ContainsFunc(blocks, func(b transcript.UserContentBlock) bool {
+		return b.Type == "text" && isOutput(b.Text)
+	})
 }
 
 func parseHookInput(r io.Reader) (*hookInput, error) {

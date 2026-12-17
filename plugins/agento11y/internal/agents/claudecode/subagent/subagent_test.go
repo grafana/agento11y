@@ -223,6 +223,35 @@ func TestIDsUniqueSuffixesCollisions(t *testing.T) {
 	}
 }
 
+// A parent outside the transcript, such as a subagent's last turn from an
+// earlier hook that a compaction links to, keeps its ID even when another
+// transcript in the same hook renamed a turn with that original ID.
+func TestIDsUniqueRewritesOnlyParentsInTheSameTranscript(t *testing.T) {
+	ids := NewIDs()
+	ids.Observe([]agento11y.Generation{{ID: "req-9"}})
+	first := []agento11y.Generation{{ID: "req-9"}}
+	ids.Unique(first)
+	if first[0].ID != "req-9#1" {
+		t.Fatalf("colliding ID = %q, want req-9#1", first[0].ID)
+	}
+
+	second := []agento11y.Generation{
+		{ID: "compaction-1", ParentGenerationIDs: []string{"req-9"}},
+		{ID: "req-9"},
+		{ID: "req-10", ParentGenerationIDs: []string{"req-9"}},
+	}
+	ids.Unique(second)
+	if got := second[0].ParentGenerationIDs[0]; got != "req-9" {
+		t.Errorf("parent from outside the transcript relinked to %q, want req-9", got)
+	}
+	if second[1].ID != "req-9#2" {
+		t.Fatalf("second collision = %q, want req-9#2", second[1].ID)
+	}
+	if got := second[2].ParentGenerationIDs[0]; got != "req-9#2" {
+		t.Errorf("parent inside the transcript = %q, want the renamed req-9#2", got)
+	}
+}
+
 // A reserved ID belongs to a parent turn mapped later, so a child that
 // collides with it is suffixed as if the parent had been observed.
 func TestIDsReserveSuffixesCollisions(t *testing.T) {
@@ -253,4 +282,27 @@ func toolResultLine(t *testing.T, toolUseID, content string) transcript.Line {
 		t.Fatal(err)
 	}
 	return transcript.Line{Type: "user", Message: raw}
+}
+
+func TestFinalizeRejectsCircularSpawnLinks(t *testing.T) {
+	parents := ParentMap(nil, Refs{}).WithFallback(map[string]string{"acme": "birke-turn", "birke": "acme-turn"}, nil)
+	first := []agento11y.Generation{{ID: "acme-compact"}, {ID: "acme-turn", ParentGenerationIDs: []string{"acme-compact"}}}
+	next := []agento11y.Generation{{ID: "birke-compact"}, {ID: "birke-turn", ParentGenerationIDs: []string{"birke-compact"}}}
+	Finalize("agent-acme.jsonl", first, parents, "lumen", "nordwind")
+	Finalize("agent-birke.jsonl", next, parents, "lumen", "nordwind")
+	firstLinked, nextLinked := len(first[0].ParentGenerationIDs) > 0, len(next[0].ParentGenerationIDs) > 0
+	if firstLinked && nextLinked {
+		t.Fatal("inferred spawn links closed a cycle through both compactions")
+	}
+	if !firstLinked && !nextLinked {
+		t.Fatal("both inferred spawn links were dropped, want only the one that closes the cycle")
+	}
+}
+
+func TestCompactSummaryCannotCompleteChild(t *testing.T) {
+	line := toolResultLine(t, "acme", "agentId: birke")
+	line.IsCompactSummary = true
+	if CompletedKeys([]transcript.Line{line}, []string{"agent-birke.jsonl"})["birke"] {
+		t.Fatal("summary marked a running child complete")
+	}
 }
