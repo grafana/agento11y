@@ -37,11 +37,19 @@ type claudeToolResult struct {
 // to the first generation after the expansion. A call without both timestamps
 // is dropped, as live capture drops it.
 //
-// lines is the whole raw transcript; sources maps each generation position to
-// its coalesced assistant line, as mapper.Options.GenerationSources records it.
+// lines is the raw transcript without the sidechain lines a subagent
+// transcript of their own covers, as the live hook's uncoveredToolLines reads
+// it. Coalescing runs before those lines are dropped, so a kept generation can
+// still carry a covered line among its sources; that call is the subagent
+// transcript's to report. sources maps each generation position to its
+// coalesced assistant line, as mapper.Options.GenerationSources records it.
 func claudeSkillLoads(lines []transcript.Line, gens []agento11y.Generation, sources map[int]transcript.Line) [][]SkillLoad {
 	out := make([][]SkillLoad, len(gens))
 	results := claudeToolResults(lines)
+	kept := make(map[int64]bool, len(lines))
+	for _, line := range lines {
+		kept[line.StartOffset] = true
+	}
 	seen := map[claudeToolKey]bool{}
 	for i, gen := range gens {
 		line, ok := sources[i]
@@ -64,6 +72,9 @@ func claudeSkillLoads(lines []transcript.Line, gens []agento11y.Generation, sour
 			raw = []transcript.Line{line}
 		}
 		for _, source := range raw {
+			if !kept[source.StartOffset] {
+				continue
+			}
 			var msg transcript.AssistantMessage
 			if json.Unmarshal(source.Message, &msg) != nil {
 				continue

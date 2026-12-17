@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -217,5 +218,65 @@ func TestExporterRecordsSkillLoadSpans(t *testing.T) {
 		if failed := span.Status().Code == codes.Error; failed != load.Failed {
 			t.Errorf("skill span %q failed = %v, want %v", span.Name(), failed, load.Failed)
 		}
+	}
+}
+
+// TestClaudeCoveredSubagentSkillLoadCountsOnce pins that a Skill call on a
+// sidechain line the subagent's own transcript covers is reported from that
+// transcript only. Coalescing groups it with the parent fragment that shares
+// its request ID before covered lines are dropped, and the merged turn takes
+// the last fragment's identity, so the parent turn still carries the covered
+// call among its sources.
+func TestClaudeCoveredSubagentSkillLoadCountsOnce(t *testing.T) {
+	const sessionID, agentID = "sess-sub-skill", "a1b2c3d4e5f60718"
+	root := t.TempDir()
+	project := filepath.Join(root, "-work-repo")
+	side := func(fields map[string]any) map[string]any {
+		fields["isSidechain"], fields["agentId"] = true, agentID
+		return fields
+	}
+	skillCall := []map[string]any{{"type": "tool_use", "id": "tu_side", "name": "Skill", "input": map[string]any{"skill": "code-review"}}}
+	sideCall := side(map[string]any{
+		"type": "assistant", "sessionId": sessionID, "timestamp": "2026-01-10T12:00:06Z", "requestId": "req-shared",
+		"message": map[string]any{"model": "claude-sonnet-4-20250514", "content": skillCall, "stop_reason": "tool_use",
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 5}},
+	})
+	sideResult := side(map[string]any{
+		"type": "user", "sessionId": sessionID, "timestamp": "2026-01-10T12:00:07Z",
+		"message": map[string]any{"role": "user", "content": []map[string]any{
+			{"type": "tool_result", "tool_use_id": "tu_side", "content": "Launching skill: code-review"},
+		}},
+	})
+	parent := claudeUserLine(sessionID, "/work/repo", "2026-01-10T12:00:00Z", "review it") +
+		claudeLine(sideCall) +
+		claudeLine(map[string]any{
+			"type": "assistant", "sessionId": sessionID, "timestamp": "2026-01-10T12:00:05Z", "requestId": "req-shared",
+			"message": map[string]any{"model": "claude-sonnet-4-20250514", "content": []map[string]any{{"type": "text", "text": "Delegating."}},
+				"usage": map[string]any{"input_tokens": 10, "output_tokens": 5}},
+		}) +
+		claudeLine(sideResult) +
+		claudeSkillAssistantLine(sessionID, "2026-01-10T12:01:00Z", "req-final", "end_turn", "",
+			[]map[string]any{{"type": "text", "text": "Reviewed."}})
+	parentPath := writeFile(t, filepath.Join(project, sessionID+".jsonl"), parent)
+	writeFile(t, filepath.Join(project, sessionID, "subagents", "agent-"+agentID+".jsonl"),
+		claudeLine(side(map[string]any{
+			"type": "user", "sessionId": sessionID, "timestamp": "2026-01-10T12:00:05Z",
+			"message": map[string]any{"role": "user", "content": "review it"},
+		}))+claudeLine(sideCall)+claudeLine(sideResult))
+
+	imp := claudeImporterAt(root)
+	preview, ok, err := imp.Preview(context.Background(), parentPath)
+	if err != nil || !ok {
+		t.Fatalf("Preview: ok=%v err=%v", ok, err)
+	}
+	var loads []string
+	for _, turn := range collectTurns(t, imp, preview) {
+		for _, load := range turn.SkillLoads {
+			loads = append(loads, fmt.Sprintf("%s from %s", load.CallID, filepath.Base(turn.Source.SourcePath)))
+		}
+	}
+	want := []string{"tu_side from agent-" + agentID + ".jsonl"}
+	if !reflect.DeepEqual(loads, want) {
+		t.Fatalf("skill loads = %v, want %v", loads, want)
 	}
 }

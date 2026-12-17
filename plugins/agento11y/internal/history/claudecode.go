@@ -442,7 +442,7 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		lines:      lines,
 		gens:       gens,
 		indexes:    claudeTurnIndexes(coalesced, gens),
-		skills:     claudeSkillLoads(lines, gens, sources),
+		skills:     claudeSkillLoads(subagent.DropCoveredSidechain(lines, files, sourcePath), gens, sources),
 	}
 }
 
