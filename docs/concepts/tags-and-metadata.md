@@ -254,7 +254,7 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | `claude_code.compaction.tokens_before`, `claude_code.compaction.tokens_after` | Claude Code's count of the context before and after the compaction, in tokens. Not the compaction call's usage, which the transcript does not record. | claude-code |
 | `claude_code.compaction.duration_ms` | How long the compaction took, as Claude Code recorded it. | claude-code |
 | `claude_code.compaction.precomputed` | `true` when Claude Code prepared the summary in the background before the context filled up. | claude-code |
-| `claude_code.compaction.model_source` | `session`: the model is the one of the turn before, since the transcript names none for the compaction. | claude-code |
+| `claude_code.compaction.model_source` | `session`: the model is the one of the turn before, since the transcript names none for the compaction. `unavailable` when there is no turn before and SessionStart named no model, with model `unknown`. | claude-code |
 | `claude_code.session_start_source` | `clear` on the first generation of a session the user started with `/clear`. | claude-code |
 | `pi.tokens_before` | Pi's estimate of the context size before a compaction, in tokens. Compaction generations only. The estimate covers the whole conversation, not this call's input tokens. | pi |
 | `pi.compaction.reason` | What triggered the compaction: `manual` (`/compact` or `ctx.compact()`), `threshold` (context limit), or `overflow` (context-overflow recovery). | pi |

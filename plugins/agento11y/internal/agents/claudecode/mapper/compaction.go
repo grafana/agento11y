@@ -159,10 +159,11 @@ func compactionGeneration(c transcript.Compaction, opts Options, r *redact.Redac
 	if meta.Precomputed != nil {
 		metadata[metaCompactionPrecomputed] = *meta.Precomputed
 	}
+	source := "session"
 	if model == "" {
-		model = "unknown"
+		model, source = "unknown", "unavailable"
 	}
-	metadata[metaCompactionModelSource] = "session"
+	metadata[metaCompactionModelSource] = source
 
 	gen := agento11y.Generation{
 		ID:                compactionGenerationID(line),
