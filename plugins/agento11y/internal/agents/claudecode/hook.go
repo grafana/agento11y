@@ -87,9 +87,8 @@ type hookInput struct {
 	ToolUseID      string          `json:"tool_use_id,omitempty"`
 	Prompt         string          `json:"prompt,omitempty"`
 	// Source is how SessionStart says the session began (startup, resume,
-	// clear, compact), and Reason why SessionEnd ended it (clear, logout, ...).
+	// clear, compact).
 	Source string `json:"source,omitempty"`
-	Reason string `json:"reason,omitempty"`
 }
 
 // Hook reads a single Claude Code hook payload from stdin, processes it, and
