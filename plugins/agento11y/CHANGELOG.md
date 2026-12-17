@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.60.0] - 2026-12-17
+
+### Features
+
+- **plugins/agento11y**: add local guard replay (#1344)
+- **plugins/agento11y**: count local Branches rows by the branches sessions pushed (#1341)
+
 ## [0.59.0] - 2026-12-16
 
 ### Breaking Changes
