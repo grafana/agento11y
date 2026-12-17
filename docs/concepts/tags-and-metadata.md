@@ -257,7 +257,7 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | `pi.fork.parent_generation_id` | Generation id of the trunk turn the fork continues from. Ships as metadata rather than a parent edge, because the trunk only holds that generation if it ran instrumented. | pi |
 | `codex.compaction.reason` | `manual` (`/compact`) or `auto`. | codex |
 | `codex.compaction.reason_source` | `hook` when the `PostCompact` hook reported the trigger, `rollout` when it was read from the rollout's shape (a turn holding only the compaction is manual). | codex |
-| `codex.compaction.model_source` | `hook`, `turn_context` or `session`: where the compaction's model came from. | codex |
+| `codex.compaction.model_source` | `hook`, `turn_context` or `session`: where the compaction's model came from. `unavailable` when none of them names one, with model `unknown`. | codex |
 | `codex.compaction.window_number` | Codex's context window counter for the thread, when the rollout records it. | codex |
 | `codex.compaction.tokens_before`, `codex.compaction.tokens_after` | Context size the model last saw before the compaction, and Codex's own estimate of the compacted context after it. Not the compaction call's usage, which comes from the rollout's `token_usage_record` (`codex.token_usage.source=token_usage_record`). | codex |
 | `codex.compaction.summary_omitted` | `too_large` when the rollout line holding the summary was over the 1 MiB live read cap, so the compaction went out without its summary. Absent when the summary was simply empty, as with OpenAI's server-side compaction. | codex |

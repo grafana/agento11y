@@ -228,7 +228,7 @@ func compactionModel(in CompactionInputs) (name, source string) {
 	if m := strings.TrimSpace(in.Session.Model); m != "" {
 		return m, "session"
 	}
-	return "unknown", "session"
+	return "unknown", "unavailable"
 }
 
 // compactionReason is manual or auto. The PostCompact hook says which. When it
