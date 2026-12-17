@@ -349,6 +349,9 @@ func claudeHistoricalGenerations(sess SessionPreview, processed []claudeProcesse
 				index = p.indexes[i]
 			}
 			hist := claudeHistorical(sess, gen, p.sourcePath, index, user)
+			if i < len(p.skills) {
+				hist.SkillLoads = p.skills[i]
+			}
 			if gen.ID != "" {
 				renamed[gen.ID] = hist.Gen.ID
 			}
@@ -408,6 +411,7 @@ type claudeProcessedTranscript struct {
 	lines      []transcript.Line
 	gens       []agento11y.Generation
 	indexes    []int
+	skills     [][]SkillLoad // per generation, by position in gens
 }
 
 // claudeProcess maps one transcript of the session. st carries the session's
@@ -420,8 +424,10 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 	titles.Compactions = subagent.DropCoveredCompactions(titles.Compactions, files, sourcePath)
 	coalesced := subagent.DropCoveredSidechain(mapper.CoalesceSession(lines), files, sourcePath)
 	// The discarded map holds each tool result's arrival time, which the live
-	// hook uses to time separate tool spans. An import emits none: tool activity
-	// travels in the generation's message parts.
+	// hook uses to time separate tool spans. An import emits only skill loads
+	// as spans (claudeSkillLoads); other tool activity travels in the
+	// generation's message parts.
+	sources := map[int]transcript.Line{}
 	gens, _ := mapper.Process(coalesced, st, mapper.Options{
 		SessionID: sess.SessionID,
 		Titles:    titles,
@@ -436,7 +442,8 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		// the parent's one-line Agent summary.
 		SuppressSyntheticSubagentToolCallIDs: subagent.SyntheticToolCallIDs(lines, refs),
 		// The checkouts have moved on, so pushes come from recorded output.
-		PushedRefs: importPushedRefs(),
+		PushedRefs:        importPushedRefs(),
+		GenerationSources: sources,
 		// nil redactor: Turns returns raw content and the framework Sanitizer
 		// redacts once before export. The title is the exception: the mapper
 		// cuts it, so it redacts it first, as the Sanitizer would.
@@ -447,6 +454,7 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		lines:      lines,
 		gens:       gens,
 		indexes:    claudeTurnIndexes(coalesced, gens),
+		skills:     claudeSkillLoads(subagent.DropCoveredSidechain(lines, files, sourcePath), gens, sources),
 	}
 }
 

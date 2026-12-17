@@ -44,7 +44,7 @@ func TestOTelImportStopsAfterUnconfirmedBatch(t *testing.T) {
 			failure := errors.New("uncertain collector delivery")
 			exporter := &Exporter{
 				Target: target,
-				Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error) error {
+				Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error, []SkillLoad) error {
 					recorded++
 					return nil
 				},
@@ -266,7 +266,7 @@ func TestImportExporterSnapshotKeepsLedgerAcrossTransportSwitch(t *testing.T) {
 				t.Setenv("AGENTO11Y_ENDPOINT", "https://different.example.invalid")
 				t.Setenv("AGENTO11Y_AUTH_TENANT_ID", "different-tenant")
 				recorded := 0
-				exporter := &Exporter{Target: target, Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error) error {
+				exporter := &Exporter{Target: target, Record: func(context.Context, agento11y.GenerationStart, agento11y.Generation, error, []SkillLoad) error {
 					recorded++
 					return nil
 				}}

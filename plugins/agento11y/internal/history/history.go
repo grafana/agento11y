@@ -117,6 +117,21 @@ type HistoricalGeneration struct {
 	Source  SourceRef
 	Gen     agento11y.Generation
 	Quality QualityReport
+	// SkillLoads are the skills the turn loaded. Skills are reported on tool
+	// execution spans, not in the generation, so the exporter emits each as a
+	// load_skill tool span under the generation span, as live capture does.
+	SkillLoads []SkillLoad
+}
+
+// SkillLoad is one skill a historical turn loaded. It carries the validated
+// skill name and timing only, never the call's arguments or result.
+type SkillLoad struct {
+	ToolName    string // the tool that loaded it, for example Claude Code's "Skill"
+	CallID      string // matches the generation's tool call part when there is one
+	SkillName   string // validated by package skillidentity
+	StartedAt   time.Time
+	CompletedAt time.Time
+	Failed      bool // the tool result was an error
 }
 
 // Discovery is the result of scanning one agent's history. Warnings collects

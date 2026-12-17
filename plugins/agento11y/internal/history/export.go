@@ -85,9 +85,10 @@ type Exporter struct {
 	Target Target
 	// Record validates and enqueues one prepared generation through the SDK
 	// recorder. callErr is non-nil for a turn whose source recorded a call
-	// failure, so the span and metrics carry an error type. NewExporter wires
-	// it to emit.Record; tests substitute a stub.
-	Record func(ctx context.Context, start agento11y.GenerationStart, gen agento11y.Generation, callErr error) error
+	// failure, so the span and metrics carry an error type. skills are the
+	// turn's skill loads, recorded as tool spans under the generation span.
+	// NewExporter wires it to emit.Record; tests substitute a stub.
+	Record func(ctx context.Context, start agento11y.GenerationStart, gen agento11y.Generation, callErr error, skills []SkillLoad) error
 	// Confirm blocks until every generation enqueued so far reached the
 	// endpoint. nil skips the confirmation, for a test stub that records into
 	// memory and has nothing to deliver.
@@ -105,10 +106,15 @@ type Exporter struct {
 // produces backdated traces.
 func NewExporter(client *agento11y.Client) *Exporter {
 	return &Exporter{
-		Record: func(ctx context.Context, start agento11y.GenerationStart, gen agento11y.Generation, callErr error) error {
-			// emitTools is nil: tool activity lives in the generation's message
-			// parts rather than in separate live tool spans.
-			return emit.Record(ctx, client, start, gen, callErr, nil)
+		Record: func(ctx context.Context, start agento11y.GenerationStart, gen agento11y.Generation, callErr error, skills []SkillLoad) error {
+			// Other tool activity lives in the generation's message parts
+			// rather than in separate live tool spans. A skill is reported
+			// only on a tool span, so a skill load gets one.
+			var emitTools func(context.Context)
+			if len(skills) > 0 {
+				emitTools = func(genCtx context.Context) { recordSkillLoads(genCtx, client, gen, skills) }
+			}
+			return emit.Record(ctx, client, start, gen, callErr, emitTools)
 		},
 		Confirm: client.Flush,
 	}
@@ -239,7 +245,33 @@ func (e *Exporter) ExportHistoricalGeneration(ctx context.Context, gen Historica
 	}
 	g := gen // local copy; prepare mutates g.Gen
 	e.prepare(&g)
-	return e.Record(ctx, generationStart(g.Gen), g.Gen, historicalCallError(g.Gen))
+	return e.Record(ctx, generationStart(g.Gen), g.Gen, historicalCallError(g.Gen), g.SkillLoads)
+}
+
+// recordSkillLoads records each skill load as a backdated load_skill tool
+// span under the generation span in genCtx, shaped like the live hook's. It
+// carries no arguments or result: the generation's tool call parts hold those.
+func recordSkillLoads(genCtx context.Context, client *agento11y.Client, gen agento11y.Generation, skills []SkillLoad) {
+	for _, s := range skills {
+		_, rec := client.StartToolExecution(genCtx, agento11y.ToolExecutionStart{
+			ToolName:        s.ToolName,
+			ToolCallID:      s.CallID,
+			ToolType:        "function",
+			ConversationID:  gen.ConversationID,
+			AgentName:       gen.AgentName,
+			AgentVersion:    gen.AgentVersion,
+			RequestModel:    gen.Model.Name,
+			RequestProvider: gen.Model.Provider,
+			StartedAt:       s.StartedAt,
+			ExecutionKind:   agento11y.ToolExecutionKindLoadSkill,
+			SkillName:       s.SkillName,
+		})
+		if s.Failed {
+			rec.SetExecError(emit.ToolError(""))
+		}
+		rec.SetResult(agento11y.ToolExecutionEnd{CompletedAt: s.CompletedAt})
+		rec.End()
+	}
 }
 
 // Flush confirms that every turn handed over since the last Flush reached the
