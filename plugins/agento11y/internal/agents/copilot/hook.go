@@ -74,7 +74,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	case "sessionStart", "SessionStart":
 		hook.SessionStart(payload, cfg, logger)
 	case "sessionEnd", "SessionEnd":
-		hook.SessionEnd(payload, logger)
+		hook.SessionEnd(payload, cfg, logger)
 	case "userPromptSubmitted", "UserPromptSubmit", "UserPromptSubmitted":
 		hook.UserPromptSubmit(payload, cfg, logger)
 	case "preToolUse", "PreToolUse":
