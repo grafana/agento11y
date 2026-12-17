@@ -424,6 +424,18 @@ func exportSessionEndCompactions(p Payload, session *fragment.Session, cfg confi
 			transcriptPath = firstNonEmpty(transcriptPath, active.TranscriptPath)
 		}
 	}
+	protocol, err := envconfig.ResolveGenerationTransport()
+	if err != nil {
+		logger.Printf("sessionEnd: generation transport: %v", err)
+		return nil, nil
+	}
+	if protocol == agento11y.GenerationExportProtocolHTTP {
+		envconfig.ApplyLocalAuthPlaceholders()
+		if !config.HasCredentials() {
+			logger.Print("sessionEnd: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN; skipping compactions")
+			return nil, nil
+		}
+	}
 	plan := planCompactions(transcriptPath, sessionID, session, current, cfg.ContentCapture, sessionEndScanPieces, logger)
 	if len(plan.items) == 0 {
 		return plan.scan, nil
@@ -438,18 +450,6 @@ func exportSessionEndCompactions(p Payload, session *fragment.Session, cfg confi
 					plan.items[i].parentID = ""
 				}
 			}
-		}
-	}
-	protocol, err := envconfig.ResolveGenerationTransport()
-	if err != nil {
-		logger.Printf("sessionEnd: generation transport: %v", err)
-		return nil, nil
-	}
-	if protocol == agento11y.GenerationExportProtocolHTTP {
-		envconfig.ApplyLocalAuthPlaceholders()
-		if !config.HasCredentials() {
-			logger.Print("sessionEnd: missing SIGIL_ENDPOINT/SIGIL_AUTH_TENANT_ID/SIGIL_AUTH_TOKEN; skipping compactions")
-			return nil, nil
 		}
 	}
 	// Use the session fields without exporting an unfinished turn.
