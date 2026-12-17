@@ -507,3 +507,38 @@ func TestStop_HostShutdownGetsNoReply(t *testing.T) {
 		})
 	}
 }
+
+// TestEnsureRunning_ReusesAReceiverItMayNotSignal records a receiver in a
+// process this test may not signal, as a sandboxed caller sees one started
+// outside its sandbox. kill(pid, 0) fails with EPERM for it, which means the
+// process exists, so status reports it and EnsureRunning starts nothing.
+func TestEnsureRunning_ReusesAReceiverItMayNotSignal(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may signal any process, so no probe fails with EPERM")
+	}
+	// PID 1 is init or launchd, which belongs to root.
+	const pid = 1
+	require.ErrorIs(t, syscall.Kill(pid, 0), syscall.EPERM)
+	assert.True(t, pidAlive(pid))
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+	dir := t.TempDir()
+	recorded := Status{PID: pid, Port: 1, Endpoint: ts.URL, StartedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	require.NoError(t, SaveStatus(dir, recorded))
+
+	status, err := IsRunning(dir)
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	assert.Equal(t, recorded, *status)
+
+	status, err = ensureRunning(context.Background(), dir, nil, func(context.Context, string, *log.Logger) (*Status, error) {
+		t.Fatal("EnsureRunning started a second receiver")
+		return nil, nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	assert.Equal(t, recorded, *status)
+}
