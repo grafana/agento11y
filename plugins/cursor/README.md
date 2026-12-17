@@ -110,6 +110,12 @@ Cursor is now Grok Build, and its new agent runtime sends less in its hooks than
 - No app version: it sends `headless` instead, which agento11y leaves out.
 - Tool hooks carry the conversation ID instead of the turn's, and `headless` as their model. agento11y files each tool call under the turn its prompt opened, and takes the turn's model from `afterAgentThought` and `stop`.
 
+## Compactions
+
+When Grok Build compacts the context, on `/compact` or when the context fills up, its `preCompact` hook exports one extra generation tagged `cursor.call_kind=compaction`. Its metadata says whether it was `manual` or `auto` and how full the context was (`cursor.compaction.tokens_before`, `context_usage_percent`, `context_window_size`, `message_count`, `messages_to_compact`). The hook reports no summary and no token usage, so the generation has neither. It links to the last turn before it, or to the compaction before it when two happen before the next turn, and the next turn links to it. A `preCompact` delivered again for the same compaction is not exported twice.
+
+Hooks wired by an older release do not include `preCompact`. Run `agento11y grok-build install` again to add it.
+
 ## Guards
 
 Guards apply [Agent Observability rules](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/guides/guards/) to submitted messages and tool calls.
