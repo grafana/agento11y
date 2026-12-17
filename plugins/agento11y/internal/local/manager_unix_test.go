@@ -513,12 +513,12 @@ func TestStop_HostShutdownGetsNoReply(t *testing.T) {
 // outside its sandbox. kill(pid, 0) fails with EPERM for it, which means the
 // process exists, so status reports it and EnsureRunning starts nothing.
 func TestEnsureRunning_ReusesAReceiverItMayNotSignal(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root may signal any process, so no probe fails with EPERM")
-	}
-	// PID 1 is init or launchd, which belongs to root.
+	// PID 1 is init or launchd, which belongs to root. Inside a PID
+	// namespace, such as a container or bubblewrap, it can be the caller's.
 	const pid = 1
-	require.ErrorIs(t, syscall.Kill(pid, 0), syscall.EPERM)
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.EPERM) {
+		t.Skipf("kill(%d, 0) returned %v, not EPERM", pid, err)
+	}
 	assert.True(t, pidAlive(pid))
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
