@@ -237,6 +237,20 @@ A session page has three ways to take text out of the app. They differ in what t
 
 The Markdown dialog shows the exact file contents before you download it. The download is that preview, even if the session gets new turns while the dialog is open. Redaction only matches known secret formats and email addresses. It can miss names, paths, private code and other secrets, and it can also replace prose that looks like an address. Read the preview before you share the file.
 
+### Subagent profiler
+
+A session page with subagent runs has a **Subagents** view next to **Transcript** in the toolbar. The view puts every agent run on one timeline, nested under the agent that started it, with the run's own tokens and estimated cost. A thick bar is time the agent worked, and a thin line is time it waited on a subagent. The main session is idle between turns, so it has no bar there. Select a row to see the run's assignment, the prompt it handed on, and where its tokens went.
+
+**Worth a look** reports three findings. Select one to highlight its runs on the timeline.
+
+| Finding | Reported when |
+|---------|---------------|
+| Pass-through delegation | A subagent started another subagent, made no edit, ran no command, and handed on a prompt at least 85% the same as the one it received. Similarity counts words: twice the longest common word sequence, divided by the word count of both prompts. Two or more such agents in a row are a cascade. |
+| Identical reads | Two or more agents read the same file and got the same result. The first read is the original, and each later one is repeated. Without a recorded result, the same `offset` and `limit` with no edit of the file in between counts as the same result. |
+| Same-file edit | Two agents edited the same file during overlapping periods of work. Time spent waiting for a subagent doesn't count. When the second agent last read the file before the first edit, the second edit may have overwritten the first. |
+
+The avoidable figure is the pass-through agents' own tokens plus the repeated reads by other agents. In a run's token split, each tool row is an estimate at about 4 characters of result per token, and **Context** is the rest of its input. Costs use the same model rates as the session cost estimate. A run takes its name from the `description` of the Claude Code `Agent` or `Task` call that started it, or else from the first line of its prompt.
+
 ### Forward to extra destinations
 
 The local daemon can forward each live payload to the existing connection from `config.env`, named `primary`, and up to three extra destinations (four total). `primary` is reserved, even when disabled. This applies only to daemon forwarding; direct export and `--no-local` are unchanged.
@@ -397,6 +411,7 @@ agento11y history import claude-code
 
 Imported sessions are thinner than live capture — host logs omit fields that live hooks see:
 
+- **claude-code** reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`), including subagent transcripts. Skill loads, both `Skill` tool calls and slash-command skills, are exported as tool execution spans. Other tool execution spans require live capture.
 - **agy** reads Antigravity CLI transcripts. Each model invocation retains its model, token usage and tool calls. Tool execution spans require live capture.
 - **pi** — reads `$PI_CODING_AGENT_DIR/sessions` (default `~/.pi/agent/sessions`). One generation per assistant turn. Missing vs live: compaction/branch-summary generations, system prompt and request controls, full tool schemas, and `git.branch`. Forks import only the fork's own turns; subagent logs are skipped.
 - **grok-build** (formerly Cursor) — reads agent-transcript JSONL under `~/.grok/agent-host-daemon/projects/…/agent-transcripts/` and `~/.cursor/projects/…/agent-transcripts/`, and the older `store.db` under `~/.cursor/chats/…`. Grok Build copies the `~/.cursor` transcripts into `~/.grok` on first launch; the import reads each session once and keeps the IDs of sessions imported before the move. Missing vs live: token usage/cost (turns are marked approximate), reliable timestamps on `store.db` sessions, and tool results on transcripts. A transcript's model comes from Grok Build's session store (`~/.grok/agent-host-daemon/sessions/<id>/session.sqlite`) and is one model for the whole session; sessions whose store names none show `unknown`. Grok Build formats can change without notice.

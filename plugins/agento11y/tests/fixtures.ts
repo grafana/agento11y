@@ -3,6 +3,7 @@ import type {
   ConversationDetail,
   ConversationMetricsAggregate,
   ConversationMetricsResponse,
+  Generation,
   GuardAgentRow,
   GuardBucket,
   GuardEvent,
@@ -13,6 +14,7 @@ import type {
   GuardRuleRow,
   GuardSessionGroup,
   GuardTotals,
+  ModelPrices,
   Tag,
   TokenBuckets,
 } from '../internal/local/web/src/types';
@@ -754,4 +756,416 @@ export function guardEventsResponse(
     matched_events: ordered.reduce((n, g) => n + g.events.length, 0),
     ...(offset + limit < ordered.length ? { next_cursor: String(offset + limit) } : {}),
   };
+}
+
+// ---------- subagent profiler ----------
+// The synthetic session behind the subagent profiler design (sample-session.json
+// in the design handover), recorded the way the Claude Code mapper records one:
+// main-session steps without parent links, and each subagent's steps chained
+// to the step before, its first step linked to the step that made the Agent
+// call. Tokens are in thousands, as in the sample. A tool result is 4
+// characters per token, so the profiler's estimate gives back the sample's
+// figure. The sample gives no times for most calls; the ones here keep each
+// run's calls in the sample's order.
+
+/** One rate for every token type, so the estimate is the sample's blended cost. */
+export const SUBAGENT_SAMPLE_PRICES: ModelPrices = {
+  'claude-opus-4-7': { input: 12, output: 12, cache_read: 12, cache_write: 12 },
+  'claude-sonnet-4': { input: 4.8, output: 4.8, cache_read: 4.8, cache_write: 4.8 },
+  'claude-haiku-4-5': { input: 1.6, output: 1.6, cache_read: 1.6, cache_write: 1.6 },
+};
+
+const SAMPLE_T0 = Date.UTC(2026, 11, 16, 9, 41, 6);
+const sampleAt = (sec: number) => new Date(SAMPLE_T0 + sec * 1000).toISOString();
+
+const P1 =
+  'Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go.';
+const P2 =
+  'Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go, middleware.go.';
+const P3 =
+  'Refactor internal/auth session handling to use the new token store. Keep the public API stable. Files: session.go, store.go, refresh.go, middleware.go. Start with store.go.';
+const SESSION_GO = 'internal/auth/session.go';
+const ARCHITECTURE = 'docs/architecture.md';
+const HANDLER = 'pkg/api/handler.go';
+
+interface SampleGroup {
+  tool: string;
+  /** Thousands of tokens across the group. */
+  tok: number;
+  n?: number;
+  /** Call times, spread evenly from the first to the second. */
+  at: number | [number, number];
+  path?: string;
+  /** Results with the same key have identical content. */
+  same?: string;
+}
+
+interface SampleRun {
+  id: string;
+  type: 'main' | 'explore' | 'general';
+  name: string;
+  model: string;
+  parent: string | null;
+  start: number;
+  end: number;
+  /** Output and reasoning, in thousands. */
+  self: number;
+  /** Context, in thousands: the rest of the input. */
+  context: number;
+  prompt: string;
+  groups: SampleGroup[];
+}
+
+const SAMPLE_RUNS: SampleRun[] = [
+  {
+    id: 'a0',
+    type: 'main',
+    name: 'main',
+    model: 'claude-opus-4-7',
+    parent: null,
+    start: 0,
+    end: 1122,
+    self: 30,
+    context: 18,
+    prompt:
+      'Refactor session handling in internal/auth to use the new token store. Keep the public API stable and make sure the tests pass.',
+    groups: [
+      { tool: 'Read', n: 5, tok: 41, at: 8 },
+      { tool: 'Bash', n: 2, tok: 9, at: 1060 },
+    ],
+  },
+  {
+    id: 'a1',
+    type: 'explore',
+    name: 'Map auth session flow',
+    model: 'claude-haiku-4-5',
+    parent: 'a0',
+    start: 8,
+    end: 156,
+    self: 14,
+    context: 9,
+    prompt:
+      'Map how sessions are created, refreshed and stored in internal/auth. List every file that touches the Session struct.',
+    groups: [
+      { tool: 'Read', path: SESSION_GO, same: 'session', tok: 11.6, at: 34 },
+      { tool: 'Read', path: ARCHITECTURE, same: 'architecture', tok: 6.2, at: 41 },
+      { tool: 'Read', n: 9, tok: 54, at: [50, 120] },
+      { tool: 'Grep', n: 12, tok: 19, at: [60, 150] },
+    ],
+  },
+  {
+    id: 'a2',
+    type: 'explore',
+    name: 'Find session tests',
+    model: 'claude-haiku-4-5',
+    parent: 'a0',
+    start: 8,
+    end: 131,
+    self: 11,
+    context: 9,
+    prompt: 'Find the tests that cover session refresh and expiry, and how they are run.',
+    groups: [
+      { tool: 'Read', n: 7, tok: 41, at: [20, 100] },
+      { tool: 'Grep', n: 6, tok: 9, at: [30, 110] },
+      { tool: 'Bash', tok: 6, at: 120 },
+    ],
+  },
+  {
+    id: 'a3',
+    type: 'explore',
+    name: 'Find Session callers',
+    model: 'claude-haiku-4-5',
+    parent: 'a0',
+    start: 12,
+    end: 149,
+    self: 12,
+    context: 9,
+    prompt: 'Find every caller of auth.Session outside internal/auth and note how each one uses it.',
+    groups: [
+      { tool: 'Read', path: ARCHITECTURE, same: 'architecture', tok: 6.2, at: 52 },
+      { tool: 'Read', n: 8, tok: 47, at: [60, 130] },
+      { tool: 'Grep', n: 15, tok: 22, at: [70, 140] },
+    ],
+  },
+  {
+    id: 'a4',
+    type: 'general',
+    name: 'Refactor auth sessions',
+    model: 'claude-sonnet-4',
+    parent: 'a0',
+    start: 170,
+    end: 812,
+    self: 7,
+    context: 14,
+    prompt: P1,
+    groups: [
+      { tool: 'Read', path: SESSION_GO, same: 'session', tok: 11.6, at: 178 },
+      { tool: 'Read', n: 6, tok: 38, at: [179, 183] },
+    ],
+  },
+  {
+    id: 'a5',
+    type: 'general',
+    name: 'Refactor auth session store',
+    model: 'claude-sonnet-4',
+    parent: 'a4',
+    start: 184,
+    end: 800,
+    self: 6,
+    context: 14,
+    prompt: P2,
+    groups: [
+      { tool: 'Read', path: SESSION_GO, same: 'session', tok: 11.6, at: 191 },
+      { tool: 'Read', n: 5, tok: 31, at: [192, 198] },
+    ],
+  },
+  {
+    id: 'a6',
+    type: 'general',
+    name: 'Refactor session store',
+    model: 'claude-sonnet-4',
+    parent: 'a5',
+    start: 199,
+    end: 788,
+    self: 132,
+    context: 14,
+    prompt: P3,
+    groups: [
+      { tool: 'Read', path: SESSION_GO, same: 'session', tok: 11.6, at: 206 },
+      { tool: 'Read', n: 13, tok: 88, at: [210, 400] },
+      { tool: 'Edit', n: 9, tok: 61, at: [300, 700] },
+      { tool: 'Bash', n: 4, tok: 47, at: [500, 780] },
+    ],
+  },
+  {
+    id: 'a7',
+    type: 'general',
+    name: 'Update auth docs',
+    model: 'claude-sonnet-4',
+    parent: 'a0',
+    start: 170,
+    end: 402,
+    self: 21,
+    context: 14,
+    prompt: 'Update docs/auth.md to describe the token store and the new refresh flow.',
+    groups: [
+      { tool: 'Read', n: 4, tok: 26, at: [180, 250] },
+      { tool: 'Edit', n: 2, tok: 9, at: [300, 390], path: 'docs/auth.md' },
+    ],
+  },
+  {
+    id: 'a8',
+    type: 'general',
+    name: 'Update API handlers',
+    model: 'claude-sonnet-4',
+    parent: 'a0',
+    start: 830,
+    end: 1018,
+    self: 47,
+    context: 14,
+    prompt: 'Update the pkg/api handlers to read sessions through the token store.',
+    groups: [
+      { tool: 'Read', path: HANDLER, tok: 6, at: 835 },
+      { tool: 'Read', n: 6, tok: 41, at: [840, 900] },
+      { tool: 'Edit', path: HANDLER, tok: 6.8, at: 941 },
+      { tool: 'Edit', n: 3, tok: 14, at: [950, 990] },
+      { tool: 'Bash', n: 2, tok: 18, at: [1000, 1015] },
+    ],
+  },
+  {
+    id: 'a9',
+    type: 'general',
+    name: 'Add session expiry errors',
+    model: 'claude-sonnet-4',
+    parent: 'a0',
+    start: 830,
+    end: 1052,
+    self: 52,
+    context: 14,
+    prompt: 'Return a clear error from pkg/api when a session has expired.',
+    groups: [
+      { tool: 'Read', path: SESSION_GO, same: 'session', tok: 11.6, at: 842 },
+      // Read before the other agent's edit at 15:41.
+      { tool: 'Read', path: HANDLER, tok: 6, at: 850 },
+      { tool: 'Read', n: 7, tok: 46, at: [855, 930] },
+      { tool: 'Edit', path: HANDLER, tok: 7.1, at: 979 },
+      { tool: 'Edit', n: 2, tok: 9, at: [985, 1000] },
+      { tool: 'Bash', n: 2, tok: 21, at: [1010, 1050] },
+    ],
+  },
+  {
+    id: 'a10',
+    type: 'general',
+    name: 'Run test suite',
+    model: 'claude-sonnet-4',
+    parent: 'a0',
+    start: 1060,
+    end: 1110,
+    self: 6,
+    context: 14,
+    prompt: 'Run go test ./... and report any failures with the failing test names.',
+    groups: [
+      { tool: 'Read', n: 2, tok: 8, at: [1065, 1070] },
+      { tool: 'Bash', n: 3, tok: 29, at: [1075, 1105] },
+    ],
+  },
+];
+
+// The main session's Agent results add up to the sample's 52k "Subagent
+// results". A pass-through agent's result is left empty, as the sample
+// counts nothing for it.
+const SUBAGENT_RESULT_TOK = 52 / 8;
+
+interface SampleCall {
+  id: string;
+  name: string;
+  at: number;
+  args: Record<string, unknown>;
+  result: string;
+}
+
+// Splits a token total into per-call results whose lengths are multiples of 4.
+function resultLengths(tok: number, n: number): number[] {
+  const total = Math.round(tok * 1000) * 4;
+  const base = Math.floor(total / 4 / n) * 4;
+  return Array.from({ length: n }, (_, index) => (index === n - 1 ? total - base * (n - 1) : base));
+}
+
+function filler(label: string, length: number): string {
+  const head = `${label}\n`;
+  return head.length >= length ? head.slice(0, length) : head + 'x'.repeat(length - head.length);
+}
+
+function sampleCalls(run: SampleRun): SampleCall[] {
+  const calls: SampleCall[] = [];
+  for (const [groupIndex, group] of run.groups.entries()) {
+    const n = group.n ?? 1;
+    const lengths = resultLengths(group.tok, n);
+    for (let index = 0; index < n; index++) {
+      const at = Array.isArray(group.at)
+        ? group.at[0] + ((group.at[1] - group.at[0]) * index) / Math.max(1, n - 1)
+        : group.at;
+      const path =
+        group.path ?? (group.tool === 'Bash' || group.tool === 'Grep' ? '' : `${run.id}/g${groupIndex}/f${index}.go`);
+      const args: Record<string, unknown> =
+        group.tool === 'Bash' ? { command: `step ${index}` } : group.tool === 'Grep' ? { pattern: `p${index}` } : {};
+      if (path) args.file_path = path;
+      const label = group.same ?? `${run.id}:${groupIndex}:${index}`;
+      calls.push({
+        id: `${run.id}-g${groupIndex}-c${index}`,
+        name: group.tool,
+        at,
+        args,
+        result: filler(label, lengths[index] ?? 0),
+      });
+    }
+  }
+  const children = SAMPLE_RUNS.filter((child) => child.parent === run.id);
+  const passThrough = new Set(['a4', 'a5']);
+  for (const child of children) {
+    calls.push({
+      id: `${run.id}-spawn-${child.id}`,
+      name: 'Agent',
+      at: child.start,
+      args: {
+        description: child.name,
+        prompt: child.prompt,
+        subagent_type: child.type === 'explore' ? 'Explore' : 'general-purpose',
+      },
+      result: passThrough.has(run.id)
+        ? ''
+        : filler(`${child.id} result`, resultLengths(SUBAGENT_RESULT_TOK, 1)[0] ?? 0),
+    });
+  }
+  return calls.sort((a, b) => a.at - b.at);
+}
+
+function sampleAgent(run: SampleRun): string {
+  return run.type === 'main' ? 'claude-code' : `claude-code/${run.type === 'explore' ? 'explore' : 'general-purpose'}`;
+}
+
+/** The sample session's generations, in start order. */
+export function subagentSampleGenerations(): Generation[] {
+  const out: Generation[] = [];
+  const spawner = new Map<string, string>();
+  const ordered: SampleRun[] = [];
+  const visit = (id: string | null) => {
+    for (const run of SAMPLE_RUNS.filter((candidate) => candidate.parent === id)) {
+      ordered.push(run);
+      visit(run.id);
+    }
+  };
+  visit(null);
+  for (const run of ordered) {
+    const calls = sampleCalls(run);
+    const times = [...new Set(calls.map((call) => call.at))].sort((a, b) => a - b);
+    const main = run.type === 'main';
+    let previous: Generation | null = null;
+    let pending: SampleCall[] = [];
+    const steps = [...times, null];
+    for (const [index, time] of steps.entries()) {
+      const start = index === 0 ? run.start : (times[index - 1] ?? run.start);
+      const end = time ?? run.end;
+      const emitted = time == null ? [] : calls.filter((call) => call.at === time);
+      const id = `${run.id}-step-${index}`;
+      const last = time == null;
+      const output = emitted.length
+        ? [
+            {
+              role: 'assistant',
+              parts: emitted.map((call) => ({
+                kind: 'tool_call',
+                tool_call: { id: call.id, name: call.name, input_json: call.args },
+              })),
+            },
+          ]
+        : [{ role: 'assistant', parts: [{ kind: 'text', text: `${run.name} done.` }] }];
+      const input =
+        index === 0
+          ? [{ role: 'user', parts: [{ kind: 'text', text: run.prompt }] }]
+          : [
+              {
+                role: 'tool',
+                parts: pending
+                  .filter((call) => call.result)
+                  .map((call) => ({
+                    kind: 'tool_result',
+                    tool_result: { tool_call_id: call.id, name: call.name, content: call.result },
+                  })),
+              },
+            ];
+      const own = (run.self + run.context + run.groups.reduce((sum, group) => sum + group.tok, 0)) * 1000;
+      const agentResults = main ? 52_000 : 0;
+      const buckets = last
+        ? {
+            ...EMPTY_BUCKETS,
+            fresh_input: Math.round(own + agentResults - run.self * 1000),
+            output: Math.round(run.self * 1000),
+          }
+        : { ...EMPTY_BUCKETS };
+      const parent = main ? null : index === 0 ? spawner.get(run.id) : previous?.generation_id;
+      const gen: Generation = {
+        generation_id: id,
+        agent_name: sampleAgent(run),
+        model: run.model,
+        started_at: sampleAt(start),
+        completed_at: sampleAt(end),
+        duration_seconds: end - start,
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: Object.values(buckets).reduce((sum, value) => sum + value, 0),
+        token_buckets: buckets,
+        input,
+        output,
+        parent_generation_ids: parent ? [parent] : [],
+      };
+      out.push(gen);
+      for (const call of emitted) {
+        if (call.name === 'Agent') spawner.set(String(call.id).replace(`${run.id}-spawn-`, ''), id);
+      }
+      pending = emitted;
+      previous = gen;
+    }
+  }
+  return out.sort((a, b) => a.started_at.localeCompare(b.started_at));
 }

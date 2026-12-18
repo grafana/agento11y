@@ -646,7 +646,7 @@ func toolContent(p *state.PendingTool, r *redact.Redactor) (string, string) {
 			for _, block := range msg.Content {
 				skill, _ := skilldetect.Detect(block.Name, block.Input)
 				if block.Type == "tool_use" && block.ID == p.ID && block.Name == p.Name && skill == p.SkillName {
-					args = string(mapper.ToolInputJSON(block.Input, r))
+					args = string(mapper.ToolInputJSON(block, r))
 					break
 				}
 			}

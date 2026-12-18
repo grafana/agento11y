@@ -28,8 +28,16 @@ import {
 import { Notice } from './notices';
 import { resumeCommand, resumeUnavailableMessage } from './resume';
 import { ResumeAction } from './resume-action';
-import { conversationTargetFromHash, isPlainLeftClick } from './routing';
+import {
+  type ConversationView,
+  conversationTargetFromHash,
+  conversationViewFromLocation,
+  conversationViewPath,
+  isPlainLeftClick,
+} from './routing';
 import { agentColor, agentHosts, agentShort, Badge, HEADER_H, Icon, isSubagent, ModelPill } from './shell';
+import { buildSubagentProfile } from './subagent-profile';
+import { SessionViewSwitch, SubagentProfiler } from './subagents';
 import type {
   ConversationDetail,
   ConversationSummary,
@@ -123,13 +131,13 @@ function resolveResult(
   return result;
 }
 
-export function resultBody(result: ToolResult | null | undefined): string {
+export function resultBody(result: ToolResult | null | undefined, indent = 2): string {
   if (!result) return '';
   if (result.content) return result.content;
   if (result.content_json == null) return '';
   if (typeof result.content_json === 'string') return result.content_json;
   try {
-    return JSON.stringify(result.content_json, null, 2);
+    return JSON.stringify(result.content_json, null, indent);
   } catch (_) {
     return String(result.content_json);
   }
@@ -353,7 +361,7 @@ export function toolCallArgPreview(input: ToolCallInput): string {
   }
 }
 
-function firstUserText(step: Generation): string {
+export function firstUserText(step: Generation): string {
   for (const message of step.input || []) {
     if (message.role !== 'user') continue;
     for (const part of message.parts || []) {
@@ -413,12 +421,137 @@ const tsMs = (value: string | null | undefined): number => {
   return Number.isFinite(time) ? time : 0;
 };
 
+// mapperutil.BoundJSON exports a tool input over 4 KB as this JSON string.
+const TRUNCATED_INPUT = ' [truncated]';
+
+// The end of the JSON string that starts after the opening quote at `from`, or -1.
+function stringEnd(text: string, from: number): number {
+  for (let index = from; index < text.length; index++) {
+    if (text[index] === '\\') index++;
+    else if (text[index] === '"') return index;
+  }
+  return -1;
+}
+
+function decodeJSONString(raw: string): string {
+  try {
+    return JSON.parse(`"${raw.replace(/\\(u[0-9a-fA-F]{0,3})?$/, '')}"`);
+  } catch (_) {
+    return raw;
+  }
+}
+
+// The end of the object or array that opens at `from`, or -1 when the cut falls inside it.
+function nestedEnd(text: string, from: number): number {
+  let depth = 0;
+  for (let index = from; index < text.length; index++) {
+    const char = text[index];
+    if (char === '"') {
+      index = stringEnd(text, index + 1);
+      if (index < 0) return -1;
+    } else if (char === '{' || char === '[') depth++;
+    else if (char === '}' || char === ']') {
+      depth--;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+// Reads the top-level fields of a cut input up to the cut. A string cut short
+// keeps the part before the cut.
+function truncatedArgs(text: string): Record<string, unknown> | null {
+  if (!text.endsWith(TRUNCATED_INPUT) || !text.trimStart().startsWith('{')) return null;
+  const body = text.slice(0, -TRUNCATED_INPUT.length);
+  const out: Record<string, unknown> = {};
+  const keyPattern = /\s*,?\s*"((?:[^"\\]|\\.)*)"\s*:\s*/y;
+  const scalarPattern = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+  let at = body.indexOf('{') + 1;
+  for (;;) {
+    keyPattern.lastIndex = at;
+    const key = keyPattern.exec(body);
+    if (!key) break;
+    at = keyPattern.lastIndex;
+    const name = decodeJSONString(key[1] ?? '');
+    if (body[at] === '"') {
+      const end = stringEnd(body, at + 1);
+      if (!(name in out)) out[name] = decodeJSONString(body.slice(at + 1, end < 0 ? body.length : end));
+      if (end < 0) break;
+      at = end + 1;
+      continue;
+    }
+    if (body[at] === '{' || body[at] === '[') {
+      const end = nestedEnd(body, at);
+      if (end < 0) break;
+      at = end + 1;
+      continue;
+    }
+    scalarPattern.lastIndex = at;
+    const scalar = scalarPattern.exec(body);
+    if (!scalar) break;
+    if (!(name in out)) out[name] = JSON.parse(scalar[0]);
+    at = scalarPattern.lastIndex;
+  }
+  return out;
+}
+
+/** The named arguments of a tool call, decoding a call recorded as a JSON string. */
+export function toolCallArgs(call: ToolCall | null | undefined): Record<string, unknown> | null {
+  let input = call?.input_json;
+  if (typeof input === 'string') {
+    const text = input;
+    try {
+      input = JSON.parse(text);
+    } catch (_) {
+      return truncatedArgs(text);
+    }
+  }
+  return input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : null;
+}
+
+/** The fields of a Claude Code Agent or Task call that start a subagent run. */
+export interface SpawnCall {
+  description: string;
+  prompt: string;
+  /** The exporter cut the input, so the prompt can be the start of the real one. */
+  truncated: boolean;
+}
+
+export function spawnCall(call: ToolCall | null | undefined): SpawnCall | null {
+  const name = (call?.name || '').toLowerCase();
+  if (name !== 'agent' && name !== 'task') return null;
+  const args = toolCallArgs(call);
+  const text = (key: string) => (typeof args?.[key] === 'string' ? (args[key] as string) : '');
+  const input = call?.input_json;
+  const truncated = typeof input === 'string' && input.endsWith(TRUNCATED_INPUT) && !!args;
+  return { description: text('description').trim(), prompt: text('prompt'), truncated };
+}
+
+const normalSpace = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/** Whether a subagent's opening prompt is the one the call handed it. */
+export function spawnedWith(call: SpawnCall | null | undefined, opening: string): boolean {
+  const prompt = normalSpace(call?.prompt ?? '');
+  const text = normalSpace(opening);
+  if (!prompt || !text) return false;
+  return call?.truncated ? text.startsWith(prompt) : text === prompt;
+}
+
+// A subagent that starts another subagent of its own type links the child to
+// the step that made the call, under the same agent name as its own next
+// step. The child opens with the prompt of that call, which the parent's own
+// next step does not.
+function startsSpawnedRun(gen: Generation, parent: Generation): boolean {
+  const opening = firstUserText(gen);
+  return outputCalls(parent).some((call) => spawnedWith(spawnCall(call), opening));
+}
+
 /**
  * One agent run: the generations one agent produced in a row. start, end,
  * totalTokens, hasError and depth are filled in by buildSubagentForest once
  * the run has all of its generations, so they are absent while it collects.
  */
-interface SubagentRunNode {
+export interface SubagentRunNode {
   id: string;
   agent?: string;
   gens: Generation[];
@@ -434,9 +567,12 @@ interface SubagentForest {
   spawnedBy: Map<string, SubagentRunNode[]>;
   topRuns: SubagentRunNode[];
   byId: Map<string, Generation>;
+  isChild: (gen: Generation) => boolean;
 }
 
-function buildSubagentForest(gens: Generation[] | null | undefined): SubagentForest {
+export function buildSubagentForest(gens: Generation[] | null | undefined, childIds?: string[] | null): SubagentForest {
+  const tagged = new Set(childIds);
+  const isChild = (gen: Generation) => isSubagent(gen.agent_name) || tagged.has(gen.generation_id);
   const byId = new Map<string, Generation>((gens || []).map((gen) => [gen.generation_id, gen]));
   const inConvParent = (gen: Generation) => {
     const parentID = (gen.parent_generation_ids || [])[0];
@@ -449,7 +585,8 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
       if (seen.has(current.generation_id)) return current.generation_id;
       seen.add(current.generation_id);
       const parent = inConvParent(current);
-      if (parent && (parent.agent_name || '') === (current.agent_name || '')) {
+      if (parent && isChild(current) && !isChild(parent)) return current.generation_id;
+      if (parent && (parent.agent_name || '') === (current.agent_name || '') && !startsSpawnedRun(current, parent)) {
         current = parent;
         continue;
       }
@@ -457,6 +594,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
     }
   };
   const runs = new Map<string, SubagentRunNode>();
+  const runOf = new Map<string, SubagentRunNode>();
   for (const gen of gens || []) {
     const rootID = runRootId(gen);
     let run = runs.get(rootID);
@@ -469,6 +607,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
       runs.set(rootID, run);
     }
     run.gens.push(gen);
+    runOf.set(gen.generation_id, run);
   }
   const spawnedBy = new Map<string, SubagentRunNode[]>();
   const topRuns: SubagentRunNode[] = [];
@@ -479,7 +618,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
     run.totalTokens = run.gens.reduce((sum, gen) => sum + (gen.total_tokens || 0), 0);
     run.hasError = run.gens.some((gen) => gen.call_error);
     const parent = inConvParent(byId.get(run.id) as Generation);
-    if (parent && (parent.agent_name || '') !== (run.agent || '')) {
+    if (parent && runOf.get(parent.generation_id) !== run) {
       if (!spawnedBy.has(parent.generation_id)) spawnedBy.set(parent.generation_id, []);
       spawnedBy.get(parent.generation_id)?.push(run);
     } else {
@@ -502,7 +641,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
   topRuns.forEach((run) => {
     setDepth(run, 0);
   });
-  return { runs, spawnedBy, topRuns, byId };
+  return { runs, spawnedBy, topRuns, byId, isChild };
 }
 
 /** One generation in reading order, with the run it belongs to. */
@@ -647,7 +786,7 @@ export type TranscriptBlock =
   | TranscriptErrorBlock;
 
 /** One subagent run, flattened into the row the parent transcript shows. */
-interface SubagentRunSummary {
+export interface SubagentRunSummary {
   id: string;
   agent?: string;
   gens: Generation[];
@@ -817,7 +956,7 @@ function appendTranscriptBlocks(target: TranscriptBlock[], incoming: TranscriptB
  * generation and block that answered it. The measurements are added by
  * finishTurn, so a turn only carries them once it is closed.
  */
-interface TranscriptTurn {
+export interface TranscriptTurn {
   index: number;
   startGenId: string;
   userText: string;
@@ -839,9 +978,9 @@ type TranscriptTurnDraft = Omit<
 > &
   Partial<TranscriptTurn>;
 
-export function buildTranscript(steps: Generation[] | null | undefined): TranscriptTurn[] {
+export function buildTranscript(steps: Generation[] | null | undefined, childIds?: string[] | null): TranscriptTurn[] {
   const ordered = (steps || []).slice().sort((a, b) => tsMs(a.started_at) - tsMs(b.started_at));
-  const forest = buildSubagentForest(ordered);
+  const forest = buildSubagentForest(ordered, childIds);
   const rows = flattenForest(forest);
   const nextByID = new Map<string, Generation | null>();
   for (const run of forest.runs.values()) {
@@ -906,12 +1045,10 @@ export function buildTranscript(steps: Generation[] | null | undefined): Transcr
       return sum + failedCalls + failedSubruns;
     }, 0);
     turn.subrunCount = new Set(
-      turn.gens
-        .filter((gen) => isSubagent(gen.agent_name))
-        .map((gen) => {
-          const row = rows.find((candidate) => candidate.gen.generation_id === gen.generation_id);
-          return row ? row.run.id : gen.generation_id;
-        }),
+      turn.gens.filter(forest.isChild).map((gen) => {
+        const row = rows.find((candidate) => candidate.gen.generation_id === gen.generation_id);
+        return row ? row.run.id : gen.generation_id;
+      }),
     ).size;
     turns.push(turn as TranscriptTurn);
   };
@@ -1052,7 +1189,11 @@ function addBuckets(target: TokenBuckets, source: TokenBuckets): void {
   for (const s of TOKEN_SERIES) target[s.key] += source[s.key];
 }
 
-function costBreakdown(gens: Generation[], prices: ModelPrices | null, children: CostBreakdown[] = []): CostBreakdown {
+export function costBreakdown(
+  gens: Generation[],
+  prices: ModelPrices | null,
+  children: CostBreakdown[] = [],
+): CostBreakdown {
   const tokens = { ...ZERO_BUCKETS };
   const pricedTokens = { ...ZERO_BUCKETS };
   const costs = { ...ZERO_BUCKETS };
@@ -2630,7 +2771,7 @@ function costStatus(cost: CostBreakdown | null | undefined): CostStatus {
 }
 
 // Partial amounts use the same lower-bound form as Analytics.
-function formatEstimate(cost: CostBreakdown | null | undefined): string {
+export function formatEstimate(cost: CostBreakdown | null | undefined): string {
   const status = costStatus(cost);
   if (!cost || status === 'none' || status === 'unavailable') return NO_VALUE;
   return formatCostEstimate({ value: cost.value, complete: status === 'complete' });
@@ -3333,7 +3474,8 @@ export function TraceDetailView({
   memory,
 }: TraceDetailViewProps) {
   const steps = useMemo(() => (detail ? detail.generations : []), [detail]);
-  const turns = useMemo(() => buildTranscript(steps), [steps]);
+  const childIds = detail?.child_generation_ids;
+  const turns = useMemo(() => buildTranscript(steps, childIds), [steps, childIds]);
   // The list row can belong to a newer selection than the loaded detail for
   // one render, and only matching detail may supply a command.
   const resume = detail && detail.id === conv.id ? detail.resume : undefined;
@@ -3351,6 +3493,25 @@ export function TraceDetailView({
     () => (detailMatches ? estimateSessionCost(turns, prices) : null),
     [detailMatches, turns, prices],
   );
+  const profile = useMemo(
+    () => (detailMatches ? buildSubagentProfile(steps, turns, prices, childIds) : null),
+    [detailMatches, steps, turns, prices, childIds],
+  );
+  // The URL holds the view, so opening another session or going back cannot
+  // leave a stale one. History changes only need a render.
+  const [, rerender] = useState(0);
+  useEffect(() => {
+    const sync = () => rerender((n) => n + 1);
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
+  }, []);
+  const showProfiler = conversationViewFromLocation() === 'subagents' && !!profile;
+  const openView = (next: ConversationView) => {
+    // The state carries where the back link returns to.
+    window.history.pushState(window.history.state, '', conversationViewPath(conv.id, next));
+    rerender((n) => n + 1);
+    window.scrollTo?.(0, 0);
+  };
   const jumpRef = useRef<(id: string) => void>(() => {});
   const genCount = steps.length;
   const guardSince = useMemo(() => guardEventsSince(steps), [steps]);
@@ -3536,6 +3697,14 @@ export function TraceDetailView({
             </span>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginLeft: 'auto', justifyContent: 'flex-end' }}>
+            {profile && (
+              <SessionViewSwitch
+                conversationId={conv.id}
+                view={showProfiler ? 'subagents' : 'transcript'}
+                subagents={profile.runs.length - 1}
+                onChange={openView}
+              />
+            )}
             {resume && (
               <ResumeAction
                 conversationId={conv.id}
@@ -3587,13 +3756,16 @@ export function TraceDetailView({
                   Loading…
                 </div>
               )}
-              {!error && !loading && detail && (
+              {!error && !loading && detail && showProfiler && profile && (
+                <SubagentProfiler key={conv.id} profile={profile} />
+              )}
+              {!error && !loading && detail && !showProfiler && (
                 <GuardVerdicts.Provider value={guards.byCall}>
                   <ConversationThread turns={turns} jumpRef={jumpRef} />
                 </GuardVerdicts.Provider>
               )}
             </main>
-            {!error && !loading && detail && (
+            {!error && !loading && detail && !showProfiler && (
               <MetricsPanel
                 conv={conv}
                 steps={steps}

@@ -329,6 +329,32 @@ describe('failure accounting', () => {
     expect(turns[0]?.failedCount).toBe(1);
     expect(firstWork(turnBlocks([parent, child, nested])).subruns[0]?.failedCount).toBe(1);
   });
+
+  it('nests a subagent started by a subagent of the same type', () => {
+    const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, '0')}Z`;
+    const step = (id: string, start: number, input: Message[], output: Message[], parent: string) =>
+      generation(id, input, output, {
+        agent_name: 'claude-code/general-purpose',
+        parent_generation_ids: [parent],
+        started_at: at(start),
+        completed_at: at(start + 1),
+      });
+    const spawn = (id: string, prompt: string) =>
+      message('assistant', [callPart(id, 'Agent', { description: id, prompt })]);
+    const main = generation('g1', userTurn(), [spawn('outer', 'Refactor the store.')], { agent_name: 'claude-code' });
+    const outer = step(
+      'outer-1',
+      2,
+      userTurn('Refactor the store.'),
+      [spawn('inner', 'Refactor the store now.')],
+      'g1',
+    );
+    const inner = step('inner-1', 4, userTurn('Refactor the store now.'), [], 'outer-1');
+    const outerNext = step('outer-2', 6, [message('tool', [resultPart('inner', 'Agent', 'done')])], [], 'outer-1');
+    const [run] = firstWork(turnBlocks([main, outer, inner, outerNext])).subruns;
+    expect(run?.gens.map((gen) => gen.generation_id)).toEqual(['outer-1', 'outer-2']);
+    expect(run?.subruns.map((child) => child.gens.map((gen) => gen.generation_id))).toEqual([['inner-1']]);
+  });
 });
 
 describe('transcript metrics', () => {
