@@ -173,6 +173,10 @@ export function settingsRouteActive() {
   return window.location.pathname.replace(/\/$/, '') === '/settings';
 }
 
+export function memoryRouteActive() {
+  return typeof window !== 'undefined' && window.location.pathname.replace(/\/$/, '') === '/memory';
+}
+
 export function securityRouteActive() {
   if (typeof window === 'undefined') return false;
   return window.location.pathname.replace(/\/$/, '') === '/security';

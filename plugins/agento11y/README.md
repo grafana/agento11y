@@ -174,13 +174,56 @@ See [Local skill analytics](#local-skill-analytics) for retained calls on this m
 
 `agento11y <agent> --local` records the session to a JSONL store and starts the local Agent Observability app. The command prints the app URL (tries `http://127.0.0.1:8765`, then a higher port if needed).
 
-`AGENTO11Y_LOCAL=true` in the shell or `config.env` enables local mode for every launch and installed hook. **Local only** writes `AGENTO11Y_LOCAL` as true and `AGENTO11Y_LOCAL_FORWARD` as false. Sessions then stay on the machine. **Local web UI = Yes** writes both as true, so the daemon keeps a full local copy and also forwards to Grafana Cloud. **Local web UI = No** writes both as false and sends directly to Cloud. Use `--no-local` to override a saved local destination for one launcher session without changing those keys.
+`AGENTO11Y_LOCAL=true` in the shell or `config.env` enables local mode for every launch and installed hook. **Local only** writes `AGENTO11Y_LOCAL` as true and `AGENTO11Y_LOCAL_FORWARD` as false. The receiver then records sessions without forwarding them. **Local web UI = Yes** writes both as true, so the daemon keeps a full local copy and also forwards to Grafana Cloud. **Local web UI = No** writes both as false and sends directly to Cloud. Use `--no-local` to override a saved local destination for one launcher session without changing those keys.
 
 The daemon always stores full session content locally. It forwards full generation content only when `AGENTO11Y_CONTENT_CAPTURE_MODE=full`. Every other selected capture mode is reduced to `metadata_only` for the forwarded copy. Local mode is available on every supported platform.
 
 Manage the app with `agento11y local start|open|status|stop|restart`. `agento11y local open` starts the receiver if needed, prints its address, and tries to open the app.
 
 A Go program can host the receiver in its own process with the `github.com/grafana/agento11y/plugins/agento11y/localreceiver` package. Then `agento11y local status` reports the PID of the program that hosts the receiver, and `agento11y local stop` asks that program to stop it.
+
+### Memory
+
+Memory lets Claude Code and the Codex CLI retrieve fixes from earlier sessions. It's off by default. Before you save or approve a fix, check what you're sharing. The agent sends retrieved text to its model provider even in **Local only** mode.
+
+1. Set `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true` in `config.env` or in the shell that starts the receiver. The viewer shows **Settings > Labs** only while it's on, and Memory stays off without it. The SDK also reads this variable to allow its own experimental features. If you set it in the shell, run `agento11y local stop` first, so that the next launch from that shell starts the receiver with it.
+2. Run `agento11y local open` and turn on **Settings > Labs > Memory**. The switch saves `AGENTO11Y_LABS_MEMORY=true` in the receiver's `config.env` immediately, without saving other edits. A shell variable or a shared login block can't enable Memory.
+3. Start or resume a local session through `agento11y claude --local` or `agento11y codex --local`. In Codex, review and trust the agento11y hooks in `/hooks`.
+4. In **Sessions**, expand the tool result that solved the problem and select **Save fix**. Review **Problem**, **Fix**, and the directory under **Applies to**. A manual save counts as approval.
+
+Only `agento11y claude` and `agento11y codex` register the tools, and only for that local launch. They don't change your saved Model Context Protocol (MCP) configuration or tool permissions. If the hooks can't identify the session, tool call, and working directory, the receiver refuses the request.
+
+Claude Code starts without Memory if you pass `--no-session-persistence` or if managed settings block `--mcp-config`. The launcher also skips Memory if it can't check a supplied MCP configuration or that configuration already defines an `agento11y` server.
+
+#### Review and find fixes
+
+An agent can call `memory_propose(problem, fix)` to suggest a fix. By default, you review each suggestion under **Memory > Pending review**. Select **Approve** to make it searchable or **Dismiss** to remove it. Editing a suggestion doesn't approve it.
+
+To skip review for new suggestions in all local projects, turn on **Settings > Labs > Auto-approve suggestions**. This saves `AGENTO11Y_LABS_MEMORY_AUTO_APPROVE=true` in the receiver's `config.env`. Agents can retrieve these fixes immediately. The viewer labels them **approved automatically**. Pending suggestions still need your approval.
+
+Turning off auto-approval affects only future suggestions. Turning off Memory also turns off auto-approval.
+
+`memory_find(error)` searches approved fixes for the agent's working directory and its ancestors. For example, save a fix for `E217` from a Claude Code session in `billing`. Codex can retrieve that fix from `billing` or `billing/api`, but not from `billing-old`. The tool returns up to three numbered fixes, each with the problem it solved, without directory names or source links.
+
+A fix matches when the diagnostic has the same error code, `errno` name, HTTP status or test name as the saved problem, or at least two of its distinctive words. A different code, status or test name rules the fix out, so pass one failure per call. If the saved problem names a module, package or symbol, such as `psycopg2` or `billing-core`, the diagnostic must name it too.
+
+When the receiver refuses a call, the tool tells the agent why: text over 8 KB, a recognized secret or email address, a call that the hooks didn't bind to the session, or Memory being unavailable.
+
+If you edit a fix after an agent retrieved it, the viewer marks that retrieval as one of an earlier version.
+
+In the viewer, **Find fix** searches the same scope for the selected tool call. **Search all directories** broadens only your search.
+
+The **Fix from memory** badge confirms that the agent retrieved a fix. It doesn't tell you whether the agent applied it or solved the problem. Select **View original session** to open the source turn. Manual searches don't count as agent retrievals.
+
+#### Storage and privacy
+
+The receiver keeps `memory.json` on this machine and doesn't forward the file. **Memory > How memory works** shows the file path. The receiver rejects secrets and email addresses it recognizes, but it can miss sensitive information.
+
+With full capture, forwarding can send transcript copies to every enabled destination. Cloud guards can send tool arguments, including proposed fixes, even in `metadata_only` mode. Later history imports into Grafana Cloud can also include the text.
+
+Pending suggestions expire after 90 days. Saved fixes expire 90 days after a manual save, manual approval, or automatic approval. Edits don't extend that time. In the last 7 days, **Keep 90 more days** sets a new expiry 90 days from renewal.
+
+Turning Memory off blocks lookups and proposals immediately, even in running sessions. The receiver keeps unexpired entries and continues to remove expired ones. Deleting a fix or letting it expire removes only the local Memory entry. It doesn't erase transcripts or copies already sent elsewhere.
 
 ### Export or copy a session
 
@@ -421,7 +464,7 @@ Guards, scores, and experiment APIs still need HTTP credentials.
 
 ### Content capture
 
-The shared `agento11y` binary defaults to `metadata_only`: model, tokens, tool names, recognized skill names, timing, and cost ship to Grafana Agent Observability. Prompts, responses, and tool I/O stay local unless guards are enabled. Guards send evaluated messages and tool arguments to `AGENTO11Y_ENDPOINT` in every capture mode. To send captured content, set `AGENTO11Y_CONTENT_CAPTURE_MODE` in `~/.config/agento11y/config.env`. The shared parser accepts every SDK mode:
+The shared `agento11y` binary defaults to `metadata_only`: model, tokens, tool names, recognized skill names, timing, and cost ship to Grafana Agent Observability. In `metadata_only` mode, generation exports omit prompts, responses, and tool I/O. Cloud guards send evaluated messages and tool arguments to `AGENTO11Y_ENDPOINT` in every capture mode. To send captured content, set `AGENTO11Y_CONTENT_CAPTURE_MODE` in `~/.config/agento11y/config.env`. The shared parser accepts every SDK mode:
 
 ```dotenv
 # valid values: full | no_tool_content | metadata_only | full_with_metadata_spans

@@ -43,6 +43,20 @@ func parseTheme(env map[string]string) Theme {
 	return normalizeTheme(Theme(raw))
 }
 
+// Memory is a local opt-in, not an alias family or a shared login preference.
+const (
+	memoryConfigKey      = "AGENTO11Y_LABS_MEMORY"
+	memoryAutoApproveKey = "AGENTO11Y_LABS_MEMORY_AUTO_APPROVE"
+)
+
+// Settings > Labs and every experiment in it need the SDK's experimental opt-in.
+const labsKey = agento11y.EnvEnableExperimentalFeatures
+
+func parseMemorySettings(env map[string]string) (enabled, autoApprove bool) {
+	enabled = env[memoryConfigKey] == "true"
+	return enabled, enabled && env[memoryAutoApproveKey] == "true"
+}
+
 // tokenMask stands in for AGENTO11Y_AUTH_TOKEN in the live preview. The stored
 // token is never sent to the browser, so the preview shows this marker to
 // signal a token is present without leaking the value.
@@ -65,13 +79,15 @@ type Tag struct {
 // replaces it, TokenCleared removes it, and otherwise the stored token is left
 // untouched.
 type Settings struct {
-	Theme        Theme  `json:"theme"`
-	Endpoint     string `json:"endpoint"`
-	TenantID     string `json:"tenantId"`
-	OtlpEndpoint string `json:"otlpEndpoint"`
-	TokenSet     bool   `json:"tokenSet"`
-	Token        string `json:"token"`
-	TokenCleared bool   `json:"tokenCleared"`
+	Theme             Theme  `json:"theme"`
+	Memory            bool   `json:"memory"`
+	MemoryAutoApprove bool   `json:"memoryAutoApprove"`
+	Endpoint          string `json:"endpoint"`
+	TenantID          string `json:"tenantId"`
+	OtlpEndpoint      string `json:"otlpEndpoint"`
+	TokenSet          bool   `json:"tokenSet"`
+	Token             string `json:"token"`
+	TokenCleared      bool   `json:"tokenCleared"`
 	// OtlpHeaders mirrors OTEL_EXPORTER_OTLP_HEADERS, which carries its own
 	// copy of the OTLP credential: Basic auth over `id:token`, where the id
 	// can differ from the ingest tenant ID and the token from AUTH_TOKEN.
@@ -103,7 +119,7 @@ type Settings struct {
 }
 
 // ParseSettings hydrates Settings from a dotenv map (as returned by
-// dotenv.LoadDotenv). Each field resolves its alias family preferred-first
+// dotenv.LoadDotenv). Aliased fields resolve their family preferred-first
 // (AGENTO11Y_* over SIGIL_*). Unset or unrecognised values fall back to the
 // same effective defaults the plugins apply at runtime, so a config.env with
 // none of these keys yields the default configuration. Boolean parsing reuses
@@ -114,12 +130,15 @@ func ParseSettings(env map[string]string) Settings {
 		v, _, _ := envconfig.LookupMap(env, suffix)
 		return v
 	}
+	memory, autoApprove := parseMemorySettings(env)
 	return Settings{
-		Theme:        parseTheme(env),
-		Endpoint:     fam("ENDPOINT"),
-		TenantID:     fam("AUTH_TENANT_ID"),
-		OtlpEndpoint: fam("OTEL_EXPORTER_OTLP_ENDPOINT"),
-		TokenSet:     fam("AUTH_TOKEN") != "",
+		Theme:             parseTheme(env),
+		Memory:            memory,
+		MemoryAutoApprove: autoApprove,
+		Endpoint:          fam("ENDPOINT"),
+		TenantID:          fam("AUTH_TENANT_ID"),
+		OtlpEndpoint:      fam("OTEL_EXPORTER_OTLP_ENDPOINT"),
+		TokenSet:          fam("AUTH_TOKEN") != "",
 		// Token and OtlpHeaders are intentionally left empty: both carry a
 		// credential, and neither is read back to the browser.
 		OtlpHeadersSet: strings.TrimSpace(env["OTEL_EXPORTER_OTLP_HEADERS"]) != "",
@@ -140,7 +159,8 @@ func ParseSettings(env map[string]string) Settings {
 // deletion: WriteDotenv removes that key and dotenv.RenderManaged drops it from
 // the preview. The returned map therefore covers the complete set of decisions
 // for the page-managed keys (write a value, or delete it); any key not listed
-// here is left untouched on disk.
+// here is left untouched on disk. Only PATCH writes Memory, so neither a
+// stale form nor a connection save can change the local opt-in.
 func (s Settings) Updates() map[string]string {
 	u := map[string]string{
 		"AGENTO11Y_THEME":                       string(normalizeTheme(s.Theme)),
@@ -256,6 +276,8 @@ func (s Settings) otlpHeadersUpdate() (string, bool) {
 // without leaking the value.
 func (s Settings) previewUpdates() map[string]string {
 	u := s.Updates()
+	u[memoryConfigKey] = strconv.FormatBool(s.Memory)
+	u[memoryAutoApproveKey] = strconv.FormatBool(s.MemoryAutoApprove)
 	if !s.TokenCleared && (strings.TrimSpace(s.Token) != "" || s.TokenSet) {
 		u["AGENTO11Y_AUTH_TOKEN"] = tokenMask
 	} else {

@@ -20,6 +20,8 @@ import {
   timeRangeOption,
   useModelPrices,
 } from './formatters';
+import { type MemorySource, useMemories } from './memory-api';
+import { MemoryScreen } from './memory-screen';
 import {
   type AnalyticsResultScope,
   type AnalyticsTab,
@@ -31,6 +33,7 @@ import {
   conversationsPath,
   IMPORT_ACTIVE_TTL_MS,
   IMPORT_REFRESH_DEBOUNCE_MS,
+  memoryRouteActive,
   type OpenTarget,
   REFRESH_DEBOUNCE_MS,
   replayRouteActive,
@@ -61,7 +64,7 @@ import {
   settingsTabFromLocation,
   useHistoryImport,
 } from './settings-screen';
-import { agentHosts, TopBar } from './shell';
+import { agentHosts, MemoryTabLabel, TopBar } from './shell';
 import { activeExecutionAnalytics, SkillsToolsContent, skillsToolsHeroStats } from './skills-tools';
 import type {
   BranchMergeResponse,
@@ -91,7 +94,9 @@ export interface ListSort {
 }
 
 interface DetailReturnState {
-  view?: 'analytics' | 'conversations' | 'security' | 'replay';
+  view?: 'analytics' | 'conversations' | 'conversation' | 'security' | 'replay' | 'memory';
+  memoryCall?: string;
+  memoryGeneration?: string;
   workspace?: string | null;
   returnPath?: string;
 }
@@ -106,6 +111,7 @@ function settingsSectionFromLocation(): 'settings' | 'security' | 'replay' | nul
 const VIEW_LABELS = {
   analytics: 'Analytics',
   conversations: 'Sessions',
+  memory: 'Memory',
   replay: 'Guard Replay',
   security: 'Security',
   settings: 'Settings',
@@ -339,6 +345,7 @@ export function App() {
   const [shortcutTheme, setShortcutTheme] = useState<ThemePreference | null>(null);
   const [selectedID, setSelectedID] = useState(conversationIDFromPath);
   const [settingsSection, setSettingsSection] = useState(settingsSectionFromLocation);
+  const [showMemory, setShowMemory] = useState(memoryRouteActive);
   const [showAnalytics, setShowAnalytics] = useState(analyticsRouteActive);
   const [analyticsTab, setAnalyticsTab] = useState<AnalyticsTab>(analyticsTabFromLocation);
   const [mcpToolsOnly, setMcpToolsOnly] = useState(false);
@@ -566,7 +573,25 @@ export function App() {
     };
   }, [loadConfig]);
 
-  const view = settingsSection ?? (showAnalytics ? 'analytics' : selectedID ? 'conversation' : 'conversations');
+  const memory = useMemories(config);
+  const labs = config?.labs === true;
+  useEffect(() => {
+    if (!showMemory || !config || memory.enabled) return;
+    window.history.replaceState({}, '', labs ? settingsPath('labs') : conversationsPath());
+    setShowMemory(false);
+    if (!labs) return;
+    setSettingsSection('settings');
+    setSettingsTab('labs');
+  }, [showMemory, config, memory.enabled, labs]);
+  useEffect(() => {
+    if (!config || labs || settingsTab !== 'labs') return;
+    if (settingsSection === 'settings') window.history.replaceState(window.history.state, '', settingsPath('cloud'));
+    setSettingsTab('cloud');
+  }, [config, labs, settingsTab, settingsSection]);
+
+  const view = showMemory
+    ? 'memory'
+    : (settingsSection ?? (showAnalytics ? 'analytics' : selectedID ? 'conversation' : 'conversations'));
   const detailReturnState = window.history.state as DetailReturnState | null;
   const visitingReplayCall = view === 'conversation' && detailReturnState?.view === 'replay';
   const mountedSection = visitingReplayCall ? 'replay' : settingsSection;
@@ -666,8 +691,8 @@ export function App() {
   // response, which is otherwise up to 30s old, and the panel it picks
   // depends on whether a connection is saved.
   useEffect(() => {
-    if (settingsSection) loadConfig();
-  }, [settingsSection, loadConfig]);
+    if (settingsSection || showMemory) loadConfig();
+  }, [settingsSection, showMemory, loadConfig]);
 
   // fetchList is driven from four sources (mount, a range change, an SSE
   // flush, the 60s backstop), so a slower older response could otherwise
@@ -1534,8 +1559,13 @@ export function App() {
       const nextSelectedID = conversationIDFromPath();
       const nextSection = settingsSectionFromLocation();
       const nextAnalytics = analyticsRouteActive();
-      if (!nextSelectedID && !nextSection && !nextAnalytics && view !== 'conversations') {
+      const nextMemory = memoryRouteActive();
+      setShowMemory(nextMemory);
+      if (!nextSelectedID && !nextSection && !nextAnalytics && !nextMemory && view !== 'conversations') {
         resetSessionFacets();
+      }
+      if (nextSelectedID && nextSelectedID === selectedIDRef.current && window.history.state?.memoryCall) {
+        fetchDetail(nextSelectedID);
       }
       setSelectedID(nextSelectedID);
       setSettingsSection(nextSection);
@@ -1549,7 +1579,7 @@ export function App() {
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [resetSessionFacets, resetForDrilldown, view]);
+  }, [resetSessionFacets, resetForDrilldown, view, fetchDetail]);
 
   useEffect(() => {
     if (!selectedID) {
@@ -1688,18 +1718,24 @@ export function App() {
     return () => clearInterval(id);
   }, [view]);
 
-  const openConv = (c: OpenTarget) => {
+  const openConv = (c: OpenTarget & { tool_call_id?: string }) => {
+    setShowMemory(false);
     const returnState: DetailReturnState = {
-      view: view === 'analytics' || view === 'security' || view === 'replay' ? view : 'conversations',
+      view: view === 'settings' ? 'conversations' : view,
       workspace: view === 'conversations' ? workspace : null,
-      returnPath: `${window.location.pathname}${window.location.search}`,
+      returnPath: `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      ...(c.tool_call_id ? { memoryCall: c.tool_call_id, memoryGeneration: c.generation_id } : {}),
     };
     window.history.pushState(returnState, '', conversationPath(c.id, c.generation_id, c.ordinal, c.record_version));
     setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(c.id);
+    if (selectedID === c.id) fetchDetail(c.id);
   };
+  const openMemorySource = (source: MemorySource) =>
+    openConv({ id: source.conversation_id, generation_id: source.generation_id, tool_call_id: source.tool_call_id });
   const goConversations = () => {
+    setShowMemory(false);
     window.history.pushState({}, '', conversationsPath());
     resetSessionFacets();
     setSettingsSection(null);
@@ -1716,9 +1752,15 @@ export function App() {
       analytics: analyticsPath('overview'),
       security: '/security',
       replay: replayPath(),
+      memory: '/memory',
+      conversation: conversationsPath(returnWorkspace),
       conversations: conversationsPath(returnWorkspace),
     }[detailOrigin];
   const backFromDetail = () => {
+    if (detailOrigin === 'memory' || detailOrigin === 'conversation') {
+      window.history.back();
+      return;
+    }
     window.history.pushState({}, '', detailBackHref);
     setSelectedID(null);
     if (detailOrigin === 'security' || detailOrigin === 'replay') {
@@ -1739,6 +1781,7 @@ export function App() {
     if (filters) resetForDrilldown(filters);
   };
   const goAnalytics = () => {
+    setShowMemory(false);
     window.history.pushState({}, '', analyticsPath('overview'));
     setSettingsSection(null);
     setShowAnalytics(true);
@@ -1793,7 +1836,16 @@ export function App() {
     setSessionDrilldown(filters);
     if (filters) resetForDrilldown(filters);
   };
+  const goMemory = (search = '', focusID = '') => {
+    if (view === 'memory' && !search && !focusID) return;
+    window.history.pushState({ search, focusID }, '', '/memory');
+    setSettingsSection(null);
+    setShowAnalytics(false);
+    setSelectedID(null);
+    setShowMemory(true);
+  };
   const goSecurity = () => {
+    setShowMemory(false);
     // A bare /security would drop the filters the page mirrors into the query.
     if (view === 'security' && securityRouteActive()) return;
     window.history.pushState({}, '', '/security');
@@ -1808,6 +1860,7 @@ export function App() {
   // goSettings is also the nav tab's onClick, which passes an event, so
   // anything that is not a tab id opens the Cloud tab.
   const goSettings = (tab?: string | ReactMouseEvent<HTMLAnchorElement>) => {
+    setShowMemory(false);
     const next = typeof tab === 'string' && SETTINGS_TAB_IDS.has(tab) ? tab : 'cloud';
     window.history.pushState({}, '', settingsPath(next));
     setSelectedID(null);
@@ -1828,6 +1881,7 @@ export function App() {
       if (typeof el.select === 'function') el.select();
     };
     if (viewRef.current !== 'conversations') {
+      setShowMemory(false);
       window.history.pushState({}, '', conversationsPath());
       resetSessionFacets();
       setSelectedID(null);
@@ -1883,6 +1937,16 @@ export function App() {
       href: '/security',
       onClick: goSecurity,
     },
+    ...(memory.enabled
+      ? [
+          {
+            key: 'memory',
+            label: <MemoryTabLabel pending={memory.error ? 0 : (memory.data?.pending ?? 0)} />,
+            href: '/memory',
+            onClick: () => goMemory(),
+          },
+        ]
+      : []),
     {
       key: 'settings',
       label: 'Settings',
@@ -1911,6 +1975,28 @@ export function App() {
           minHeight: 0,
         }}
       >
+        {view === 'memory' &&
+          (memory.enabled ? (
+            <MemoryScreen
+              autoApprove={config?.settings.memoryAutoApprove === true}
+              data={memory.data}
+              error={memory.error}
+              refresh={memory.refresh}
+              search={window.history.state?.search || ''}
+              focusID={window.history.state?.focusID || ''}
+              onOpenSource={openMemorySource}
+              onLabs={() => goSettings('labs')}
+            />
+          ) : configErr ? (
+            <div role="alert">
+              Could not load Memory settings.{' '}
+              <button type="button" onClick={loadConfig}>
+                Retry
+              </button>
+            </div>
+          ) : (
+            <div role="status">Loading Memory…</div>
+          ))}
         <SettingsSecurityView
           activeSection={mountedSection}
           visitingReplayCall={visitingReplayCall}
@@ -1920,6 +2006,7 @@ export function App() {
           history={history}
           config={config}
           configError={configErr}
+          memoryCounts={memory.error ? null : memory.data}
           activeSettingsTab={settingsTab}
           onSelectTab={selectSettingsTab}
           onConfig={applyConfig}
@@ -2084,8 +2171,19 @@ export function App() {
             detail={detail}
             loading={loadingDetail}
             error={errDetail}
+            memory={
+              memory.enabled
+                ? {
+                    notes: memory.error ? undefined : memory.data?.notes,
+                    error: memory.error,
+                    refresh: memory.refresh,
+                    open: goMemory,
+                    source: openMemorySource,
+                  }
+                : undefined
+            }
             backHref={detailBackHref}
-            backLabel={VIEW_LABELS[detailOrigin]}
+            backLabel={detailOrigin === 'conversation' ? 'session' : VIEW_LABELS[detailOrigin]}
             onBack={backFromDetail}
           />
         )}

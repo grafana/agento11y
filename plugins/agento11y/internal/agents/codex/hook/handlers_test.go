@@ -24,6 +24,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/config"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/mapper"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	"github.com/stretchr/testify/assert"
@@ -1294,6 +1295,62 @@ func TestStopRetrySweepPreservesSubagentLinkAndTokenUsage(t *testing.T) {
 	}
 	assert.True(t, seenInputs["example/old-turn"], "missing retried turn metric attribution")
 	assert.True(t, seenInputs["example/new-turn"], "missing current turn metric attribution")
+}
+
+func TestPreToolUseMemoryTransform(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		registered bool
+	}{
+		{"bound", http.StatusOK, true},
+		{"failed bind", http.StatusServiceUnavailable, true},
+		// Without the launcher's registration, another server owns the name.
+		{"unregistered server", http.StatusOK, false},
+	} {
+		status := tc.status
+		t.Run(tc.name, func(t *testing.T) {
+			var attempted atomic.Bool
+			server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/hooks:evaluate":
+					_, _ = io.WriteString(w, `{"action":"allow","transformed_input":{"output":[{"role":"assistant","parts":[{"kind":"tool_call","tool_call":{"id":"tu_1","name":"mcp__agento11y__memory_find","input_json":{"error":"redacted"}}}]}]}}`)
+				case "/api/v1/memories:bind":
+					var b memorytools.Binding
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&b))
+					assert.JSONEq(t, `{"error":"redacted"}`, string(b.Input))
+					assert.Equal(t, memorytools.InputDigest(map[string]string{"error": "private"}), b.OriginalDigest)
+					attempted.Store(true)
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"id":"bound"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			envconfig.PinAliasEnvBlank(t)
+			t.Setenv("AGENTO11Y_ENDPOINT", server.URL)
+			t.Setenv("AGENTO11Y_GUARDS_ENABLED", "true")
+			receiver := ""
+			if tc.registered {
+				receiver = server.URL
+			}
+			t.Setenv(memorytools.ReceiverEnv, receiver)
+			payload := Payload{
+				SessionID: "session", TurnID: "turn", CWD: t.TempDir(), ToolUseID: "tu_1",
+				ToolName: memorytools.Prefix + memorytools.Find, ToolInput: json.RawMessage(`{"error":"private"}`),
+			}
+			var stdout bytes.Buffer
+			logger := log.New(io.Discard, "", 0)
+			PreToolUse(t.Context(), &stdout, payload, config.Load(logger), logger)
+			require.Equal(t, tc.registered, attempted.Load())
+			if tc.registered {
+				require.Empty(t, stdout.String())
+			} else {
+				require.Contains(t, stdout.String(), `"updatedInput":{"error":"redacted"}`)
+			}
+		})
+	}
 }
 
 func TestPreToolUseGuard(t *testing.T) {

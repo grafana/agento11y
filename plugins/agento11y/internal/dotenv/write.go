@@ -34,7 +34,10 @@ func WriteDotenv(path string, updates map[string]string, logger *log.Logger) err
 // into. The callback receives a copy so it cannot bypass update validation or
 // empty-value deletion semantics by modifying the stored map directly.
 func UpdateDotenv(path string, derive func(current map[string]string) map[string]string, logger *log.Logger) error {
-	merged := LoadDotenv(path, logger)
+	merged, err := ReadDotenv(path, logger)
+	if err != nil {
+		return fmt.Errorf("dotenv: refusing to update an incomplete config: %w", err)
+	}
 	updates := derive(maps.Clone(merged))
 	if err := validateUpdates(updates); err != nil {
 		return err

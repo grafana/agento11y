@@ -17,6 +17,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/mapper"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/userid"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/guard"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
@@ -162,12 +163,10 @@ func PostCompact(p Payload, cfg config.Config, logger *log.Logger) {
 	}
 }
 
-// PreToolUse evaluates a Codex tool call against agento11y guard rules. It writes
-// a PreToolUse deny envelope to stdout when the call must be blocked, an
-// allow+updatedInput envelope when a Transform rule redacted the tool
-// arguments, and stays silent on a plain allow. Transport setup, credential
-// checks, and fail-open/closed behaviour live in the shared guard package.
-// Claude Code and Codex also share both PreToolUse envelope writers.
+// PreToolUse writes a deny envelope for blocked calls. A transform writes
+// allow+updatedInput only for tools other than Memory. A plain allow stays
+// silent. The shared guard package owns transport, credentials, failure
+// policy and the envelope writers for both Claude Code and Codex.
 func PreToolUse(ctx context.Context, stdout io.Writer, p Payload, cfg config.Config, logger *log.Logger) {
 	res := guard.EvaluateToolCall(ctx, cfg.Guards, guard.ToolCallInput{
 		AgentName:      cfg.Agent(),
@@ -180,6 +179,12 @@ func PreToolUse(ctx context.Context, stdout io.Writer, p Payload, cfg config.Con
 	}, logger)
 	if res.Blocked() {
 		guard.WriteHookSpecificOutputDeny(stdout, res.Reason)
+		return
+	}
+	if memorytools.Bind(ctx, stdout, memorytools.Binding{
+		Host: "codex", Agent: cfg.Agent(), Session: p.SessionID, Call: p.ToolUseID, Turn: p.TurnID,
+		Directory: p.CWD, Tool: p.ToolName, Input: p.ToolInput,
+	}, res.UpdatedInputJSON) != memorytools.NotMemory {
 		return
 	}
 	if len(res.UpdatedInputJSON) == 0 {

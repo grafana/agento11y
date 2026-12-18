@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { modelDot, shortModel } from './formatters';
 import { isPlainLeftClick } from './routing';
 import { forwardChipMeta } from './settings-model';
@@ -41,6 +41,9 @@ interface IconProps {
 
 export function Icon({ name, size = 16, style, className }: IconProps) {
   const paths: Record<string, React.ReactNode> = {
+    flask: <path d="M9 3h6M10 3v6l-5.6 9.6A1.6 1.6 0 0 0 5.8 21h12.4a1.6 1.6 0 0 0 1.4-2.4L14 9V3M7 15h10" />,
+    folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />,
+    bookmark: <path d="M6 4h12v17l-6-4-6 4V4Z" />,
     search: <path d="M11 19a8 8 0 1 1 5.3-2L21 21M11 19a8 8 0 0 0 5.3-2L11 19Z" />,
     code: <path d="m8 8-4 4 4 4M16 8l4 4-4 4M13 5l-2 14" />,
     chevron: <path d="m6 9 6 6 6-6" />,
@@ -217,7 +220,7 @@ function Wordmark() {
   );
 }
 
-export type BadgeTone = 'error' | 'warning' | 'info' | 'neutral' | 'purple';
+export type BadgeTone = 'error' | 'warning' | 'info' | 'neutral' | 'purple' | 'memory';
 
 interface BadgeProps {
   tone: BadgeTone;
@@ -229,6 +232,7 @@ interface BadgeProps {
 const BADGE_TONES: Record<BadgeTone, { color: string; background: string }> = {
   error: { color: 'var(--error-text)', background: 'var(--error-transparent)' },
   warning: { color: 'var(--warning-text)', background: 'var(--warning-transparent)' },
+  memory: { color: 'var(--brand-orange-text)', background: 'var(--warning-transparent)' },
   info: { color: 'var(--info-text)', background: 'var(--info-transparent)' },
   neutral: { color: 'var(--fg2)', background: 'transparent' },
   purple: {
@@ -540,6 +544,19 @@ function NavTab({ label, href, active, onClick }: NavTabProps) {
 // flush under the header.
 export const HEADER_H = 68;
 
+export function MemoryTabLabel({ pending }: { pending: number }) {
+  return (
+    <>
+      Memory
+      {pending > 0 && (
+        <span className="memory-count" role="img" aria-label={`${pending} pending review`}>
+          {pending}
+        </span>
+      )}
+    </>
+  );
+}
+
 interface TopBarTab {
   key: string;
   label: React.ReactNode;
@@ -555,6 +572,13 @@ interface TopBarProps {
 }
 
 export function TopBar({ tabs = [], activeTab, config, onOpenSettings }: TopBarProps) {
+  const nav = useRef<HTMLElement>(null);
+  const activeIndex = tabs.findIndex((tab) => tab.key === activeTab);
+  useLayoutEffect(() => {
+    const bar = nav.current;
+    if (!bar || bar.scrollWidth <= bar.clientWidth) return;
+    bar.children[activeIndex]?.scrollIntoView?.({ inline: 'center', block: 'nearest' });
+  }, [activeIndex]);
   return (
     <header
       className="viewer-header"
@@ -582,6 +606,7 @@ export function TopBar({ tabs = [], activeTab, config, onOpenSettings }: TopBarP
         }}
       />
       <nav
+        ref={nav}
         style={{
           display: 'flex',
           alignItems: 'center',
