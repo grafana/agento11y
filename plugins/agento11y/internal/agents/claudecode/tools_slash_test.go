@@ -179,6 +179,14 @@ func TestHook_SlashSkillReportedLikeNativeSkill(t *testing.T) {
 // transcript, and returns the exported tool spans, generation spans by span
 // ID, and metrics.
 func runSlashHook(t *testing.T, mode agento11y.ContentCaptureMode, sessionID string, batches [][]string) ([]*tracepb.Span, map[string]*tracepb.Span, []*metricpb.Metric) {
+	return runSlashHookEvent(t, mode, sessionID, "Stop", batches)
+}
+
+func runSlashHookEvent(t *testing.T, mode agento11y.ContentCaptureMode, sessionID, event string, batches [][]string) ([]*tracepb.Span, map[string]*tracepb.Span, []*metricpb.Metric) {
+	return runSlashHookEventProtocol(t, mode, sessionID, event, "", batches)
+}
+
+func runSlashHookEventProtocol(t *testing.T, mode agento11y.ContentCaptureMode, sessionID, event, protocol string, batches [][]string) ([]*tracepb.Span, map[string]*tracepb.Span, []*metricpb.Metric) {
 	t.Helper()
 	envconfig.PinAliasEnvBlank(t)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -224,10 +232,14 @@ func runSlashHook(t *testing.T, mode agento11y.ContentCaptureMode, sessionID str
 	}))
 	t.Cleanup(server.Close)
 	setHookExportEnv(t, server.URL)
+	if protocol != "" {
+		t.Setenv("SIGIL_PROTOCOL", protocol)
+		t.Setenv("AGENTO11Y_PROTOCOL", protocol)
+	}
 	t.Setenv("AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT", server.URL)
 
 	path := filepath.Join(t.TempDir(), "session.jsonl")
-	input := hookInput{HookEventName: "Stop", SessionID: sessionID, TranscriptPath: path}
+	input := hookInput{HookEventName: event, SessionID: sessionID, TranscriptPath: path}
 	var written []string
 	for _, batch := range batches {
 		written = append(written, batch...)
