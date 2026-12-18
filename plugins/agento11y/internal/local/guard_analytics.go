@@ -1,11 +1,10 @@
 package local
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -576,15 +575,9 @@ func (s *Server) handleGuardEvents(w http.ResponseWriter, r *http.Request) {
 		// Day files are scanned in order, but lines inside one need not be.
 		sort.SliceStable(g.Events, func(i, j int) bool { return g.Events[i].TS.Before(g.Events[j].TS) })
 		g.Agent = guardAgentHost(g.Events[0].Agent)
-		if sum, ok := s.storage.conversationSummary(g.ConversationID); ok {
-			g.Title = sum.Title
-			if !sum.StartedAt.IsZero() {
-				started := sum.StartedAt
-				g.StartedAt = &started
-			}
-		}
 		page.Sessions = append(page.Sessions, *g)
 	}
+	s.storage.addGuardSessionTitles(r.Context(), page.Sessions)
 	if end < len(ordered) && end > start {
 		last := ordered[end-1]
 		page.NextCursor = encodeGuardCursor(guardCursor{TS: last.newest, ID: last.ConversationID, AsOf: asOf})
@@ -614,21 +607,57 @@ func newGuardEvent(rec guardRecord, titles map[string]string) guardEvent {
 	return ev
 }
 
-// conversationSummary returns one stored conversation's list summary. It
-// names the file the way conversationFiles does, so it shares that entry in
-// the summaries cache. ok is false when the session is not stored.
+// Guard events remain readable when their conversation metadata is unavailable.
+func (s *Storage) addGuardSessionTitles(ctx context.Context, sessions []guardSessionGroup) {
+	if len(sessions) == 0 {
+		return
+	}
+	v, err := s.beginRead(ctx)
+	if err != nil {
+		s.logf("local: guard session titles: %v", err)
+		return
+	}
+	defer v.close()
+	for i := range sessions {
+		if ctx.Err() != nil {
+			return
+		}
+		g := &sessions[i]
+		if sum, ok := v.conversationSummary(g.ConversationID); ok {
+			g.Title = sum.Title
+			if !sum.StartedAt.IsZero() {
+				started := sum.StartedAt
+				g.StartedAt = &started
+			}
+		}
+	}
+}
+
 func (s *Storage) conversationSummary(id string) (ConversationSummary, bool) {
+	v, err := s.beginRead(context.Background())
+	if err != nil {
+		s.logf("local: find %s: %v", id, err)
+		return ConversationSummary{}, false
+	}
+	defer v.close()
+	return v.conversationSummary(id)
+}
+
+func (v *readView) conversationSummary(id string) (ConversationSummary, bool) {
 	if !validConversationID(id) {
 		return ConversationSummary{}, false
 	}
-	path := filepath.Join(s.dir, ConversationsDir, id+".jsonl")
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
+	file, ok, err := v.conversationFileByID(id)
+	if err != nil {
+		v.logf("local: find %s: %v", id, err)
 		return ConversationSummary{}, false
 	}
-	entry, err := s.summaries.get(conversationFile{id: id, path: path, size: info.Size(), modTime: info.ModTime()})
+	if !ok {
+		return ConversationSummary{}, false
+	}
+	entry, err := v.summaryEntryContext(v.ctx, file, nil)
 	if err != nil {
-		s.logf("local: summary of %s: %v", id, err)
+		v.logf("local: summary of %s: %v", id, err)
 		return ConversationSummary{}, false
 	}
 	if !entry.ok {

@@ -44,7 +44,7 @@ func seedReplayHistory(b *testing.B, storage *Storage, before time.Time) {
 			require.NoError(b, err)
 			records[j] = generationRecord{ReceivedAt: at.Format(time.RFC3339), ConversationID: id, GenerationID: gen.ID, Generation: raw}
 		}
-		_, err := storage.AppendGenerations(id, records, nil)
+		_, err := storage.AppendGenerations(id, records)
 		require.NoError(b, err)
 	}
 }
@@ -56,6 +56,8 @@ func BenchmarkGuardReplay(b *testing.B) {
 	dir := b.TempDir()
 	storage, err := NewStorage(filepath.Join(dir, "local"))
 	require.NoError(b, err)
+	require.NoError(b, storage.openSQL(nil))
+	b.Cleanup(func() { _ = storage.Close() })
 	s := NewServer(storage, nil, filepath.Join(dir, "config.env"))
 	b.Cleanup(s.Close)
 	require.NoError(b, os.WriteFile(s.configPath, []byte("AGENTO11Y_GUARDS_ENABLED=true\nAGENTO11Y_LOCAL_FORWARD=false\n"), 0o600))

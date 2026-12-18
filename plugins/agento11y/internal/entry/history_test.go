@@ -1080,7 +1080,7 @@ func TestHistoryResolveDestination(t *testing.T) {
 }
 
 // TestHistoryDefaultsToNinetyDays pins the default window. An unbounded first
-// import would put every turn ever recorded into a linear-scan JSONL store.
+// import would put every turn ever recorded into the local store.
 func TestHistoryDefaultsToNinetyDays(t *testing.T) {
 	withHistoryNow(t)
 	isolateDotenvHome(t)

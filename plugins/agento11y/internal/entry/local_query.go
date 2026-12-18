@@ -159,7 +159,8 @@ func runLocalSearch(args []string, dir string, stdout, stderr io.Writer) {
 		exit(1)
 		return
 	}
-	attachCLIDiagnosticLogger(store, stderr)
+	defer func() { _ = store.Close() }()
+	attachCLIDiagnosticLogger(store, stderr, "")
 	hits, err := store.SearchConversations(context.Background(), query, opts.limit)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "agento11y: search local conversations: %s\n", sanitizeSingleLine(err.Error()))
@@ -253,7 +254,8 @@ func runLocalShow(args []string, dir string, stdout, stderr io.Writer) {
 		exit(1)
 		return
 	}
-	attachCLIDiagnosticLogger(store, stderr)
+	defer func() { _ = store.Close() }()
+	attachCLIDiagnosticLogger(store, stderr, id)
 	detail, err := store.ConversationDetail(id)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "agento11y: read conversation %q: %s\n", id, sanitizeSingleLine(err.Error()))
@@ -494,8 +496,12 @@ func (sw *sanitizingLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func attachCLIDiagnosticLogger(store *local.Storage, stderr io.Writer) {
-	store.SetLogger(log.New(&sanitizingLineWriter{w: stderr}, "agento11y: warning: ", 0))
+func attachCLIDiagnosticLogger(store *local.Storage, stderr io.Writer, id string) {
+	logger := log.New(&sanitizingLineWriter{w: stderr}, "agento11y: warning: ", 0)
+	store.SetLogger(logger)
+	if err := store.LegacyWarning(id); err != nil {
+		logger.Print(err)
+	}
 }
 
 func encodeJSON(w io.Writer, v any) error {

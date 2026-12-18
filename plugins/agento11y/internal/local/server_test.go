@@ -156,7 +156,7 @@ func TestAppendJSONLValidatesBatchBeforeOpen(t *testing.T) {
 	storage := newStorage(t)
 	opener := &countingOpener{}
 	storage.openAppend = opener.open
-	written, err := appendJSONL(storage, "bad.jsonl", []json.RawMessage{json.RawMessage(`{"valid":true}`), json.RawMessage(`{`)}, nil)
+	written, err := appendJSONL(storage, "bad.jsonl", []json.RawMessage{json.RawMessage(`{"valid":true}`), json.RawMessage(`{`)})
 	require.Error(t, err)
 	assert.Zero(t, written)
 	opens, _ := opener.counts()

@@ -160,11 +160,20 @@ func executionAnalyticsFromObservations(observations []toolObservation, opts Too
 // sidecar without one still contributes to analytics but cannot create a
 // Sessions row.
 func (s *Storage) toolObservations(ctx context.Context) ([]toolObservation, error) {
-	conversationFiles, err := s.conversationFiles()
+	v, err := s.beginRead(ctx)
 	if err != nil {
 		return nil, err
 	}
-	spanFiles, err := s.toolSpanFiles()
+	defer v.close()
+	return v.toolObservations(ctx)
+}
+
+func (v *readView) toolObservations(ctx context.Context) ([]toolObservation, error) {
+	conversationFiles, err := v.queryConversationFiles()
+	if err != nil {
+		return nil, err
+	}
+	spanFiles, err := v.toolSpanFiles()
 	if err != nil {
 		return nil, err
 	}
@@ -183,14 +192,11 @@ func (s *Storage) toolObservations(ctx context.Context) ([]toolObservation, erro
 
 	var skippedGenerations, skippedSpans int
 	defer func() {
-		s.logSkipped("skills-tools generation metrics", skippedGenerations)
-		s.logSkipped("skills-tools span metrics", skippedSpans)
+		v.logSkipped("skills-tools generation metrics", skippedGenerations)
+		v.logSkipped("skills-tools span metrics", skippedSpans)
 	}()
 	for _, file := range conversationFiles {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		entry, err := s.summaries.get(file)
+		entry, err := v.summaryEntryContext(ctx, file, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -210,7 +216,7 @@ func (s *Storage) toolObservations(ctx context.Context) ([]toolObservation, erro
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		entry, err := s.toolSpans.get(file)
+		entry, err := v.toolSpans.get(file)
 		if err != nil {
 			return nil, err
 		}
@@ -225,10 +231,12 @@ func (s *Storage) toolObservations(ctx context.Context) ([]toolObservation, erro
 		source := claim(span.ConversationID)
 		source.spans = append(source.spans, span)
 	}
-	s.summaries.prune(conversationFiles)
 
 	out := make([]toolObservation, 0)
 	for _, id := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		out = append(out, reconcileToolSource(sources[id])...)
 	}
 	return out, nil

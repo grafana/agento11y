@@ -83,20 +83,24 @@ type Server struct {
 	// uses the default.
 	eventPingInterval time.Duration
 
-	// ctx is the parent of the server's background work: the startup repair
-	// pass, the summary warm, history imports and forward dispatch. Close
-	// cancels it.
+	// ctx is the parent of the server's background work: the startup
+	// migration pass, the summary warm, history imports and forward
+	// dispatch. Close cancels it.
 	ctx    context.Context
 	cancel context.CancelFunc
-	// background tracks the repair pass and the warm, so a teardown can wait
-	// for them.
+	// background tracks the migration pass and the warm, so a teardown can
+	// wait for them.
 	background sync.WaitGroup
 
-	// warmStore fills the summary cache in the background. Serve sets it;
-	// a nil hook means no warming. warmOnce keeps the first viewer read the
-	// only trigger.
-	warmStore func()
-	warmOnce  sync.Once
+	// warmStore fills the summary cache of the active read source in the
+	// background and reports whether that source was SQLite. Serve sets it;
+	// a nil hook means no warming. A viewer read starts it unless a warm is
+	// running or the last successful warm used the current read source, so
+	// the migration's switch to SQLite warms once more.
+	warmStore func() (sqlReads bool, err error)
+	warmMu    sync.Mutex
+	warming   bool
+	warmed    warmSource
 
 	// importMu guards the history-import fields below. One import runs at a
 	// time: two would write the same ledger and race on it.
@@ -180,7 +184,7 @@ func (s *Server) Close() {
 	s.hub.closeAll()
 }
 
-// waitBackground waits for the repair pass and the summary warm. Call it after
+// waitBackground waits for the migration pass and the summary warm. Call it after
 // Close, once no handler is running, because a handler starts the warm.
 func (s *Server) waitBackground() {
 	s.background.Wait()
@@ -202,24 +206,57 @@ func (s *Server) SetShutdown(shutdown func()) {
 	s.shutdown = shutdown
 }
 
-// WarmSummariesOnFirstRead arms the background summary-cache warm. The warm
-// starts once the first viewer read has answered, and stops when Close is
+// WarmSummariesOnFirstRead arms the background summary-cache warm. The first
+// warm starts once the first viewer read has answered, and stops when Close is
 // called. Nothing warms before that read. Several commands start a daemon
 // without opening the viewer: an agent session in local mode, `local start`,
 // `local restart`, `history import`. Warming at startup would make each of
 // them decode the whole store and hold it resident until the daemon exits.
 func (s *Server) WarmSummariesOnFirstRead() {
-	s.warmStore = func() { s.storage.warmSummaries(s.ctx) }
+	s.warmStore = func() (bool, error) { return s.storage.warmSummaries(s.ctx) }
 }
 
-// warmSummariesInBackground starts the warm the first time a viewer read
-// finishes. It runs after the response so the request the user is waiting
-// on does not queue behind the rest of the store.
+type warmSource int
+
+const (
+	warmNone warmSource = iota
+	warmJSONL
+	warmSQL
+)
+
+func warmSourceFor(sqlReads bool) warmSource {
+	if sqlReads {
+		return warmSQL
+	}
+	return warmJSONL
+}
+
+// warmSummariesInBackground starts a warm after a viewer read finishes. It
+// runs after the response so the request the user is waiting on does not
+// queue behind the rest of the store.
 func (s *Server) warmSummariesInBackground() {
 	if s.warmStore == nil {
 		return
 	}
-	s.warmOnce.Do(func() { s.background.Go(s.warmStore) })
+	sqlReads, err := s.storage.sqliteReadsReady()
+	if err != nil {
+		return
+	}
+	s.warmMu.Lock()
+	defer s.warmMu.Unlock()
+	if s.warming || s.warmed == warmSourceFor(sqlReads) {
+		return
+	}
+	s.warming = true
+	s.background.Go(func() {
+		sqlReads, err := s.warmStore()
+		s.warmMu.Lock()
+		defer s.warmMu.Unlock()
+		s.warming = false
+		if err == nil {
+			s.warmed = warmSourceFor(sqlReads)
+		}
+	})
 }
 
 func (s *Server) routes() *http.ServeMux {
@@ -489,10 +526,6 @@ type generationRecord struct {
 type pendingGeneration struct {
 	index  int
 	record generationRecord
-	// activity is the moment this record represents. The newest activity
-	// among the records a write accepts becomes the conversation file's
-	// modification time, which is the key the list orders and bounds by.
-	activity time.Time
 }
 
 func (s *Server) handleGenerations(w http.ResponseWriter, r *http.Request) {
@@ -567,9 +600,6 @@ func (s *Server) persistGenerations(generations []json.RawMessage) (generationsR
 				ConversationID: gen.ConversationID,
 				Generation:     stored[i],
 			},
-			// gen already carries the timestamps recordActivity reads, so
-			// the stamp costs no extra decode.
-			activity: recordActivity(gen.summaryGeneration, receivedAt),
 		})
 	}
 
@@ -590,12 +620,10 @@ func (s *Server) persistGenerations(generations []json.RawMessage) (generationsR
 	for _, convID := range order {
 		pending := groups[convID]
 		recs := make([]generationRecord, len(pending))
-		activities := make([]time.Time, len(pending))
 		for i, p := range pending {
 			recs[i] = p.record
-			activities[i] = p.activity
 		}
-		written, err := s.storage.AppendGenerations(convID, recs, activities)
+		written, err := s.storage.AppendGenerations(convID, recs)
 		if err != nil {
 			s.logger.Printf("local: append generations: %v", err)
 		}
@@ -1808,7 +1836,7 @@ func (s *Server) handleConversationDetail(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
-	detail, err := s.storage.ConversationDetail(id)
+	detail, err := s.storage.ConversationDetailContext(r.Context(), id)
 	if err != nil {
 		s.logger.Printf("local: conversation detail %q: %v", id, err)
 		http.Error(w, "conversation detail: "+err.Error(), http.StatusInternalServerError)

@@ -14,6 +14,9 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	// A host importing its own SQLite driver must not panic during init.
+	_ "modernc.org/sqlite"
 )
 
 // isolate blanks every variable the receiver reads and points the user
@@ -92,6 +95,16 @@ func TestEnsure(t *testing.T) {
 		assert.Nil(t, second)
 		assert.Equal(t, endpoint, again)
 	})
+}
+
+func TestEnsureReopensStore(t *testing.T) {
+	stateDir, configPath := isolate(t)
+	for range 10 {
+		_, r := ensure(t, t.Context(), stateDir, configPath)
+		require.NoError(t, r.Close(t.Context()))
+	}
+	// Windows refuses to rename the directory while a database handle is open.
+	require.NoError(t, os.Rename(stateDir, stateDir+"-closed"))
 }
 
 func TestEnsureOutlivesItsContext(t *testing.T) {

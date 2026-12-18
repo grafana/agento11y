@@ -1,8 +1,7 @@
 // Package local implements the in-process HTTP receiver used by
 // `agento11y pi --local` and `agento11y claude --local`. It stores generation
-// exports to JSONL files under the agento11y state root so agent sessions can
-// be inspected with standard shell tools, without requiring a Grafana Cloud
-// or local stack deployment.
+// exports in SQLite under the agento11y state root, without requiring a
+// Grafana Cloud or local stack deployment.
 package local
 
 import (
@@ -34,27 +33,19 @@ const (
 	// The OS drops the lock when the process dies.
 	ServeLockFile = "serve.lock"
 
-	// StoreFile records what the daemon has already done to the store on
-	// disk, so the modification-time pass over every conversation file runs
-	// once per store and not on every start. See storeMeta.
-	StoreFile = "store.json"
-	// RepairLockFile guards that pass across processes, because more than
-	// one daemon can share a store.
-	RepairLockFile = "repair.lock"
-
 	// maxJSONLRecordBytes is also the scanner buffer limit. A complete encoded
 	// record, including its newline, must be strictly smaller than this.
 	maxJSONLRecordBytes = 64 * 1024 * 1024
 )
 
 // StateDir returns the root directory for local capture data.
-// All JSONL files and the server status file live under this directory.
 func StateDir() string {
 	return filepath.Join(xdg.AppStateRoot(), "local")
 }
 
-// Storage owns the JSONL files under StateDir and serialises writes so
-// concurrent handlers can append safely.
+// Storage owns the local SQLite store and any legacy JSONL files being
+// migrated. It serialises legacy appends so concurrent handlers cannot
+// interleave lines.
 type Storage struct {
 	dir string
 
@@ -62,32 +53,36 @@ type Storage struct {
 	// attaches its logger through SetLogger before it serves.
 	logger *log.Logger
 
-	// openAppend opens one JSONL file for appending. Tests replace it to
-	// count open/close cycles; a nil value uses openAppendFile.
+	// openAppend is replaceable by tests that simulate JSONL write failures.
 	openAppend func(path string) (io.WriteCloser, error)
 
-	// summaries holds the decoded projection of every conversation file the
-	// list and the token chart have read, so an unchanged file is not
-	// decoded again. It carries its own mutex; the read paths take no other
-	// lock.
+	freeBytes func(dir string) (uint64, error)
+
+	sql      *sqlStore
+	readOnly bool
+
+	// Activation waits for appends to finish before publishing the new source.
+	modeMu  sync.RWMutex
+	sqlOnly bool
+	modeErr error
+
+	sqlSummaries summaryCache
+
 	summaries         summaryCache
 	toolSpans         toolSpanCache
 	toolSpansAppendMu sync.Mutex
-
-	// chtimes stamps a file's modification time. Tests replace it to
-	// exercise the failure path; a nil value uses os.Chtimes.
-	chtimes func(path string, atime, mtime time.Time) error
 
 	// One mutex per file path. We don't expect contention high enough to
 	// need finer locking; this just stops interleaved JSON lines.
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+	// Only the background copy needs to track appends, including short writes.
+	dirty map[string]struct{}
 }
 
 // NewStorage returns a Storage rooted at dir. The directory, the
 // conversations subdir, and their parents are created with 0o700
-// permissions on first use. Optional sidecar directories are created only
-// when their first record is appended.
+// permissions on first use.
 func NewStorage(dir string) (*Storage, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("local storage: empty dir")
@@ -101,12 +96,24 @@ func NewStorage(dir string) (*Storage, error) {
 // OpenStorageReadOnly returns a read-only handle rooted at dir without
 // creating dir or any subdirectories. Callers that only inspect existing
 // local conversations use this so reading on a fresh machine never leaves
-// empty state directories behind.
+// empty state directories behind. Close the handle when done.
 func OpenStorageReadOnly(dir string) (*Storage, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("local storage: empty dir")
 	}
-	return &Storage{dir: dir, locks: map[string]*sync.Mutex{}}, nil
+	store, err := openSQLStoreReadOnly(dir, nil)
+	if err != nil {
+		return nil, err
+	}
+	s := &Storage{dir: dir, locks: map[string]*sync.Mutex{}, sql: store, readOnly: true}
+	if store != nil {
+		s.sqlOnly, err = store.active()
+		if err != nil {
+			_ = store.Close()
+			return nil, err
+		}
+	}
+	return s, nil
 }
 
 // Dir returns the storage root directory.
@@ -142,32 +149,14 @@ func (s *Storage) Path(name string) string {
 	return filepath.Join(s.dir, name)
 }
 
-// Append writes one JSON-encoded record followed by a newline to the named
-// file. Files are created with 0o600 permissions; the per-path mutex
-// prevents concurrent goroutines in this process from interleaving lines.
-//
-// This is the single-record form. Generation ingest batches through
-// AppendGenerations instead.
+// Append writes one JSON-encoded record followed by a newline to the named file.
 func (s *Storage) Append(name string, record any) error {
-	_, err := appendJSONL(s, name, []any{record}, nil)
+	_, err := appendJSONL(s, name, []any{record})
 	return err
 }
 
-// appendJSONL writes every record as one JSON line to the named file
-// through a single open and close cycle. It returns how many records
-// reached the file: on error the records before the returned count are
-// written and the rest are not, so a caller with per-record results can
-// report exactly which ones it accepted.
-//
-// A missing parent directory is recreated once and the open retried, so
-// ingest and export recover if the conversations directory disappears
-// while the daemon runs.
-//
-// activities carries the activity of each record, in the same order. It
-// stamps the file's modification time, which is what the conversation list
-// orders and bounds on. A nil slice leaves the write time in place, which
-// is what Append's non-conversation files want.
-func appendJSONL[T any](s *Storage, name string, records []T, activities []time.Time) (int, error) {
+// appendJSONL writes records through one locked open and close cycle.
+func appendJSONL[T any](s *Storage, name string, records []T) (int, error) {
 	if len(records) == 0 {
 		return 0, nil
 	}
@@ -175,34 +164,46 @@ func appendJSONL[T any](s *Storage, name string, records []T, activities []time.
 	lock := s.lockFor(path)
 	lock.Lock()
 	defer lock.Unlock()
-
-	var previous time.Time
-	if len(activities) > 0 {
-		if info, err := os.Stat(path); err == nil {
-			previous = info.ModTime()
-		}
-	}
-	written, err := writeJSONL(s, path, name, records)
-	// Only the records that reached the file may set its modification time.
-	// A batch cut short by a write error would otherwise stamp activity the
-	// file does not hold, which shows the conversation in ranges its records
-	// do not cover.
-	if activity := newestActivity(activities, written); !activity.IsZero() {
-		s.stampActivity(path, activity, previous)
-	}
-	return written, err
+	return writeJSONL(s, path, name, records)
 }
 
-// newestActivity is the latest of the first n activities, zero when there
-// is none.
-func newestActivity(activities []time.Time, n int) time.Time {
-	var newest time.Time
-	for _, when := range activities[:min(n, len(activities))] {
-		if when.After(newest) {
-			newest = when
+// An interrupted append must not turn the next accepted record into part of
+// the torn line. Leave even an undecodable tail available for recovery.
+func prepareGenerationAppend(path string) (time.Time, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return time.Time{}, fmt.Errorf("local storage: %s is not a regular file", path)
+	}
+	if info.Size() == 0 {
+		return time.Time{}, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var last [1]byte
+	_, err = f.ReadAt(last[:], info.Size()-1)
+	_ = f.Close()
+	if err != nil {
+		return time.Time{}, err
+	}
+	if last[0] != '\n' {
+		out, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			return time.Time{}, err
+		}
+		_, err = out.WriteString("\n")
+		if err := errors.Join(err, out.Close()); err != nil {
+			return time.Time{}, err
 		}
 	}
-	return newest
+	return info.ModTime(), nil
 }
 
 var errJSONLRecordTooLarge = errors.New("encoded JSONL record too large")
@@ -220,6 +221,9 @@ func encodeJSONLRecord(record any) ([]byte, error) {
 
 // Validate the whole batch so a bad later record cannot leave an accepted prefix.
 func writeJSONL[T any](s *Storage, path, name string, records []T) (int, error) {
+	if s.readOnly {
+		return 0, errors.New("local storage: read-only handle")
+	}
 	encoded := make([][]byte, len(records))
 	for i, record := range records {
 		data, err := encodeJSONLRecord(record)
@@ -248,47 +252,6 @@ func writeJSONL[T any](s *Storage, path, name string, records []T) (int, error) 
 		return 0, fmt.Errorf("local storage: close %s: %w", path, err)
 	}
 	return len(records), nil
-}
-
-// stampActivity sets a conversation file's modification time to the newest
-// activity it holds, so the newest-first order in conversationFiles stays
-// monotone and the Since bounds computed from it stay sound. previous is
-// the file's modification time before this append, zero for a new file.
-//
-// The stamp never moves backwards: a history import appending months-old
-// turns to a conversation that also holds today's must not sink the file
-// below them. It never moves past now either, because a generation dated in
-// the future would pin its file to the top of every page.
-//
-// A failed stamp costs ordering, not data: the records are already on disk,
-// so the caller still reports them as written and logs the failure.
-func (s *Storage) stampActivity(path string, activity, previous time.Time) {
-	now := time.Now()
-	// A modification time in the future does not come from the records; a
-	// restore, or a copy from a machine with a fast clock, leaves one. Clamp
-	// it to now, because carrying it into the guard below would skip the
-	// stamp and leave the file ordered by its write time.
-	if previous.After(now) {
-		previous = now
-	}
-	stamp := activity
-	if previous.After(stamp) {
-		stamp = previous
-	}
-	if stamp.IsZero() || stamp.After(now) {
-		return
-	}
-	if err := s.setModTime(path, stamp); err != nil {
-		s.logf("local: stamp %s: %v", path, err)
-	}
-}
-
-func (s *Storage) setModTime(path string, when time.Time) error {
-	chtimes := s.chtimes
-	if chtimes == nil {
-		chtimes = os.Chtimes
-	}
-	return chtimes(path, when, when)
 }
 
 // openForAppend opens path for appending, recreating the parent directory
@@ -331,54 +294,100 @@ func (s *Storage) lockFor(path string) *sync.Mutex {
 	return lock
 }
 
-// AppendGeneration writes one record into conversations/<id>.jsonl through
-// AppendGenerations, deriving the activity stamp from the record itself.
-// Only the tests call it; the ingest handler passes a whole batch with the
-// activity it already decoded.
 func (s *Storage) AppendGeneration(rec generationRecord) error {
-	var gen summaryGeneration
-	// A generation this build cannot decode leaves gen zero, so the stamp
-	// falls back to received_at. The list drops such a record too, so the
-	// ignored error costs nothing.
-	_ = json.Unmarshal(rec.Generation, &gen)
-	_, err := s.AppendGenerations(rec.ConversationID, []generationRecord{rec}, []time.Time{recordActivity(gen, rec.ReceivedAt)})
+	_, err := s.AppendGenerations(rec.ConversationID, []generationRecord{rec})
 	return err
 }
 
-// AppendGenerations writes every record for one conversation into
-// conversations/<convID>.jsonl through a single open and close cycle, so
-// one export request costs one file open per conversation it touches.
-//
-// It returns how many records were written. On error the first n records
-// are stored and the remaining records are not. The ingest handler turns
-// that boundary into a per-generation accepted or rejected result.
-//
-// activities carries one recordActivity per record, in the same order as
-// recs. The file's modification time takes the newest activity among the
-// records that reached it. A nil slice appends without stamping.
-func (s *Storage) AppendGenerations(convID string, recs []generationRecord, activities []time.Time) (int, error) {
+// AppendGenerations stores one conversation batch and returns the prefix
+// accepted by ingest: recs[:n] was written. JSONL can return a short prefix;
+// SQLite-only writes return either zero or the full batch.
+func (s *Storage) AppendGenerations(convID string, recs []generationRecord) (int, error) {
 	if convID == "" {
 		return 0, fmt.Errorf("local storage: empty conversation_id")
 	}
 	if !validConversationID(convID) {
 		return 0, fmt.Errorf("local storage: unsafe conversation_id %q", convID)
 	}
-	if len(activities) != 0 && len(activities) != len(recs) {
-		return 0, fmt.Errorf("local storage: %d activity stamps for %d records", len(activities), len(recs))
+	if len(recs) == 0 {
+		return 0, nil
 	}
 	for _, rec := range recs {
 		if rec.ConversationID != convID {
 			return 0, fmt.Errorf("local storage: record conversation_id %q does not match batch %q", rec.ConversationID, convID)
 		}
 	}
-	name := filepath.Join(ConversationsDir, convID+".jsonl")
-	written, err := appendJSONL(s, name, recs, activities)
-	if written > 0 || err != nil {
-		// A partial write moved the file too, so the cached projection goes
-		// on the error path as well.
-		s.summaries.invalidate(s.Path(name))
+	if s.readOnly {
+		return 0, errors.New("local storage: read-only handle")
 	}
+	s.modeMu.RLock()
+	defer s.modeMu.RUnlock()
+	if s.modeErr != nil {
+		return 0, s.modeErr
+	}
+	if s.sqlOnly {
+		if err := s.sql.writeGenerations(recs); err != nil {
+			return 0, fmt.Errorf("local storage: write SQLite: %w", err)
+		}
+		return len(recs), nil
+	}
+
+	name := filepath.Join(ConversationsDir, convID+".jsonl")
+	path := s.Path(name)
+	lock := s.lockFor(path)
+	lock.Lock()
+	defer lock.Unlock()
+
+	s.mu.Lock()
+	if s.dirty != nil {
+		s.dirty[convID] = struct{}{}
+	}
+	s.mu.Unlock()
+	previous, err := prepareGenerationAppend(path)
+	if err != nil {
+		return 0, err
+	}
+	written, err := writeJSONL(s, path, name, recs)
+	if activity := newestGenerationActivity(recs[:written]); !activity.IsZero() {
+		if previous.After(activity) {
+			activity = previous
+		}
+		if now := time.Now(); activity.After(now) {
+			activity = now
+		}
+		if stampErr := os.Chtimes(path, activity, activity); stampErr != nil {
+			s.logf("local: stamp activity for %s: %v", convID, stampErr)
+		}
+	}
+	s.summaries.invalidate(path)
 	return written, err
+}
+
+func newestGenerationActivity(recs []generationRecord) time.Time {
+	var newest time.Time
+	for _, rec := range recs {
+		var gen summaryGeneration
+		if json.Unmarshal(rec.Generation, &gen.summaryGenerationCore) != nil {
+			gen = summaryGeneration{}
+		}
+		if activity := recordActivity(gen, rec.ReceivedAt); activity.After(newest) {
+			newest = activity
+		}
+	}
+	return newest
+}
+
+func (s *Storage) sqliteReadsReady() (bool, error) {
+	s.modeMu.RLock()
+	defer s.modeMu.RUnlock()
+	return s.sqlOnly, s.modeErr
+}
+
+func (s *Storage) Close() error {
+	if s.sql == nil {
+		return nil
+	}
+	return s.sql.Close()
 }
 
 // writeFileAtomic writes data to dir/name through a temp file and a

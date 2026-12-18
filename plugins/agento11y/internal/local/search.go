@@ -2,14 +2,17 @@ package local
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"database/sql"
+	"fmt"
+	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/grafana/agento11y/go/agento11y"
@@ -63,32 +66,26 @@ type SearchHit struct {
 // and tool-result content in every generation. Hits are ranked by total
 // match count, with newer-last-activity as a tiebreak.
 //
-// query is split into whitespace-delimited terms; a hit must contain
-// every term at least once (an AND across terms). An empty or whitespace
-// query returns no hits without error, matching the endpoint contract.
-// limit ≤ 0 means no cap.
+// Each whitespace-separated term must match somewhere in the conversation.
+// A word must start at a word boundary. Punctuation is literal, so "err"
+// matches "error" but not "stderr", and "panic:" does not match "panic".
+// An empty query returns no hits. A nonpositive limit returns all hits.
 func (s *Storage) SearchConversations(ctx context.Context, query string, limit int) ([]SearchHit, error) {
 	terms := searchTerms(query)
 	if len(terms) == 0 {
 		return nil, nil
 	}
-	dir := filepath.Join(s.dir, ConversationsDir)
-	entries, err := os.ReadDir(dir)
+	v, err := s.beginRead(ctx)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	paths := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".jsonl" {
-			continue
-		}
-		paths = append(paths, filepath.Join(dir, e.Name()))
+	defer v.close()
+	files, err := v.queryConversationFiles()
+	if err != nil || len(files) == 0 {
+		return nil, err
 	}
-	if len(paths) == 0 {
-		return nil, nil
+	if v.tx != nil {
+		return v.searchConversationsSQL(files, terms, limit)
 	}
 
 	type fileResult struct {
@@ -97,9 +94,9 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 		skipped int
 		err     error
 	}
-	results := make([]fileResult, len(paths))
+	results := make([]fileResult, len(files))
 
-	workers := max(min(runtime.GOMAXPROCS(0), len(paths), maxConcurrentSearchDecodes), 1)
+	workers := min(runtime.GOMAXPROCS(0), len(files), maxConcurrentSearchDecodes)
 	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -111,7 +108,7 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 					return
 				}
 				idx := int(nextIdx.Add(1) - 1)
-				if idx >= len(paths) {
+				if idx >= len(files) {
 					return
 				}
 				select {
@@ -119,7 +116,7 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 				case <-ctx.Done():
 					return
 				}
-				hit, ok, n, scanErr := searchConversationFile(ctx, paths[idx], terms)
+				hit, ok, n, scanErr := searchConversationFile(ctx, files[idx], terms)
 				<-searchDecodeSem
 				results[idx] = fileResult{hit: hit, ok: ok, skipped: n, err: scanErr}
 			}
@@ -132,7 +129,7 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := make([]SearchHit, 0, len(paths))
+	out := make([]SearchHit, 0, len(files))
 	for _, r := range results {
 		skipped += r.skipped
 		if r.err != nil {
@@ -142,17 +139,178 @@ func (s *Storage) SearchConversations(ctx context.Context, query string, limit i
 			out = append(out, r.hit)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].MatchCount != out[j].MatchCount {
-			return out[i].MatchCount > out[j].MatchCount
+	return rankSearchHits(out, limit), nil
+}
+
+func rankSearchHits(hits []SearchHit, limit int) []SearchHit {
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].MatchCount != hits[j].MatchCount {
+			return hits[i].MatchCount > hits[j].MatchCount
 		}
-		// Tiebreak by newest last_activity.
-		return out[i].LastActivity.After(out[j].LastActivity)
+		if !hits[i].LastActivity.Equal(hits[j].LastActivity) {
+			return hits[i].LastActivity.After(hits[j].LastActivity)
+		}
+		return hits[i].ID < hits[j].ID
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if limit > 0 && len(hits) > limit {
+		return hits[:limit]
 	}
-	return out, nil
+	return hits
+}
+
+// unicode61 treats characters added after Unicode 6.1 as part of a word.
+// Separate them in the index when the matcher sees a boundary, so an emoji
+// before "error" cannot hide the word. Keep generation.body unchanged.
+func ftsIndexText(body string) string {
+	return strings.Map(func(r rune) rune {
+		if r < utf8.RuneSelf {
+			return r
+		}
+		if !searchWordRune(r) {
+			return ' '
+		}
+		return unicode.ToLower(r)
+	}, body)
+}
+
+var ftsWord = regexp.MustCompile(`^[a-z0-9]+$`)
+
+func (v *readView) searchConversationsSQL(files []conversationFile, terms []string, limit int) ([]SearchHit, error) {
+	// unicode61 splits punctuation and folds accents. Use one plain prefix to
+	// narrow conversations, not generations: another turn can match the other terms.
+	var prefix string
+	for _, term := range terms {
+		if len(term) > len(prefix) && ftsWord.MatchString(term) {
+			prefix = term
+		}
+	}
+	query := `SELECT rowid, conv_id, body FROM generation`
+	var args []any
+	if prefix != "" {
+		query += ` WHERE conv_id IN (SELECT conv_id FROM gen_fts WHERE gen_fts MATCH ?)`
+		args = append(args, `"`+prefix+`"*`)
+	}
+	rows, err := v.tx.QueryContext(v.ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	scores, err := scoreSearchRows(rows, terms)
+	if err != nil {
+		return nil, err
+	}
+	var skipped int
+	hits := make([]SearchHit, 0, len(scores))
+	for _, f := range files {
+		skipped += f.skipped
+		if score := scores[f.id]; score.matchesAll() {
+			hits = append(hits, SearchHit{ID: f.id, MatchCount: score.count, LastActivity: f.activity})
+		}
+	}
+	v.logSkipped("search", skipped)
+	hits = rankSearchHits(hits, limit)
+	for batch := range slices.Chunk(hits, sqlInBatchSize) {
+		if err := v.loadSearchHits(batch, scores, terms); err != nil {
+			return nil, err
+		}
+	}
+	return hits, nil
+}
+
+type sqlSearchScore struct {
+	searchScore
+	firstRowID int64
+}
+
+func scoreSearchRows(rows *sql.Rows, terms []string) (map[string]sqlSearchScore, error) {
+	defer rows.Close()
+	scores := map[string]sqlSearchScore{}
+	for rows.Next() {
+		var rowID int64
+		var id, body string
+		if err := rows.Scan(&rowID, &id, &body); err != nil {
+			return nil, err
+		}
+		score := scores[id]
+		if !score.match(body, terms, nil) {
+			continue
+		}
+		// Keep the first matching turn without asking SQLite to sort the bodies.
+		if score.firstRowID == 0 || rowID < score.firstRowID {
+			score.firstRowID = rowID
+		}
+		scores[id] = score
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return scores, nil
+}
+
+func (v *readView) loadSearchHits(hits []SearchHit, scores map[string]sqlSearchScore, terms []string) error {
+	byID := make(map[string]*SearchHit, len(hits))
+	args := make([]any, len(hits))
+	for i := range hits {
+		byID[hits[i].ID] = &hits[i]
+		args[i] = hits[i].ID
+	}
+	in := `(?` + strings.Repeat(",?", len(hits)-1) + `)`
+	rows, err := v.tx.QueryContext(v.ctx, `SELECT `+conversationColumns+` FROM conversation WHERE conv_id IN `+in, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		summary, err := scanSQLConversation(rows)
+		if err != nil {
+			return err
+		}
+		hit := byID[summary.ConvID]
+		hit.Title = summary.Title
+		hit.TotalTokens = summary.TotalTokens
+		hit.Calls = summary.Calls
+		hit.Status = summary.Status
+		hit.TokenBuckets = summary.TokenBuckets
+		hit.Agents, err = decodeSQLStringList(summary.Agents)
+		if err != nil {
+			return err
+		}
+		hit.Models, err = decodeSQLStringList(summary.Models)
+		if err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for i := range hits {
+		args[i] = scores[hits[i].ID].firstRowID
+	}
+	rows, err = v.tx.QueryContext(v.ctx, `SELECT conv_id, raw_codec, raw FROM generation WHERE rowid IN `+in, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, codec string
+		var raw []byte
+		if err := rows.Scan(&id, &codec, &raw); err != nil {
+			return err
+		}
+		line, err := decodeSQLRaw(codec, raw)
+		if err != nil {
+			return err
+		}
+		rec, ok := decodeGenerationRecord(line)
+		if !ok {
+			return fmt.Errorf("local sqlite: invalid generation record %d", scores[id].firstRowID)
+		}
+		hit := byID[id]
+		hit.GenerationID = rec.gen.ID
+		var score searchScore
+		hit.Snippet = score.matchGeneration(rec.gen, terms)
+	}
+	return rows.Err()
 }
 
 // searchTerms splits the user query into lower-cased terms. Whitespace is
@@ -176,9 +334,70 @@ func searchTerms(query string) []string {
 	return out
 }
 
+type searchScore struct {
+	seen  []bool
+	count int
+}
+
+func (s searchScore) matchesAll() bool {
+	return s.count > 0 && !slices.Contains(s.seen, false)
+}
+
+func (s *searchScore) matchGeneration(gen storedGeneration, terms []string) string {
+	var snippet string
+	visitGenerationSearchText(gen, func(text string) {
+		s.match(text, terms, &snippet)
+	})
+	return snippet
+}
+
+// Keep the word boundary in sync with highlightTerms in web/src/routing.tsx.
+// A leading punctuation mark can match anywhere, including the colon in "panic:".
+func searchWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) || unicode.Is(unicode.Co, r)
+}
+
+func (s *searchScore) match(text string, terms []string, snippet *string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	first, end := len(lower), 0
+	for i, term := range terms {
+		r, _ := utf8.DecodeRuneInString(term)
+		word := searchWordRune(r)
+		for from := 0; from < len(lower); {
+			at := strings.Index(lower[from:], term)
+			if at < 0 {
+				break
+			}
+			at += from
+			if word && at > 0 {
+				prev, _ := utf8.DecodeLastRuneInString(lower[:at])
+				if searchWordRune(prev) {
+					from = at + 1
+					continue
+				}
+			}
+			if s.seen == nil {
+				s.seen = make([]bool, len(terms))
+			}
+			s.seen[i] = true
+			s.count++
+			from = at + len(term)
+			if at < first || at == first && from > end {
+				first, end = at, from
+			}
+		}
+	}
+	if end > 0 && snippet != nil && *snippet == "" {
+		*snippet = buildSnippet(text, lower, first, end)
+	}
+	return end > 0
+}
+
 type searchRecordSummary struct {
 	dedupKey     string
-	convID       string
 	genID        string
 	agentName    string
 	modelName    string
@@ -187,8 +406,7 @@ type searchRecordSummary struct {
 	activity     time.Time
 	totalTokens  int64
 	tokenBuckets TokenBuckets
-	termHits     []int
-	matchCount   int
+	score        searchScore
 	snippet      string
 }
 
@@ -202,14 +420,12 @@ type searchRecordSummary struct {
 // term does not appear anywhere in the conversation (so the result
 // satisfies the AND semantics across terms). The third result counts the
 // lines no projection could decode.
-func searchConversationFile(ctx context.Context, path string, terms []string) (SearchHit, bool, int, error) {
-	hit := SearchHit{}
+func searchConversationFile(ctx context.Context, file conversationFile, terms []string) (SearchHit, bool, int, error) {
+	hit := SearchHit{ID: file.id}
 	agents := map[string]struct{}{}
 	models := map[string]struct{}{}
-	termHits := make([]int, len(terms))
-	var snippet string
-	var snippetGenID string
-	var seen, hasError bool
+	score := searchScore{seen: make([]bool, len(terms))}
+	var hasError bool
 	var lastActivity time.Time
 
 	// Decode and match each JSONL record into a compact per-generation summary
@@ -222,64 +438,24 @@ func searchConversationFile(ctx context.Context, path string, terms []string) (S
 		}
 		r, gen := rec.record, rec.gen
 		usage := gen.Usage.toSDK()
-		when := gen.CompletedAt
-		if when.IsZero() {
-			when = gen.StartedAt
-		}
-		if when.IsZero() {
-			when, _ = time.Parse(time.RFC3339Nano, r.ReceivedAt)
-		}
 		sum := searchRecordSummary{
 			dedupKey:     rec.generationID(),
-			convID:       r.ConversationID,
 			genID:        gen.ID,
 			agentName:    gen.AgentName,
 			modelName:    gen.modelName(),
 			title:        gen.title(),
 			hasError:     gen.CallError != "",
-			activity:     when,
+			activity:     recordActivity(gen.summaryGeneration, r.ReceivedAt),
 			totalTokens:  totalTokensForView(usage, gen.Model.Provider),
 			tokenBuckets: disjointTokenUsage(usage, gen.Model.Provider),
 		}
-		visit := func(text string) {
-			if text == "" {
-				return
-			}
-			lower := strings.ToLower(text)
-			for i, term := range terms {
-				count := strings.Count(lower, term)
-				if count == 0 {
-					continue
-				}
-				if sum.termHits == nil {
-					sum.termHits = make([]int, len(terms))
-				}
-				sum.termHits[i] += count
-				sum.matchCount += count
-				if sum.snippet == "" {
-					sum.snippet = buildSnippet(text, lower, term)
-				}
-			}
-		}
-		visit(gen.AgentName)
-		visit(sum.modelName)
-		visit(sum.title)
-		for _, msg := range gen.inputMessages() {
-			visitMessageParts(msg, visit)
-		}
-		for _, msg := range gen.outputMessages() {
-			visitMessageParts(msg, visit)
-		}
+		sum.snippet = sum.score.matchGeneration(gen, terms)
 		return sum, true
 	}
 
-	skipped, err := scanLatestJSONLContext(ctx, path, decodeSummary, func(s searchRecordSummary) string {
+	skipped, err := scanLatestJSONLBytes(ctx, file.path, file.size, decodeSummary, func(s searchRecordSummary) string {
 		return s.dedupKey
 	}, func(s searchRecordSummary) {
-		seen = true
-		if hit.ID == "" {
-			hit.ID = s.convID
-		}
 		hit.Calls++
 		hit.TotalTokens += s.totalTokens
 		hit.TokenBuckets = hit.TokenBuckets.plus(s.tokenBuckets)
@@ -298,29 +474,19 @@ func searchConversationFile(ctx context.Context, path string, terms []string) (S
 		if s.activity.After(lastActivity) {
 			lastActivity = s.activity
 		}
-		if s.matchCount > 0 {
-			hit.MatchCount += s.matchCount
-			for i, c := range s.termHits {
-				termHits[i] += c
-			}
-			if snippet == "" && s.snippet != "" {
-				snippet = s.snippet
-				snippetGenID = s.genID
-			}
+		score.count += s.score.count
+		for i, seen := range s.score.seen {
+			score.seen[i] = score.seen[i] || seen
+		}
+		if hit.Snippet == "" && s.snippet != "" {
+			hit.Snippet = s.snippet
+			hit.GenerationID = s.genID
 		}
 	})
-	if err != nil {
+	if err != nil || !score.matchesAll() {
 		return SearchHit{}, false, skipped, err
 	}
-	if !seen {
-		return SearchHit{}, false, skipped, nil
-	}
-	// AND across terms: every term must have contributed at least once.
-	for i := range terms {
-		if termHits[i] == 0 {
-			return SearchHit{}, false, skipped, nil
-		}
-	}
+	hit.MatchCount = score.count
 	hit.Agents = sortedKeys(agents)
 	hit.Models = sortedKeys(models)
 	hit.LastActivity = lastActivity
@@ -328,8 +494,6 @@ func searchConversationFile(ctx context.Context, path string, terms []string) (S
 	if hasError {
 		hit.Status = "err"
 	}
-	hit.Snippet = snippet
-	hit.GenerationID = snippetGenID
 	return hit, true, skipped, nil
 }
 
@@ -365,27 +529,25 @@ func visitMessageParts(msg agento11y.Message, visit func(string)) {
 	}
 }
 
-// buildSnippet returns a short region of text containing the first match
-// of term in textLower. The snippet preserves up to snippetWindow bytes of
-// surrounding context on each side on UTF-8 rune boundaries and is then
-// UTF-8-safely truncated to snippetMaxLen so the JSON payload stays bounded.
-// text carries the original casing; textLower is the lower-cased copy used for
-// the match.
-func buildSnippet(text, textLower, term string) string {
-	before, _, found := strings.Cut(textLower, term)
-	if !found {
-		return strings.Clone(truncate(strings.TrimSpace(text), snippetMaxLen))
-	}
-	// Map the match into rune coordinates in text first so Unicode case folding
-	// that changes byte length (e.g. Ⱥ -> ⱥ or İ -> i) cannot panic or slice mid-rune.
-	textRunes := utf8.RuneCountInString(text)
-	matchStartRune := min(utf8.RuneCountInString(before), textRunes)
-	matchEndRune := min(matchStartRune+utf8.RuneCountInString(term), textRunes)
+func buildSnippet(text, lower string, first, last int) string {
+	// Lowercasing can change the byte length of a rune, as in İ and i.
+	matchStartRune := utf8.RuneCountInString(lower[:first])
+	matchEndRune := matchStartRune + utf8.RuneCountInString(lower[first:last])
 	matchStart, matchEnd := runeByteBounds(text, matchStartRune, matchEndRune)
 
 	start := max(matchStart-snippetWindow, 0)
 	for start < matchStart && !utf8.RuneStart(text[start]) {
 		start++
+	}
+	// Cutting "stderr" to "…err" would give the viewer a false word boundary.
+	if prev, _ := utf8.DecodeLastRuneInString(text[:start]); searchWordRune(prev) {
+		for start < matchStart {
+			r, size := utf8.DecodeRuneInString(text[start:])
+			if !searchWordRune(r) {
+				break
+			}
+			start += size
+		}
 	}
 	end := min(matchEnd+snippetWindow, len(text))
 	for end > matchEnd && end < len(text) && !utf8.RuneStart(text[end]) {

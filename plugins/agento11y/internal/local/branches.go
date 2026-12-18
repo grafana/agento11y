@@ -204,7 +204,7 @@ func (f branchRowFilter) matches(sum ConversationSummary) bool {
 // collects the pushes of every session the request would count without it:
 // the same workspace, period, facets and tool or skill match. A Repo without
 // a Branch, or an empty one, which no pushed row has, names no pushed row.
-func (s *Storage) branchRows(ctx context.Context, opts ConversationListOptions, repos workspaceRepos) (branchRowFilter, error) {
+func (v *readView) branchRows(ctx context.Context, opts ConversationListOptions, repos workspaceRepos, toolMatches map[string]toolMatch) (branchRowFilter, error) {
 	f := branchRowFilter{branch: opts.Branch, pushed: pushedBranches{}, repos: repos}
 	if opts.Branch == nil {
 		return f, nil
@@ -213,27 +213,17 @@ func (s *Storage) branchRows(ctx context.Context, opts ConversationListOptions, 
 		f.repo = *opts.Repo
 	}
 	executions := opts.Tool != nil || opts.Skill != nil
-	var toolMatches map[string]toolMatch
-	if executions {
-		var err error
-		if toolMatches, err = s.conversationExecutionMatches(ctx, opts); err != nil {
-			return f, err
-		}
-	}
-	files, err := s.conversationFiles()
+	files, err := v.queryConversationFiles()
 	if err != nil {
 		return f, err
 	}
 	for _, file := range files {
 		// As in ConversationMetrics, a tool sidecar can be newer than its
 		// conversation file, so a tool or skill scope reads every file.
-		if !opts.Since.IsZero() && !executions && file.modTime.Before(opts.Since) {
-			break
+		if !executions && file.before(opts.Since) {
+			continue
 		}
-		if err := ctx.Err(); err != nil {
-			return f, err
-		}
-		entry, err := s.summaries.get(file)
+		entry, err := v.summaryEntryContext(ctx, file, nil)
 		if err != nil {
 			return f, err
 		}

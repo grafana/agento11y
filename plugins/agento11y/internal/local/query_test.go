@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -80,8 +80,10 @@ func TestTruncateUTF8Safe(t *testing.T) {
 // token sums, call counts, distinct agents/models, status derivation,
 // and sort order.
 func TestListConversations_Aggregates(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testListAggregates)
+}
 
+func testListAggregates(t *testing.T, s *Storage) {
 	// conv-A: two generations, two models, error on the second.
 	writeGen(t, s, "conv-A", "g1", agento11y.Generation{
 		AgentName:   "pi",
@@ -113,8 +115,7 @@ func TestListConversations_Aggregates(t *testing.T) {
 	// list should still surface it via the received_at fallback.
 	writeGen(t, s, "conv-C", "g5", agento11y.Generation{AgentName: "vistra"}, "2026-05-21T11:10:00Z")
 
-	// The order comes from the file modification time, which each append
-	// above stamped with the newest activity it carried.
+	// The list orders conversations by their decoded latest activity.
 	got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
 	if err != nil {
 		t.Fatalf("ListConversations: %v", err)
@@ -302,21 +303,25 @@ func TestToolUsagePairsCallsAndResults(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			for i, generation := range tc.generations {
-				writeGen(t, s, "conv-tools", "g"+strconv.Itoa(i+1), generation, "2026-05-21T10:00:00Z")
-			}
-			rows, err := s.ToolUsage(context.Background(), ConversationListOptions{})
-			require.NoError(t, err)
-			require.Len(t, rows, 1)
-			assert.Equal(t, "conv-tools", rows[0].ID)
-			assert.Equal(t, tc.want, rows[0].Tools)
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				for i, generation := range tc.generations {
+					writeGen(t, s, "conv-tools", "g"+strconv.Itoa(i+1), generation, "2026-05-21T10:00:00Z")
+				}
+				rows, err := s.ToolUsage(context.Background(), ConversationListOptions{})
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				assert.Equal(t, "conv-tools", rows[0].ID)
+				assert.Equal(t, tc.want, rows[0].Tools)
+			})
 		})
 	}
 }
 
 func TestPeriodGenerationOutputCalls(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testPeriodGenerationOutputCalls)
+}
+
+func testPeriodGenerationOutputCalls(t *testing.T, s *Storage) {
 	const received = "2026-05-21T10:00:00Z"
 	call := agento11y.ToolCallPart(agento11y.ToolCall{ID: "shared", Name: "Bash"})
 	orphan := agento11y.ToolResultPart(agento11y.ToolResult{ToolCallID: "other", Name: "Read"})
@@ -330,10 +335,14 @@ func TestPeriodGenerationOutputCalls(t *testing.T) {
 		Tags:   map[string]string{"cwd": "/first"},
 		Output: []agento11y.Message{{Parts: []agento11y.Part{call, call, agento11y.ToolCallPart(agento11y.ToolCall{Name: "Read"})}}},
 	}, received)
-	entry, err := s.summaries.get(conversationFileFor(t, s, "conv"))
-	require.NoError(t, err)
+	entry := loadTestSummaries(t, s)["conv"]
+	require.NotNil(t, entry)
 	require.Len(t, entry.generations, 2)
-	assert.Equal(t, 2, entry.generations[0].record)
+	if s.sql == nil {
+		assert.Equal(t, 2, entry.generations[0].record)
+	} else {
+		assert.Less(t, entry.generations[0].record, entry.generations[1].record, "a re-export keeps its SQLite rowid")
+	}
 	assert.Equal(t, 3, entry.generations[0].outputCalls)
 	assert.Equal(t, "/first", entry.generations[0].workspace)
 	assert.Zero(t, entry.generations[1].outputCalls)
@@ -342,7 +351,10 @@ func TestPeriodGenerationOutputCalls(t *testing.T) {
 }
 
 func TestConversationMetricsPeriodClipping(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testMetricsPeriodClipping)
+}
+
+func testMetricsPeriodClipping(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-span", "old", agento11y.Generation{
 		ConversationTitle: "Lifetime title",
 		AgentName:         "old-agent",
@@ -542,7 +554,10 @@ func TestConversationMetricsPeriodClipping(t *testing.T) {
 }
 
 func TestConversationFacetFilters(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testConversationFacetFilters)
+}
+
+func testConversationFacetFilters(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-pi", "g1", agento11y.Generation{
 		AgentName: "pi",
 		Model:     agento11y.ModelRef{Name: "claude-opus-5"},
@@ -617,7 +632,10 @@ func TestConversationFacetFilters(t *testing.T) {
 // ConversationMetrics, so an error facet that matches only outside the period
 // must exclude the conversation from both.
 func TestConversationFacetsSelectOneSetAcrossQueries(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testConversationFacetsAcrossQueries)
+}
+
+func testConversationFacetsAcrossQueries(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-err-old", "g1", agento11y.Generation{
 		AgentName: "pi",
 		Model:     agento11y.ModelRef{Name: "claude-opus-5"},
@@ -694,7 +712,10 @@ func assertTokenPointsMatchMetrics(t *testing.T, s *Storage, opts ConversationLi
 // of their in-period usage, as the totals do. Counting only the selected
 // model's calls would leave the chart below the totals beside it.
 func TestTokenUsagePointsCountWholeSessions(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testTokenUsagePointsCountWholeSessions)
+}
+
+func testTokenUsagePointsCountWholeSessions(t *testing.T, s *Storage) {
 	for _, seed := range []struct {
 		conv, gen, agent, model, when, callError string
 		tokens                                   int64
@@ -751,7 +772,10 @@ func TestTokenUsagePointsCountWholeSessions(t *testing.T) {
 // conversation, and ConversationMetrics must report zero in-period generation
 // usage.
 func TestConversationMetricsToolCallOutsideItsGeneration(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testMetricsToolCallOutsideItsGeneration)
+}
+
+func testMetricsToolCallOutsideItsGeneration(t *testing.T, s *Storage) {
 	generatedAt := mustParse(t, "2026-08-21T10:00:00Z")
 	writeToolGeneration(t, s, "conv-late-span", "g1", "/repo", generatedAt, "call-1", "Bash", false)
 	spanAt := mustParse(t, "2026-08-21T11:30:00Z")
@@ -806,7 +830,10 @@ func TestConversationMetricsToolCallOutsideItsGeneration(t *testing.T) {
 }
 
 func TestConversationSkillIdentityAndTimestampEligibility(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testSkillIdentityAndTimestampEligibility)
+}
+
+func testSkillIdentityAndTimestampEligibility(t *testing.T, s *Storage) {
 	lower := mustParse(t, "2026-08-21T10:00:00Z")
 	upper := lower.Add(time.Hour)
 	for _, tc := range []struct {
@@ -895,7 +922,10 @@ func TestConversationSkillIdentityAndTimestampEligibility(t *testing.T) {
 }
 
 func TestConversationSkillFiltersBeforeLimits(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testSkillFiltersBeforeLimits)
+}
+
+func testSkillFiltersBeforeLimits(t *testing.T, s *Storage) {
 	lower := mustParse(t, "2026-08-21T10:00:00Z")
 	repo, skill := "/repo", "org:Review"
 	const matches = 205
@@ -947,7 +977,10 @@ func summaryIDs(rows []ConversationSummary) []string {
 }
 
 func TestToolUsagePeriodClippingAttributesResultsToCalls(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testToolUsagePeriodClipping)
+}
+
+func testToolUsagePeriodClipping(t *testing.T, s *Storage) {
 	callAt := mustParse(t, "2026-05-21T10:00:00Z")
 	resultAt := mustParse(t, "2026-05-21T11:00:00Z")
 	writeGen(t, s, "conv-tools", "call", agento11y.Generation{
@@ -993,8 +1026,10 @@ func TestToolUsagePeriodClippingAttributesResultsToCalls(t *testing.T) {
 }
 
 func TestConversationQueriesUseLatestGenerationRecord(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testLatestGenerationRecord)
+}
 
+func testLatestGenerationRecord(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-retry", "g1", agento11y.Generation{
 		AgentName:   "cursor",
 		Model:       agento11y.ModelRef{Provider: "openai", Name: "gpt-5.5"},
@@ -1104,37 +1139,38 @@ func TestListConversationsLastCaptureAt(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			for _, r := range tc.records {
-				gen := agento11y.Generation{AgentName: "pi", Model: agento11y.ModelRef{Provider: "anthropic", Name: "claude-opus-4-7"}}
-				if r.started != "" {
-					gen.StartedAt = mustParse(t, r.started)
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				for _, r := range tc.records {
+					gen := agento11y.Generation{AgentName: "pi", Model: agento11y.ModelRef{Provider: "anthropic", Name: "claude-opus-4-7"}}
+					if r.started != "" {
+						gen.StartedAt = mustParse(t, r.started)
+					}
+					if r.completed != "" {
+						gen.CompletedAt = mustParse(t, r.completed)
+					}
+					if r.imported {
+						gen.Metadata = map[string]any{history.MetaBackfill: true}
+					}
+					writeGen(t, s, "conv", r.id, gen, r.receivedAt)
 				}
-				if r.completed != "" {
-					gen.CompletedAt = mustParse(t, r.completed)
-				}
-				if r.imported {
-					gen.Metadata = map[string]any{history.MetaBackfill: true}
-				}
-				writeGen(t, s, "conv", r.id, gen, r.receivedAt)
-			}
 
-			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
-			require.NoError(t, err)
-			require.Len(t, got, 1)
-			assert.Equal(t, mustParse(t, tc.wantActivity), got[0].LastActivity.UTC())
+				got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				assert.Equal(t, mustParse(t, tc.wantActivity), got[0].LastActivity.UTC())
 
-			var wire map[string]any
-			raw, err := json.Marshal(got[0])
-			require.NoError(t, err)
-			require.NoError(t, json.Unmarshal(raw, &wire))
-			if tc.wantCapture == "" {
-				assert.True(t, got[0].LastCaptureAt.IsZero(), "last_capture_at = %v", got[0].LastCaptureAt)
-				assert.NotContains(t, wire, "last_capture_at")
-				return
-			}
-			assert.Equal(t, mustParse(t, tc.wantCapture), got[0].LastCaptureAt.UTC())
-			assert.Equal(t, tc.wantCapture, wire["last_capture_at"])
+				var wire map[string]any
+				raw, err := json.Marshal(got[0])
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(raw, &wire))
+				if tc.wantCapture == "" {
+					assert.True(t, got[0].LastCaptureAt.IsZero(), "last_capture_at = %v", got[0].LastCaptureAt)
+					assert.NotContains(t, wire, "last_capture_at")
+					return
+				}
+				assert.Equal(t, mustParse(t, tc.wantCapture), got[0].LastCaptureAt.UTC())
+				assert.Equal(t, tc.wantCapture, wire["last_capture_at"])
+			})
 		})
 	}
 }
@@ -1157,28 +1193,29 @@ func TestListConversations_LimitAndEmpty(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			for i := 0; i < tc.seed; i++ {
-				id := "conv-" + string(rune('A'+i))
-				writeGen(t, s, id, "g"+string(rune('0'+i)), agento11y.Generation{
-					AgentName:   "pi",
-					Model:       agento11y.ModelRef{Name: "m"},
-					StartedAt:   mustParse(t, "2026-05-21T10:00:00Z").Add(time.Duration(i) * time.Minute),
-					CompletedAt: mustParse(t, "2026-05-21T10:00:01Z").Add(time.Duration(i) * time.Minute),
-				}, "2026-05-21T10:00:01Z")
-			}
-			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{Limit: tc.limit})
-			if err != nil {
-				t.Fatalf("err = %v", err)
-			}
-			if len(got) != tc.wantLen {
-				t.Fatalf("len = %d, want %d", len(got), tc.wantLen)
-			}
-			for i, id := range tc.wantIDs {
-				if got[i].ID != id {
-					t.Errorf("got[%d].id = %q, want %q", i, got[i].ID, id)
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				for i := 0; i < tc.seed; i++ {
+					id := "conv-" + string(rune('A'+i))
+					writeGen(t, s, id, "g"+string(rune('0'+i)), agento11y.Generation{
+						AgentName:   "pi",
+						Model:       agento11y.ModelRef{Name: "m"},
+						StartedAt:   mustParse(t, "2026-05-21T10:00:00Z").Add(time.Duration(i) * time.Minute),
+						CompletedAt: mustParse(t, "2026-05-21T10:00:01Z").Add(time.Duration(i) * time.Minute),
+					}, "2026-05-21T10:00:01Z")
 				}
-			}
+				got, _, err := s.ListConversations(context.Background(), ConversationListOptions{Limit: tc.limit})
+				if err != nil {
+					t.Fatalf("err = %v", err)
+				}
+				if len(got) != tc.wantLen {
+					t.Fatalf("len = %d, want %d", len(got), tc.wantLen)
+				}
+				for i, id := range tc.wantIDs {
+					if got[i].ID != id {
+						t.Errorf("got[%d].id = %q, want %q", i, got[i].ID, id)
+					}
+				}
+			})
 		})
 	}
 }
@@ -1273,87 +1310,60 @@ func TestListConversations_SkipsMessageTrees(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			gen := `{"id":"g1","conversation_id":"conv-big","conversation_title":"big session",` +
-				`"agent_name":"pi","model":{"provider":"anthropic","name":"claude-sonnet-4"},` +
-				`"usage":{"input_tokens":10,"output_tokens":5},` +
-				`"started_at":"2026-08-03T10:00:00Z","completed_at":"2026-08-03T10:00:02Z",` +
-				`"tags":{"cwd":"/repo"},` + tc.inputOutput + `}`
-			require.NoError(t, s.AppendGeneration(generationRecord{
-				ReceivedAt:     "2026-08-03T10:00:02Z",
-				GenerationID:   "g1",
-				ConversationID: "conv-big",
-				Generation:     json.RawMessage(gen),
-			}))
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				gen := `{"id":"g1","conversation_id":"conv-big","conversation_title":"big session",` +
+					`"agent_name":"pi","model":{"provider":"anthropic","name":"claude-sonnet-4"},` +
+					`"usage":{"input_tokens":10,"output_tokens":5},` +
+					`"started_at":"2026-08-03T10:00:00Z","completed_at":"2026-08-03T10:00:02Z",` +
+					`"tags":{"cwd":"/repo"},` + tc.inputOutput + `}`
+				require.NoError(t, s.AppendGeneration(generationRecord{
+					ReceivedAt:     "2026-08-03T10:00:02Z",
+					GenerationID:   "g1",
+					ConversationID: "conv-big",
+					Generation:     json.RawMessage(gen),
+				}))
 
-			got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
-			require.NoError(t, err)
-			require.Len(t, got, 1)
-			assert.Equal(t, "conv-big", got[0].ID)
-			assert.Equal(t, "big session", got[0].Title)
-			assert.Equal(t, 1, got[0].Calls)
-			assert.Equal(t, int64(15), got[0].TotalTokens)
-			assert.Equal(t, []string{"claude-sonnet-4"}, got[0].Models)
-			assert.Equal(t, "/repo", got[0].Workspace)
+				got, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				assert.Equal(t, "conv-big", got[0].ID)
+				assert.Equal(t, "big session", got[0].Title)
+				assert.Equal(t, 1, got[0].Calls)
+				assert.Equal(t, int64(15), got[0].TotalTokens)
+				assert.Equal(t, []string{"claude-sonnet-4"}, got[0].Models)
+				assert.Equal(t, "/repo", got[0].Workspace)
 
-			period, matched, _, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
-				Since:  mustParse(t, "2026-08-03T10:00:00Z"),
-				Before: mustParse(t, "2026-08-03T11:00:00Z"),
+				period, matched, _, err := s.ConversationMetrics(context.Background(), ConversationListOptions{
+					Since:  mustParse(t, "2026-08-03T10:00:00Z"),
+					Before: mustParse(t, "2026-08-03T11:00:00Z"),
+				})
+				require.NoError(t, err)
+				assert.Equal(t, 1, matched)
+				require.Len(t, period, 1)
+				assert.Equal(t, 1, period[0].Calls, "malformed message trees retain the period projection")
+
+				// The detail view accepts every line the list counted, so a row
+				// in the list always opens.
+				detail, err := s.ConversationDetail("conv-big")
+				require.NoError(t, err)
+				require.NotNil(t, detail)
+				require.Len(t, detail.Generations, 1)
+				assert.Equal(t, int64(15), detail.Generations[0].TotalTokens)
+				if tc.wantMessages {
+					assert.NotEmpty(t, detail.Generations[0].Messages)
+				} else {
+					assert.Empty(t, detail.Generations[0].Messages, "an unreadable tree contributes no messages")
+				}
 			})
-			require.NoError(t, err)
-			assert.Equal(t, 1, matched)
-			require.Len(t, period, 1)
-			assert.Equal(t, 1, period[0].Calls, "malformed message trees retain the period projection")
-
-			// The detail view accepts every line the list counted, so a row
-			// in the list always opens.
-			detail, err := s.ConversationDetail("conv-big")
-			require.NoError(t, err)
-			require.NotNil(t, detail)
-			require.Len(t, detail.Generations, 1)
-			assert.Equal(t, int64(15), detail.Generations[0].TotalTokens)
-			if tc.wantMessages {
-				assert.NotEmpty(t, detail.Generations[0].Messages)
-			} else {
-				assert.Empty(t, detail.Generations[0].Messages, "an unreadable tree contributes no messages")
-			}
 		})
 	}
 }
 
-// setConversationModTime pins one conversation file's modification time.
-// The list and metrics endpoints order and filter on that timestamp.
-func setConversationModTime(t *testing.T, s *Storage, convID string, when time.Time) {
-	t.Helper()
-	path := filepath.Join(s.Dir(), ConversationsDir, convID+".jsonl")
-	require.NoError(t, os.Chtimes(path, when, when))
+func TestListAndDetailUseProviderAwareTotalFallback(t *testing.T) {
+	forEachStorage(t, testProviderAwareTotalFallback)
 }
 
-// blockConversationFile makes one conversation file unreadable, so any
-// request that opens it fails. Tests use it to prove a bounded request
-// never touches the files past its page.
-func blockConversationFile(t *testing.T, s *Storage, convID string) {
-	t.Helper()
-	path := filepath.Join(s.Dir(), ConversationsDir, convID+".jsonl")
-	require.NoError(t, os.Chmod(path, 0o000))
-	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
-}
-
-// requireUnreadableFilesSupported skips tests that rely on a file being
-// unreadable, which neither Windows ACLs nor a root user honour.
-func requireUnreadableFilesSupported(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("posix-only permission check")
-	}
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores file permissions")
-	}
-}
-
-func TestListAndDetailUseCacheAwareTotalFallback(t *testing.T) {
-	s := newStorage(t)
-
+func testProviderAwareTotalFallback(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-cache", "g-cache", agento11y.Generation{
 		Model:       agento11y.ModelRef{Provider: "anthropic", Name: "claude-sonnet-4"},
 		StartedAt:   mustParse(t, "2026-05-21T10:00:00Z"),
@@ -1432,8 +1442,10 @@ func TestTotalTokensForViewProviderAwareFallback(t *testing.T) {
 // ordering, duration math, tool extraction with preview unwrapping, and
 // the not-found path.
 func TestConversationDetail(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testConversationDetail)
+}
 
+func testConversationDetail(t *testing.T, s *Storage) {
 	// Two generations, written out-of-order so the chronological sort
 	// in ConversationDetail actually does work.
 	bashInput, _ := json.Marshal(map[string]any{"command": "ls -la /var/log"})
@@ -1517,6 +1529,14 @@ func TestConversationDetail(t *testing.T) {
 		}
 	})
 
+	t.Run("canceled read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		got, err := s.ConversationDetailContext(ctx, "conv-X")
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, got)
+	})
+
 	t.Run("empty id returns error", func(t *testing.T) {
 		if _, err := s.ConversationDetail(""); err == nil {
 			t.Fatal("want error for empty id")
@@ -1580,36 +1600,37 @@ func TestConversationDetail_ThreadMessages(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			writeGen(t, s, "conv-tools", "g-tools", tc.gen, "2026-05-21T10:00:01Z")
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				writeGen(t, s, "conv-tools", "g-tools", tc.gen, "2026-05-21T10:00:01Z")
 
-			got, err := s.ConversationDetail("conv-tools")
-			require.NoError(t, err)
-			require.NotNil(t, got)
-			require.Len(t, got.Generations, 1)
-			messages := got.Generations[0].Messages
-			require.Len(t, messages, len(tc.want))
-			for i, want := range tc.want {
-				msg := messages[i]
-				require.Len(t, msg.Parts, 1, "message %d", i)
-				part := msg.Parts[0]
-				assert.Equal(t, want.role, msg.Role, "message %d role", i)
-				assert.Equal(t, want.partKind, part.Kind, "message %d part kind", i)
-				switch want.partKind {
-				case agento11y.PartKindToolCall:
-					require.NotNil(t, part.ToolCall, "message %d tool call", i)
-					assert.Equal(t, want.toolCallID, part.ToolCall.ID, "message %d tool call id", i)
-				case agento11y.PartKindToolResult:
-					require.NotNil(t, part.ToolResult, "message %d tool result", i)
-					assert.Equal(t, want.toolCallID, part.ToolResult.ToolCallID, "message %d tool result id", i)
-				case agento11y.PartKindText:
-					assert.Equal(t, want.text, part.Text, "message %d text", i)
-				case agento11y.PartKindThinking:
-					// No thinking parts are used in this table; case included for exhaustiveness.
-				case agento11y.PartKindMedia:
-					// No media parts are used in this table; case included for exhaustiveness.
+				got, err := s.ConversationDetail("conv-tools")
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				require.Len(t, got.Generations, 1)
+				messages := got.Generations[0].Messages
+				require.Len(t, messages, len(tc.want))
+				for i, want := range tc.want {
+					msg := messages[i]
+					require.Len(t, msg.Parts, 1, "message %d", i)
+					part := msg.Parts[0]
+					assert.Equal(t, want.role, msg.Role, "message %d role", i)
+					assert.Equal(t, want.partKind, part.Kind, "message %d part kind", i)
+					switch want.partKind {
+					case agento11y.PartKindToolCall:
+						require.NotNil(t, part.ToolCall, "message %d tool call", i)
+						assert.Equal(t, want.toolCallID, part.ToolCall.ID, "message %d tool call id", i)
+					case agento11y.PartKindToolResult:
+						require.NotNil(t, part.ToolResult, "message %d tool result", i)
+						assert.Equal(t, want.toolCallID, part.ToolResult.ToolCallID, "message %d tool result id", i)
+					case agento11y.PartKindText:
+						assert.Equal(t, want.text, part.Text, "message %d text", i)
+					case agento11y.PartKindThinking:
+						// No thinking parts are used in this table; case included for exhaustiveness.
+					case agento11y.PartKindMedia:
+						// No media parts are used in this table; case included for exhaustiveness.
+					}
 				}
-			}
+			})
 		})
 	}
 }
@@ -1713,13 +1734,14 @@ func TestConversationDetail_InputOutputPassThrough(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			writeGen(t, s, "conv-io", "g", tc.gen, "2026-05-21T10:00:01Z")
-			got, err := s.ConversationDetail("conv-io")
-			require.NoError(t, err)
-			require.NotNil(t, got)
-			require.Len(t, got.Generations, 1)
-			tc.check(t, got.Generations[0])
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				writeGen(t, s, "conv-io", "g", tc.gen, "2026-05-21T10:00:01Z")
+				got, err := s.ConversationDetail("conv-io")
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				require.Len(t, got.Generations, 1)
+				tc.check(t, got.Generations[0])
+			})
 		})
 	}
 }
@@ -2003,47 +2025,48 @@ func TestInputSemanticsMarkerSurvivesTheStore(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			// Written as raw JSON, not through agento11y.Generation, so the
-			// test also covers the encoding the HTTP receiver stores.
-			raw := json.RawMessage(`{"id":"g-sem","conversation_id":"conv-sem","agent_name":"claude-code",` +
-				`"model":{"provider":"anthropic","name":"claude-sonnet-4"},` +
-				`"started_at":"2026-05-21T10:00:00Z","completed_at":"2026-05-21T10:00:02Z",` +
-				`"output":[{"role":"MESSAGE_ROLE_ASSISTANT","parts":[{"kind":"text","text":"semantics"}]}],` +
-				`"usage":` + tc.usageJSON + `}`)
-			require.NoError(t, s.AppendGeneration(generationRecord{
-				ReceivedAt:     "2026-05-21T10:00:02Z",
-				GenerationID:   "g-sem",
-				ConversationID: "conv-sem",
-				Generation:     raw,
-			}))
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				// Written as raw JSON, not through agento11y.Generation, so the
+				// test also covers the encoding the HTTP receiver stores.
+				raw := json.RawMessage(`{"id":"g-sem","conversation_id":"conv-sem","agent_name":"claude-code",` +
+					`"model":{"provider":"anthropic","name":"claude-sonnet-4"},` +
+					`"started_at":"2026-05-21T10:00:00Z","completed_at":"2026-05-21T10:00:02Z",` +
+					`"output":[{"role":"MESSAGE_ROLE_ASSISTANT","parts":[{"kind":"text","text":"semantics"}]}],` +
+					`"usage":` + tc.usageJSON + `}`)
+				require.NoError(t, s.AppendGeneration(generationRecord{
+					ReceivedAt:     "2026-05-21T10:00:02Z",
+					GenerationID:   "g-sem",
+					ConversationID: "conv-sem",
+					Generation:     raw,
+				}))
 
-			detail, err := s.ConversationDetail("conv-sem")
-			require.NoError(t, err)
-			require.NotNil(t, detail)
-			require.Len(t, detail.Generations, 1)
-			assert.Equal(t, tc.wantBuckets, detail.Generations[0].TokenBuckets, "detail buckets")
-			assert.Equal(t, tc.wantTotal, detail.Generations[0].TotalTokens, "detail total")
+				detail, err := s.ConversationDetail("conv-sem")
+				require.NoError(t, err)
+				require.NotNil(t, detail)
+				require.Len(t, detail.Generations, 1)
+				assert.Equal(t, tc.wantBuckets, detail.Generations[0].TokenBuckets, "detail buckets")
+				assert.Equal(t, tc.wantTotal, detail.Generations[0].TotalTokens, "detail total")
 
-			summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
-			require.NoError(t, err)
-			require.Len(t, summaries, 1)
-			assert.Equal(t, tc.wantBuckets, summaries[0].TokenBuckets, "list buckets")
-			assert.Equal(t, tc.wantTotal, summaries[0].TotalTokens, "list total")
+				summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{})
+				require.NoError(t, err)
+				require.Len(t, summaries, 1)
+				assert.Equal(t, tc.wantBuckets, summaries[0].TokenBuckets, "list buckets")
+				assert.Equal(t, tc.wantTotal, summaries[0].TotalTokens, "list total")
 
-			points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
-			require.NoError(t, err)
-			require.Len(t, points, 1)
-			assert.Equal(t, tc.wantBuckets, points[0].TokenBuckets, "chart buckets")
+				points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Interval: time.Hour})
+				require.NoError(t, err)
+				require.Len(t, points, 1)
+				assert.Equal(t, tc.wantBuckets, points[0].TokenBuckets, "chart buckets")
 
-			hits, err := s.SearchConversations(context.Background(), "semantics", 10)
-			require.NoError(t, err)
-			require.Len(t, hits, 1)
-			assert.Equal(t, tc.wantBuckets, hits[0].TokenBuckets, "search buckets")
+				hits, err := s.SearchConversations(context.Background(), "semantics", 10)
+				require.NoError(t, err)
+				require.Len(t, hits, 1)
+				assert.Equal(t, tc.wantBuckets, hits[0].TokenBuckets, "search buckets")
 
-			b := detail.Generations[0].TokenBuckets
-			sum := b.FreshInput + b.CacheRead + b.CacheWrite + b.Output + b.Reasoning
-			assert.Equal(t, tc.wantBucketSum, sum, "buckets must stay disjoint")
+				b := detail.Generations[0].TokenBuckets
+				sum := b.FreshInput + b.CacheRead + b.CacheWrite + b.Output + b.Reasoning
+				assert.Equal(t, tc.wantBucketSum, sum, "buckets must stay disjoint")
+			})
 		})
 	}
 }
@@ -2053,8 +2076,10 @@ func TestInputSemanticsMarkerSurvivesTheStore(t *testing.T) {
 // provider tagging, call counts, the received_at timestamp fallback, and that
 // timestamps bucketing cannot place are dropped.
 func TestTokenUsagePoints(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testTokenUsagePoints)
+}
 
+func testTokenUsagePoints(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-A", "g1", agento11y.Generation{
 		Model:       agento11y.ModelRef{Provider: "anthropic", Name: "claude-sonnet-4"},
 		StartedAt:   mustParse(t, "2026-05-21T10:00:10Z"),
@@ -2129,7 +2154,10 @@ func TestTokenUsagePoints(t *testing.T) {
 }
 
 func TestTokenUsagePointsBeforeAndWorkspace(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testTokenUsagePointsBeforeAndWorkspace)
+}
+
+func testTokenUsagePointsBeforeAndWorkspace(t *testing.T, s *Storage) {
 	for _, seed := range []struct {
 		conv, when, workspace string
 		tokens                int64
@@ -2164,75 +2192,125 @@ func TestTokenUsagePointsBeforeAndWorkspace(t *testing.T) {
 	assert.Equal(t, int64(7), points[0].FreshInput, "present blank selects unknown workspace")
 }
 
+func TestTokenUsagePointsNanosecondBounds(t *testing.T) {
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		at := mustParse(t, "2026-05-21T12:00:00.123456789+02:00")
+		workspace := "/repo"
+		writeGen(t, s, "c", "started", agento11y.Generation{
+			StartedAt: at, CompletedAt: at.Add(time.Hour), Tags: map[string]string{"cwd": workspace},
+		}, at.Format(time.RFC3339Nano))
+		writeGen(t, s, "c", "completed", agento11y.Generation{
+			CompletedAt: at.Add(time.Nanosecond), Tags: map[string]string{"cwd": "/other"},
+		}, at.Format(time.RFC3339Nano))
+		writeGen(t, s, "c", "received", agento11y.Generation{}, at.Add(2*time.Nanosecond).Format(time.RFC3339Nano))
+		ancient, future := mustParse(t, "1500-01-01T00:00:00Z"), mustParse(t, "2400-01-01T00:00:00Z")
+		for _, tc := range []struct {
+			name          string
+			since, before time.Time
+			want          []time.Time
+		}{
+			{"inclusive start and exclusive end", at.Add(time.Nanosecond), at.Add(2 * time.Nanosecond), []time.Time{at.Add(time.Nanosecond).UTC()}},
+			{"bounds beyond the index", ancient, future, []time.Time{at.UTC(), at.Add(time.Nanosecond).UTC(), at.Add(2 * time.Nanosecond).UTC()}},
+			{"before the index", time.Time{}, ancient, nil},
+			{"after the index", future, time.Time{}, nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				points, _, err := s.TokenUsagePoints(t.Context(), TokenUsageOptions{Since: tc.since, Before: tc.before, Workspace: &workspace, Interval: time.Nanosecond})
+				require.NoError(t, err)
+				require.Len(t, points, len(tc.want))
+				for i, want := range tc.want {
+					assert.Equal(t, TokenUsagePoint{Timestamp: want, Calls: 1}, points[i])
+				}
+			})
+		}
+	})
+}
+
+func TestTokenUsagePointsAtUnixNanoLimits(t *testing.T) {
+	s := newSQLiteStorage(t)
+	first := time.Unix(0, math.MinInt64).UTC()
+	last := time.Unix(0, math.MaxInt64).UTC()
+	for i, at := range []time.Time{first.Add(-1), first, last, last.Add(1)} {
+		writeGen(t, s, "c", strconv.Itoa(i), agento11y.Generation{StartedAt: at}, at.Format(time.RFC3339Nano))
+	}
+	points, _, err := s.TokenUsagePoints(t.Context(), TokenUsageOptions{Since: first, Before: last, Interval: time.Second})
+	require.NoError(t, err)
+	require.Equal(t, []TokenUsagePoint{{Timestamp: first.Truncate(time.Second), Calls: 1}}, points)
+	points, _, err = s.TokenUsagePoints(t.Context(), TokenUsageOptions{Since: first.Add(-1), Before: last.Add(1), Interval: time.Nanosecond})
+	require.NoError(t, err)
+	assert.Equal(t, []TokenUsagePoint{{Timestamp: first, Calls: 1}, {Timestamp: last, Calls: 1}}, points)
+}
+
 // TestTokenUsagePointsAgentUsesPeriodClippedSummary pins the agent facet to
 // the rule ConversationMetrics applies: a conversation that used the selected
 // agent only outside the range contributes none of its in-range tokens to the
 // chart, so the chart and the cost KPIs beside it count the same sessions.
 func TestTokenUsagePointsAgentUsesPeriodClippedSummary(t *testing.T) {
-	s := newStorage(t)
-	// One conversation, two agents: codex before the window, claude-code inside it.
-	writeGen(t, s, "conv", "g-codex", agento11y.Generation{
-		AgentName: "codex",
-		StartedAt: mustParse(t, "2026-05-21T09:00:00Z"),
-		Usage:     agento11y.TokenUsage{InputTokens: 100},
-	}, "2026-05-21T09:00:00Z")
-	writeGen(t, s, "conv", "g-claude", agento11y.Generation{
-		AgentName: "claude-code",
-		StartedAt: mustParse(t, "2026-05-21T10:30:00Z"),
-		Usage:     agento11y.TokenUsage{InputTokens: 10},
-	}, "2026-05-21T10:30:00Z")
-	since := mustParse(t, "2026-05-21T10:00:00Z")
-	before := mustParse(t, "2026-05-21T11:00:00Z")
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		// One conversation, two agents: codex before the window, claude-code inside it.
+		writeGen(t, s, "conv", "g-codex", agento11y.Generation{
+			AgentName: "codex",
+			StartedAt: mustParse(t, "2026-05-21T09:00:00Z"),
+			Usage:     agento11y.TokenUsage{InputTokens: 100},
+		}, "2026-05-21T09:00:00Z")
+		writeGen(t, s, "conv", "g-claude", agento11y.Generation{
+			AgentName: "claude-code",
+			StartedAt: mustParse(t, "2026-05-21T10:30:00Z"),
+			Usage:     agento11y.TokenUsage{InputTokens: 10},
+		}, "2026-05-21T10:30:00Z")
+		since := mustParse(t, "2026-05-21T10:00:00Z")
+		before := mustParse(t, "2026-05-21T11:00:00Z")
 
-	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "codex", Interval: time.Hour})
-	require.NoError(t, err)
-	assert.Empty(t, points, "codex ran only before the window, so the facet excludes the conversation")
+		points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "codex", Interval: time.Hour})
+		require.NoError(t, err)
+		assert.Empty(t, points, "codex ran only before the window, so the facet excludes the conversation")
 
-	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "claude-code", Interval: time.Hour})
-	require.NoError(t, err)
-	require.Len(t, points, 1)
-	assert.Equal(t, int64(10), points[0].FreshInput)
+		points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Since: since, Before: before, Agent: "claude-code", Interval: time.Hour})
+		require.NoError(t, err)
+		require.Len(t, points, 1)
+		assert.Equal(t, int64(10), points[0].FreshInput)
 
-	points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Agent: "codex", Interval: time.Hour})
-	require.NoError(t, err)
-	var total int64
-	for _, p := range points {
-		total += p.FreshInput
-	}
-	assert.Equal(t, int64(110), total, "without a period the lifetime summary decides, as the list does")
+		points, _, err = s.TokenUsagePoints(context.Background(), TokenUsageOptions{Agent: "codex", Interval: time.Hour})
+		require.NoError(t, err)
+		var total int64
+		for _, p := range points {
+			total += p.FreshInput
+		}
+		assert.Equal(t, int64(110), total, "without a period the lifetime summary decides, as the list does")
+	})
 }
 
-// TestTokenUsagePoints_InvertedTimestampsStayInRange covers a generation
-// whose completed_at precedes its started_at, which a clock adjustment on
-// the exporting machine produces. Activity takes the later of the two, so a
-// file's modification time never sits below the point the chart places at
-// started_at, and the Since bound that skips whole files cannot drop a
-// point inside the range.
+// TestTokenUsagePoints_InvertedTimestampsStayInRange covers completed_at
+// preceding started_at. Metrics prefer started_at; list activity uses the
+// later of started_at and completed_at.
 func TestTokenUsagePoints_InvertedTimestampsStayInRange(t *testing.T) {
-	s := newStorage(t)
-	started := mustParse(t, "2026-05-21T10:00:00Z")
-	writeGen(t, s, "conv-inverted", "g1", agento11y.Generation{
-		Model:       agento11y.ModelRef{Provider: "anthropic", Name: "claude-sonnet-4"},
-		StartedAt:   started,
-		CompletedAt: started.Add(-30 * time.Minute),
-		Usage:       agento11y.TokenUsage{InputTokens: 5, OutputTokens: 3},
-	}, started.Format(time.RFC3339Nano))
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		started := mustParse(t, "2026-05-21T10:00:00Z")
+		writeGen(t, s, "conv-inverted", "g1", agento11y.Generation{
+			Model:       agento11y.ModelRef{Provider: "anthropic", Name: "claude-sonnet-4"},
+			StartedAt:   started,
+			CompletedAt: started.Add(-30 * time.Minute),
+			Usage:       agento11y.TokenUsage{InputTokens: 5, OutputTokens: 3},
+		}, started.Format(time.RFC3339Nano))
 
-	info, err := os.Stat(filepath.Join(s.Dir(), ConversationsDir, "conv-inverted.jsonl"))
-	require.NoError(t, err)
-	assert.WithinDuration(t, started, info.ModTime(), time.Second, "the stamp follows started_at")
+		if s.sql == nil {
+			info, err := os.Stat(filepath.Join(s.Dir(), ConversationsDir, "conv-inverted.jsonl"))
+			require.NoError(t, err)
+			assert.WithinDuration(t, started, info.ModTime(), time.Second, "the stamp follows started_at")
+		}
 
-	points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
-		Since:    started.Add(-time.Minute),
-		Interval: time.Hour,
+		points, _, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
+			Since:    started.Add(-time.Minute),
+			Interval: time.Hour,
+		})
+		require.NoError(t, err)
+		require.Len(t, points, 1)
+		assert.Equal(t, int64(5), points[0].FreshInput)
+
+		summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{Since: started.Add(-time.Minute)})
+		require.NoError(t, err)
+		require.Len(t, summaries, 1, "the list keeps the conversation its own bound covers")
 	})
-	require.NoError(t, err)
-	require.Len(t, points, 1)
-	assert.Equal(t, int64(5), points[0].FreshInput)
-
-	summaries, _, err := s.ListConversations(context.Background(), ConversationListOptions{Since: started.Add(-time.Minute)})
-	require.NoError(t, err)
-	require.Len(t, summaries, 1, "the list keeps the conversation its own bound covers")
 }
 
 // TestTokenUsagePoints_Buckets covers the aggregation the chart reads: one
@@ -2314,39 +2392,32 @@ func TestTokenUsagePoints_Buckets(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			for _, sd := range tc.seeds {
-				writeGen(t, s, sd.conv, sd.gen, agento11y.Generation{
-					Model:     agento11y.ModelRef{Name: sd.model},
-					StartedAt: mustParse(t, sd.when),
-					Usage:     agento11y.TokenUsage{InputTokens: sd.in, OutputTokens: sd.out},
-				}, sd.when)
-			}
-			points, interval, err := s.TokenUsagePoints(context.Background(), tc.opts)
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantInterval, interval)
-			assert.Equal(t, tc.wantPoints, points)
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				for _, sd := range tc.seeds {
+					writeGen(t, s, sd.conv, sd.gen, agento11y.Generation{
+						Model:     agento11y.ModelRef{Name: sd.model},
+						StartedAt: mustParse(t, sd.when),
+						Usage:     agento11y.TokenUsage{InputTokens: sd.in, OutputTokens: sd.out},
+					}, sd.when)
+				}
+				points, interval, err := s.TokenUsagePoints(context.Background(), tc.opts)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantInterval, interval)
+				assert.Equal(t, tc.wantPoints, points)
+			})
 		})
 	}
 }
 
-// TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations seeds a store the
-// size an import produces and asserts the response follows the bucket and
-// model count: six hourly buckets across three models stay at 18 points
-// and well under 100 KB, whatever the generation count is.
-func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
-	s := newStorage(t)
-	const (
-		generations = 60_000
-		perConv     = 1_000
-	)
+func seedTokenUsage(t testing.TB, s *Storage, start time.Time, generations int) {
+	t.Helper()
+	const perConv = 1_000
 	models := []string{"model-a", "model-b", "model-c"}
-	start := mustParse(t, "2026-08-03T06:00:00Z")
-
-	for conv := range generations / perConv {
+	for conv := 0; conv*perConv < generations; conv++ {
 		convID := "conv-" + strconv.Itoa(conv)
-		recs := make([]generationRecord, 0, perConv)
-		for i := range perConv {
+		num := min(perConv, generations-conv*perConv)
+		recs := make([]generationRecord, 0, num)
+		for i := range num {
 			n := conv*perConv + i
 			genID := "g-" + strconv.Itoa(n)
 			// Spread the generations across a six-hour window and three
@@ -2366,22 +2437,58 @@ func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
 				Generation:     raw,
 			})
 		}
-		activities := make([]time.Time, len(recs))
-		for i := range activities {
-			activities[i] = start
-		}
-		written, err := s.AppendGenerations(convID, recs, activities)
+		written, err := s.AppendGenerations(convID, recs)
 		require.NoError(t, err)
-		require.Equal(t, perConv, written)
+		require.Equal(t, num, written)
 	}
+}
 
+func BenchmarkSQLiteTokenUsagePoints60882(b *testing.B) {
+	s, err := NewStorage(b.TempDir())
+	require.NoError(b, err)
+	require.NoError(b, s.openSQL(nil))
+	b.Cleanup(func() { _ = s.Close() })
+	require.True(b, s.sqlOnly)
+	const generations = 60_882
+	start := time.Date(2026, 8, 3, 6, 0, 0, 0, time.UTC)
+	seedTokenUsage(b, s, start, generations)
+	for _, tc := range []struct {
+		name string
+		opts TokenUsageOptions
+		want int64
+	}{
+		{"full", TokenUsageOptions{}, generations},
+		{"empty", TokenUsageOptions{Since: start.Add(-time.Hour), Before: start}, 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := b.Context()
+			points, _, err := s.TokenUsagePoints(ctx, tc.opts)
+			require.NoError(b, err)
+			require.Equal(b, tc.want, sumFreshInput(points))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := s.TokenUsagePoints(ctx, tc.opts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Six hourly buckets across three models must stay at 18 points or fewer,
+// regardless of the generation count.
+func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
+	s := newStorage(t)
+	const generations = 60_000
+	start := mustParse(t, "2026-08-03T06:00:00Z")
+	seedTokenUsage(t, s, start, generations)
 	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{
 		Since:    start,
 		Interval: time.Hour,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, time.Hour, interval)
-	assert.LessOrEqual(t, len(points), 6*len(models), "points follow buckets times models")
+	assert.LessOrEqual(t, len(points), 6*3, "points follow buckets times models")
 
 	var total int64
 	var calls int
@@ -2400,18 +2507,22 @@ func TestTokenUsagePoints_ScaleFollowsBucketsNotGenerations(t *testing.T) {
 // TestTokenUsagePoints_EmptyStore checks that TokenUsagePoints returns
 // no points and no error before any conversations exist.
 func TestTokenUsagePoints_EmptyStore(t *testing.T) {
-	s := newStorage(t)
-	points, interval, err := s.TokenUsagePoints(context.Background(), TokenUsageOptions{})
-	require.NoError(t, err)
-	assert.Empty(t, points)
-	assert.Equal(t, 10*time.Second, interval, "an empty range derives the finest bucket")
+	forEachStorage(t, func(t *testing.T, s *Storage) {
+		points, interval, err := s.TokenUsagePoints(t.Context(), TokenUsageOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, points)
+		assert.Equal(t, 10*time.Second, interval, "an empty range derives the finest bucket")
+	})
 }
 
 // TestConversationBranchFilter pins the branch match that opens an Analytics
 // branch row: exact workspace and case-sensitive branch, applied before the row
 // limit, with agent and half-open time bounds, across all three queries.
 func TestConversationBranchFilter(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testConversationBranchFilter)
+}
+
+func testConversationBranchFilter(t *testing.T, s *Storage) {
 	since := mustParse(t, "2026-05-21T10:00:00Z")
 	before := mustParse(t, "2026-05-21T11:00:00Z")
 	write := func(conv, agent, workspace, branch string, at time.Time, tokens int64) {
@@ -2426,7 +2537,9 @@ func TestConversationBranchFilter(t *testing.T) {
 	}
 	write("match", "claude-code", "/repo", "fix/queue", since.Add(-24*time.Hour), 1000)
 	write("match", "claude-code", "/repo", "fix/queue", since.Add(5*time.Minute), 10)
-	require.NoError(t, os.Chtimes(filepath.Join(s.dir, ConversationsDir, "match.jsonl"), since.Add(6*time.Minute), since.Add(6*time.Minute)))
+	if s.sql == nil {
+		setConversationModTime(t, s, "match", since.Add(6*time.Minute))
+	}
 	write("match-pi", "pi", "/repo", "fix/queue", since.Add(10*time.Minute), 20)
 	write("late", "claude-code", "/repo", "fix/queue", before, 30)
 	write("cased", "claude-code", "/repo", "Fix/Queue", since.Add(15*time.Minute), 40)
@@ -2500,8 +2613,10 @@ func sumFreshInput(points []TokenUsagePoint) int64 {
 // steps by the "parent/child" agent_name suffix. These back the Sessions
 // view's workspace sidebar and orchestration signal.
 func TestListConversations_WorkspaceFacets(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testListWorkspaceFacets)
+}
 
+func testListWorkspaceFacets(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-A", "g1", agento11y.Generation{
 		AgentName:   "claude-code",
 		Model:       agento11y.ModelRef{Name: "claude-opus-4-7"},
@@ -2553,8 +2668,10 @@ func TestListConversations_WorkspaceFacets(t *testing.T) {
 // view carries the ParentGenerationIDs edges (used to build the subagent
 // tree) and the thinking flag through to each step.
 func TestConversationDetail_SubagentTreeAndThinking(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testDetailSubagentTreeAndThinking)
+}
 
+func testDetailSubagentTreeAndThinking(t *testing.T, s *Storage) {
 	thinking := true
 	writeGen(t, s, "conv-T", "parent-1", agento11y.Generation{
 		AgentName:       "claude-code",
@@ -2625,21 +2742,22 @@ func TestConversationDetail_ChildGenerationIDs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			for _, g := range tc.gens {
-				writeGen(t, s, "conv-C", g.id, agento11y.Generation{
-					AgentName: g.agent,
-					StartedAt: mustParse(t, g.started),
-					Tags:      g.tags,
-				}, g.started)
-			}
-			got, err := s.ConversationDetail("conv-C")
-			require.NoError(t, err)
-			require.NotNil(t, got)
-			assert.Equal(t, tc.want, got.ChildGenerationIDs)
-			body, err := json.Marshal(got)
-			require.NoError(t, err)
-			assert.Equal(t, tc.want != nil, strings.Contains(string(body), `"child_generation_ids"`))
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				for _, g := range tc.gens {
+					writeGen(t, s, "conv-C", g.id, agento11y.Generation{
+						AgentName: g.agent,
+						StartedAt: mustParse(t, g.started),
+						Tags:      g.tags,
+					}, g.started)
+				}
+				got, err := s.ConversationDetail("conv-C")
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				assert.Equal(t, tc.want, got.ChildGenerationIDs)
+				body, err := json.Marshal(got)
+				require.NoError(t, err)
+				assert.Equal(t, tc.want != nil, strings.Contains(string(body), `"child_generation_ids"`))
+			})
 		})
 	}
 }
@@ -2861,23 +2979,24 @@ func TestConversationDetail_Resume(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			for i, r := range tc.recs {
-				started := r.started
-				if started == "" {
-					started = "2026-05-21T10:00:00Z"
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				for i, r := range tc.recs {
+					started := r.started
+					if started == "" {
+						started = "2026-05-21T10:00:00Z"
+					}
+					writeGen(t, s, tc.convID, "g-"+strconv.Itoa(i), agento11y.Generation{
+						AgentName: r.agent,
+						Tags:      r.tags,
+						Metadata:  r.metadata,
+						StartedAt: mustParse(t, started),
+					}, started)
 				}
-				writeGen(t, s, tc.convID, "g-"+strconv.Itoa(i), agento11y.Generation{
-					AgentName: r.agent,
-					Tags:      r.tags,
-					Metadata:  r.metadata,
-					StartedAt: mustParse(t, started),
-				}, started)
-			}
-			got, err := s.ConversationDetail(tc.convID)
-			require.NoError(t, err)
-			require.NotNil(t, got)
-			assert.Equal(t, tc.want, got.Resume)
+				got, err := s.ConversationDetail(tc.convID)
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				assert.Equal(t, tc.want, got.Resume)
+			})
 		})
 	}
 }
@@ -2886,8 +3005,10 @@ func TestConversationDetail_Resume(t *testing.T) {
 // parts (upstream #386878f) survive the store round-trip and come back
 // through the query layer with their kind and ordering intact.
 func TestConversationDetail_MediaPartsPreserved(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testDetailMediaPartsPreserved)
+}
 
+func testDetailMediaPartsPreserved(t *testing.T, s *Storage) {
 	writeGen(t, s, "conv-M", "g-media", agento11y.Generation{
 		AgentName:   "pi",
 		Model:       agento11y.ModelRef{Name: "claude-opus-4-7"},
@@ -3015,11 +3136,13 @@ func TestReadsShareOneDecodePerFile(t *testing.T) {
 	}
 }
 
-// TestTokenUsagePointsFollowAppends checks that a conversation written
-// between two requests is the only one decoded again, and that its new
-// usage lands in the totals.
+// TestTokenUsagePointsFollowAppends checks that usage appended between two
+// requests lands in the totals.
 func TestTokenUsagePointsFollowAppends(t *testing.T) {
-	s := newStorage(t)
+	forEachStorage(t, testTokenUsagePointsFollowAppends)
+}
+
+func testTokenUsagePointsFollowAppends(t *testing.T, s *Storage) {
 	for _, id := range []string{"conv-A", "conv-B"} {
 		writeGen(t, s, id, "g-"+id, agento11y.Generation{
 			Model:     agento11y.ModelRef{Name: "m"},
@@ -3032,7 +3155,6 @@ func TestTokenUsagePointsFollowAppends(t *testing.T) {
 	require.Len(t, before, 1)
 	assert.Equal(t, TokenBuckets{FreshInput: 8, Output: 2}, before[0].TokenBuckets)
 
-	decoded := recordDecodes(&s.summaries)
 	writeGen(t, s, "conv-A", "g-extra", agento11y.Generation{
 		Model:     agento11y.ModelRef{Name: "m"},
 		StartedAt: mustParse(t, "2026-08-03T10:30:00Z"),
@@ -3043,7 +3165,6 @@ func TestTokenUsagePointsFollowAppends(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, after, 1)
 	assert.Equal(t, TokenBuckets{FreshInput: 21, Output: 4}, after[0].TokenBuckets)
-	assert.Equal(t, []string{"conv-A"}, *decoded, "the untouched conversation stays cached")
 }
 
 // seedPagedConversations writes n one-generation conversations named
@@ -3059,6 +3180,9 @@ func seedPagedConversations(t *testing.T, s *Storage, base time.Time, n, tie, ma
 			agent, cwd = "pi", "/repo"
 		}
 		at := base.Add(time.Duration(i) * time.Second)
+		if s.sql != nil {
+			at = base.Add(time.Duration(i/tie) * time.Second)
+		}
 		writeGen(t, s, id, "g-"+id, agento11y.Generation{
 			AgentName:   agent,
 			Model:       agento11y.ModelRef{Name: "m"},
@@ -3066,7 +3190,9 @@ func seedPagedConversations(t *testing.T, s *Storage, base time.Time, n, tie, ma
 			CompletedAt: at,
 			Tags:        map[string]string{"cwd": cwd},
 		}, at.Format(time.RFC3339Nano))
-		setConversationModTime(t, s, id, base.Add(time.Duration(i/tie)*time.Minute))
+		if s.sql == nil {
+			setConversationModTime(t, s, id, base.Add(time.Duration(i/tie)*time.Minute))
+		}
 	}
 }
 
@@ -3103,29 +3229,30 @@ func TestListConversationsPage(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStorage(t)
-			seedPagedConversations(t, s, base, tc.sessions, max(tc.tie, 1), max(tc.matchEvery, 1))
-			unpaged := tc.opts
-			unpaged.Limit = 0
-			want, _, err := s.ListConversations(context.Background(), unpaged)
-			require.NoError(t, err)
-
-			var got []string
-			var sizes []int
-			opts := tc.opts
-			for range len(tc.wantPages) + 1 {
-				page, next, total, err := s.ListConversationsPage(context.Background(), opts)
+			forEachStorage(t, func(t *testing.T, s *Storage) {
+				seedPagedConversations(t, s, base, tc.sessions, max(tc.tie, 1), max(tc.matchEvery, 1))
+				unpaged := tc.opts
+				unpaged.Limit = 0
+				want, _, err := s.ListConversations(context.Background(), unpaged)
 				require.NoError(t, err)
-				assert.Equal(t, tc.sessions, total)
-				sizes = append(sizes, len(page))
-				got = append(got, summaryIDs(page)...)
-				if next == nil {
-					break
+
+				var got []string
+				var sizes []int
+				opts := tc.opts
+				for range len(tc.wantPages) + 1 {
+					page, next, total, err := s.ListConversationsPage(context.Background(), opts)
+					require.NoError(t, err)
+					assert.Equal(t, tc.sessions, total)
+					sizes = append(sizes, len(page))
+					got = append(got, summaryIDs(page)...)
+					if next == nil {
+						break
+					}
+					opts.After = next
 				}
-				opts.After = next
-			}
-			assert.Equal(t, tc.wantPages, sizes)
-			assert.Equal(t, summaryIDs(want), got, "pages return every match once, in list order")
+				assert.Equal(t, tc.wantPages, sizes)
+				assert.Equal(t, summaryIDs(want), got, "pages return every match once, in list order")
+			})
 		})
 	}
 }
