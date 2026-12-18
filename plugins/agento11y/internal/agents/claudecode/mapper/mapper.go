@@ -1174,7 +1174,7 @@ func buildOutput(blocks []transcript.ContentBlock, r *redact.Redactor) []agento1
 			})
 
 		case "tool_use":
-			inputJSON := ToolInputJSON(block.Input, r)
+			inputJSON := ToolInputJSON(block, r)
 			parts = append(parts, agento11y.Part{
 				Kind: agento11y.PartKindToolCall,
 				ToolCall: &agento11y.ToolCall{
@@ -1198,8 +1198,8 @@ func buildOutput(blocks []transcript.ContentBlock, r *redact.Redactor) []agento1
 
 // ToolInputJSON shares generation redaction and size limits with delayed tool spans.
 // Truncation changes JSON objects and arrays into JSON strings.
-func ToolInputJSON(raw json.RawMessage, r *redact.Redactor) json.RawMessage {
-	return truncateJSON(raw, maxToolInputLen, r)
+func ToolInputJSON(block transcript.ContentBlock, r *redact.Redactor) json.RawMessage {
+	return truncateJSON(block, maxToolInputLen, r)
 }
 
 // ToolResultContent shares generation redaction and size limits with delayed tool spans.
@@ -1219,7 +1219,8 @@ func ToolResultContent(block transcript.UserContentBlock, r *redact.Redactor) st
 // to be tier 1 only, on the grounds that tier 2 would mangle the JSON; it does
 // not, because the tier 2 key/value patterns keep the key and the quotes and
 // rewrite only the value.
-func truncateJSON(raw json.RawMessage, maxLen int, r *redact.Redactor) json.RawMessage {
+func truncateJSON(block transcript.ContentBlock, maxLen int, r *redact.Redactor) json.RawMessage {
+	raw := block.Input
 	if len(raw) == 0 {
 		return raw
 	}
@@ -1227,7 +1228,29 @@ func truncateJSON(raw json.RawMessage, maxLen int, r *redact.Redactor) json.RawM
 	if r != nil {
 		raw = r.ToolPayloadJSON(raw)
 	}
+	if len(raw) > maxLen && (block.Name == "Agent" || block.Name == "Task") {
+		raw = backgroundFlagFirst(raw)
+	}
 	return mapperutil.BoundJSON(raw, maxLen)
+}
+
+// A long prompt can push run_in_background past the cut. The viewer needs
+// the flag to distinguish a parent waiting for a child from two agents working.
+func backgroundFlagFirst(raw json.RawMessage) json.RawMessage {
+	var args map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &args); err != nil || len(args) < 2 {
+		return raw
+	}
+	flag := string(args["run_in_background"])
+	if flag != "true" && flag != "false" {
+		return raw
+	}
+	delete(args, "run_in_background")
+	rest, err := json.Marshal(args)
+	if err != nil {
+		return raw
+	}
+	return append([]byte(`{"run_in_background":`+flag+`,`), rest[1:]...)
 }
 
 // GenerationID is the ID the mapper gives the generation of an assistant line,
