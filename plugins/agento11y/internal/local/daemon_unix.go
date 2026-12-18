@@ -4,6 +4,7 @@ package local
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -33,17 +34,27 @@ func childExited(pid int) bool {
 }
 
 // pidAlive reports whether a process with the given PID exists by
-// sending signal 0 (no-op probe).
+// sending signal 0 (no-op probe). EPERM means the process exists but this
+// one may not signal it, as when a sandbox such as macOS seatbelt checks a
+// receiver started outside it, so it counts as alive.
 func pidAlive(pid int) bool {
+	err := signalZero(pid)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// pidSignalable reports whether this process may signal pid. Unlike pidAlive,
+// it does not count a process that refuses the probe with EPERM.
+func pidSignalable(pid int) bool { return signalZero(pid) == nil }
+
+func signalZero(pid int) error {
 	if pid <= 0 {
-		return false
+		return syscall.ESRCH
 	}
 	proc, err := os.FindProcess(pid)
 	if err != nil {
-		return false
+		return err
 	}
-	err = proc.Signal(syscall.Signal(0))
-	return err == nil
+	return proc.Signal(syscall.Signal(0))
 }
 
 // terminateProcess sends SIGTERM to pid for a graceful shutdown.

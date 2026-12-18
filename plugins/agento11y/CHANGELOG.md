@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.60.0] - 2026-12-17
+
+### Features
+
+- **plugins/agento11y**: add local guard replay (#1344)
+- **plugins/agento11y**: count local Branches rows by the branches sessions pushed (#1341)
+
+## [0.59.0] - 2026-12-16
+
+### Breaking Changes
+
+- **plugins/agento11y**: rename Cursor to Grok Build (#1242)
+- **plugins**: keep the working directory out of metadata_only exports (#1203)
+
+### Features
+
+- **plugins/agento11y**: open search results at matching turn (#1339)
+- **plugins/agento11y**: show session cost by token type and turn (#1340)
+- **plugins/agento11y**: open sessions from analytics branch rows (#1323)
+- **plugins/agento11y**: page sessions in local viewer (#1329)
+- **plugins/agento11y**: add local search and local show CLI commands (#1287)
+- **plugins/agento11y**: tag Codex and Grok Build generations with the branches they pushed (#1325)
+- **plugins/agento11y**: export local sessions as Markdown (#1322)
+- **plugins/agento11y**: mark recently active sessions in local viewer (#1319)
+- **plugins/agento11y**: tag Claude Code generations with the branches they pushed (#1283)
+- **plugins/agento11y**: add GitHub repo link to local viewer header (#1286)
+- **plugins/agento11y**: import every agent's history by default in the CLI (#1251)
+- **plugins/agento11y**: import every agent's history at once in the local app (#1250)
+- **plugins/agento11y**: add login --protocol to save the generation transport (#1240)
+- **plugins/agento11y**: copy resume commands from local viewer (#1034)
+- **plugins/agento11y**: default generation export to OTel (#1013)
+- **plugins/agento11y**: add localreceiver package for hosting the receiver in-process (#1237)
+- **plugins/agento11y**: make receiver lifecycle safe for hosts (#1235)
+- **plugins/agento11y**: add local guard activity (#1233)
+- **plugins/agento11y**: capture Antigravity desktop sessions (#1221)
+- **providers**: map OpenAI cache-write tokens in all five SDKs (#1231)
+- **plugins/agento11y**: support Google Antigravity CLI capture, history and guards (#1176)
+- **plugins/agento11y**: rename the local app's header to agento11y (#1173)
+
+### Bug Fixes
+
+- **plugins/agento11y**: keep metric keys and parent IDs across backlog chunks (#1337)
+- **plugins/agento11y**: export a Claude Code backlog in chunks (#1335)
+- **plugins/agento11y**: apply Sessions filters to token chart (#1320)
+- **plugins/agento11y**: attach Grok Build tool calls to their turn (#1246)
+- **plugins/agento11y**: attribute headless Grok Build sessions to the signed-in account (#1280)
+- **plugins/agento11y**: restore first-run setup and the unconfigured doctor warning under OTel (#1241)
+- **plugins/agento11y**: export Claude Code and Cursor thinking text (#1234)
+- **deps**: update Renovate dependency and security PRs (#1183)
+
 ## [0.58.0] - 2026-11-26
 
 ### Features

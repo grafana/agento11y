@@ -138,9 +138,13 @@ The coding-agent plugins (claude-code, codex, copilot, grok-build, opencode, pi,
 | --- | --- | --- |
 | `cwd` | Working directory of the session. For pi, the directory pi was launched from, which can be a subdirectory of the repo. Left out under `metadata_only`, because the absolute path usually contains the OS account name. In local mode the viewer keeps it, and the daemon drops it from the reduced copy it forwards in every mode but `full`. | all launchers |
 | `git.branch` | Branch checked out in that directory, or a short commit SHA when HEAD is detached. Omitted outside a git checkout. | all launchers |
+| `cursor.call_kind` | `compaction` for a compaction reported by the `preCompact` hook. Absent on ordinary turns. | grok-build |
 | `subagent` | `"true"` on generations from a subagent run. Absent otherwise, never `"false"`. | claude-code, codex, grok-build, opencode |
+| `copilot.call_kind` | `compaction` for a compaction Copilot CLI recorded in its session events. Absent on ordinary turns. | copilot |
 | `pi.call_kind` | The host made this model call outside a user turn: `compaction` for context compaction, `branch_summary` for a tree-navigation summary. Absent on ordinary turns. | pi |
+| `codex.call_kind` | `compaction` for a context compaction Codex recorded in the rollout, from `/compact` or automatic. Absent on ordinary turns. | codex |
 | `opencode.call_kind` | `compaction` for a separate OpenCode 2 compaction generation. Absent on ordinary turns. | opencode v2 |
+| `claude_code.call_kind` | `compaction` for a context compaction, from `/compact` or automatic. Absent on ordinary turns. | claude-code |
 
 Launchers also set a few keys specific to one host, so this table is not the full list of what arrives on a generation.
 
@@ -249,11 +253,24 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | Key | Value | Emitted by |
 | --- | --- | --- |
 | `cost_usd` | Cost the coding agent itself reported, in US dollars. | pi, opencode, vibe |
+| `claude_code.compaction.reason` | `manual` (`/compact`) or `auto` (context nearly full). Compaction generations only. | claude-code |
+| `claude_code.compaction.tokens_before`, `claude_code.compaction.tokens_after` | Claude Code's count of the context before and after the compaction, in tokens. Not the compaction call's usage, which the transcript does not record. | claude-code |
+| `claude_code.compaction.duration_ms` | How long the compaction took, as Claude Code recorded it. | claude-code |
+| `claude_code.compaction.precomputed` | `true` when Claude Code prepared the summary in the background before the context filled up. | claude-code |
+| `claude_code.compaction.model_source` | `session`: the model is the one of the turn before, since the transcript names none for the compaction. `unavailable` when there is no turn before and SessionStart named no model, with model `unknown`. | claude-code |
+| `claude_code.session_start_source` | `clear` on the first generation of a session the user started with `/clear`. | claude-code |
 | `pi.tokens_before` | Pi's estimate of the context size before a compaction, in tokens. Compaction generations only. The estimate covers the whole conversation, not this call's input tokens. | pi |
 | `pi.compaction.reason` | What triggered the compaction: `manual` (`/compact` or `ctx.compact()`), `threshold` (context limit), or `overflow` (context-overflow recovery). | pi |
 | `pi.compaction.will_retry` | `true` when pi retries the turn it aborted to run this compaction. Only overflow recovery retries. | pi |
 | `pi.fork.parent_session_id` | Conversation id of the session a fork was taken from. On the fork's first generation only. | pi |
 | `pi.fork.parent_generation_id` | Generation id of the trunk turn the fork continues from. Ships as metadata rather than a parent edge, because the trunk only holds that generation if it ran instrumented. | pi |
+| `codex.compaction.reason` | `manual` (`/compact`) or `auto`. | codex |
+| `codex.compaction.reason_source` | `hook` when the `PostCompact` hook reported the trigger, `rollout` when it was read from the rollout's shape (a turn holding only the compaction is manual). | codex |
+| `codex.compaction.model_source` | `hook`, `turn_context` or `session`: where the compaction's model came from. `unavailable` when none of them names one, with model `unknown`. | codex |
+| `codex.compaction.window_number` | Codex's context window counter for the thread, when the rollout records it. | codex |
+| `codex.compaction.tokens_before`, `codex.compaction.tokens_after` | Context size the model last saw before the compaction, and Codex's own estimate of the compacted context after it. Not the compaction call's usage, which comes from the rollout's `token_usage_record` (`codex.token_usage.source=token_usage_record`). | codex |
+| `codex.compaction.summary_omitted` | `too_large` when the rollout line holding the summary was over the 1 MiB live read cap, so the compaction went out without its summary. Absent when the summary was simply empty, as with OpenAI's server-side compaction. | codex |
+| `codex.session_start_source` | `clear` on the first generation of a session Codex started for `/clear`. Codex names no previous session, so there is no previous id. `/new` starts as `startup` and is not marked. | codex |
 | `opencode.usage_scope` | `logical_compaction` on OpenCode 2 compaction generations. Usage and cost total all attempts within that compaction, not one provider call. Missing usage stays absent. | opencode v2 |
 | `opencode.compaction.reason` | `manual` or `auto`, as OpenCode reports it. Overflow recovery also reports `auto`. | opencode v2 |
 | `opencode.model_source` | `event` when the compaction terminal names a model; `unavailable` otherwise, with model and provider `unknown`. Failed events name no model. | opencode v2 |
@@ -261,8 +278,18 @@ Codex and copilot also add their own `codex.*` and `copilot.*` keys, so this tab
 | `opencode.settlement` | Terminal event or lifecycle outcome that ended the generation. Compactions use only `compaction.ended` or `compaction.failed`. | opencode v2 |
 | `opencode.start_time_approximate` | `true` on compactions without an observed start, whose start time equals completion time. `false` when the start was observed. | opencode v2 |
 | `opencode.completion_time_approximate` | `true` on compactions, which use terminal-event time. For turns, `false` when stream-completion time was observed, otherwise `true`. | opencode v2 |
+| `copilot.compaction.reason` | `manual` for the `manual` trigger, `auto` for every other (`threshold` included); `copilot.compaction.trigger` keeps the raw value. | copilot |
+| `copilot.compaction.tokens_before`, `copilot.compaction.tokens_after`, `copilot.compaction.tokens_removed`, `copilot.compaction.messages_removed`, `copilot.compaction.token_limit` | Context size and what the compaction removed, as Copilot CLI reports it. | copilot |
+| `copilot.compaction.checkpoint_number`, `copilot.compaction.request_count` | Copilot's checkpoint number for the compaction, and how many model requests it took. | copilot |
+| `copilot.compaction.model_source` | `event` when Copilot named the compaction model, `session` when the turn's model was used, `unavailable` otherwise. | copilot |
+| `copilot.compaction.provider_id` | Provider id as Copilot reports it, usually `copilot`. The generation's provider is inferred from the model name, as for turns. | copilot |
+| `copilot.compaction.start_time_approximate` | `true` when no duration or start event was found and the start equals the completion. | copilot |
 | `opencode.parent_session_id` | Session id of the run that spawned this subagent session. On every subagent generation, including one whose parent turn could not be named. | opencode |
 | `opencode.child_session_id` | Subagent's own session id. Present when its turns were reparented onto the spawning conversation, where `conversation_id` names the root session of the subagent chain instead. | opencode |
+| `cursor.compaction.reason` | `manual` or `auto`, from the `preCompact` hook's `trigger`. | grok-build |
+| `cursor.compaction.tokens_before` | Tokens in the context when the compaction started. Grok Build has no hook after a compaction, so there is no `tokens_after`. | grok-build |
+| `cursor.compaction.context_usage_percent`, `cursor.compaction.context_window_size`, `cursor.compaction.message_count`, `cursor.compaction.messages_to_compact` | How full the context was, as the `preCompact` hook reports it. | grok-build |
+| `cursor.compaction.model_source` | `session` when the hook named no model and the last turn's model was used, `unavailable` when neither was known. Absent when the hook named the model. | grok-build |
 
 Hermes exports host facts under `hermes.*` metadata, including `hermes.request_facts_reused` when it reuses cached request fields. These facts are generation metadata, not client tags or metric labels. Tool names and sampling parameters may remain visible in metadata-only mode; request text and tool schemas do not. See the [Hermes README](../../plugins/hermes/README.md) for clipping and cache limitations.
 

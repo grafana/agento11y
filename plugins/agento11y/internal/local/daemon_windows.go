@@ -77,6 +77,11 @@ func pidAlive(pid int) bool {
 	return err == nil && event == uint32(windows.WAIT_TIMEOUT)
 }
 
+// pidSignalable reports whether this process may signal pid. OpenProcess
+// fails for a process this one may not open, so pidAlive already counts only
+// processes it can reach.
+func pidSignalable(pid int) bool { return pidAlive(pid) }
+
 type windowsDaemonProcess struct {
 	pid    int
 	handle windows.Handle

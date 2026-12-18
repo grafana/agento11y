@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/grafana/agento11y/go/agento11y/experiments"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
@@ -162,7 +161,9 @@ func TestExportLifecycleDelayedGeneration(t *testing.T) {
 			ctx := t.Context()
 			if tc.expires {
 				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 150*time.Millisecond)
+				// The deadline must pass after the first score export and before the visibility
+				// retry. A slow runner can take a few hundred milliseconds to reach that export.
+				ctx, cancel = context.WithTimeout(ctx, scoreVisibilityInterval*9/10)
 				defer cancel()
 			}
 			err = p.Export(ctx, client, telemetry, io.Discard)

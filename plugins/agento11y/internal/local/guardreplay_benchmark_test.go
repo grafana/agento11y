@@ -1,0 +1,184 @@
+package local
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/metrics"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/grafana/agento11y/go/agento11y"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/guardeval"
+	"github.com/stretchr/testify/require"
+)
+
+func seedReplayHistory(b *testing.B, storage *Storage, before time.Time) {
+	b.Helper()
+	const callsPerSession = 100
+	const sessions = maxReplayCalls / callsPerSession
+	const spacing = 90 * 24 * time.Hour / sessions
+	commands := []string{
+		"git push --force origin main", "rm -rf build", "echo " + replayTestSecret, "git reset --hard",
+		"git status", "go test ./...", "git diff", "pwd", "ls -la", "git log -1",
+	}
+	for i := range sessions {
+		id := fmt.Sprintf("session-%03d", i)
+		start := before.Add(-time.Duration(i)*spacing - spacing/2)
+		records := make([]generationRecord, callsPerSession)
+		for j := range records {
+			at := start.Add(time.Duration(j) * time.Minute)
+			args := fmt.Sprintf(`{"command":%q}`, commands[j%len(commands)])
+			gen := agento11y.Generation{
+				ID: fmt.Sprintf("gen-%03d-%02d", i, j), ConversationID: id, ConversationTitle: "Test a change",
+				AgentName: "claude-code", StartedAt: at, Output: packRequest("Bash", args).Input.Output,
+			}
+			raw, err := json.Marshal(gen)
+			require.NoError(b, err)
+			records[j] = generationRecord{ReceivedAt: at.Format(time.RFC3339), ConversationID: id, GenerationID: gen.ID, Generation: raw}
+		}
+		_, err := storage.AppendGenerations(id, records, nil)
+		require.NoError(b, err)
+	}
+}
+
+// Run with -run '^$' -bench '^BenchmarkGuardReplay$' -benchtime=1x.
+// The viewer loads scope first. Keep summary decoding and hook allocations out of the scan measurements.
+func BenchmarkGuardReplay(b *testing.B) {
+	envconfig.PinAliasEnvBlank(b)
+	dir := b.TempDir()
+	storage, err := NewStorage(filepath.Join(dir, "local"))
+	require.NoError(b, err)
+	s := NewServer(storage, nil, filepath.Join(dir, "config.env"))
+	b.Cleanup(s.Close)
+	require.NoError(b, os.WriteFile(s.configPath, []byte("AGENTO11Y_GUARDS_ENABLED=true\nAGENTO11Y_LOCAL_FORWARD=false\n"), 0o600))
+	git, err := packRule(packGit)
+	require.NoError(b, err)
+	require.NoError(b, guardeval.WriteRules(s.guards.RulesPath, []guardeval.Rule{git}))
+	snap, err := s.guardSnapshot()
+	require.NoError(b, err)
+	proposal, err := snap.buildProposal(guardDraft{Enabled: true, Edits: map[string]guardEdit{
+		packGit:         {Enabled: true, Excluded: []string{"force-push"}},
+		packDestructive: {Enabled: true},
+		packSecrets:     {Enabled: true},
+	}})
+	require.NoError(b, err)
+	before := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	seedReplayHistory(b, storage, before)
+	coverage, err := storage.replayScope(b.Context(), replayScope{Days: 90, Before: before})
+	require.NoError(b, err)
+	require.Equal(b, maxReplayCalls, coverage.Calls)
+
+	b.Run("idle", func(b *testing.B) {
+		benchmarkReplayHooks(b, s, func() error {
+			time.Sleep(time.Second)
+			return nil
+		})
+		b.ReportMetric(0, "ns/op")
+	})
+	for _, tc := range []struct{ days, calls int }{{30, 16_700}, {90, maxReplayCalls}} {
+		scope := replayScope{Days: tc.days, Before: before}
+		b.Run(fmt.Sprintf("%dd/scan", tc.days), func(b *testing.B) {
+			b.ReportAllocs()
+			baseline := replayLiveHeap()
+			var result *replayComparison
+			var err error
+			for b.Loop() {
+				result, err = storage.compareReplay(b.Context(), scope, snap, proposal)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			calls := result.Coverage.Calls
+			require.Equal(b, tc.calls, calls)
+			require.Equal(b, 3*calls/10, result.Stats.Changed.Calls)
+			var cache replayRuns
+			defer cache.clear()
+			run := &replayRun{replayComparison: result, RunID: "benchmark", Scope: scope, Revision: snap.revision, Review: proposal.review}
+			require.NoError(b, cache.put(run, time.Now()))
+			b.ReportMetric(float64(calls), "calls/op")
+			b.ReportMetric(float64(len(result.rows)), "rows/op")
+			b.ReportMetric(float64(result.rowBytes), "row-B/op")
+			b.ReportMetric(float64(cache.bytes), "cache-B/op")
+			b.ReportMetric(replayLiveHeap()-baseline, "retained-heap-B")
+		})
+		b.Run(fmt.Sprintf("%dd/hooks", tc.days), func(b *testing.B) {
+			benchmarkReplayHooks(b, s, func() error {
+				_, err := storage.compareReplay(b.Context(), scope, snap, proposal)
+				return err
+			})
+		})
+	}
+}
+
+func replayLiveHeap() float64 {
+	// A second collection releases the previous cycle's sync.Pool entries.
+	runtime.GC()
+	runtime.GC()
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
+	return float64(mem.HeapAlloc)
+}
+
+// The daemon flushes the verdict before it appends the guard log. A client does not wait for that write.
+type replayHookRecorder struct {
+	*httptest.ResponseRecorder
+	flushed time.Time
+}
+
+func (r *replayHookRecorder) Flush() {
+	r.ResponseRecorder.Flush()
+	r.flushed = time.Now()
+}
+
+func benchmarkReplayHooks(b *testing.B, s *Server, scan func() error) {
+	body := hookToolJSON("Bash", `{"command":"git push --force origin main"}`)
+	probe := func() time.Duration {
+		req := newLocalRequest(http.MethodPost, hookEvaluatePath, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rr := &replayHookRecorder{ResponseRecorder: httptest.NewRecorder()}
+		start := time.Now()
+		s.ServeHTTP(rr, req)
+		resp, err := decodeHookEvaluateResponse(rr.Body.Bytes())
+		if err != nil || rr.Code != http.StatusOK || rr.flushed.IsZero() || resp.Action != agento11y.HookActionDeny || resp.RuleID != packRuleID(packGit) {
+			b.Fatalf("unexpected live hook response: %s", rr.Body)
+		}
+		return rr.flushed.Sub(start)
+	}
+	probe()
+	runtime.GC()
+	heap := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	var peak uint64
+	var samples []time.Duration
+	for b.Loop() {
+		done := make(chan error, 1)
+		go func() { done <- scan() }()
+		ticker := time.NewTicker(5 * time.Millisecond)
+	sampling:
+		for {
+			select {
+			case err := <-done:
+				ticker.Stop()
+				require.NoError(b, err)
+				break sampling
+			case <-ticker.C:
+				metrics.Read(heap)
+				peak = max(peak, heap[0].Value.Uint64())
+				samples = append(samples, probe())
+			}
+		}
+	}
+	require.NotEmpty(b, samples)
+	slices.Sort(samples)
+	b.ReportMetric(float64(peak), "peak-heap-B")
+	b.ReportMetric(float64(len(samples)), "hooks")
+	b.ReportMetric(float64(samples[(len(samples)-1)/2]), "p50-ns/hook")
+	b.ReportMetric(float64(samples[(95*len(samples)-1)/100]), "p95-ns/hook")
+}

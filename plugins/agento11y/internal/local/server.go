@@ -73,7 +73,12 @@ type Server struct {
 	mux       *http.ServeMux
 	forward   *forwardLoader
 	hub       *eventHub
+	replays   replayRuns
 	shutdown  func()
+	// healthKey answers /healthz challenges. startServer sets it before the
+	// listener serves and never changes it, so reads take no lock. Empty
+	// leaves challenges unanswered.
+	healthKey string
 	// eventPingInterval overrides defaultEventPingInterval for tests; zero
 	// uses the default.
 	eventPingInterval time.Duration
@@ -171,6 +176,7 @@ func (s *Server) useEnv(env map[string]string) {
 // of holding the HTTP shutdown deadline. Safe to call more than once.
 func (s *Server) Close() {
 	s.cancel()
+	s.replays.clear()
 	s.hub.closeAll()
 }
 
@@ -225,6 +231,8 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /settings/{$}", s.handleIndex)
 	mux.HandleFunc("GET /security", s.handleIndex)
 	mux.HandleFunc("GET /security/{$}", s.handleIndex)
+	mux.HandleFunc("GET /security/replay", s.handleIndex)
+	mux.HandleFunc("GET /security/replay/{$}", s.handleIndex)
 	mux.HandleFunc("GET /analytics", s.handleIndex)
 	mux.HandleFunc("GET /analytics/{$}", s.handleIndex)
 	mux.HandleFunc("GET /assets/app.css", s.handleAppCSS)
@@ -250,6 +258,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("PATCH /api/v1/config", s.handlePatchConfig)
 	mux.HandleFunc("GET /api/v1/guards", s.handleGetGuards)
 	mux.HandleFunc("PUT /api/v1/guards", s.handlePutGuards)
+	mux.HandleFunc("POST /api/v1/guards:replay", s.handleGuardReplay)
 	mux.HandleFunc("GET /api/v1/guards/events", s.handleGuardEvents)
 	mux.HandleFunc("GET /api/v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleConversationDetail(w, r, r.PathValue("id"))
@@ -427,11 +436,16 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, dir, ext, c
 	_, _ = w.Write(body)
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(w, http.StatusOK, map[string]any{
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{
 		"status":       "ok",
 		"capabilities": []string{localhealth.OTelGenerationCapability},
-	})
+	}
+	challenge := r.URL.Query().Get(healthChallengeParam)
+	if s.healthKey != "" && challenge != "" && len(challenge) <= maxHealthChallenge {
+		body["proof"] = healthProof(s.healthKey, challenge)
+	}
+	s.writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, _ *http.Request) {
@@ -1205,7 +1219,7 @@ const conversationListLimit = 200
 
 // handleListConversations returns the aggregated conversation list as JSON.
 // The response is newest-first. ?limit= caps matching rows. Exact time,
-// workspace, and tool/skill filters, plus the ?agent=, ?model=, ?status= and
+// workspace, branch, and tool/skill filters, plus the ?agent=, ?model=, ?status= and
 // ?subagents= facets, are applied to each decoded candidate before it counts
 // toward that cap; see ConversationListOptions.
 //
@@ -1237,9 +1251,10 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	_, hasBefore := r.URL.Query()["before"]
 	// A since-only request without facets is the normal ranged list and uses last
 	// activity. Facets still use period-clipped summaries.
-	exact := hasBefore || workspace != nil || tool != nil || skill != nil
+	branch, repo := branchParam(r), repoParam(r)
+	exact := hasBefore || workspace != nil || branch != nil || tool != nil || skill != nil
 	facets.Limit, facets.Since, facets.Before = limit, since, before
-	facets.Workspace, facets.Tool, facets.Skill, facets.Exact = workspace, tool, skill, exact
+	facets.Workspace, facets.Branch, facets.Repo, facets.Tool, facets.Skill, facets.Exact = workspace, branch, repo, tool, skill, exact
 	paged, cursor, ok := conversationPageParams(w, r)
 	if !ok {
 		return
@@ -1272,6 +1287,12 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if skill != nil {
 		response["applied_skill"] = *skill
 	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+		if repo != nil {
+			response["applied_repo"] = *repo
+		}
+	}
 	if paged {
 		// The last page has no next_cursor either, so only this field tells an
 		// older receiver, which ignores paged, from the end of the list.
@@ -1282,6 +1303,32 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	}
 	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
+}
+
+// branchParam reads the presence-sensitive ?branch= filter. A present but
+// empty value selects sessions without a recorded branch. Handlers echo it as
+// applied_branch so clients can confirm filter support.
+func branchParam(r *http.Request) *string {
+	values, present := r.URL.Query()["branch"]
+	if !present {
+		return nil
+	}
+	value := ""
+	if len(values) > 0 {
+		value = values[0]
+	}
+	return &value
+}
+
+// repoParam reads ?repo=, the repo of a pushed branch row. It only applies
+// with ?branch=, and an empty value is no repo, because no pushed row has one.
+// Handlers echo it as applied_repo next to applied_branch.
+func repoParam(r *http.Request) *string {
+	value := r.URL.Query().Get("repo")
+	if value == "" {
+		return nil
+	}
+	return &value
 }
 
 // conversationPageParams reads the opt-in ?paged= flag and the ?cursor= a
@@ -1485,8 +1532,9 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
+	branch, repo := branchParam(r), repoParam(r)
 	points, used, err := s.storage.TokenUsagePoints(r.Context(), TokenUsageOptions{
-		Since: since, Before: before, Workspace: workspace, Interval: interval,
+		Since: since, Before: before, Workspace: workspace, Branch: branch, Repo: repo, Interval: interval,
 		Agent: facets.Agent, Model: facets.Model, Status: facets.Status, MinSubagents: facets.MinSubagents,
 	})
 	if err != nil {
@@ -1500,11 +1548,18 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	// session_facets_applied tells the viewer this receiver filtered the
 	// points by agent, model, status and subagents. An older receiver
 	// ignores those parameters and omits the field.
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"points":                 points,
 		"interval_seconds":       int64(used.Seconds()),
 		"session_facets_applied": true,
-	})
+	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+		if repo != nil {
+			response["applied_repo"] = *repo
+		}
+	}
+	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
 }
 
@@ -1536,7 +1591,8 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	facets.Limit, facets.Since, facets.Before = limit, since, before
-	facets.Workspace, facets.Tool, facets.Skill, facets.Order = workspace, tool, skill, order
+	branch, repo := branchParam(r), repoParam(r)
+	facets.Workspace, facets.Branch, facets.Repo, facets.Tool, facets.Skill, facets.Order = workspace, branch, repo, tool, skill, order
 	rows, matched, aggregate, err := s.storage.ConversationMetrics(r.Context(), facets)
 	if err != nil {
 		s.logger.Printf("local: conversation metrics: %v", err)
@@ -1554,13 +1610,23 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 	if skill != nil {
 		response["applied_skill"] = *skill
 	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+		if repo != nil {
+			response["applied_repo"] = *repo
+		}
+	}
 	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
 }
 
+// branchMergeRow is one BranchAggregate row the viewer asks merge status for.
+// Repo only names the row back to the viewer; Workspace and Head are read.
 type branchMergeRow struct {
 	Name        string `json:"name"`
+	Repo        string `json:"repo,omitempty"`
 	Workspace   string `json:"workspace,omitempty"`
+	Head        string `json:"head,omitempty"`
 	MergeStatus string `json:"merge_status,omitempty"`
 }
 
@@ -1635,12 +1701,12 @@ func (s *Server) handleBranchMerges(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]BranchAggregate, len(req.Branches))
 	for i, branch := range req.Branches {
-		rows[i] = BranchAggregate{Name: branch.Name, Workspace: branch.Workspace}
+		rows[i] = BranchAggregate{Name: branch.Name, Repo: branch.Repo, Workspace: branch.Workspace, Head: branch.Head}
 	}
 	annotateBranchMergeStatus(rows)
 	out := make([]branchMergeRow, len(rows))
 	for i, row := range rows {
-		out[i] = branchMergeRow{Name: row.Name, Workspace: row.Workspace, MergeStatus: row.MergeStatus}
+		out[i] = branchMergeRow{Name: row.Name, Repo: row.Repo, Workspace: row.Workspace, MergeStatus: row.MergeStatus}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"branches": out})
 }

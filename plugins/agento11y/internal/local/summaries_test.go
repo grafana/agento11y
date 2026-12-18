@@ -117,6 +117,39 @@ func TestSummaryCache(t *testing.T) {
 	}
 }
 
+func TestReplayReadsReservedSnapshot(t *testing.T) {
+	s := newStorage(t)
+	const line = `{"generation_id":"g","received_at":"2026-10-10T00:00:00Z","generation":{"output":[{"parts":[{"tool_call":{"name":"Bash","input_json":{"command":"pwd"}}}]}]}}`
+	path := filepath.Join(s.Dir(), ConversationsDir, "conv.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(line), 0600))
+	file := conversationFileFor(t, s, "conv")
+	cold, scan := file.size, file.size
+	require.NoError(t, reserveReplayRead(file, &cold))
+	require.NoError(t, reserveReplayRead(file, &scan))
+	require.Zero(t, cold)
+	require.Zero(t, scan)
+
+	// The append starts after the last byte reserved by both passes.
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	require.NoError(t, err)
+	_, err = f.WriteString("unreadable tail\n" + line + "\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	entry, err := decodeFileSummary(file)
+	require.NoError(t, err)
+	require.Zero(t, entry.skipped)
+	require.Len(t, entry.generations, 1)
+	session := replaySession{file: file, records: map[int]*periodGeneration{0: &entry.generations[0]}}
+	var visits int
+	err = session.scan(t.Context(), func(call replayOccurrence) error {
+		visits++
+		require.Empty(t, call.Invalid)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, visits)
+}
+
 func TestDecodeFileSummaryTokenBucketsByModel(t *testing.T) {
 	s := newStorage(t)
 	writeGen(t, s, "conv-A", "g1", agento11y.Generation{

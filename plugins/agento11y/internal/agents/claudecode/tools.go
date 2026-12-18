@@ -105,7 +105,7 @@ func toolReadOffset(st *state.Session, path string, generationOffset int64) int6
 // spawn classification from history, not tool observations or payloads.
 func observeLegacyToolSpawns(st *state.Session, path string, raw []transcript.Line, offset int64, files []string) {
 	for _, line := range uncoveredToolLines(raw, files, path) {
-		if line.StartOffset >= offset {
+		if line.StartOffset >= offset || line.IsCompactSummary {
 			continue
 		}
 		scope := toolScope(path, line)
@@ -173,6 +173,10 @@ func observeTools(st *state.Session, path string, raw []transcript.Line, pos int
 	// Scan for unexpanded slash candidates only while one can exist.
 	openSlash := hasOpenSlashSkill(st)
 	for _, line := range lines {
+		// Model-written summaries can quote slash commands and results.
+		if line.IsCompactSummary {
+			continue
+		}
 		scope := toolScope(path, line)
 		if openSlash {
 			dropUnexpandedSlashSkills(st, path, scope, line)
@@ -642,7 +646,7 @@ func toolContent(p *state.PendingTool, r *redact.Redactor) (string, string) {
 			for _, block := range msg.Content {
 				skill, _ := skilldetect.Detect(block.Name, block.Input)
 				if block.Type == "tool_use" && block.ID == p.ID && block.Name == p.Name && skill == p.SkillName {
-					args = string(mapper.ToolInputJSON(block.Input, r))
+					args = string(mapper.ToolInputJSON(block, r))
 					break
 				}
 			}

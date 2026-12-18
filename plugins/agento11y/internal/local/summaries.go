@@ -1,13 +1,17 @@
 package local
 
 import (
+	"bytes"
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/history"
 )
 
@@ -40,15 +44,21 @@ type fileSummary struct {
 	// period-clipped conversation rows. toolOccurrences holds one timestamped
 	// occurrence per call (or orphan result), after calls and results have been
 	// paired across generations. languageTouches holds the file paths those
-	// calls named, clipped on the same generation timestamp.
+	// calls named, clipped on the same generation timestamp. pushTouches holds
+	// each generation's git.pushes value, so branch rows can follow only the
+	// pushes made in a period.
 	generations     []periodGeneration
 	toolOccurrences []toolOccurrence
 	languageTouches []languageTouch
+	pushTouches     []pushTouch
 
 	// skipped counts the lines no projection could decode. A reader adds it
 	// on every hit, so the count it reports describes the store rather than
 	// the state of the cache.
 	skipped int
+
+	// A malformed output can still have a valid header and token counts.
+	unreadableOutputs int
 }
 
 // bounds returns the oldest and newest token point in [since, before), and
@@ -120,13 +130,24 @@ func (e *fileSummary) matches(f conversationFile) bool {
 // landing partway through a warm would catch up to the file the warm is on
 // and decode every remaining file a second time.
 func (c *summaryCache) get(f conversationFile) (*fileSummary, error) {
+	return c.getContext(context.Background(), f, nil)
+}
+
+func (c *summaryCache) getContext(ctx context.Context, f conversationFile, reserve func() error) (*fileSummary, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entry, flight, owned := c.claim(f)
 		if entry != nil {
 			return entry, nil
 		}
 		if !owned {
-			<-flight.done
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-flight.done:
+			}
 			if flight.err != nil {
 				return nil, flight.err
 			}
@@ -137,7 +158,7 @@ func (c *summaryCache) get(f conversationFile) (*fileSummary, error) {
 			// caller stated. Take the next turn rather than answer from it.
 			continue
 		}
-		return c.fill(f, flight)
+		return c.fill(ctx, f, flight, reserve)
 	}
 }
 
@@ -164,15 +185,23 @@ func (c *summaryCache) claim(f conversationFile) (entry *fileSummary, flight *su
 // fill runs the decode this caller claimed, stores it, and releases the
 // callers waiting on it. A failed decode is not cached, so the next read
 // retries the file and reports the failure itself.
-func (c *summaryCache) fill(f conversationFile, flight *summaryDecode) (*fileSummary, error) {
-	decode := c.decode
-	if decode == nil {
-		decode = decodeFileSummary
+func (c *summaryCache) fill(ctx context.Context, f conversationFile, flight *summaryDecode, reserve func() error) (*fileSummary, error) {
+	var entry *fileSummary
+	var err error
+	if reserve != nil {
+		err = reserve()
 	}
-	// The entry records the size and modification time observed before the
-	// decode, so a file appended to while it is being read is decoded again
-	// on the next request instead of staying stale.
-	entry, err := decode(f)
+	if err == nil {
+		if c.decode != nil {
+			entry, err = c.decode(f)
+		} else {
+			entry, err = decodeFileSummaryContext(ctx, f)
+		}
+		// A waiter's budget and cancellation are independent of this request.
+		if ctx.Err() == nil {
+			flight.entry, flight.err = entry, err
+		}
+	}
 
 	c.mu.Lock()
 	if err == nil {
@@ -184,7 +213,6 @@ func (c *summaryCache) fill(f conversationFile, flight *summaryDecode) (*fileSum
 	delete(c.inflight, f.path)
 	c.mu.Unlock()
 
-	flight.entry, flight.err = entry, err
 	close(flight.done)
 	if err != nil {
 		return nil, err
@@ -234,10 +262,16 @@ type periodGeneration struct {
 	provider  string
 	model     string
 	agent     string
+	workspace string
 	startedAt time.Time
 	timestamp time.Time
 	activity  time.Time
 	hasError  bool
+
+	// Record numbers count non-empty lines before deduplication. Replays can
+	// read just the winning lines without caching their arguments.
+	record      int
+	outputCalls int
 }
 
 type toolOccurrence struct {
@@ -260,7 +294,7 @@ type toolUsageCounter struct {
 	inputResultsByID map[string][]toolProbeResult
 }
 
-func (c *toolUsageCounter) addGeneration(gen summaryGeneration, timestamp time.Time) {
+func (c *toolUsageCounter) addGeneration(gen summaryGeneration, timestamp time.Time) (outputCalls int) {
 	// Cursor-style results arrive in the next request's input. They must be
 	// observed before Pi-style calls/results emitted in this output.
 	inputByID := map[string][]toolProbeResult{}
@@ -298,12 +332,14 @@ func (c *toolUsageCounter) addGeneration(gen summaryGeneration, timestamp time.T
 		for _, part := range message.Parts {
 			switch {
 			case part.ToolCall != nil:
+				outputCalls++
 				c.addCall(*part.ToolCall, timestamp)
 			case part.ToolResult != nil:
 				c.addResult(*part.ToolResult, timestamp)
 			}
 		}
 	}
+	return outputCalls
 }
 
 func toolNameKey(name string) string {
@@ -416,9 +452,70 @@ func toolUsage(occurrences []toolOccurrence, since, before time.Time) []ToolUsag
 	return out
 }
 
+// pushTouch is one generation's git.pushes value and the generation's time.
+type pushTouch struct {
+	timestamp time.Time
+	value     string
+}
+
+// addPushes merges one git.pushes value, from a generation at the given time,
+// into refs. A repo and branch keep their first position and take the commit
+// of their latest push, because that is the commit its pull request shows.
+// Records need not be in time order, since imports keep the source order. A
+// latest push recorded without a commit, from a background push or push
+// output that named none, clears the commit: an earlier one can be the branch
+// point rather than what the pull request merged.
+//
+// The values of one tag share its generation's time but are in push order,
+// newest last (see autotag.AppendPushes), so within a tag a later value always
+// wins. laterPush only orders pushes from different records.
+func addPushes(refs []sessionPush, value string, at time.Time) []sessionPush {
+	inThisTag := map[int]bool{}
+	for v := range strings.FieldsSeq(value) {
+		ref, ok := gitbranch.ParseRef(v)
+		if !ok {
+			continue
+		}
+		i := slices.IndexFunc(refs, func(r sessionPush) bool {
+			return r.Repo == ref.Repo && r.Branch == ref.Branch
+		})
+		switch {
+		case i < 0:
+			inThisTag[len(refs)] = true
+			refs = append(refs, sessionPush{Ref: ref, At: at})
+		case inThisTag[i] || laterPush(at, ref.SHA, refs[i].At, refs[i].SHA):
+			inThisTag[i] = true
+			refs[i].SHA, refs[i].At = ref.SHA, at
+		}
+	}
+	return refs
+}
+
+// laterPush reports whether a push at `at` of commit sha, from one record,
+// replaces the one at curAt of curSHA, from another. The later push wins.
+// Equal times across records do not say which came later, so the tie goes to
+// a known commit over none, and otherwise to the greater hash, which keeps the
+// result independent of record and row order.
+func laterPush(at time.Time, sha string, curAt time.Time, curSHA string) bool {
+	if !at.Equal(curAt) {
+		return at.After(curAt)
+	}
+	return sha > curSHA
+}
+
 // decodeFileSummary reads one per-conversation JSONL file and fills the
 // list, token, and tool projections in a single pass.
 func decodeFileSummary(f conversationFile) (*fileSummary, error) {
+	return decodeFileSummaryContext(context.Background(), f)
+}
+
+type numberedSummary struct {
+	summaryRecord
+	record        int
+	fallbackCalls int
+}
+
+func decodeFileSummaryContext(ctx context.Context, f conversationFile) (*fileSummary, error) {
 	entry := &fileSummary{size: f.size, modTime: f.modTime}
 	agents := map[string]struct{}{}
 	models := map[string]struct{}{}
@@ -426,8 +523,20 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 	var tools toolUsageCounter
 	var hasError, seen bool
 
-	skipped, err := scanLatestSummaryRecords(f.path, func(rec summaryRecord) {
-		r, gen := rec, rec.Generation
+	var record int
+	decode := func(line []byte) (numberedSummary, bool) {
+		rec, ok := decodeSummaryRecord(line)
+		r := numberedSummary{summaryRecord: rec, record: record}
+		record++
+		// The header fallback drops both message trees, even if only the
+		// prompt was malformed. Recover any calls we can still identify.
+		if ok && rec.Generation.ToolOutput == nil && bytes.Contains(line, []byte(`"output"`)) {
+			r.fallbackCalls = replayOutputCount(line)
+		}
+		return r, ok
+	}
+	skipped, err := scanLatestJSONLBytes(ctx, f.path, f.size, decode, numberedSummary.generationID, func(r numberedSummary) {
+		gen := r.Generation
 		seen = true
 		if sum.ID == "" {
 			sum.ID = r.ConversationID
@@ -471,37 +580,50 @@ func decodeFileSummary(f conversationFile) (*fileSummary, error) {
 		if gen.CallError != "" {
 			hasError = true
 		}
-		// cwd/branch are per-session and identical across a conversation's
-		// generations; take the first non-empty. A generation whose
-		// agent_name carries a subagent suffix ("claude-code/general-purpose")
-		// is one step of a spawned subagent.
+		// The conversation list uses the first workspace and branch. Codex
+		// imports can change the working directory between turns.
 		if sum.Workspace == "" {
 			sum.Workspace = gen.Tags[cwdtag.Key]
 		}
 		if sum.Branch == "" {
 			sum.Branch = gen.Tags["git.branch"]
 		}
+		if sum.repo == "" {
+			sum.repo = gen.Tags[autotag.KeyRepo]
+		}
 		if strings.Contains(gen.AgentName, "/") {
 			sum.Subagents++
 		}
 
 		timestamp := generationTime(gen, r.ReceivedAt)
+		if value := gen.Tags[autotag.KeyPushes]; value != "" {
+			sum.pushes = addPushes(sum.pushes, value, timestamp)
+			entry.pushTouches = append(entry.pushTouches, pushTouch{timestamp: timestamp, value: value})
+		}
+		calls := tools.addGeneration(gen, timestamp)
+		if r.fallbackCalls < 0 {
+			entry.unreadableOutputs++
+		} else {
+			calls += r.fallbackCalls
+		}
 		entry.generations = append(entry.generations, periodGeneration{
-			usage:     gen.Usage,
-			provider:  gen.Model.Provider,
-			model:     name,
-			agent:     gen.AgentName,
-			startedAt: gen.StartedAt,
-			timestamp: timestamp,
-			activity:  when,
-			hasError:  gen.CallError != "",
+			record:      r.record,
+			outputCalls: calls,
+			usage:       gen.Usage,
+			provider:    gen.Model.Provider,
+			model:       name,
+			agent:       gen.AgentName,
+			workspace:   gen.Tags[cwdtag.Key],
+			startedAt:   gen.StartedAt,
+			timestamp:   timestamp,
+			activity:    when,
+			hasError:    gen.CallError != "",
 		})
-		tools.addGeneration(gen, timestamp)
 		if paths := generationToolPaths(gen); len(paths) > 0 {
 			entry.languageTouches = append(entry.languageTouches, languageTouch{Timestamp: timestamp, Paths: paths})
 		}
 
-		if p, ok := tokenUsagePoint(rec); ok {
+		if p, ok := tokenUsagePoint(r.summaryRecord); ok {
 			entry.points = append(entry.points, p)
 			if entry.first.IsZero() || p.Timestamp.Before(entry.first) {
 				entry.first = p.Timestamp

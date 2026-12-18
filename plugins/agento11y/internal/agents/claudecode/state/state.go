@@ -38,6 +38,36 @@ type Session struct {
 	// offset, so the next one sends them again, without metrics. Cleared once
 	// an export succeeds.
 	MetricsRecorded []string `json:"metrics_recorded,omitempty"`
+	// LastGenerationID and LastModel describe the newest main-thread turn
+	// exported, so a compaction that opens the next read can name the turn it
+	// followed and the model that summarised it.
+	LastGenerationID string `json:"last_generation_id,omitempty"`
+	LastModel        string `json:"last_model,omitempty"`
+	LastAgentName    string `json:"last_agent_name,omitempty"`
+	// Compaction progress can run ahead of Offset on SessionEnd.
+	Compaction          CompactionProgress            `json:"compaction,omitzero"`
+	SubagentCompactions map[string]CompactionProgress `json:"subagent_compactions,omitempty"`
+	// ExportedCompactions lists the generation ids of compactions already
+	// exported, from the session transcript and its subagents. A
+	// compaction after the last turn is exported at SessionEnd without moving
+	// the offset past it, so a resumed session reads it again.
+	ExportedCompactions []string `json:"exported_compactions,omitempty"`
+	// SubagentLastGenerations and SubagentLastModels are LastGenerationID and
+	// LastModel per subagent transcript, keyed like SubagentOffsets, so a
+	// compaction inside a subagent links to that subagent's turn before it.
+	SubagentLastGenerations map[string]string `json:"subagent_last_generations,omitempty"`
+	SubagentLastModels      map[string]string `json:"subagent_last_models,omitempty"`
+	SubagentLastAgents      map[string]string `json:"subagent_last_agents,omitempty"`
+	// StartSource records "clear" from SessionStart. StartSourceExported
+	// ensures only the session's first generation carries it.
+	StartSource         string `json:"start_source,omitempty"`
+	StartSourceExported bool   `json:"start_source_exported,omitempty"`
+}
+
+// CompactionProgress survives eviction from the shared recent-ID list.
+type CompactionProgress struct {
+	End     int64 `json:"end"`
+	Pending bool  `json:"pending,omitempty"`
 }
 
 func dir() string {

@@ -1,11 +1,13 @@
 package local
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -177,6 +179,230 @@ func TestServer_Guards_ConcurrentUpdates(t *testing.T) {
 			assert.Len(t, got.Rules, tc.secondCount)
 		})
 	}
+}
+
+func reviewedReplay(t *testing.T, s *Server, draft guardDraft) replayApply {
+	t.Helper()
+	var scope replayScopeResponse
+	replayPost(t, s, `{"op":"scope"}`, 200, &scope)
+	run := replayRunResponse{replayRun: &replayRun{replayComparison: &replayComparison{}}}
+	replayPost(t, s, map[string]any{"op": "run", "scope": scope.Scope, "revision": scope.Revision, "draft": draft}, 200, &run)
+	return replayApply{RunID: run.RunID, Revision: scope.Revision, Fingerprint: run.Review.Fingerprint, Enforce: true, Confirmations: replayConfirmations{EnableMaster: run.Review.EnableMaster}}
+}
+
+func replayPut(t *testing.T, s *Server, apply replayApply, status int) string {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"replay": apply})
+	require.NoError(t, err)
+	resp := doReq(t, s, http.MethodPut, "/api/v1/guards", string(data))
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, status, resp.StatusCode, string(body))
+	require.NotContains(t, string(body), replayTestSecret)
+	return string(body)
+}
+
+func TestReplayApplyConfirmations(t *testing.T) {
+	s, path, env := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	writeGuardsFileFor(t, s, blockRmRules)
+	require.NoError(t, os.WriteFile(env, []byte(replayForwardConfig), 0600))
+	live := s.localEngine()
+	replayFixture(t, s, time.Now().Add(-time.Hour), "s", "g", "git push --force origin topic")
+	apply := reviewedReplay(t, s, guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true, Excluded: []string{"force-push"}}, packHighRiskPromptTriage: {Enabled: true}}})
+	apply.Confirmations = replayConfirmations{true, true, true, true}
+	for _, missing := range []func(*replayApply){
+		func(a *replayApply) { a.Enforce = false },
+		func(a *replayApply) { a.Confirmations.EnableMaster = false },
+		func(a *replayApply) { a.Confirmations.ExistingRules = false },
+		func(a *replayApply) { a.Confirmations.NewForwarding = false },
+		func(a *replayApply) { a.Confirmations.PromptChange = false },
+	} {
+		bad := apply
+		missing(&bad)
+		replayPut(t, s, bad, 400)
+	}
+	data, err := json.Marshal(apply)
+	require.NoError(t, err)
+	for _, extra := range []string{`"enabled":false`, `"packs":null`, `"packs":{"git":true}`, `"replay":null`, `"other":{}`} {
+		resp := doReq(t, s, http.MethodPut, "/api/v1/guards", `{"replay":`+string(data)+`,`+extra+`}`)
+		resp.Body.Close()
+		require.Equal(t, 400, resp.StatusCode)
+	}
+	bad := apply
+	bad.Fingerprint = "wrong"
+	replayPut(t, s, bad, 409)
+	bad = apply
+	bad.Revision = "wrong"
+	replayPut(t, s, bad, 409)
+	require.Same(t, live, s.localEngine())
+	require.False(t, guardsEnvEnabled(env, nil))
+	require.Zero(t, s.replays.get(apply.RunID, s.now()).Stats.Changed.Calls)
+	replayPut(t, s, apply, 204)
+	require.Nil(t, s.guardsEngine)
+	require.True(t, guardsEnvEnabled(env, nil))
+	replayPut(t, s, apply, 410)
+	restarted := newServer(s.storage, nil, env, path)
+	t.Cleanup(restarted.Close)
+	for _, server := range []*Server{s, restarted} {
+		for input, want := range map[string]string{`{"command":"git push -f"}`: "allow", `{"command":"git reset --hard"}`: "deny", `{"command":"rm -rf tmp"}`: "deny"} {
+			resp, _, err := server.localEngine().EvaluateWithTransform(t.Context(), packRequest("Bash", input))
+			require.NoError(t, err)
+			require.Equal(t, want, string(resp.Action), input)
+		}
+	}
+}
+
+func TestReplayApplyInheritedGuardEnablement(t *testing.T) {
+	s, _, env := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	t.Setenv("AGENTO11Y_GUARDS_ENABLED", "true")
+	require.NoError(t, os.WriteFile(env, []byte(replayForwardConfig), 0600))
+	replayFixture(t, s, time.Now().Add(-time.Hour), "s", "g", "git status")
+	apply := reviewedReplay(t, s, guardDraft{Enabled: true})
+	replayPut(t, s, apply, http.StatusBadRequest)
+	require.False(t, guardsEnvEnabled(env, nil))
+	apply.Confirmations.NewForwarding = true
+	replayPut(t, s, apply, http.StatusNoContent)
+	require.True(t, guardsEnvEnabled(env, nil))
+}
+
+func TestReplayApplyExistingPreflightRule(t *testing.T) {
+	s, _, env := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	writeGuardsFileFor(t, s, `[[rules]]
+rule_id = "custom.prompt"
+phase = " PreFlight "
+[[rules.evaluators]]
+kind = "regex"
+config.patterns = ["private"]
+`)
+	replayFixture(t, s, time.Now().Add(-time.Hour), "s", "g", "git status")
+	apply := reviewedReplay(t, s, guardDraft{Enabled: true})
+	apply.Confirmations.ExistingRules = true
+	replayPut(t, s, apply, http.StatusBadRequest)
+	require.False(t, guardsEnvEnabled(env, nil))
+	apply.Confirmations.PromptChange = true
+	replayPut(t, s, apply, http.StatusNoContent)
+	require.True(t, guardsEnvEnabled(env, nil))
+}
+
+func TestReplayApplyRefusesStaleOrIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{{"empty", 400}, {"masked", 400}, {"expired", 410}, {"backfill", 409}, {"forwarding", 409}, {"malformed", 409}, {"settings", 409}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, path, env := newGuardsServer(t)
+			t.Cleanup(s.Close)
+			now := time.Now().UTC()
+			s.now = func() time.Time { return now }
+			if tc.name != "empty" {
+				cmd := "git reset --hard"
+				if tc.name == "masked" {
+					cmd = "echo [REDACTED:github-token]"
+				}
+				replayFixture(t, s, now.Add(-time.Hour), "s", "g", cmd)
+			}
+			apply := reviewedReplay(t, s, guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}})
+			switch tc.name {
+			case "expired":
+				now = now.Add(replayIdle)
+			case "backfill":
+				replayFixture(t, s, now.Add(-time.Hour), "s", "g", "echo changed")
+			case "forwarding":
+				require.NoError(t, os.WriteFile(env, []byte("AGENTO11Y_LOCAL_FORWARD=true\n"), 0600))
+			case "malformed":
+				require.NoError(t, os.WriteFile(path, []byte("["+replayTestSecret), 0600))
+			case "settings":
+				resp := doReq(t, s, http.MethodPut, "/api/v1/guards", `{"packs":{"destructive":true}}`)
+				resp.Body.Close()
+				require.Equal(t, 200, resp.StatusCode)
+			}
+			before, _ := os.ReadFile(path)
+			replayPut(t, s, apply, tc.status)
+			after, _ := os.ReadFile(path)
+			require.Equal(t, before, after)
+			require.False(t, guardsEnvEnabled(env, nil))
+		})
+	}
+}
+
+func TestReplayApplyWritesOnlyReviewedFiles(t *testing.T) {
+	s, path, env := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	rules := "# Keep this comment\n" + blockRmRules
+	writeGuardsFileFor(t, s, rules)
+	replayFixture(t, s, time.Now().Add(-time.Hour), "s", "g", "git reset --hard")
+	apply := reviewedReplay(t, s, guardDraft{Enabled: true})
+	apply.Confirmations.ExistingRules = true
+	data, err := json.Marshal(map[string]any{"replay": apply})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := newLocalRequest(http.MethodPut, "/api/v1/guards", strings.NewReader(string(data))).WithContext(ctx)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	require.Equal(t, http.StatusRequestTimeout, w.Code)
+	require.NoFileExists(t, env)
+	replayPut(t, s, apply, 204)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, rules, string(got))
+
+	config := "# Keep this comment\nAGENTO11Y_GUARDS_ENABLED=true\n"
+	require.NoError(t, os.WriteFile(env, []byte(config), 0600))
+	apply = reviewedReplay(t, s, guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}})
+	replayPut(t, s, apply, 204)
+	got, err = os.ReadFile(env)
+	require.NoError(t, err)
+	require.Equal(t, config, string(got))
+}
+
+func TestReplayApplyPartialSave(t *testing.T) {
+	s, path, _ := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	// The config file fits, but the writer's temporary name exceeds NAME_MAX.
+	s.configPath = filepath.Join(t.TempDir(), strings.Repeat("a", 255))
+	replayFixture(t, s, time.Now().Add(-time.Hour), "s", "g", "git reset --hard")
+	apply := reviewedReplay(t, s, guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}})
+	require.Contains(t, replayPut(t, s, apply, 500), "Partial save")
+	require.FileExists(t, path)
+	require.False(t, guardsEnvEnabled(s.configPath, nil))
+	replayPut(t, s, apply, 410)
+}
+
+func TestReplayApplyConcurrentSettings(t *testing.T) {
+	s, _, _ := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	replayFixture(t, s, time.Now().Add(-time.Hour), "s", "g", "git reset --hard")
+	apply := reviewedReplay(t, s, guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}})
+	data, err := json.Marshal(map[string]any{"replay": apply})
+	require.NoError(t, err)
+	results := make([]*httptest.ResponseRecorder, 2)
+	var wg sync.WaitGroup
+	settings := ParseSettings(nil)
+	settings.Guards = guardsFailClosed
+	config, err := json.Marshal(configRequest{Settings: settings})
+	require.NoError(t, err)
+	for i, body := range []string{string(data), string(config)} {
+		wg.Go(func() {
+			path := []string{"/api/v1/guards", "/api/v1/config"}[i]
+			r := newLocalRequest(http.MethodPut, path, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			results[i] = httptest.NewRecorder()
+			s.ServeHTTP(results[i], r)
+		})
+	}
+	wg.Wait()
+	require.Equal(t, 200, results[1].Code, results[1].Body.String())
+	require.Contains(t, []int{204, 409}, results[0].Code)
+	snap, err := s.guardSnapshot()
+	require.NoError(t, err)
+	require.True(t, snap.enabled)
+	require.Equal(t, results[0].Code == 204, replayPacks(snap.rules)[packGit].Enabled)
 }
 
 type pausedGuardsResponse struct {

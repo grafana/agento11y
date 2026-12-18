@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TraceDetailView } from '../internal/local/web/src/detail';
 import { ResumeAction } from '../internal/local/web/src/resume-action';
 import { summaryFromDetail } from '../internal/local/web/src/routing';
@@ -48,6 +48,17 @@ function copyButton() {
 function commandField() {
   return screen.getByRole('textbox', { name: 'Resume command' }) as HTMLTextAreaElement;
 }
+
+// TraceDetailView loads model prices. Failing that request keeps the tests off
+// the network; the viewer then uses its bundled rates.
+beforeEach(() => {
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith('https://models.dev/')) return Promise.reject(new Error('offline'));
+    return realFetch(input, init);
+  });
+});
 
 afterEach(() => {
   cleanup();

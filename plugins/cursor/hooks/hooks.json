@@ -9,6 +9,7 @@
     "postToolUse":        [{ "command": "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" }],
     "postToolUseFailure": [{ "command": "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" }],
     "stop":               [{ "command": "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" }],
-    "sessionEnd":         [{ "command": "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" }]
+    "sessionEnd":         [{ "command": "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" }],
+    "preCompact":         [{ "command": "${CURSOR_PLUGIN_ROOT}/scripts/run.sh" }]
   }
 }

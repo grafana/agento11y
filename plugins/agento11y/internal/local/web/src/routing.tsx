@@ -21,8 +21,37 @@ export function conversationIDFromPath() {
   }
 }
 
-export function conversationPath(id: string) {
-  return `/conversations/${encodeURIComponent(id)}`;
+/** The conversation fields a caller needs to open one. */
+export interface OpenTarget {
+  id: string;
+  title?: string;
+  /** The generation whose turn the detail view scrolls to. */
+  generation_id?: string;
+  /** Tool IDs can repeat. Count output calls from zero within this generation. */
+  ordinal?: number;
+  record_version?: string;
+}
+
+const CALL_SEPARATOR = '?call=';
+
+export function conversationPath(id: string, generationID?: string, ordinal?: number, version?: string) {
+  const path = `/conversations/${encodeURIComponent(id)}`;
+  if (!generationID) return path;
+  const call = ordinal != null && Number.isSafeInteger(ordinal) && ordinal >= 0 ? `${CALL_SEPARATOR}${ordinal}` : '';
+  const record = call && version ? `&v=${encodeURIComponent(version)}` : '';
+  return `${path}#${encodeURIComponent(generationID)}${call}${record}`;
+}
+
+export type ConversationView = 'transcript' | 'subagents';
+
+export function conversationViewPath(id: string, view: ConversationView) {
+  const path = `/conversations/${encodeURIComponent(id)}`;
+  return view === 'subagents' ? `${path}?view=subagents` : path;
+}
+
+export function conversationViewFromLocation(): ConversationView {
+  if (typeof window === 'undefined') return 'transcript';
+  return new URLSearchParams(window.location.search).get('view') === 'subagents' ? 'subagents' : 'transcript';
 }
 
 export function conversationsPath(workspace: string | null = null) {
@@ -58,20 +87,84 @@ export function executionSessionFiltersFromLocation(): ExecutionSessionFilters |
   };
 }
 
+// BranchSessionFilters opens the sessions behind one Analytics branch row. The
+// agent and window are those of the Analytics request that produced the row,
+// so a link opened later still names the same set. An empty name is the
+// unknown branch. A row for a pushed branch names its repo instead of a
+// workspace, because its sessions can come from any checkout.
+export interface BranchSessionFilters {
+  kind: 'branch';
+  name: string;
+  workspace: string | null;
+  repo?: string;
+  agent: string | null;
+  since?: string;
+  before?: string;
+}
+
+// workspace is the Analytics workspace scope, which a pushed branch row keeps
+// because its sessions are not tied to one workspace of their own.
+export type AnalyticsResultScope = Pick<BranchSessionFilters, 'agent' | 'since' | 'before'> &
+  Partial<Pick<BranchSessionFilters, 'workspace'>>;
+
+export type SessionDrilldown = ExecutionSessionFilters | BranchSessionFilters;
+
+export function branchSessionsPath(filters: BranchSessionFilters) {
+  const params = new URLSearchParams();
+  if (filters.workspace != null) params.set('workspace', filters.workspace);
+  if (filters.repo) params.set('repo', filters.repo);
+  params.set('branch', filters.name);
+  if (filters.agent) params.set('agent', filters.agent);
+  if (filters.since) params.set('since', filters.since);
+  if (filters.before) params.set('before', filters.before);
+  return `/?${params}`;
+}
+
+export function branchSessionFiltersFromLocation(): BranchSessionFilters | null {
+  if (typeof window === 'undefined' || window.location.pathname.replace(/\/$/, '') !== '') return null;
+  const params = new URLSearchParams(window.location.search);
+  if (!params.has('branch') || params.has('tool') || params.has('skill')) return null;
+  return {
+    kind: 'branch',
+    name: params.get('branch') ?? '',
+    workspace: params.has('workspace') ? (params.get('workspace') ?? '') : null,
+    ...(params.get('repo') ? { repo: params.get('repo') ?? '' } : {}),
+    agent: params.get('agent') || null,
+    since: params.get('since') || undefined,
+    before: params.get('before') || undefined,
+  };
+}
+
+export function sessionDrilldownPath(drilldown: SessionDrilldown) {
+  return drilldown.kind === 'branch' ? branchSessionsPath(drilldown) : executionSessionsPath(drilldown);
+}
+
+export function sessionDrilldownFromLocation(): SessionDrilldown | null {
+  return executionSessionFiltersFromLocation() ?? branchSessionFiltersFromLocation();
+}
+
 export function workspaceFromLocation() {
   if (typeof window === 'undefined') return null;
   const params = new URLSearchParams(window.location.search);
   return params.has('workspace') ? (params.get('workspace') ?? '') : null;
 }
 
-export function generationIDFromHash() {
-  const raw = (window.location.hash || '').replace(/^#/, '');
-  if (!raw) return '';
+export function conversationTargetFromHash() {
+  const hash = window.location.hash.slice(1);
+  const separator = hash.indexOf(CALL_SEPARATOR);
+  const raw = separator < 0 ? hash : hash.slice(0, separator);
+  const call = separator < 0 ? '' : hash.slice(separator + CALL_SEPARATOR.length);
+  const match = /^(\d+)(?:&v=([a-f0-9]{64}))?$/.exec(call);
+  const ordinal = match && Number.isSafeInteger(Number(match[1])) ? Number(match[1]) : undefined;
+  let generationID = raw;
   try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+    generationID = decodeURIComponent(raw);
+  } catch {}
+  return { generationID, ordinal, version: match?.[2] };
+}
+
+export function generationIDFromHash() {
+  return conversationTargetFromHash().generationID;
 }
 
 // settingsRouteActive reports whether the URL is the Settings tab.
@@ -83,6 +176,11 @@ export function settingsRouteActive() {
 export function securityRouteActive() {
   if (typeof window === 'undefined') return false;
   return window.location.pathname.replace(/\/$/, '') === '/security';
+}
+
+export function replayRouteActive() {
+  if (typeof window === 'undefined') return false;
+  return window.location.pathname.replace(/\/$/, '') === '/security/replay';
 }
 
 // analyticsRouteActive reports whether the URL is the Analytics tab.

@@ -3,6 +3,7 @@ import {
   BlockedElement,
   buildTranscript,
   buildTranscriptMetrics,
+  estimateSessionCost,
   MARKDOWN_OPTIONS,
   markdownURL,
   missingUsageNotice,
@@ -13,8 +14,17 @@ import {
   type TranscriptBlock,
   type TranscriptWorkBlock,
 } from '../internal/local/web/src/detail';
+import { conversationCostByModel, formatCost, sumTokenBuckets } from '../internal/local/web/src/formatters';
 import { formatTranscript, transcriptMessages } from '../internal/local/web/src/transcript-export';
-import type { ConversationDetail, Generation, Message, MessageRole, Part } from '../internal/local/web/src/types';
+import type {
+  ConversationDetail,
+  Generation,
+  Message,
+  MessageRole,
+  ModelPrices,
+  Part,
+  TokenBuckets,
+} from '../internal/local/web/src/types';
 
 // The transcript is derived, not stored: the daemon records generations, and
 // the viewer folds them into turns, pairs each tool call with the result that
@@ -319,6 +329,32 @@ describe('failure accounting', () => {
     expect(turns[0]?.failedCount).toBe(1);
     expect(firstWork(turnBlocks([parent, child, nested])).subruns[0]?.failedCount).toBe(1);
   });
+
+  it('nests a subagent started by a subagent of the same type', () => {
+    const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, '0')}Z`;
+    const step = (id: string, start: number, input: Message[], output: Message[], parent: string) =>
+      generation(id, input, output, {
+        agent_name: 'claude-code/general-purpose',
+        parent_generation_ids: [parent],
+        started_at: at(start),
+        completed_at: at(start + 1),
+      });
+    const spawn = (id: string, prompt: string) =>
+      message('assistant', [callPart(id, 'Agent', { description: id, prompt })]);
+    const main = generation('g1', userTurn(), [spawn('outer', 'Refactor the store.')], { agent_name: 'claude-code' });
+    const outer = step(
+      'outer-1',
+      2,
+      userTurn('Refactor the store.'),
+      [spawn('inner', 'Refactor the store now.')],
+      'g1',
+    );
+    const inner = step('inner-1', 4, userTurn('Refactor the store now.'), [], 'outer-1');
+    const outerNext = step('outer-2', 6, [message('tool', [resultPart('inner', 'Agent', 'done')])], [], 'outer-1');
+    const [run] = firstWork(turnBlocks([main, outer, inner, outerNext])).subruns;
+    expect(run?.gens.map((gen) => gen.generation_id)).toEqual(['outer-1', 'outer-2']);
+    expect(run?.subruns.map((child) => child.gens.map((gen) => gen.generation_id))).toEqual([['inner-1']]);
+  });
 });
 
 describe('transcript metrics', () => {
@@ -604,5 +640,182 @@ describe('markdown safety', () => {
       expect(overrides[tag]?.component, `${tag} must be blocked`).toBe(BlockedElement);
     }
     expect(MARKDOWN_OPTIONS.overrides.a.component).toBe(SafeAnchor);
+  });
+});
+
+describe('session cost estimate', () => {
+  const PRICES: ModelPrices = {
+    'costly-model': { input: 10, output: 20, cache_read: 1, cache_write: 12.5 },
+    'a-cheap': { input: 1, output: 1 },
+    'z-pricey': { input: 100, output: 100 },
+    free: { input: 0, output: 0 },
+  };
+  const T0 = Date.UTC(2026, 0, 1);
+
+  // A prompt opens a turn; null continues the current one.
+  function costGen(
+    id: string,
+    startSec: number,
+    endSec: number,
+    prompt: string | null,
+    tokens: Partial<TokenBuckets>,
+    overrides: Partial<Generation> = {},
+  ): Generation {
+    const token_buckets = { ...NO_TOKENS, ...tokens };
+    return generation(id, prompt ? userTurn(prompt) : [message('tool', [resultPart(`c-${id}`, 'bash', 'ok')])], [], {
+      model: 'costly-model',
+      started_at: new Date(T0 + startSec * 1000).toISOString(),
+      completed_at: new Date(T0 + endSec * 1000).toISOString(),
+      token_buckets,
+      total_tokens: sumTokenBuckets(token_buckets),
+      ...overrides,
+    });
+  }
+
+  function estimate(steps: Generation[], prices: ModelPrices | null = PRICES) {
+    const turns = buildTranscript(steps);
+    const cost = estimateSessionCost(turns, prices);
+    return { turns, cost, turnCost: (index: number) => cost.turns.get(turns[index]?.startGenId ?? '') };
+  }
+
+  it('prices all five token types per generation at its own model', () => {
+    const { cost } = estimate([
+      costGen('g1', 0, 10, 'first', {
+        fresh_input: 1e6,
+        cache_read: 2e6,
+        cache_write: 1e6,
+        output: 1e6,
+        reasoning: 5e5,
+      }),
+      costGen('g2', 20, 30, 'second', { fresh_input: 1e6, output: 1e6 }, { model: 'a-cheap' }),
+    ]);
+    expect(cost.session.tokens).toEqual({
+      fresh_input: 2e6,
+      cache_read: 2e6,
+      cache_write: 1e6,
+      output: 2e6,
+      reasoning: 5e5,
+    });
+    expect(cost.session.costs).toEqual({
+      fresh_input: 11,
+      cache_read: 2,
+      cache_write: 12.5,
+      output: 21,
+      reasoning: 10,
+    });
+    expect(cost.session.value).toBe(56.5);
+    expect(cost.session.complete).toBe(true);
+  });
+
+  it('agrees with the Sessions row for the $101 mixed-model session', () => {
+    const steps = [
+      costGen('g1', 0, 10, 'first', { fresh_input: 1e6 }, { model: 'a-cheap' }),
+      costGen('g2', 20, 30, 'second', { fresh_input: 1e6 }, { model: 'z-pricey' }),
+    ];
+    const { cost, turnCost } = estimate(steps);
+    const row = conversationCostByModel(
+      {
+        models: ['a-cheap', 'z-pricey'],
+        token_buckets: { ...NO_TOKENS, fresh_input: 2e6 },
+        token_buckets_by_model: {
+          'a-cheap': { ...NO_TOKENS, fresh_input: 1e6 },
+          'z-pricey': { ...NO_TOKENS, fresh_input: 1e6 },
+        },
+      },
+      PRICES,
+    );
+    expect(cost.session.value).toBe(101);
+    expect(cost.session.value).toBe(row);
+    expect(turnCost(0)?.value).toBe(1);
+    expect(turnCost(1)?.value).toBe(100);
+  });
+
+  it('counts nested subagents once and ranks a short expensive turn above a slow one', () => {
+    const steps = [
+      costGen('g1', 0, 600, 'slow and cheap', { fresh_input: 1000 }),
+      costGen('g2', 700, 720, 'short with a subagent', { fresh_input: 1000 }),
+      costGen('s1', 701, 710, null, { output: 1e5 }, { agent_name: 'cursor/explore', parent_generation_ids: ['g2'] }),
+      costGen(
+        's2',
+        702,
+        708,
+        null,
+        { cache_read: 1e6 },
+        { agent_name: 'cursor/nested', parent_generation_ids: ['s1'] },
+      ),
+    ];
+    const { turns, cost, turnCost } = estimate(steps);
+    expect(turns.map((turn) => turn.durationSec)).toEqual([600, 20]);
+    expect(turns[1]?.gens.map((gen) => gen.generation_id).sort()).toEqual(['g2', 's1', 's2']);
+    expect(turnCost(1)?.tokens).toEqual({ ...NO_TOKENS, fresh_input: 1000, output: 1e5, cache_read: 1e6 });
+    expect(turnCost(1)?.value).toBeCloseTo(0.01 + 2 + 1);
+    expect(cost.top?.startGenId).toBe('g2');
+    expect(sumTokenBuckets(cost.session.tokens)).toBe(steps.reduce((sum, gen) => sum + gen.total_tokens, 0));
+  });
+
+  it('breaks a tie for the most expensive turn by the earliest turn', () => {
+    const { cost } = estimate([
+      costGen('g1', 0, 10, 'first', { fresh_input: 1e6 }),
+      costGen('g2', 20, 30, 'second', { fresh_input: 1e6 }),
+    ]);
+    expect(cost.top?.startGenId).toBe('g1');
+  });
+
+  it('sums sub-cent amounts unrounded', () => {
+    const { cost, turnCost } = estimate([
+      costGen('g1', 0, 10, 'first', { fresh_input: 300 }, { model: 'a-cheap' }),
+      costGen('g2', 20, 30, 'second', { fresh_input: 400 }, { model: 'a-cheap' }),
+    ]);
+    expect(turnCost(0)?.value).toBeCloseTo(0.0003, 10);
+    expect(cost.session.value).toBeCloseTo(0.0007, 10);
+    expect(formatCost(cost.session.value)).toBe('<$0.01');
+    expect(cost.top?.startGenId).toBe('g2');
+  });
+
+  it('leaves the estimate unavailable when no usage was recorded', () => {
+    const { cost } = estimate([costGen('g1', 0, 10, 'first', {})]);
+    expect(cost.session).toMatchObject({ hasUsage: false, value: null, complete: false, unsplitTokens: 0 });
+    expect(cost.top).toBeNull();
+  });
+
+  it('does not split a total recorded without token types', () => {
+    const { cost, turnCost } = estimate([
+      costGen('g1', 0, 10, 'first', {}, { total_tokens: 4200 }),
+      costGen('g2', 20, 30, 'second', { fresh_input: 1e6 }),
+    ]);
+    expect(turnCost(0)).toMatchObject({ hasUsage: true, value: null, complete: false, unsplitTokens: 4200 });
+    expect(cost.session).toMatchObject({ value: 10, complete: false, unsplitTokens: 4200 });
+    expect(sumTokenBuckets(cost.session.tokens)).toBe(1e6);
+    expect(cost.top).toBeNull();
+  });
+
+  it('keeps unpriced token counts out of a partial subtotal', () => {
+    const { cost, turnCost } = estimate([
+      costGen('g1', 0, 10, 'first', { fresh_input: 1e6 }),
+      costGen('g2', 20, 30, 'second', { fresh_input: 2e6 }, { model: 'mystery-model' }),
+    ]);
+    expect(turnCost(1)).toMatchObject({ value: null, complete: false, unpricedModels: ['mystery-model'] });
+    expect(cost.session).toMatchObject({ value: 10, complete: false, unpricedModels: ['mystery-model'] });
+    expect(cost.session.tokens.fresh_input).toBe(3e6);
+    expect(cost.session.pricedTokens.fresh_input).toBe(1e6);
+    expect(cost.top).toBeNull();
+  });
+
+  it('reports $0 for usage at a zero rate without a most expensive turn', () => {
+    const { cost } = estimate([costGen('g1', 0, 10, 'first', { fresh_input: 1e6, output: 5 }, { model: 'free' })]);
+    expect(cost.session).toMatchObject({ value: 0, complete: true });
+    expect(formatCost(cost.session.value)).toBe('$0');
+    expect(cost.top).toBeNull();
+  });
+
+  it('uses bundled rates without a catalog and leaves unsupported models unpriced', () => {
+    const { cost } = estimate(
+      [
+        costGen('g1', 0, 10, 'first', { fresh_input: 1e6 }, { model: 'claude-sonnet-4-5' }),
+        costGen('g2', 20, 30, 'second', { fresh_input: 1e6 }, { model: 'costly-model' }),
+      ],
+      null,
+    );
+    expect(cost.session).toMatchObject({ value: 3, complete: false, unpricedModels: ['costly-model'] });
   });
 });

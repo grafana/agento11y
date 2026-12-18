@@ -218,6 +218,20 @@ Limits:
 - The button is disabled, with the reason next to it, when the session ID is not the agent's full native ID, when only subagent records exist, or when the main agent recorded no working directory or several that do not nest. For example, imported sessions that received a `histconv-` ID and Kiro cloud sessions with a `sess_` ID are disabled.
 - If cloud sessions are enabled, Kiro checks cloud storage when it cannot find the session locally. If Vibe stopped during a reply, resuming continues that turn.
 
+### Subagent profiler
+
+A session page with subagent runs has a **Subagents** view next to **Transcript** in the toolbar. The view puts every agent run on one timeline, nested under the agent that started it, with the run's own tokens and estimated cost. A thick bar is time the agent worked, and a thin line is time it waited on a subagent. The main session is idle between turns, so it has no bar there. Select a row to see the run's assignment, the prompt it handed on, and where its tokens went.
+
+**Worth a look** reports three findings. Select one to highlight its runs on the timeline.
+
+| Finding | Reported when |
+|---------|---------------|
+| Pass-through delegation | A subagent started another subagent, made no edit, ran no command, and handed on a prompt at least 85% the same as the one it received. Similarity counts words: twice the longest common word sequence, divided by the word count of both prompts. Two or more such agents in a row are a cascade. |
+| Identical reads | Two or more agents read the same file and got the same result. The first read is the original, and each later one is repeated. Without a recorded result, the same `offset` and `limit` with no edit of the file in between counts as the same result. |
+| Same-file edit | Two agents edited the same file during overlapping periods of work. Time spent waiting for a subagent doesn't count. When the second agent last read the file before the first edit, the second edit may have overwritten the first. |
+
+The avoidable figure is the pass-through agents' own tokens plus the repeated reads by other agents. In a run's token split, each tool row is an estimate at about 4 characters of result per token, and **Context** is the rest of its input. Costs use the same model rates as the session cost estimate. A run takes its name from the `description` of the Claude Code `Agent` or `Task` call that started it, or else from the first line of its prompt.
+
 ### Forward to extra destinations
 
 The local daemon can forward each live payload to the existing connection from `config.env`, named `primary`, and up to three extra destinations (four total). `primary` is reserved, even when disabled. This applies only to daemon forwarding; direct export and `--no-local` are unchanged.
@@ -300,6 +314,26 @@ action_on_fail = "deny"
 
 `agento11y doctor` reports the file path, compile errors, and how many rules can enforce locally.
 
+#### Replay recorded tool calls
+
+Open **Security** > **Guard Replay** (experimental) in the local app to try packs without changing the live switches.
+Choose a time range and packs, then select **Run replay**.
+Inspect changed calls to compare your saved rules with the draft.
+
+Replay runs no tools, contacts no Cloud service, and adds nothing to Guard activity.
+It skips prompt checks and includes calls the host never checked. Cloud rules can still affect live calls.
+
+You can exclude a command from a pack and replay again. Other rules can still block it.
+Turning the pack off and back on removes saved exclusions.
+
+Select **Review and apply** to check the changes, including any untested prompt rules or future Cloud forwarding.
+Select **Apply and enforce** to save the reviewed draft. Replay filters don't restrict enforcement.
+Pack changes apply on the next daemon check. Restart the coding agent if you enabled guards.
+
+If results expire or saved settings change, replay before applying. Replay must evaluate at least one call.
+If the daemon saves `guards.toml` but can't enable guards in `config.env`, check both settings in **Security** > **Guards** before replaying.
+For coverage limits and recovery steps, refer to [Replay recorded tool calls](../../docs/local-guards.md#replay-recorded-tool-calls).
+
 #### Test local guards offline
 
 `agento11y guards test` evaluates saved local policy even when host guard requests are disabled. It does not execute the submitted command, contact endpoints, start a daemon, or write files. A local dry run does not predict host enforcement or Cloud decisions.
@@ -358,6 +392,7 @@ agento11y history import claude-code
 
 Imported sessions are thinner than live capture — host logs omit fields that live hooks see:
 
+- **claude-code** reads `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR/projects`), including subagent transcripts. Skill loads, both `Skill` tool calls and slash-command skills, are exported as tool execution spans. Other tool execution spans require live capture.
 - **agy** reads Antigravity CLI transcripts. Each model invocation retains its model, token usage and tool calls. Tool execution spans require live capture.
 - **pi** — reads `$PI_CODING_AGENT_DIR/sessions` (default `~/.pi/agent/sessions`). One generation per assistant turn. Missing vs live: compaction/branch-summary generations, system prompt and request controls, full tool schemas, and `git.branch`. Forks import only the fork's own turns; subagent logs are skipped.
 - **grok-build** (formerly Cursor) — reads agent-transcript JSONL under `~/.grok/agent-host-daemon/projects/…/agent-transcripts/` and `~/.cursor/projects/…/agent-transcripts/`, and the older `store.db` under `~/.cursor/chats/…`. Grok Build copies the `~/.cursor` transcripts into `~/.grok` on first launch; the import reads each session once and keeps the IDs of sessions imported before the move. Missing vs live: token usage/cost (turns are marked approximate), reliable timestamps on `store.db` sessions, and tool results on transcripts. A transcript's model comes from Grok Build's session store (`~/.grok/agent-host-daemon/sessions/<id>/session.sqlite`) and is one model for the whole session; sessions whose store names none show `unknown`. Grok Build formats can change without notice.
@@ -514,7 +549,7 @@ AGENTO11Y_AUTO_CODING_AGENT_TAGS_NAMES=user,repo
 
 A key already set in `AGENTO11Y_TAGS` wins, an unresolved value leaves its key off, and an unsupported name is logged and skipped. The allowlist does nothing while the switch is off. Because these are client tags, they arrive in Prometheus as `agento11y_tag_user`, `agento11y_tag_repo`, and `agento11y_tag_git_branch`.
 
-With both `repo` and `branch` enabled, Claude Code, Codex and Grok Build generations also carry a per-generation `git.pushes` tag. It lists the branches that generation's shell commands pushed, wherever the checkout is, as space-separated `owner/name:branch@sha` values. The commit after the `@` is empty when only the push output names the branch, or when the push may still have been running, as with a background command. Split a value at its first `:` and its last `@`, because a branch name can contain `@`. Agent Observability uses it to match a session to its pull requests. It is not a client tag, so it never becomes a metric label. The Claude Code hook reads the pushed checkouts from files when the turn ends, and the Codex and Grok Build hooks as each command finishes, following each push's refspec. A Grok Build call without its own `cwd` is read only from an absolute `cd` in the command or from the push output. Dry runs and pushes that delete branches or send tags are not listed. `agento11y history import` reads the recorded push output instead, for Claude Code and Codex. Grok Build transcripts keep no tool output, so imported Grok Build sessions carry no `git.pushes`.
+With both `repo` and `branch` enabled, Claude Code, Codex and Grok Build generations also carry a per-generation `git.pushes` tag. It lists the branches that generation's shell commands pushed, wherever the checkout is, as space-separated `owner/name:branch@sha` values. The commit after the `@` is empty when only the push output names the branch, or when the push may still have been running, as with a background command. Split a value at its first `:` and its last `@`, because a branch name can contain `@`. Agent Observability uses it to match a session to its pull requests. The local viewer's Branches and Merge status cards count the session toward the branches it pushed rather than its working directory's branch, and use the pushed commit to tell a merged branch that was deleted from a closed one. It is not a client tag, so it never becomes a metric label. The Claude Code hook reads the pushed checkouts from files when the turn ends, and the Codex and Grok Build hooks as each command finishes, following each push's refspec. A Grok Build call without its own `cwd` is read only from an absolute `cd` in the command or from the push output. Dry runs and pushes that delete branches or send tags are not listed. `agento11y history import` reads the recorded push output instead, for Claude Code and Codex. Grok Build transcripts keep no tool output, so imported Grok Build sessions carry no `git.pushes`.
 
 `agento11y login` asks the same question. Choose On under "Automatic tags" and it opens a checklist of the three values, ticked to match the saved allowlist. A first run ticks all three. Login then writes the switch and the allowlist for you. Choosing Off sets the switch to false and deletes the allowlist.
 
