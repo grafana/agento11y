@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TraceDetailView } from '../internal/local/web/src/detail';
 import { ResumeAction } from '../internal/local/web/src/resume-action';
 import { summaryFromDetail } from '../internal/local/web/src/routing';
@@ -48,6 +48,17 @@ function copyButton() {
 function commandField() {
   return screen.getByRole('textbox', { name: 'Resume command' }) as HTMLTextAreaElement;
 }
+
+// TraceDetailView loads model prices. Failing that request keeps the tests off
+// the network; the viewer then uses its bundled rates.
+beforeEach(() => {
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.startsWith('https://models.dev/')) return Promise.reject(new Error('offline'));
+    return realFetch(input, init);
+  });
+});
 
 afterEach(() => {
   cleanup();
@@ -203,12 +214,12 @@ function renderDetail(detail: ConversationDetail) {
 }
 
 describe('TraceDetailView resume action', () => {
-  it('sits immediately before Export JSON for a ready session', () => {
+  it('sits immediately before the Export disclosure for a ready session', () => {
     renderDetail(sessionDetail({ status: 'ready', agent: 'pi', session_id: ID, cwd: '/work/repo' }));
     const copy = copyButton();
-    const exportButton = screen.getByRole('button', { name: /Export JSON/ });
+    const exportButton = screen.getByRole('button', { name: 'Export' });
     expect(copy.disabled).toBe(false);
-    expect(copy.closest('[role="presentation"]')?.nextElementSibling).toBe(exportButton);
+    expect(copy.closest('[role="presentation"]')?.nextElementSibling).toBe(exportButton.parentElement);
   });
 
   it('explains a disabled action in visible text', () => {
@@ -247,7 +258,7 @@ describe('TraceDetailView resume action', () => {
     renderDetail(sessionDetail());
     expect(screen.queryByRole('button', { name: 'Copy resume command' })).toBeNull();
     expect(screen.queryByText(/Resume command unavailable/)).toBeNull();
-    expect(screen.getByRole('button', { name: /Export JSON/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Export' })).toBeTruthy();
   });
 
   it('exports the same JSON with or without resume information', async () => {
@@ -262,7 +273,8 @@ describe('TraceDetailView resume action', () => {
 
     for (const detail of [plain, sessionDetail({ status: 'ready', agent: 'pi', session_id: ID, cwd: '/work/repo' })]) {
       renderDetail(detail);
-      fireEvent.click(screen.getByRole('button', { name: /Export JSON/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Export' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Download JSON' }));
       cleanup();
     }
 

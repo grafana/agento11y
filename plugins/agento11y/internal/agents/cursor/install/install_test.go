@@ -525,3 +525,20 @@ func nonOursCommands(cmds []string) []string {
 func nopLogger() *log.Logger {
 	return log.New(io.Discard, "", 0)
 }
+
+// The /add-plugin hooks file and the direct installer must wire the same
+// events, or one install path silently misses compactions or turns.
+func TestCursorEventsMatchPluginHooksFile(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", "cursor", "hooks", "hooks.json"))
+	require.NoError(t, err)
+	var doc struct {
+		Hooks map[string]json.RawMessage `json:"hooks"`
+	}
+	require.NoError(t, json.Unmarshal(data, &doc))
+	shipped := make([]string, 0, len(doc.Hooks))
+	for ev := range doc.Hooks {
+		shipped = append(shipped, ev)
+	}
+	assert.ElementsMatch(t, cursorEvents, shipped)
+	assert.Contains(t, cursorEvents, "preCompact")
+}

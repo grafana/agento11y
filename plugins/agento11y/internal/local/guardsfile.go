@@ -1,12 +1,16 @@
 package local
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/dotenv"
@@ -71,6 +75,22 @@ type guardsFileResponse struct {
 type guardsFileRequest struct {
 	Enabled *bool           `json:"enabled"`
 	Packs   map[string]bool `json:"packs"`
+	Replay  json.RawMessage `json:"replay,omitempty"`
+}
+
+type replayConfirmations struct {
+	EnableMaster  bool `json:"enableMaster"`
+	ExistingRules bool `json:"existingRules"`
+	NewForwarding bool `json:"newForwarding"`
+	PromptChange  bool `json:"promptChange"`
+}
+
+type replayApply struct {
+	RunID         string              `json:"runId"`
+	Revision      string              `json:"revision"`
+	Fingerprint   string              `json:"fingerprint"`
+	Enforce       bool                `json:"enforce"`
+	Confirmations replayConfirmations `json:"confirmations"`
 }
 
 func (s *Server) handleGetGuards(w http.ResponseWriter, _ *http.Request) {
@@ -90,6 +110,21 @@ func (s *Server) handlePutGuards(w http.ResponseWriter, r *http.Request) {
 	var req guardsFileRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if req.Replay != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		// Even null switch fields are invalid here. Older daemons only understand switches.
+		value, err := generationSpanJSON(string(body), "apply")
+		obj, ok := value.(generationSpanJSONObject)
+		var apply replayApply
+		dec := json.NewDecoder(bytes.NewReader(req.Replay))
+		dec.DisallowUnknownFields()
+		if err != nil || !ok || len(obj.values) != 1 || obj.values["replay"] == nil || dec.Decode(&apply) != nil || !apply.Enforce || apply.RunID == "" {
+			writeReplayError(w, errReplayRequest)
+			return
+		}
+		s.applyGuardReplay(w, r, apply)
 		return
 	}
 	if req.Enabled == nil && len(req.Packs) == 0 {
@@ -152,27 +187,16 @@ func (s *Server) handlePutGuards(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "encode guards: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if err := guardeval.WriteRules(s.guards.RulesPath, next); err != nil {
+			if err := s.writeGuardRulesLocked(next); err != nil {
 				s.logger.Printf("local: write guards: %v", err)
 				http.Error(w, "write guards: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
-			s.guardsEngine = nil
-			s.guardsDigest = [sha256.Size]byte{}
 			wrotePacks = true
 		}
 	}
 	if req.Enabled != nil {
-		value := "false"
-		if *req.Enabled {
-			value = "true"
-		}
-		err := dotenv.UpdateDotenv(s.configPath, func(stored map[string]string) map[string]string {
-			return envconfig.UpdateExistingLegacyAliases(stored, map[string]string{
-				"AGENTO11Y_GUARDS_ENABLED": value,
-			})
-		}, s.logger)
-		if err != nil {
+		if err := s.writeGuardsEnabledLocked(*req.Enabled); err != nil {
 			s.logger.Printf("local: write guards enabled: %v", err)
 			http.Error(w, "write config: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -185,6 +209,125 @@ func (s *Server) handlePutGuards(w http.ResponseWriter, r *http.Request) {
 	// After GUARDS_ENABLED has been written, never fail the response on a
 	// broken guards.toml: the UI treats a non-OK PUT as "switch unchanged".
 	s.writeGuardsResponseLocked(w)
+}
+
+func (s *Server) applyGuardReplay(w http.ResponseWriter, r *http.Request, req replayApply) {
+	run := s.replays.get(req.RunID, s.now())
+	if run == nil {
+		writeReplayError(w, errReplayExpired)
+		return
+	}
+	review := run.Review
+	if run.Revision != req.Revision || review.Fingerprint != req.Fingerprint {
+		writeReplayError(w, errReplayConflict)
+		return
+	}
+	if !review.Enabled || (!review.EnableMaster && len(review.Edits) == 0) || run.Coverage.Calls <= run.Stats.Proposed[replayUnknown] {
+		http.Error(w, "Replay a change with at least one evaluable call before applying it.", http.StatusBadRequest)
+		return
+	}
+	required := replayConfirmations{
+		EnableMaster:  review.EnableMaster,
+		ExistingRules: review.ExistingRules > 0,
+		NewForwarding: review.NewForwarding,
+		PromptChange:  review.PromptChange,
+	}
+	if req.Confirmations != required {
+		http.Error(w, "Confirm the changes shown in the review before applying them.", http.StatusBadRequest)
+		return
+	}
+	if (review.EnableMaster && s.configPath == "") || (len(review.Edits) > 0 && s.guards.RulesPath == "") {
+		http.Error(w, "Saving local guards is disabled.", http.StatusServiceUnavailable)
+		return
+	}
+	if !s.replays.scan.TryLock() {
+		writeReplayError(w, errReplayBusy)
+		return
+	}
+	defer s.replays.scan.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), replayScanTimeout)
+	defer cancel()
+	stop := context.AfterFunc(s.ctx, cancel)
+	defer stop()
+	_, inputs, err := s.storage.replayInputs(ctx, run.Scope, nil)
+	if err != nil && !errors.Is(err, errReplayScope) {
+		writeReplayError(w, err)
+		return
+	}
+	if err != nil || inputs != run.Inputs {
+		http.Error(w, "Recorded calls changed. Run replay again before applying the draft.", http.StatusConflict)
+		return
+	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	s.guardsMu.Lock()
+	defer s.guardsMu.Unlock()
+	snap, err := s.guardSnapshotLocked()
+	if err != nil || snap.revision != run.Revision {
+		writeReplayError(w, errReplayConflict)
+		return
+	}
+	proposal, err := snap.buildProposal(review.guardDraft)
+	if err != nil || proposal.review.Fingerprint != req.Fingerprint {
+		writeReplayError(w, errReplayConflict)
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		writeReplayError(w, err)
+		return
+	}
+	// Consume the run before either write. Restoring an older config must not revive it.
+	if !s.replays.consume(run) {
+		writeReplayError(w, errReplayExpired)
+		return
+	}
+	if len(review.Edits) > 0 {
+		if err := s.writeGuardRulesLocked(proposal.rules); err != nil {
+			http.Error(w, "Could not save guards.toml. Enablement did not change. Check Security before replaying.", http.StatusInternalServerError)
+			return
+		}
+	}
+	if review.EnableMaster {
+		if err := s.writeGuardsEnabledLocked(true); err != nil {
+			message := "Could not enable guards in config.env. Check Security before replaying."
+			if len(review.Edits) > 0 {
+				message = "Partial save: guards.toml was saved, but guards are still off in config.env. Check both files before replaying."
+			}
+			http.Error(w, message, http.StatusInternalServerError)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *replayRuns) consume(run *replayRun) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, entry := range c.entries {
+		if entry.run == run {
+			c.remove(i)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) writeGuardRulesLocked(rules []guardeval.Rule) error {
+	if err := guardeval.WriteRules(s.guards.RulesPath, rules); err != nil {
+		return err
+	}
+	s.guardsEngine = nil
+	s.guardsDigest = [sha256.Size]byte{}
+	return nil
+}
+
+func (s *Server) writeGuardsEnabledLocked(enabled bool) error {
+	return dotenv.UpdateDotenv(s.configPath, func(stored map[string]string) map[string]string {
+		return envconfig.UpdateExistingLegacyAliases(stored, map[string]string{
+			"AGENTO11Y_GUARDS_ENABLED": strconv.FormatBool(enabled),
+		})
+	}, s.logger)
 }
 
 func (s *Server) writeGuardsResponse(w http.ResponseWriter) {

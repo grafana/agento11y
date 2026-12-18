@@ -2,6 +2,8 @@ package local
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +29,10 @@ type Status struct {
 	Port      int    `json:"port"`
 	Endpoint  string `json:"endpoint"`
 	StartedAt string `json:"started_at"`
+	// HealthKey is the secret the receiver answers /healthz challenges with.
+	// Records written before it existed have none, and endpointAlive accepts
+	// any 200 for those.
+	HealthKey string `json:"health_key,omitempty"`
 }
 
 // DefaultPort is the first port the daemon tries when no explicit
@@ -153,7 +160,7 @@ func IsRunning(dir string) (*Status, error) {
 	if !pidAlive(s.PID) {
 		return nil, nil
 	}
-	if !endpointAlive(s.Endpoint) {
+	if !endpointAlive(*s) {
 		return nil, nil
 	}
 	return s, nil
@@ -195,6 +202,12 @@ func ensureRunning(ctx context.Context, dir string, logger *log.Logger, start fu
 	if s, err := LoadStatus(dir); err != nil {
 		return nil, err
 	} else if s != nil && pidAlive(s.PID) {
+		// A receiver this process may not signal, such as one outside its
+		// sandbox, serves other sessions too. A missed health check here
+		// must not shut it down.
+		if !pidSignalable(s.PID) && serveLockHeld(dir) {
+			return nil, fmt.Errorf("receiver in pid %d does not answer %s/healthz, and this process may not signal it", s.PID, s.Endpoint)
+		}
 		if _, err := Stop(dir); err != nil {
 			return nil, err
 		}
@@ -301,6 +314,14 @@ func Stop(dir string) (bool, error) {
 	if s == nil {
 		return false, nil
 	}
+	// A process that refuses the probe may belong to another user or sit
+	// outside a sandbox, where ps may not read it either. Without serve.lock
+	// held, no receiver serves dir, so its PID was reused and the record is
+	// stale.
+	if !pidSignalable(s.PID) && !serveLockHeld(dir) {
+		_ = removeStaleStatus(dir, *s)
+		return false, nil
+	}
 	proc, err := openDaemonProcess(*s)
 	if err != nil {
 		return false, fmt.Errorf("identify recorded daemon pid %d: %w", s.PID, err)
@@ -355,7 +376,7 @@ func stopHost(dir string, s Status) (bool, error) {
 		_ = removeStaleStatus(dir, s)
 		return false, nil
 	}
-	if endpointAlive(s.Endpoint) {
+	if endpointAlive(s) {
 		var refused *shutdownRefusedError
 		if err := requestShutdown(s.Endpoint); errors.As(err, &refused) {
 			// A reply other than 202 comes from something that is not a
@@ -511,6 +532,7 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 			Port:      actualPort,
 			Endpoint:  fmt.Sprintf("http://127.0.0.1:%d", actualPort),
 			StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			HealthKey: newHealthKey(),
 		},
 		serveErr: make(chan error, 1),
 	}
@@ -523,6 +545,7 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 	// A history import exports through this same address, so the server has to
 	// know it. The port is only settled once the listener exists.
 	srv.SetLocalEndpoint(rs.status.Endpoint)
+	srv.healthKey = rs.status.HealthKey
 	// The summary cache starts empty, so without this the viewer decodes the
 	// whole store one request at a time after a restart.
 	srv.WarmSummariesOnFirstRead()
@@ -835,16 +858,39 @@ func validForwardDeliveryShape(data []byte, destination bool) bool {
 // endpointAlive returns true when GET <endpoint>/healthz responds within
 // 500ms. /healthz is the JSON liveness probe; / now serves the viewer
 // HTML and would be wasteful (and ambiguous) to fetch on every check.
-func endpointAlive(endpoint string) bool {
-	if endpoint == "" {
+// When s has a health key, the reply must also carry the HMAC of a fresh
+// challenge under it. Once the receiver exits, another process can take its
+// port, and without the key any 200 from that process would pass.
+func endpointAlive(s Status) bool {
+	if s.Endpoint == "" {
 		return false
 	}
+	target := strings.TrimRight(s.Endpoint, "/") + "/healthz"
+	challenge := ""
+	if s.HealthKey != "" {
+		challenge = rand.Text()
+		target += "?" + url.Values{healthChallengeParam: {challenge}}.Encode()
+	}
 	client := &http.Client{Timeout: 500 * time.Millisecond}
-	resp, err := client.Get(strings.TrimRight(endpoint, "/") + "/healthz")
+	resp, err := client.Get(target)
 	if err != nil {
 		return false
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	if s.HealthKey == "" {
+		return true
+	}
+	var health struct {
+		Proof string `json:"proof"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&health); err != nil {
+		return false
+	}
+	return hmac.Equal([]byte(health.Proof), []byte(healthProof(s.HealthKey, challenge)))
 }

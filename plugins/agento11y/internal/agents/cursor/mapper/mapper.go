@@ -10,6 +10,7 @@ package mapper
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/fragment"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/cursor/tags"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -138,6 +140,13 @@ func MapFragment(in Inputs) Mapped {
 		ContentCapture:    in.ContentCapture,
 	})
 
+	if frag.Pushes != "" {
+		if tagMap == nil {
+			tagMap = map[string]string{}
+		}
+		tagMap[autotag.KeyPushes] = frag.Pushes
+	}
+
 	uid := resolveUserID(in.UserIDOverride, userEmail)
 
 	toolDefs := buildToolDefinitions(frag.Tools)
@@ -165,6 +174,11 @@ func MapFragment(in Inputs) Mapped {
 		StartedAt:         startedAt,
 		ContentCapture:    in.ContentCapture,
 	}
+	// Stop stores the compaction the turn follows on the fragment, so stop
+	// and the sessionEnd sweep export the same edge.
+	if len(frag.ParentGenerationIDs) > 0 {
+		start.ParentGenerationIDs = slices.Clone(frag.ParentGenerationIDs)
+	}
 
 	input, output := buildMessages(frag, in.ContentCapture, red, in.SkipPromptRedaction)
 
@@ -189,6 +203,9 @@ func MapFragment(in Inputs) Mapped {
 		StartedAt:         startedAt,
 		CompletedAt:       completedAt,
 		Tags:              tagMap,
+	}
+	if len(frag.ParentGenerationIDs) > 0 {
+		gen.ParentGenerationIDs = slices.Clone(frag.ParentGenerationIDs)
 	}
 
 	mapped := Mapped{

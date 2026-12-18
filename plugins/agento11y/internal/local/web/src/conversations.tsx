@@ -31,16 +31,17 @@ import {
 } from './formatters';
 import type { SelectOption } from './notices';
 import { ACTIVE_PILL_BG, Notice, PageHero, PageShell, PillToggle, Select, Stack, SurfaceCard } from './notices';
-import type { ExecutionSessionFilters } from './routing';
-import { conversationPath, isPlainLeftClick } from './routing';
+import type { SessionDrilldown } from './routing';
+import { conversationPath, isPlainLeftClick, type OpenTarget } from './routing';
 import { ConversationSearchPanel, useSearchResults } from './search';
 import { HistoryImportBanner } from './settings-screen';
-import { AgentCell, agentHosts, Icon, iconBtn, ModelCell } from './shell';
+import { AgentCell, agentHosts, Badge, Icon, iconBtn, ModelCell } from './shell';
 import type {
   ConversationMetricsAggregate,
   ConversationSummary,
   ModelPrices,
   TokenBucketKey,
+  TokenChartStatus,
   TokenUsagePoint,
 } from './types';
 
@@ -49,12 +50,6 @@ interface ActivityChartBucket extends TimeBucket, ActivityBucket {}
 
 /** One bar of the token chart: the bucket bounds plus its per-series sums. */
 export interface TokenChartBucket extends TimeBucket, TokenBucketTotals {}
-
-/** The conversation fields a caller needs to open one. */
-interface OpenTarget {
-  id: string;
-  title?: string;
-}
 
 /** The list's sort column and direction. */
 export interface ListSort {
@@ -281,6 +276,8 @@ interface ActivityChartProps {
   selection?: TimeSpan | null;
   onBucketClick?: (bucket: ActivityChartBucket) => void;
   accent?: string;
+  /** Names the rows the bars count when they are not every match. */
+  coverage?: string | null;
 }
 
 function ActivityChart({
@@ -290,6 +287,7 @@ function ActivityChart({
   selection,
   onBucketClick,
   accent = 'var(--brand-orange)',
+  coverage = null,
 }: ActivityChartProps) {
   const W = 100,
     H = 32;
@@ -344,6 +342,7 @@ function ActivityChart({
             />{' '}
             count
           </span>
+          {coverage && <span data-testid="activity-coverage">{coverage}</span>}
           <span>{bucketLabel}</span>
         </div>
       </div>
@@ -432,6 +431,17 @@ interface TokenChartProps {
   switcher: React.ReactNode;
   selection?: TimeSpan | null;
   onBucketClick?: (bucket: TokenChartBucket) => void;
+  status?: TokenChartStatus;
+}
+
+function tokenChartMessage(status: TokenChartStatus, empty: boolean, model: string): string | null {
+  if (status === 'loading') return 'Loading token usage…';
+  if (status === 'error') return 'Token usage failed to load. Session rows and totals are unaffected.';
+  if (status === 'unsupported') {
+    return 'This receiver does not apply session filters to token usage. Update agento11y to chart these filters.';
+  }
+  if (!empty) return null;
+  return `No token usage ${model !== 'all' ? `for ${model} ` : ''}in this range`;
 }
 
 export function TokenChart({
@@ -446,6 +456,7 @@ export function TokenChart({
   switcher,
   selection,
   onBucketClick,
+  status = 'ready',
 }: TokenChartProps) {
   const W = 100,
     H = 32;
@@ -465,7 +476,8 @@ export function TokenChart({
   const visible = TOKEN_SERIES.filter((s) => !hidden.has(s.key));
   const visibleTotal = (d: TokenChartBucket) => visible.reduce((acc, s) => acc + (d[s.key] || 0), 0);
   const max = Math.max(1, ...data.map(visibleTotal));
-  const empty = grandTotal === 0;
+  const empty = grandTotal === 0 || status !== 'ready';
+  const message = tokenChartMessage(status, grandTotal === 0, model);
 
   return (
     <SurfaceCard
@@ -536,7 +548,8 @@ export function TokenChart({
             <Select
               value={model}
               onChange={onModelChange}
-              title="Filter by model"
+              title="Chart model (chart only; session rows and totals keep the toolbar filters)"
+              prefix="Chart only"
               options={[{ value: 'all', label: 'All models' }, ...models.map((m) => ({ value: m, label: m }))]}
               trigger={{
                 height: 24,
@@ -582,7 +595,7 @@ export function TokenChart({
               const barOpacity = isHover || isSel ? 1 : dim ? 0.3 : 0.85;
               let yTop = H;
               const segs: React.ReactElement[] = [];
-              for (const s of visible) {
+              for (const s of status === 'ready' ? visible : []) {
                 const v = d[s.key] || 0;
                 if (v <= 0) continue;
                 const h = (v / max) * H;
@@ -618,8 +631,9 @@ export function TokenChart({
               onActivate: onBucketClick ? () => onBucketClick(d) : undefined,
             }))}
           />
-          {empty && (
+          {message && (
             <div
+              role={status === 'error' ? 'alert' : 'status'}
               style={{
                 position: 'absolute',
                 top: 0,
@@ -635,7 +649,7 @@ export function TokenChart({
                 pointerEvents: 'none',
               }}
             >
-              No token usage {model !== 'all' ? `for ${model} ` : ''}in this range
+              {message}
             </div>
           )}
           {hover !== null && hovered && visibleTotal(hovered) > 0 && (
@@ -1590,6 +1604,36 @@ function FilterBar({
   );
 }
 
+/** A session counts as recently active for this long after its last captured model call. */
+export const RECENT_ACTIVITY_MS = 2 * 60 * 1000;
+const RECENT_ACTIVITY_TITLE = 'Model call recorded in the last 2 minutes';
+
+/**
+ * The epoch milliseconds at which the session stops counting as recently
+ * active, or null when it does not count at `now`. A future capture time is
+ * treated as unusable rather than as fresh.
+ */
+function recentActivityDeadline(c: ConversationSummary, now: number): number | null {
+  if (!c.last_capture_at) return null;
+  const at = Date.parse(c.last_capture_at);
+  if (!Number.isFinite(at) || at > now) return null;
+  const deadline = at + RECENT_ACTIVITY_MS;
+  return now < deadline ? deadline : null;
+}
+
+export function isRecentlyActive(c: ConversationSummary, now: number): boolean {
+  return recentActivityDeadline(c, now) != null;
+}
+
+function nextRecentActivityDeadline(rows: ConversationSummary[], now: number): number | null {
+  let next: number | null = null;
+  for (const c of rows) {
+    const deadline = recentActivityDeadline(c, now);
+    if (deadline != null && (next == null || deadline < next)) next = deadline;
+  }
+  return next;
+}
+
 interface ConvRowProps {
   c: ConversationSummary;
   now: number;
@@ -1675,6 +1719,13 @@ export function ConvRow({ c, now, onOpen, prices, grouped = false, hideWorkspace
               ⊂ {c.subagents}
             </span>
           )}
+          {isRecentlyActive(c, now) && (
+            <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+              <Badge tone="info" title={RECENT_ACTIVITY_TITLE}>
+                Recently active
+              </Badge>
+            </span>
+          )}
         </span>
         {!hideWorkspace && (
           <span
@@ -1756,6 +1807,8 @@ interface SessionGroupHeaderProps {
   open?: boolean;
   onToggle: () => void;
   count: number;
+  /** Recently active sessions among the group's rows. Shown only while the group is collapsed. */
+  recent: number;
   cost: number | null;
   tokens: number;
   /** Last activity, in epoch milliseconds. */
@@ -1770,6 +1823,7 @@ function SessionGroupHeader({
   open,
   onToggle,
   count,
+  recent,
   cost,
   tokens,
   last,
@@ -1911,6 +1965,14 @@ function SessionGroupHeader({
           whiteSpace: 'nowrap',
         }}
       >
+        {!open && recent > 0 && (
+          <Badge
+            tone="info"
+            title={`${recent} ${recent === 1 ? 'session has' : 'sessions have'} a model call in the last 2 minutes`}
+          >
+            {recent} recent
+          </Badge>
+        )}
         <span style={{ color: 'var(--fg2)' }}>
           {count} {count === 1 ? 'session' : 'sessions'}
         </span>
@@ -2393,6 +2455,11 @@ interface CollapsedGroups {
 
 interface ConversationsViewBaseProps {
   conversations: ConversationSummary[];
+  /**
+   * Parent-range rows for the activity chart while a bucket narrows
+   * `conversations`. Undefined means the chart draws `conversations`.
+   */
+  chartConversations?: ConversationSummary[];
   workspaceFacetConversations: ConversationSummary[];
   /** Conversations the daemon holds before the list's range bounds; null from an older daemon. */
   storeCount: number | null;
@@ -2408,6 +2475,9 @@ interface ConversationsViewBaseProps {
   unsupported?: boolean;
   tokenPoints: TokenUsagePoint[] | null;
   tokenIntervalMs: number;
+  /** When the request behind tokenPoints was built; the chart grid is anchored to it. */
+  tokenRequestedAt?: number | null;
+  tokenStatus?: TokenChartStatus;
   loading: boolean;
   error: string | null;
   query: string;
@@ -2437,18 +2507,30 @@ interface ConversationsViewBaseProps {
   onOpen: (c: OpenTarget) => void;
   onRefresh: () => void;
   refreshing: boolean;
+  /** True when the receiver honoured ?paged=1 for the rows shown. */
+  listPaged?: boolean;
+  /** True while the receiver reported a next_cursor for the rows shown. */
+  hasMoreSessions?: boolean;
+  onLoadMoreSessions?: () => void;
+  loadingMoreSessions?: boolean;
+  loadMoreSessionsError?: string | null;
+  /** True when live updates arrived while older rows were loaded and the list was held. */
+  listUpdatesPending?: boolean;
   onOpenSettings: (tab: string) => void;
   /** The import state the banner renders, as useHistoryImport reports it. */
   history?: React.ComponentProps<typeof HistoryImportBanner>['history'] | null;
 }
 
 export type ConversationsViewProps = ConversationsViewBaseProps &
-  (
-    | { executionSessionFilters: ExecutionSessionFilters; onClearExecutionFilter: () => void }
-    | { executionSessionFilters?: null; onClearExecutionFilter?: never }
-  );
+  ({ drilldown: SessionDrilldown; onClearDrilldown: () => void } | { drilldown?: null; onClearDrilldown?: never });
 
-function executionRangeLabel(filter: ExecutionSessionFilters) {
+const DRILLDOWN_LABELS: Record<SessionDrilldown['kind'], string> = {
+  tool: 'Tool',
+  skill: 'Skill',
+  branch: 'Branch',
+};
+
+function executionRangeLabel(filter: SessionDrilldown) {
   if (filter.since && filter.before) return `${filter.since} to ${filter.before}`;
   if (filter.since) return `From ${filter.since}`;
   if (filter.before) return `Before ${filter.before}`;
@@ -2457,6 +2539,7 @@ function executionRangeLabel(filter: ExecutionSessionFilters) {
 
 export function ConversationsView({
   conversations,
+  chartConversations,
   workspaceFacetConversations,
   storeCount,
   aggregate,
@@ -2466,6 +2549,8 @@ export function ConversationsView({
   unsupported = false,
   tokenPoints,
   tokenIntervalMs,
+  tokenRequestedAt = null,
+  tokenStatus = 'ready',
   loading,
   error,
   query,
@@ -2494,23 +2579,29 @@ export function ConversationsView({
   onOpen,
   onRefresh,
   refreshing,
+  listPaged = false,
+  hasMoreSessions = false,
+  onLoadMoreSessions,
+  loadingMoreSessions = false,
+  loadMoreSessionsError = null,
+  listUpdatesPending = false,
   onOpenSettings,
   history,
-  executionSessionFilters,
-  onClearExecutionFilter,
+  drilldown,
+  onClearDrilldown,
 }: ConversationsViewProps) {
   const now = Date.now();
   const prices = useModelPrices();
   const range = timeRangeOption(timeRange);
-  const rangeLabel = executionSessionFilters ? executionRangeLabel(executionSessionFilters) : range.label;
-  const bucketSel = executionSessionFilters ? null : requestedBucketSel;
+  const rangeLabel = drilldown ? executionRangeLabel(drilldown) : range.label;
+  const bucketSel = drilldown ? null : requestedBucketSel;
   const exactWindow = useMemo(() => {
-    if (!executionSessionFilters?.before) return null;
-    const end = Date.parse(executionSessionFilters.before);
-    const start = executionSessionFilters.since ? Date.parse(executionSessionFilters.since) : undefined;
+    if (!drilldown?.before) return null;
+    const end = Date.parse(drilldown.before);
+    const start = drilldown.since ? Date.parse(drilldown.since) : undefined;
     if (!Number.isFinite(end) || (start != null && (!Number.isFinite(start) || start >= end))) return null;
     return { start, end };
-  }, [executionSessionFilters]);
+  }, [drilldown]);
   const trimmedQuery = query.trim();
   const searchActive = trimmedQuery.length > 0;
   const search = useSearchResults(query);
@@ -2593,6 +2684,14 @@ export function ConversationsView({
       activeWorkspace == null ? rangeFiltered : rangeFiltered.filter((c) => (c.workspace || '') === activeWorkspace),
     [rangeFiltered, activeWorkspace],
   );
+  // A selected bucket narrows the rows on the receiver, while the charts keep
+  // the parent range and highlight the bucket.
+  const chartRows = useMemo(() => {
+    if (!bucketSel || chartConversations == null) return workspaceRows;
+    return activeWorkspace == null
+      ? chartConversations
+      : chartConversations.filter((c) => (c.workspace || '') === activeWorkspace);
+  }, [bucketSel, chartConversations, workspaceRows, activeWorkspace]);
 
   // Keep the selected value when no match contains it so the control shows the
   // requested filter.
@@ -2658,7 +2757,7 @@ export function ConversationsView({
       } else if (e.key === 'Enter' && searchSelectedIndex >= 0) {
         e.preventDefault();
         const hit = searchHits[searchSelectedIndex];
-        if (hit) onOpen({ id: hit.id, title: hit.title });
+        if (hit) onOpen(hit);
       }
     },
     [clearSearch, searchActive, searchHits, searchSelectedIndex, setSearchSelectedIndex, onOpen],
@@ -2723,11 +2822,12 @@ export function ConversationsView({
       </span>
     );
 
-  // Token chart has its own model filter and is driven only by the
-  // time range, not the text query (token points carry model, not the
-  // searchable conversation fields). The selection lives in App so it
-  // survives navigating into a conversation and back; a model that
-  // disappears from the store falls back to "all" by derivation.
+  // Token chart has its own model filter and follows the toolbar scope,
+  // not the text query (token points carry model, not the searchable
+  // conversation fields). The selection lives in App so it survives
+  // navigating into a conversation and back; App resets it when the
+  // scope changes, and a model missing from the points falls back to
+  // "all" by derivation.
   const points = tokenPoints || [];
   const tokenUsagePoints = useMemo(
     () => points.filter((point) => TOKEN_SERIES.some((series) => point[series.key] > 0)),
@@ -2764,10 +2864,14 @@ export function ConversationsView({
   // the "All" range needs the reported width as a floor: there the server
   // derives it from the whole store while the bars follow the visible
   // window, which a model facet can narrow.
-  const serverIntervalMs = executionSessionFilters || range.ms == null ? tokenIntervalMs : 0;
+  const serverIntervalMs = drilldown || range.ms == null ? tokenIntervalMs : 0;
+  // The server counted [since, before) as of the request, so the grid ends
+  // there too. Rendering against the current clock would shift a rolling
+  // window past a bucket boundary and drop the first bar.
+  const chartNow = tokenRequestedAt ?? now;
   const chartWindow = useMemo(() => {
-    const times = workspaceRows.map(conversationTime).concat(tokenFiltered.map(tokenPointTime));
-    if (!executionSessionFilters || !exactWindow) return chartGrid(times, timeRange, now, serverIntervalMs);
+    const times = chartRows.map(conversationTime).concat(tokenFiltered.map(tokenPointTime));
+    if (!drilldown || !exactWindow) return chartGrid(times, timeRange, chartNow, serverIntervalMs);
     let start = exactWindow.start;
     if (start == null) {
       for (const value of times) {
@@ -2784,29 +2888,28 @@ export function ConversationsView({
       bucketMs,
       count: Math.round((gridEnd - gridStart) / bucketMs),
     };
-  }, [workspaceRows, tokenFiltered, timeRange, now, serverIntervalMs, executionSessionFilters, exactWindow]);
+  }, [chartRows, tokenFiltered, timeRange, chartNow, serverIntervalMs, drilldown, exactWindow]);
   const activity = useMemo(
     () =>
-      executionSessionFilters
+      drilldown
         ? { buckets: [], bucketLabel: '' }
-        : bucketActivity(workspaceRows, timeRange, now, {
+        : bucketActivity(chartRows, timeRange, chartNow, {
             window: chartWindow,
             count: chartWindow.count,
           }),
-    [workspaceRows, timeRange, now, chartWindow, executionSessionFilters],
+    [chartRows, timeRange, chartNow, chartWindow, drilldown],
   );
   const tokenUsage = useMemo(
     () =>
-      bucketTokenUsage(tokenFiltered, timeRange, now, {
+      bucketTokenUsage(tokenFiltered, timeRange, chartNow, {
         window: chartWindow,
         count: chartWindow.count,
       }),
-    [tokenFiltered, timeRange, now, chartWindow],
+    [tokenFiltered, timeRange, chartNow, chartWindow],
   );
-  const effectiveChartMetric = executionSessionFilters ? 'tokens' : chartMetric;
-  // Bucket drill-down from a chart bar click: the list narrows to
-  // conversations active inside the picked bucket, while the charts
-  // keep the full window and just highlight the selection.
+  const effectiveChartMetric = drilldown ? 'tokens' : chartMetric;
+  // Bucket drill-down from a chart bar click: the list request narrows to
+  // conversations with a generation inside the picked bucket.
   const onBucketClick = useCallback(
     (b: TimeSpan) => {
       setBucketSel((sel) =>
@@ -2815,17 +2918,6 @@ export function ConversationsView({
     },
     [setBucketSel],
   );
-  const listFiltered = useMemo(() => {
-    if (!bucketSel) return workspaceRows;
-    return workspaceRows.filter((c) => {
-      const endT = conversationTime(c);
-      if (endT == null) return false;
-      const startT = new Date(c.started_at).getTime();
-      const s = Number.isFinite(startT) ? startT : endT;
-      return s < bucketSel.end && endT >= bucketSel.start;
-    });
-  }, [workspaceRows, bucketSel]);
-
   const handleSort = useCallback(
     (key: string) => {
       setListSort((s) => (s.key === key ? { key, dir: s.dir === 'desc' ? 'asc' : 'desc' } : { key, dir: 'desc' }));
@@ -2844,8 +2936,8 @@ export function ConversationsView({
       const t = conversationTime(c);
       return t == null ? 0 : t;
     };
-    return [...listFiltered].sort((a, b) => (val(a) - val(b)) * dir);
-  }, [listFiltered, listSort, prices]);
+    return [...workspaceRows].sort((a, b) => (val(a) - val(b)) * dir);
+  }, [workspaceRows, listSort, prices]);
 
   const grouped = useMemo<SessionGroup[]>(() => {
     if (groupBy === 'none') return [];
@@ -2902,6 +2994,25 @@ export function ConversationsView({
     }
     return priced ? cost : null;
   }, [grouped]);
+  // Badges expire on the render clock. One timer re-renders at the next
+  // deadline, and a tab coming back into view re-renders at once because
+  // browsers delay timers in hidden tabs.
+  const [clockTick, setClockTick] = useState(0);
+  const nextRecentDeadline = nextRecentActivityDeadline(sorted, now);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each tick re-arms the timer in case it fired early
+  useEffect(() => {
+    if (nextRecentDeadline == null) return;
+    const timer = setTimeout(() => setClockTick((tick) => tick + 1), Math.max(0, nextRecentDeadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [nextRecentDeadline, clockTick]);
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') setClockTick((tick) => tick + 1);
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   const collapsed = useMemo<CollapsedGroups>(() => {
     if (groupBy === 'none' || (groupBy === 'workspace' && activeWorkspace != null)) return { groups: 0, sessions: 0 };
     let groups = 0;
@@ -2949,9 +3060,35 @@ export function ConversationsView({
   }, [aggregate, matchedConversations, activeWorkspace, prices]);
   // The list request returns at most one page of rows, newest first, while the
   // totals cover every match. More matches than rows means the table below is
-  // a sample of what the tiles count.
-  const listUnavailable = !!error || unsupported || (executionSessionFilters?.kind === 'skill' && !!metricsError);
-  const sampledRows = !listUnavailable && matchedConversations != null && matchedConversations > conversations.length;
+  // a sample of what the tiles count. A paging receiver discloses this in the
+  // footer instead.
+  const confirmedDrilldown = drilldown?.kind === 'skill' || drilldown?.kind === 'branch';
+  const listUnavailable = !!error || unsupported || (confirmedDrilldown && !!metricsError);
+  const sampledRows =
+    !listUnavailable &&
+    !listPaged &&
+    !bucketSel &&
+    matchedConversations != null &&
+    matchedConversations > conversations.length;
+  const loadedCount = workspaceRows.length;
+  // A bucket's rows are not the set the parent-range totals count.
+  const matchedForRows =
+    !listUnavailable && !bucketSel && matchedConversations != null && matchedConversations >= loadedCount
+      ? matchedConversations
+      : null;
+  const loadedLabel =
+    matchedForRows == null
+      ? `${loadedCount} ${loadedCount === 1 ? 'session' : 'sessions'} loaded`
+      : `${loadedCount} of ${matchedForRows} ${matchedForRows === 1 ? 'session' : 'sessions'} loaded`;
+  const rowsPartial = !listUnavailable && (hasMoreSessions || sampledRows);
+  // Under a bucket the chart draws the parent range's loaded rows, which the
+  // parent totals can outnumber.
+  const chartPartial = bucketSel
+    ? !listUnavailable && matchedConversations != null && matchedConversations > chartRows.length
+    : rowsPartial;
+  const chartCoverage = chartPartial
+    ? `${chartRows.length} loaded ${chartRows.length === 1 ? 'session' : 'sessions'}`
+    : null;
   // The list request is range-scoped, so an empty page does not mean an empty
   // store. storeCount counts the store before any bound. Null (no response for
   // this scope yet, or an older daemon) falls back to reading a settled page.
@@ -2960,7 +3097,8 @@ export function ConversationsView({
   const emptyStore =
     !searchActive &&
     !listUnavailable &&
-    !executionSessionFilters &&
+    !drilldown &&
+    !bucketSel &&
     activeWorkspace == null &&
     !facetActive &&
     conversations.length === 0 &&
@@ -3021,8 +3159,8 @@ export function ConversationsView({
         query={query}
         onQueryChange={setQuery}
         inputRef={searchInputRef}
-        timeRange={searchActive || executionSessionFilters ? null : timeRange}
-        onTimeRangeChange={searchActive || executionSessionFilters ? null : setTimeRange}
+        timeRange={searchActive || drilldown ? null : timeRange}
+        onTimeRangeChange={searchActive || drilldown ? null : setTimeRange}
         workspaces={searchActive ? [] : workspaces}
         workspace={searchActive ? undefined : activeWorkspace}
         onWorkspaceChange={searchActive ? undefined : setWorkspace}
@@ -3048,34 +3186,52 @@ export function ConversationsView({
         onInputKeyDown={onSearchInputKey}
         rightAdornment={searchRightAdornment}
       />
-      {executionSessionFilters && !searchActive && (
+      {drilldown && !searchActive && (
         <div className="session-entity-filter" role="status">
           <span>
-            {executionSessionFilters.kind === 'skill' ? 'Skill' : 'Tool'}{' '}
-            <code>{executionSessionFilters.name || '(blank)'}</code>
-            {executionSessionFilters.workspace != null && (
+            {DRILLDOWN_LABELS[drilldown.kind]}{' '}
+            <code>{drilldown.name || (drilldown.kind === 'branch' ? '(unknown)' : '(blank)')}</code>
+            {drilldown.kind === 'branch' && drilldown.repo && (
               <Fragment>
-                {' · '}workspace <code>{executionSessionFilters.workspace || '(unknown)'}</code>
+                {' · '}repo <code>{drilldown.repo}</code>
               </Fragment>
             )}
-            {executionSessionFilters.since && (
+            {drilldown.workspace != null && (
               <Fragment>
-                {' · '}from <code>{executionSessionFilters.since}</code>
+                {' · '}workspace <code>{drilldown.workspace || '(unknown)'}</code>
               </Fragment>
             )}
-            {executionSessionFilters.before && (
+            {drilldown.kind === 'branch' && drilldown.agent && (
               <Fragment>
-                {' · '}before <code>{executionSessionFilters.before}</code>
+                {' · '}agent <code>{drilldown.agent}</code>
+              </Fragment>
+            )}
+            {drilldown.since && (
+              <Fragment>
+                {' · '}from <code>{drilldown.since}</code>
+              </Fragment>
+            )}
+            {drilldown.before && (
+              <Fragment>
+                {' · '}before <code>{drilldown.before}</code>
               </Fragment>
             )}
           </span>
-          <span>
-            Summary tiles show in-period generation usage for matched sessions. List summaries show each session's
-            lifetime cost, tokens, and duration. The token chart shows all generation usage in the exact time range and
-            workspace, not usage attributed to the selected {executionSessionFilters.kind}.
-          </span>
-          <button type="button" onClick={onClearExecutionFilter}>
-            Clear {executionSessionFilters.kind} filter
+          {drilldown.kind === 'branch' ? (
+            <span>
+              Summary tiles and the token chart show in-period generation usage for sessions on this branch. List
+              summaries show each session's lifetime cost, tokens, and duration.
+            </span>
+          ) : (
+            <span>
+              Summary tiles show in-period generation usage for matched sessions. List summaries show each session's
+              lifetime cost, tokens, and duration. The token chart shows generation usage in the exact time range and
+              workspace for sessions matching the toolbar filters, not usage attributed to the selected {drilldown.kind}
+              .
+            </span>
+          )}
+          <button type="button" onClick={onClearDrilldown}>
+            Clear {drilldown.kind} filter
           </button>
         </div>
       )}
@@ -3096,7 +3252,7 @@ export function ConversationsView({
         <Fragment>
           {unsupported && (
             <div style={{ marginBottom: 16 }}>
-              <Notice kind="info" title="Skill filtering unavailable">
+              <Notice kind="info" title={`${DRILLDOWN_LABELS[drilldown?.kind ?? 'skill']} filtering unavailable`}>
                 A newer daemon is required.
               </Notice>
             </div>
@@ -3124,6 +3280,7 @@ export function ConversationsView({
               bucketLabel={activity.bucketLabel}
               selection={bucketSel}
               onBucketClick={onBucketClick}
+              coverage={chartCoverage}
               switcher={<ChartSwitch value={chartMetric} onChange={setChartMetric} />}
             />
           ) : (
@@ -3136,11 +3293,20 @@ export function ConversationsView({
               onModelChange={setTokenModel}
               hidden={hiddenSeries}
               onToggleSeries={toggleSeries}
-              selection={executionSessionFilters ? null : bucketSel}
-              onBucketClick={executionSessionFilters ? undefined : onBucketClick}
+              selection={drilldown ? null : bucketSel}
+              onBucketClick={drilldown ? undefined : onBucketClick}
+              status={tokenStatus}
               switcher={
-                executionSessionFilters ? (
-                  <span style={{ color: 'var(--fg2)', fontSize: 12 }}>Tokens in exact range</span>
+                drilldown ? (
+                  <span style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ color: 'var(--fg2)', fontSize: 12 }}>Tokens in exact range</span>
+                    {drilldown.kind !== 'branch' && (
+                      <span style={{ color: 'var(--fg3)', fontSize: 11 }}>
+                        Sessions in this range and workspace that match the toolbar filters, not only sessions matching
+                        the {drilldown.kind}
+                      </span>
+                    )}
+                  </span>
                 ) : (
                   <ChartSwitch value={chartMetric} onChange={setChartMetric} />
                 )
@@ -3183,12 +3349,50 @@ export function ConversationsView({
             </div>
           )}
 
+          {listUpdatesPending && (
+            <div style={{ marginTop: 18 }}>
+              <Notice kind="info" title="New session activity">
+                The list is held while older sessions are loaded.{' '}
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  disabled={refreshing}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    cursor: refreshing ? 'wait' : 'pointer',
+                    color: 'var(--fg-link)',
+                    font: 'inherit',
+                  }}
+                >
+                  Show newest sessions
+                </button>
+              </Notice>
+            </div>
+          )}
+
           <SurfaceCard
             style={{
               marginTop: 18,
               overflow: 'hidden',
             }}
           >
+            {rowsPartial && (
+              <div
+                data-testid="loaded-rows-scope"
+                style={{
+                  padding: '8px 16px',
+                  borderBottom: '1px solid var(--border-weak)',
+                  fontSize: 11,
+                  color: 'var(--fg3)',
+                  fontFamily: 'var(--fontFamilyMonospace)',
+                }}
+              >
+                {groupBy === 'none' ? 'Sorting covers' : 'Sorting and group totals cover'} the {loadedCount} loaded{' '}
+                {loadedCount === 1 ? 'session' : 'sessions'}, not older matches.
+              </div>
+            )}
             <div
               style={{
                 display: 'grid',
@@ -3259,7 +3463,8 @@ export function ConversationsView({
             )}
             {!listUnavailable &&
               !loading &&
-              !executionSessionFilters &&
+              !drilldown &&
+              !bucketSel &&
               activeWorkspace == null &&
               !facetActive &&
               rangeFiltered.length === 0 &&
@@ -3276,7 +3481,8 @@ export function ConversationsView({
               )}
             {!listUnavailable &&
               !loading &&
-              !executionSessionFilters &&
+              !drilldown &&
+              !bucketSel &&
               !facetActive &&
               selectedWorkspaceRangeAggregate?.count === 0 && (
                 <div
@@ -3289,7 +3495,7 @@ export function ConversationsView({
                   No sessions in this range.
                 </div>
               )}
-            {!listUnavailable && !loading && executionSessionFilters && conversations.length === 0 && (
+            {!listUnavailable && !loading && drilldown && conversations.length === 0 && (
               <div
                 style={{
                   padding: '16px 18px',
@@ -3297,12 +3503,20 @@ export function ConversationsView({
                   fontSize: 12,
                 }}
               >
-                No sessions match this exact {executionSessionFilters.kind}, workspace, time range, and active session
-                filters.
+                No sessions match this exact {drilldown.kind}, workspace, time range, and active session filters.
+                {drilldown.kind === 'branch' && (
+                  <Fragment>
+                    {' '}
+                    <button type="button" onClick={onClearDrilldown}>
+                      Show all branches
+                    </button>
+                  </Fragment>
+                )}
               </div>
             )}
             {!listUnavailable &&
-              !executionSessionFilters &&
+              !drilldown &&
+              !bucketSel &&
               workspaceRows.length === 0 &&
               (rangeFiltered.length > 0 || facetActive) &&
               (activeWorkspace == null || facetActive || (selectedWorkspaceRangeAggregate?.count ?? 0) > 0) && (
@@ -3316,7 +3530,7 @@ export function ConversationsView({
                   No sessions match the current filters.
                 </div>
               )}
-            {!listUnavailable && bucketSel && listFiltered.length === 0 && workspaceRows.length > 0 && (
+            {!listUnavailable && !loading && bucketSel && workspaceRows.length === 0 && (
               <div
                 style={{
                   padding: '16px 18px',
@@ -3343,6 +3557,7 @@ export function ConversationsView({
                           open={open}
                           onToggle={() => toggleGroup(group.key, open)}
                           count={group.count}
+                          recent={group.rows.filter((c) => isRecentlyActive(c, now)).length}
                           cost={group.cost}
                           tokens={group.tokens}
                           last={group.last}
@@ -3376,7 +3591,7 @@ export function ConversationsView({
                 fontFamily: 'var(--fontFamilyMonospace)',
               }}
             >
-              {sorted.length} of {workspaceRows.length} {workspaceRows.length === 1 ? 'session' : 'sessions'}
+              <span>{loadedLabel}</span>
               {collapsed.groups > 0 && (
                 <Fragment>
                   {' · '}
@@ -3393,7 +3608,34 @@ export function ConversationsView({
               {activeFilterCount > 0
                 ? ` · ${activeFilterCount} ${activeFilterCount === 1 ? 'filter' : 'filters'} active`
                 : ''}
+              {hasMoreSessions && onLoadMoreSessions && (
+                <Fragment>
+                  {' · '}
+                  <button
+                    type="button"
+                    onClick={onLoadMoreSessions}
+                    disabled={loadingMoreSessions}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      padding: 0,
+                      cursor: loadingMoreSessions ? 'default' : 'pointer',
+                      color: 'var(--fg-link)',
+                      font: 'inherit',
+                    }}
+                  >
+                    {loadingMoreSessions ? 'Loading older sessions…' : 'Load older sessions'}
+                  </button>
+                </Fragment>
+              )}
             </div>
+            {loadMoreSessionsError && (
+              <div style={{ padding: '0 16px 12px' }}>
+                <Notice kind="error" title="Failed to load older sessions">
+                  {loadMoreSessionsError}
+                </Notice>
+              </div>
+            )}
           </SurfaceCard>
         </Fragment>
       )}

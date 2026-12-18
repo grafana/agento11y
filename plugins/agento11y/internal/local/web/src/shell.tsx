@@ -217,7 +217,7 @@ function Wordmark() {
   );
 }
 
-export type BadgeTone = 'error' | 'warning' | 'neutral';
+export type BadgeTone = 'error' | 'warning' | 'info' | 'neutral' | 'purple';
 
 interface BadgeProps {
   tone: BadgeTone;
@@ -229,7 +229,12 @@ interface BadgeProps {
 const BADGE_TONES: Record<BadgeTone, { color: string; background: string }> = {
   error: { color: 'var(--error-text)', background: 'var(--error-transparent)' },
   warning: { color: 'var(--warning-text)', background: 'var(--warning-transparent)' },
+  info: { color: 'var(--info-text)', background: 'var(--info-transparent)' },
   neutral: { color: 'var(--fg2)', background: 'transparent' },
+  purple: {
+    color: 'color-mix(in srgb, var(--viz-purple) 70%, var(--fg-max))',
+    background: 'color-mix(in srgb, var(--viz-purple) 14%, transparent)',
+  },
 };
 
 /** A small status label, such as a guard outcome. It uses only existing colour tokens. */

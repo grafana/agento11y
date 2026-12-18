@@ -78,6 +78,22 @@ type Options struct {
 	// parse the output, because the checkouts have moved on. nil adds no tag,
 	// which is what a session without the repo and branch opt-in gets.
 	PushedRefs func(cwd, command, output string) []gitbranch.Ref
+	// TrailingCompactions also maps the compactions after the last line
+	// passed in. Live capture holds them back until a turn follows, because
+	// the offset only moves past complete turns; SessionEnd and the history
+	// importer have no later read and set it.
+	TrailingCompactions bool
+	// Subagent says the lines are a subagent's own transcript. Compaction
+	// parents then follow that transcript's turns rather than the main
+	// thread's, and the /clear mark stays off: it belongs on the session's
+	// own first turn.
+	Subagent bool
+	// CompactionsBefore is the end of the read this call covers. A
+	// compaction before it goes out even when it lies past the last line
+	// passed in, because callers drop lines (covered sidechains, uncovered
+	// tool lines) from that read and still move the offset to its end. Zero
+	// means the end of the last line.
+	CompactionsBefore int64
 }
 
 // bashCall is a Bash tool call whose result Process has not seen yet.
@@ -443,7 +459,7 @@ func groupAnswered(group []transcript.Line, answered map[string]bool) bool {
 func toolResultIDs(lines []transcript.Line) map[string]bool {
 	ids := map[string]bool{}
 	for _, line := range lines {
-		if line.Type != "user" {
+		if line.Type != "user" || line.IsCompactSummary {
 			continue
 		}
 		var msg transcript.UserMessage
@@ -503,10 +519,48 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		// bashCalls indexes Bash calls that may push, so their results can tag
 		// the generation that made them.
 		bashCalls = map[string]bashCall{}
+		// compactions are placed between the turns by file offset. lastMain
+		// and lastModel follow the main thread, so a compaction names the
+		// turn it summarised after and the first turn after it names the
+		// compaction, also when an earlier run exported the compaction.
+		compactions   = newCompactionQueue(opts.Titles.Compactions, st)
+		lastMain      = st.LastGenerationID
+		lastModel     = st.LastModel
+		lastAgent     = st.LastAgentName
+		pendingParent = pendingCompactionParent(st)
 	)
 	noteTitles(st, opts.Titles)
 
+	emitCompactions := func(cs []transcript.Compaction) {
+		for _, c := range cs {
+			model := lastModel
+			if model == "" {
+				model = st.Model
+			}
+			parent := lastMain
+			if parent == compactionGenerationID(c.Boundary) {
+				// The state can still name this compaction as the last
+				// generation after its id left the capped exported list; it
+				// is never its own parent.
+				parent = ""
+			}
+			gen := compactionGeneration(c, opts, r, parent, model)
+			// A subagent's boundary line names no subagent type, so it takes
+			// the name of the subagent's turns rather than whatever the
+			// spawn call said.
+			if opts.Subagent && lastAgent != "" {
+				gen.AgentName = lastAgent
+			}
+			gens = append(gens, gen)
+			st.Compaction.End = c.Boundary.EndOffset
+			st.ExportedCompactions = rememberCompaction(st.ExportedCompactions, gen.ID)
+			lastMain = gen.ID
+			pendingParent = gen.ID
+		}
+	}
+
 	for _, line := range lines {
+		emitCompactions(compactions.before(line.StartOffset))
 		switch line.Type {
 		case "user":
 			results := processUserLine(line, &uctx, st, r, opts, toolResultAt)
@@ -536,6 +590,15 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 						}
 					}
 				}
+				if opts.Subagent || !line.IsSidechain {
+					if pendingParent != "" && len(gen.ParentGenerationIDs) == 0 {
+						gen.ParentGenerationIDs = []string{pendingParent}
+					}
+					pendingParent = ""
+					lastMain = gen.ID
+					lastModel = gen.Model.Name
+					lastAgent = gen.AgentName
+				}
 				if opts.GenerationSources != nil {
 					opts.GenerationSources[len(gens)] = line
 				}
@@ -551,6 +614,21 @@ func Process(lines []transcript.Line, st *state.Session, opts Options, r *redact
 		if at := timeutil.ParseTimestamp(line.Timestamp, time.Time{}); !at.IsZero() {
 			prevAt[line.IsSidechain] = at
 		}
+	}
+
+	if opts.TrailingCompactions {
+		emitCompactions(compactions.rest())
+	} else if opts.CompactionsBefore > 0 {
+		emitCompactions(compactions.before(opts.CompactionsBefore))
+	} else if len(lines) > 0 {
+		emitCompactions(compactions.before(lines[len(lines)-1].EndOffset))
+	}
+	st.LastGenerationID = lastMain
+	st.LastModel = lastModel
+	st.LastAgentName = lastAgent
+	st.Compaction.Pending = pendingParent != ""
+	if len(gens) > 0 && !opts.Subagent {
+		noteStartSource(&gens[0], st)
 	}
 
 	title := opts.SessionID
@@ -841,6 +919,13 @@ func subagentGenID(sessionID, toolCallID string) string {
 // give the execute_tool span a real end time. It returns the line's own tool
 // results.
 func processUserLine(line transcript.Line, uctx *userContext, st *state.Session, r *redact.Redactor, opts Options, toolResultAt map[string]time.Time) []agento11y.Message {
+	// The compact summary is Claude Code's own text, exported as the
+	// compaction's output. As a prompt it would replace what the user typed
+	// just before an auto-compaction and count as a prompt they never sent.
+	if line.IsCompactSummary {
+		return nil
+	}
+
 	var msg transcript.UserMessage
 	if err := json.Unmarshal(line.Message, &msg); err != nil {
 		opts.logf("unmarshal user message: %v", err)
@@ -1089,7 +1174,7 @@ func buildOutput(blocks []transcript.ContentBlock, r *redact.Redactor) []agento1
 			})
 
 		case "tool_use":
-			inputJSON := ToolInputJSON(block.Input, r)
+			inputJSON := ToolInputJSON(block, r)
 			parts = append(parts, agento11y.Part{
 				Kind: agento11y.PartKindToolCall,
 				ToolCall: &agento11y.ToolCall{
@@ -1113,8 +1198,8 @@ func buildOutput(blocks []transcript.ContentBlock, r *redact.Redactor) []agento1
 
 // ToolInputJSON shares generation redaction and size limits with delayed tool spans.
 // Truncation changes JSON objects and arrays into JSON strings.
-func ToolInputJSON(raw json.RawMessage, r *redact.Redactor) json.RawMessage {
-	return truncateJSON(raw, maxToolInputLen, r)
+func ToolInputJSON(block transcript.ContentBlock, r *redact.Redactor) json.RawMessage {
+	return truncateJSON(block, maxToolInputLen, r)
 }
 
 // ToolResultContent shares generation redaction and size limits with delayed tool spans.
@@ -1134,7 +1219,8 @@ func ToolResultContent(block transcript.UserContentBlock, r *redact.Redactor) st
 // to be tier 1 only, on the grounds that tier 2 would mangle the JSON; it does
 // not, because the tier 2 key/value patterns keep the key and the quotes and
 // rewrite only the value.
-func truncateJSON(raw json.RawMessage, maxLen int, r *redact.Redactor) json.RawMessage {
+func truncateJSON(block transcript.ContentBlock, maxLen int, r *redact.Redactor) json.RawMessage {
+	raw := block.Input
 	if len(raw) == 0 {
 		return raw
 	}
@@ -1142,7 +1228,35 @@ func truncateJSON(raw json.RawMessage, maxLen int, r *redact.Redactor) json.RawM
 	if r != nil {
 		raw = r.ToolPayloadJSON(raw)
 	}
+	if len(raw) > maxLen && (block.Name == "Agent" || block.Name == "Task") {
+		raw = backgroundFlagFirst(raw)
+	}
 	return mapperutil.BoundJSON(raw, maxLen)
+}
+
+// A long prompt can push run_in_background past the cut. The viewer needs
+// the flag to distinguish a parent waiting for a child from two agents working.
+func backgroundFlagFirst(raw json.RawMessage) json.RawMessage {
+	var args map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &args); err != nil || len(args) < 2 {
+		return raw
+	}
+	flag := string(args["run_in_background"])
+	if flag != "true" && flag != "false" {
+		return raw
+	}
+	delete(args, "run_in_background")
+	rest, err := json.Marshal(args)
+	if err != nil {
+		return raw
+	}
+	return append([]byte(`{"run_in_background":`+flag+`,`), rest[1:]...)
+}
+
+// GenerationID is the ID the mapper gives the generation of an assistant line,
+// so a caller can reserve the IDs of turns it has not mapped yet.
+func GenerationID(line transcript.Line) string {
+	return generationID(line)
 }
 
 // generationID produces a deterministic UUID v5 from transcript data.

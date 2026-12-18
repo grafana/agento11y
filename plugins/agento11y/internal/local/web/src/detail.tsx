@@ -1,12 +1,35 @@
 import { Markdown } from 'markdown-to-jsx';
-import type { CSSProperties, MutableRefObject, ReactNode, TableHTMLAttributes } from 'react';
+import type { CSSProperties, MutableRefObject, ReactNode, RefObject, TableHTMLAttributes } from 'react';
 import { createContext, Fragment, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { durationBetweenSeconds, formatDuration, formatTime, formatTokens, NO_VALUE } from './formatters';
+import { CopyMessage, downloadFile, ExportAction } from './export-action';
+import {
+  durationBetweenSeconds,
+  ESTIMATED_COST_TOOLTIP,
+  formatCost,
+  formatCostEstimate,
+  formatDuration,
+  formatTime,
+  formatTokens,
+  modelTokenRates,
+  NO_VALUE,
+  sumTokenBuckets,
+  TOKEN_SERIES,
+  tokenBucketCosts,
+  useModelPrices,
+} from './formatters';
 import { Notice } from './notices';
 import { resumeCommand, resumeUnavailableMessage } from './resume';
 import { ResumeAction } from './resume-action';
-import { generationIDFromHash, isPlainLeftClick } from './routing';
+import {
+  type ConversationView,
+  conversationTargetFromHash,
+  conversationViewFromLocation,
+  conversationViewPath,
+  isPlainLeftClick,
+} from './routing';
 import { agentColor, agentHosts, agentShort, Badge, HEADER_H, Icon, isSubagent, ModelPill } from './shell';
+import { buildSubagentProfile } from './subagent-profile';
+import { SessionViewSwitch, SubagentProfiler } from './subagents';
 import type {
   ConversationDetail,
   ConversationSummary,
@@ -14,6 +37,8 @@ import type {
   GuardEvent,
   GuardEventsResponse,
   Message,
+  MessageRole,
+  ModelPrices,
   Part,
   PartKind,
   TokenBuckets,
@@ -98,13 +123,13 @@ function resolveResult(
   return result;
 }
 
-export function resultBody(result: ToolResult | null | undefined): string {
+export function resultBody(result: ToolResult | null | undefined, indent = 2): string {
   if (!result) return '';
   if (result.content) return result.content;
   if (result.content_json == null) return '';
   if (typeof result.content_json === 'string') return result.content_json;
   try {
-    return JSON.stringify(result.content_json, null, 2);
+    return JSON.stringify(result.content_json, null, indent);
   } catch (_) {
     return String(result.content_json);
   }
@@ -144,6 +169,18 @@ function scanPreambleBlocks(source: string): PreambleScan {
 interface PreambleSplit {
   preamble: string;
   prompt: string;
+}
+
+/**
+ * The prompt a transcript export keeps: the text after any harness preamble,
+ * or nothing when the input is only preamble. The display rule differs: it
+ * shows a preamble-only input rather than an empty prompt.
+ */
+export function promptWithoutPreamble(text: string | null | undefined): string {
+  const source = String(text || '');
+  const scan = scanPreambleBlocks(source);
+  if (scan.tags.length === 0) return source;
+  return source.slice(scan.end).replace(/^\s+/, '');
 }
 
 export function splitPreamble(text: string | null | undefined): PreambleSplit {
@@ -316,7 +353,7 @@ export function toolCallArgPreview(input: ToolCallInput): string {
   }
 }
 
-function firstUserText(step: Generation): string {
+export function firstUserText(step: Generation): string {
   for (const message of step.input || []) {
     if (message.role !== 'user') continue;
     for (const part of message.parts || []) {
@@ -376,12 +413,137 @@ const tsMs = (value: string | null | undefined): number => {
   return Number.isFinite(time) ? time : 0;
 };
 
+// mapperutil.BoundJSON exports a tool input over 4 KB as this JSON string.
+const TRUNCATED_INPUT = ' [truncated]';
+
+// The end of the JSON string that starts after the opening quote at `from`, or -1.
+function stringEnd(text: string, from: number): number {
+  for (let index = from; index < text.length; index++) {
+    if (text[index] === '\\') index++;
+    else if (text[index] === '"') return index;
+  }
+  return -1;
+}
+
+function decodeJSONString(raw: string): string {
+  try {
+    return JSON.parse(`"${raw.replace(/\\(u[0-9a-fA-F]{0,3})?$/, '')}"`);
+  } catch (_) {
+    return raw;
+  }
+}
+
+// The end of the object or array that opens at `from`, or -1 when the cut falls inside it.
+function nestedEnd(text: string, from: number): number {
+  let depth = 0;
+  for (let index = from; index < text.length; index++) {
+    const char = text[index];
+    if (char === '"') {
+      index = stringEnd(text, index + 1);
+      if (index < 0) return -1;
+    } else if (char === '{' || char === '[') depth++;
+    else if (char === '}' || char === ']') {
+      depth--;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+// Reads the top-level fields of a cut input up to the cut. A string cut short
+// keeps the part before the cut.
+function truncatedArgs(text: string): Record<string, unknown> | null {
+  if (!text.endsWith(TRUNCATED_INPUT) || !text.trimStart().startsWith('{')) return null;
+  const body = text.slice(0, -TRUNCATED_INPUT.length);
+  const out: Record<string, unknown> = {};
+  const keyPattern = /\s*,?\s*"((?:[^"\\]|\\.)*)"\s*:\s*/y;
+  const scalarPattern = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+  let at = body.indexOf('{') + 1;
+  for (;;) {
+    keyPattern.lastIndex = at;
+    const key = keyPattern.exec(body);
+    if (!key) break;
+    at = keyPattern.lastIndex;
+    const name = decodeJSONString(key[1] ?? '');
+    if (body[at] === '"') {
+      const end = stringEnd(body, at + 1);
+      if (!(name in out)) out[name] = decodeJSONString(body.slice(at + 1, end < 0 ? body.length : end));
+      if (end < 0) break;
+      at = end + 1;
+      continue;
+    }
+    if (body[at] === '{' || body[at] === '[') {
+      const end = nestedEnd(body, at);
+      if (end < 0) break;
+      at = end + 1;
+      continue;
+    }
+    scalarPattern.lastIndex = at;
+    const scalar = scalarPattern.exec(body);
+    if (!scalar) break;
+    if (!(name in out)) out[name] = JSON.parse(scalar[0]);
+    at = scalarPattern.lastIndex;
+  }
+  return out;
+}
+
+/** The named arguments of a tool call, decoding a call recorded as a JSON string. */
+export function toolCallArgs(call: ToolCall | null | undefined): Record<string, unknown> | null {
+  let input = call?.input_json;
+  if (typeof input === 'string') {
+    const text = input;
+    try {
+      input = JSON.parse(text);
+    } catch (_) {
+      return truncatedArgs(text);
+    }
+  }
+  return input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : null;
+}
+
+/** The fields of a Claude Code Agent or Task call that start a subagent run. */
+export interface SpawnCall {
+  description: string;
+  prompt: string;
+  /** The exporter cut the input, so the prompt can be the start of the real one. */
+  truncated: boolean;
+}
+
+export function spawnCall(call: ToolCall | null | undefined): SpawnCall | null {
+  const name = (call?.name || '').toLowerCase();
+  if (name !== 'agent' && name !== 'task') return null;
+  const args = toolCallArgs(call);
+  const text = (key: string) => (typeof args?.[key] === 'string' ? (args[key] as string) : '');
+  const input = call?.input_json;
+  const truncated = typeof input === 'string' && input.endsWith(TRUNCATED_INPUT) && !!args;
+  return { description: text('description').trim(), prompt: text('prompt'), truncated };
+}
+
+const normalSpace = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/** Whether a subagent's opening prompt is the one the call handed it. */
+export function spawnedWith(call: SpawnCall | null | undefined, opening: string): boolean {
+  const prompt = normalSpace(call?.prompt ?? '');
+  const text = normalSpace(opening);
+  if (!prompt || !text) return false;
+  return call?.truncated ? text.startsWith(prompt) : text === prompt;
+}
+
+// A subagent that starts another subagent of its own type links the child to
+// the step that made the call, under the same agent name as its own next
+// step. The child opens with the prompt of that call, which the parent's own
+// next step does not.
+function startsSpawnedRun(gen: Generation, parent: Generation): boolean {
+  const opening = firstUserText(gen);
+  return outputCalls(parent).some((call) => spawnedWith(spawnCall(call), opening));
+}
+
 /**
  * One agent run: the generations one agent produced in a row. start, end,
  * totalTokens, hasError and depth are filled in by buildSubagentForest once
  * the run has all of its generations, so they are absent while it collects.
  */
-interface SubagentRunNode {
+export interface SubagentRunNode {
   id: string;
   agent?: string;
   gens: Generation[];
@@ -397,9 +559,12 @@ interface SubagentForest {
   spawnedBy: Map<string, SubagentRunNode[]>;
   topRuns: SubagentRunNode[];
   byId: Map<string, Generation>;
+  isChild: (gen: Generation) => boolean;
 }
 
-function buildSubagentForest(gens: Generation[] | null | undefined): SubagentForest {
+export function buildSubagentForest(gens: Generation[] | null | undefined, childIds?: string[] | null): SubagentForest {
+  const tagged = new Set(childIds);
+  const isChild = (gen: Generation) => isSubagent(gen.agent_name) || tagged.has(gen.generation_id);
   const byId = new Map<string, Generation>((gens || []).map((gen) => [gen.generation_id, gen]));
   const inConvParent = (gen: Generation) => {
     const parentID = (gen.parent_generation_ids || [])[0];
@@ -412,7 +577,8 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
       if (seen.has(current.generation_id)) return current.generation_id;
       seen.add(current.generation_id);
       const parent = inConvParent(current);
-      if (parent && (parent.agent_name || '') === (current.agent_name || '')) {
+      if (parent && isChild(current) && !isChild(parent)) return current.generation_id;
+      if (parent && (parent.agent_name || '') === (current.agent_name || '') && !startsSpawnedRun(current, parent)) {
         current = parent;
         continue;
       }
@@ -420,6 +586,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
     }
   };
   const runs = new Map<string, SubagentRunNode>();
+  const runOf = new Map<string, SubagentRunNode>();
   for (const gen of gens || []) {
     const rootID = runRootId(gen);
     let run = runs.get(rootID);
@@ -432,6 +599,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
       runs.set(rootID, run);
     }
     run.gens.push(gen);
+    runOf.set(gen.generation_id, run);
   }
   const spawnedBy = new Map<string, SubagentRunNode[]>();
   const topRuns: SubagentRunNode[] = [];
@@ -442,7 +610,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
     run.totalTokens = run.gens.reduce((sum, gen) => sum + (gen.total_tokens || 0), 0);
     run.hasError = run.gens.some((gen) => gen.call_error);
     const parent = inConvParent(byId.get(run.id) as Generation);
-    if (parent && (parent.agent_name || '') !== (run.agent || '')) {
+    if (parent && runOf.get(parent.generation_id) !== run) {
       if (!spawnedBy.has(parent.generation_id)) spawnedBy.set(parent.generation_id, []);
       spawnedBy.get(parent.generation_id)?.push(run);
     } else {
@@ -465,7 +633,7 @@ function buildSubagentForest(gens: Generation[] | null | undefined): SubagentFor
   topRuns.forEach((run) => {
     setDepth(run, 0);
   });
-  return { runs, spawnedBy, topRuns, byId };
+  return { runs, spawnedBy, topRuns, byId, isChild };
 }
 
 /** One generation in reading order, with the run it belongs to. */
@@ -552,8 +720,12 @@ function argumentBody(input: ToolCallInput): string {
   }
 }
 
+function toolCallKey(generationID: string, ordinal: number, version?: string) {
+  return `${generationID}:${ordinal}:${version ?? ''}`;
+}
+
 /** One tool call and the result that answered it, as a transcript row. */
-interface ToolCallRow {
+export interface ToolCallRow {
   key: string;
   genId: string;
   id: string;
@@ -576,6 +748,10 @@ interface TranscriptProseBlock {
   kind: 'prose';
   text: string;
   genId: string;
+  /** The output message's role; hosts can record text under another role. */
+  role: MessageRole;
+  /** The output message's position, which groups the parts of one reply. */
+  messageIndex: number;
 }
 
 interface TranscriptReasoningBlock {
@@ -601,7 +777,7 @@ export type TranscriptBlock =
   | TranscriptErrorBlock;
 
 /** One subagent run, flattened into the row the parent transcript shows. */
-interface SubagentRunSummary {
+export interface SubagentRunSummary {
   id: string;
   agent?: string;
   gens: Generation[];
@@ -611,12 +787,11 @@ interface SubagentRunSummary {
   returned: string;
   durationSec: number;
   failedCount: number;
-  childCount: number;
+  subruns: SubagentRunSummary[];
 }
 
 function summarizeSubagentRun(
   run: SubagentRunNode,
-  forest: SubagentForest,
   nextByID: Map<string, Generation | null>,
   consumedResults: Set<ToolResult>,
 ): SubagentRunSummary {
@@ -631,9 +806,8 @@ function summarizeSubagentRun(
       if (block.kind === 'prose' && block.text.trim()) returned = block.text.trim();
     }
   }
-  const children = run.gens.flatMap((gen) => forest.spawnedBy.get(gen.generation_id) || []);
   return {
-    id: run.id,
+    id: `run-${run.id}`,
     agent: run.agent,
     gens: run.gens,
     calls,
@@ -642,7 +816,7 @@ function summarizeSubagentRun(
     returned,
     durationSec: Math.max(0, ((run.end ?? 0) - (run.start ?? 0)) / 1000),
     failedCount: calls.filter((call) => call.failed).length + errors.length,
-    childCount: children.length,
+    subruns: [],
   };
 }
 
@@ -679,14 +853,14 @@ function generationTranscriptBlocks(
     return work;
   };
 
-  for (const message of gen.output || []) {
+  for (const [messageIndex, message] of (gen.output || []).entries()) {
     for (const part of message.parts || []) {
       const kind = partKind(part);
       if (kind === 'tool_call' && part.tool_call) {
         const call = part.tool_call;
         const result = resolveResult(gen, next, call, consumedResults);
         const row: ToolCallRow = {
-          key: `${gen.generation_id}:${callIndex++}`,
+          key: toolCallKey(gen.generation_id, callIndex++, gen.record_version),
           genId: gen.generation_id,
           id: call.id || '',
           name: call.name || 'tool',
@@ -704,6 +878,8 @@ function generationTranscriptBlocks(
           kind: 'prose',
           text: part.text ?? '',
           genId: gen.generation_id,
+          role: message.role,
+          messageIndex,
         });
       } else if (kind === 'thinking' && (part.thinking || '').trim()) {
         sawReasoning = true;
@@ -769,7 +945,7 @@ function appendTranscriptBlocks(target: TranscriptBlock[], incoming: TranscriptB
  * generation and block that answered it. The measurements are added by
  * finishTurn, so a turn only carries them once it is closed.
  */
-interface TranscriptTurn {
+export interface TranscriptTurn {
   index: number;
   startGenId: string;
   userText: string;
@@ -791,9 +967,9 @@ type TranscriptTurnDraft = Omit<
 > &
   Partial<TranscriptTurn>;
 
-export function buildTranscript(steps: Generation[] | null | undefined): TranscriptTurn[] {
+export function buildTranscript(steps: Generation[] | null | undefined, childIds?: string[] | null): TranscriptTurn[] {
   const ordered = (steps || []).slice().sort((a, b) => tsMs(a.started_at) - tsMs(b.started_at));
-  const forest = buildSubagentForest(ordered);
+  const forest = buildSubagentForest(ordered, childIds);
   const rows = flattenForest(forest);
   const nextByID = new Map<string, Generation | null>();
   for (const run of forest.runs.values()) {
@@ -804,7 +980,7 @@ export function buildTranscript(steps: Generation[] | null | undefined): Transcr
   const previousTopLevelByAgent = new Map<string, Generation>();
   const previousByID = new Map<string, Generation>();
   for (const gen of ordered) {
-    if (isSubagent(gen.agent_name)) continue;
+    if (forest.isChild(gen)) continue;
     const agent = gen.agent_name || '';
     const previous = previousTopLevelByAgent.get(agent);
     if (previous) {
@@ -817,10 +993,10 @@ export function buildTranscript(steps: Generation[] | null | undefined): Transcr
   const subrunSummary = new Map<string, SubagentRunSummary>();
   const summarizeRun = (run: SubagentRunNode): SubagentRunSummary => {
     if (subrunSummary.has(run.id)) return subrunSummary.get(run.id) as SubagentRunSummary;
-    const summary = summarizeSubagentRun(run, forest, nextByID, consumedResults);
+    const summary = summarizeSubagentRun(run, nextByID, consumedResults);
     subrunSummary.set(run.id, summary);
-    const children = run.gens.flatMap((gen) => forest.spawnedBy.get(gen.generation_id) || []);
-    summary.failedCount += children.reduce((sum, child) => sum + summarizeRun(child).failedCount, 0);
+    summary.subruns = run.gens.flatMap((gen) => forest.spawnedBy.get(gen.generation_id) || []).map(summarizeRun);
+    summary.failedCount += summary.subruns.reduce((sum, child) => sum + child.failedCount, 0);
     return summary;
   };
   for (const run of forest.runs.values()) {
@@ -854,12 +1030,10 @@ export function buildTranscript(steps: Generation[] | null | undefined): Transcr
       return sum + failedCalls + failedSubruns;
     }, 0);
     turn.subrunCount = new Set(
-      turn.gens
-        .filter((gen) => isSubagent(gen.agent_name))
-        .map((gen) => {
-          const row = rows.find((candidate) => candidate.gen.generation_id === gen.generation_id);
-          return row ? row.run.id : gen.generation_id;
-        }),
+      turn.gens.filter(forest.isChild).map((gen) => {
+        const row = rows.find((candidate) => candidate.gen.generation_id === gen.generation_id);
+        return row ? row.run.id : gen.generation_id;
+      }),
     ).size;
     turns.push(turn as TranscriptTurn);
   };
@@ -959,6 +1133,127 @@ export function buildTranscriptMetrics(
     toolHistogram: [...histogram.entries()]
       .map(([name, count]) => ({ name, count }))
       .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+  };
+}
+
+/** Estimated cost of a set of generations, split by token type. */
+export interface CostBreakdown {
+  /** Split token counts, priced or not. */
+  tokens: TokenBuckets;
+  /** The part of tokens that has a known rate. */
+  pricedTokens: TokenBuckets;
+  /** Unrounded USD per token type, from priced tokens only. */
+  costs: TokenBuckets;
+  /** Sum of costs, or null when no recorded usage has a known rate. */
+  value: number | null;
+  hasUsage: boolean;
+  /** Every recorded token is split by type and priced. */
+  complete: boolean;
+  /** Tokens of generations that recorded a total but no split by type. */
+  unsplitTokens: number;
+  /** Models with split usage but no known rate; '' is unlabeled usage. */
+  unpricedModels: string[];
+}
+
+export interface SessionCostEstimate {
+  session: CostBreakdown;
+  /** Keyed by TranscriptTurn.startGenId. */
+  turns: Map<string, CostBreakdown>;
+  /** Set only when every turn has a complete estimate and the maximum is positive. */
+  top: TranscriptTurn | null;
+}
+
+const ZERO_BUCKETS: TokenBuckets = { fresh_input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 };
+
+function addBuckets(target: TokenBuckets, source: TokenBuckets): void {
+  for (const s of TOKEN_SERIES) target[s.key] += source[s.key];
+}
+
+export function costBreakdown(
+  gens: Generation[],
+  prices: ModelPrices | null,
+  children: CostBreakdown[] = [],
+): CostBreakdown {
+  const tokens = { ...ZERO_BUCKETS };
+  const pricedTokens = { ...ZERO_BUCKETS };
+  const costs = { ...ZERO_BUCKETS };
+  const unpriced = new Set<string>();
+  let hasUsage = false;
+  let priced = false;
+  let unsplitTokens = 0;
+  for (const child of children) {
+    addBuckets(tokens, child.tokens);
+    addBuckets(pricedTokens, child.pricedTokens);
+    addBuckets(costs, child.costs);
+    hasUsage ||= child.hasUsage;
+    priced ||= child.value != null;
+    unsplitTokens += child.unsplitTokens;
+    for (const model of child.unpricedModels) unpriced.add(model);
+  }
+  for (const gen of gens) {
+    const buckets = { ...ZERO_BUCKETS };
+    for (const s of TOKEN_SERIES) buckets[s.key] = Math.max(0, Number(gen.token_buckets?.[s.key]) || 0);
+    if (sumTokenBuckets(buckets) === 0) {
+      // A total with no split cannot be priced: the rates differ by type.
+      const total = Math.max(0, Number(gen.total_tokens) || 0);
+      if (total > 0) {
+        hasUsage = true;
+        unsplitTokens += total;
+      }
+      continue;
+    }
+    hasUsage = true;
+    addBuckets(tokens, buckets);
+    const rates = modelTokenRates(gen.model, prices);
+    const genCosts = rates ? tokenBucketCosts(buckets, rates) : null;
+    if (!genCosts || !TOKEN_SERIES.every((s) => Number.isFinite(genCosts[s.key]))) {
+      unpriced.add(gen.model || '');
+      continue;
+    }
+    priced = true;
+    addBuckets(pricedTokens, buckets);
+    addBuckets(costs, genCosts);
+  }
+  return {
+    tokens,
+    pricedTokens,
+    costs,
+    value: priced ? sumTokenBuckets(costs) : null,
+    hasUsage,
+    complete: hasUsage && priced && unsplitTokens === 0 && unpriced.size === 0,
+    unsplitTokens,
+    unpricedModels: [...unpriced].sort(),
+  };
+}
+
+// estimateSessionCost prices every generation at its own model's rates and
+// sums unrounded amounts by turn and token type. turn.gens holds nested
+// subagent generations once, so the session is the sum of its turns.
+export function estimateSessionCost(
+  turns: TranscriptTurn[] | null | undefined,
+  prices: ModelPrices | null,
+): SessionCostEstimate {
+  const byTurn = new Map<string, CostBreakdown>();
+  let top: TranscriptTurn | null = null;
+  let topValue = 0;
+  let ranked = true;
+  for (const turn of turns || []) {
+    const cost = costBreakdown(turn.gens, prices);
+    byTurn.set(turn.startGenId, cost);
+    if (!cost.complete || cost.value == null) {
+      ranked = false;
+      continue;
+    }
+    // Strictly greater, so a tie goes to the earliest turn.
+    if (cost.value > topValue) {
+      top = turn;
+      topValue = cost.value;
+    }
+  }
+  return {
+    session: costBreakdown([], prices, [...byTurn.values()]),
+    turns: byTurn,
+    top: ranked ? top : null,
   };
 }
 
@@ -1264,27 +1559,48 @@ function UserMessage({ turn }: UserMessageProps) {
           No user message content captured.
         </div>
       )}
-      {clamp && (
-        <button
-          type="button"
-          onClick={() => setFull((value) => !value)}
-          style={{
-            marginTop: 7,
-            padding: 0,
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--fg3)',
-            cursor: 'pointer',
-            fontSize: 11.5,
-          }}
-          onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg1)')}
-          onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg3)')}
-        >
-          {full ? 'Show less' : `Show full message · ${lineCount} lines`}
-        </button>
+      {split.prompt && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 14, marginTop: 7 }}>
+          {clamp && (
+            <button
+              type="button"
+              onClick={() => setFull((value) => !value)}
+              style={{
+                padding: 0,
+                background: 'transparent',
+                border: 'none',
+                color: 'var(--fg3)',
+                cursor: 'pointer',
+                fontSize: 11.5,
+              }}
+              onMouseEnter={(event) => (event.currentTarget.style.color = 'var(--fg1)')}
+              onMouseLeave={(event) => (event.currentTarget.style.color = 'var(--fg3)')}
+            >
+              {full ? 'Show less' : `Show full message · ${lineCount} lines`}
+            </button>
+          )}
+          <CopyMessage text={split.prompt} label="Copy prompt" />
+        </div>
       )}
     </div>
   );
+}
+
+/**
+ * Maps the last prose block of each output message to the message's full
+ * text, so one copy control follows a reply that spans several parts.
+ */
+function proseMessageEnds(blocks: TranscriptBlock[]): Map<number, string> {
+  const groups = new Map<string, { last: number; texts: string[] }>();
+  blocks.forEach((block, index) => {
+    if (block.kind !== 'prose') return;
+    const key = `${block.genId}\u0000${block.messageIndex}`;
+    const group = groups.get(key) ?? { last: index, texts: [] };
+    group.last = index;
+    group.texts.push(block.text);
+    groups.set(key, group);
+  });
+  return new Map(Array.from(groups.values(), (group) => [group.last, group.texts.join('\n\n')]));
 }
 
 interface ProseBlockProps {
@@ -1553,12 +1869,20 @@ function guardAccent(event: GuardEvent | undefined): string {
   return event.outcome === 'redact' ? 'var(--warning-main)' : 'var(--border-medium)';
 }
 
+const WorkExpansion = createContext<{
+  openGroups: ReadonlySet<string>;
+  toggleGroup: (id: string) => void;
+  target?: { key: string; ref: RefObject<HTMLButtonElement> };
+}>({ openGroups: new Set(), toggleGroup: () => {} });
+
 interface ToolRowProps {
   call: ToolCallRow;
   compact?: boolean;
 }
 
 function ToolRow({ call, compact = false }: ToolRowProps) {
+  const { target } = useContext(WorkExpansion);
+  const focused = target?.key === call.key;
   const verdicts = useContext(GuardVerdicts);
   const events = (call.id && verdicts.get(call.id)) || [];
   const verdict = rowVerdict(events);
@@ -1582,8 +1906,11 @@ function ToolRow({ call, compact = false }: ToolRowProps) {
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-expanded={open}
+        ref={focused ? target.ref : undefined}
         style={{
           width: '100%',
+          outlineOffset: -2,
+          boxShadow: focused ? 'inset 0 0 0 2px var(--step-flash-border)' : undefined,
           display: 'grid',
           gridTemplateColumns: compact ? '14px 84px 1fr auto' : '14px 92px 1fr auto',
           alignItems: 'center',
@@ -1732,14 +2059,15 @@ interface SubagentRunProps {
 }
 
 function SubagentRun({ run }: SubagentRunProps) {
-  const [open, setOpen] = useState(false);
+  const { openGroups, toggleGroup } = useContext(WorkExpansion);
+  const open = openGroups.has(run.id);
   const color = agentColor(run.agent);
   const summary = String(run.task || '').replace(/\s+/g, ' ');
   return (
     <div style={{ borderBottom: '1px solid var(--border-weak)' }}>
       <button
         type="button"
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => toggleGroup(run.id)}
         aria-expanded={open}
         style={{
           width: '100%',
@@ -1817,18 +2145,9 @@ function SubagentRun({ run }: SubagentRunProps) {
           {run.errors.map((error) => (
             <CallErrorBlock key={error.id} block={error} compact />
           ))}
-          {run.childCount > 0 && (
-            <div
-              style={{
-                padding: '8px 10px',
-                color: 'var(--fg3)',
-                fontFamily: 'var(--fontFamilyMonospace)',
-                fontSize: 10.5,
-              }}
-            >
-              {run.childCount} nested {run.childCount === 1 ? 'run' : 'runs'}
-            </div>
-          )}
+          {run.subruns.map((child) => (
+            <SubagentRun key={child.id} run={child} />
+          ))}
           {run.returned && (
             <div
               style={{
@@ -1851,11 +2170,11 @@ function SubagentRun({ run }: SubagentRunProps) {
 
 interface WorkGroupProps {
   block: TranscriptWorkBlock;
-  open: boolean;
-  onToggle: () => void;
 }
 
-function WorkGroup({ block, open, onToggle }: WorkGroupProps) {
+function WorkGroup({ block }: WorkGroupProps) {
+  const { openGroups, toggleGroup } = useContext(WorkExpansion);
+  const open = openGroups.has(block.id);
   const failedCount = block.calls.filter((call) => call.failed).length;
   const large = block.calls.length > 40;
   const subCount = block.subruns.length;
@@ -1870,7 +2189,7 @@ function WorkGroup({ block, open, onToggle }: WorkGroupProps) {
     >
       <button
         type="button"
-        onClick={onToggle}
+        onClick={() => toggleGroup(block.id)}
         aria-expanded={open}
         style={{
           width: '100%',
@@ -1963,13 +2282,12 @@ function WorkGroup({ block, open, onToggle }: WorkGroupProps) {
 
 interface AgentBlockProps {
   turn: TranscriptTurn;
-  openGroups: ReadonlySet<string>;
-  toggleGroup: (id: string) => void;
   openReasoning: ReadonlySet<string>;
   toggleReasoning: (id: string) => void;
 }
 
-function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReasoning }: AgentBlockProps) {
+function AgentBlock({ turn, openReasoning, toggleReasoning }: AgentBlockProps) {
+  const messageEnds = useMemo(() => proseMessageEnds(turn.blocks), [turn.blocks]);
   return (
     <div style={{ marginTop: 10, paddingBottom: 2 }}>
       <SpeakerLabel speaker="agent" />
@@ -1989,7 +2307,19 @@ function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReason
         </div>
       )}
       {turn.blocks.map((block, index) => {
-        if (block.kind === 'prose') return <ProseBlock key={`p${block.genId}-${index}`} text={block.text} />;
+        if (block.kind === 'prose') {
+          const copyText = messageEnds.get(index);
+          return (
+            <Fragment key={`p${block.genId}-${index}`}>
+              <ProseBlock text={block.text} />
+              {copyText != null && (
+                <div style={{ marginTop: -4, marginBottom: 12 }}>
+                  <CopyMessage text={copyText} label="Copy reply" />
+                </div>
+              )}
+            </Fragment>
+          );
+        }
         if (block.kind === 'reasoning') {
           return (
             <ReasoningBlock
@@ -2001,14 +2331,7 @@ function AgentBlock({ turn, openGroups, toggleGroup, openReasoning, toggleReason
           );
         }
         if (block.kind === 'error') return <CallErrorBlock key={block.id} block={block} />;
-        return (
-          <WorkGroup
-            key={block.id}
-            block={block}
-            open={openGroups.has(block.id)}
-            onToggle={() => toggleGroup(block.id)}
-          />
-        );
+        return <WorkGroup key={block.id} block={block} />;
       })}
     </div>
   );
@@ -2094,6 +2417,15 @@ function TurnPager({ turns, activeTurn, onJump }: TurnPagerProps) {
   );
 }
 
+function callGroupPath(groups: Array<TranscriptWorkBlock | SubagentRunSummary>, key: string): string[] | null {
+  for (const group of groups) {
+    if (group.calls.some((call) => call.key === key)) return [group.id];
+    const child = callGroupPath(group.subruns, key);
+    if (child) return [group.id, ...child];
+  }
+  return null;
+}
+
 interface ConversationThreadProps {
   turns: TranscriptTurn[];
   jumpRef: MutableRefObject<(id: string) => void>;
@@ -2107,16 +2439,20 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
   );
   const [openReasoning, setOpenReasoning] = useState<Set<string>>(() => new Set());
   const [activeTurn, setActiveTurn] = useState(1);
-  const [flashID, setFlashID] = useState<string | null>(null);
-  const [hashGenID, setHashGenID] = useState(generationIDFromHash);
+  const [flash, setFlash] = useState<{ turnID: string; callKey: string | null } | null>(null);
+  const [hashTarget, setHashTarget] = useState(conversationTargetFromHash);
   const turnRefs = useRef<Record<string, HTMLElement | null>>({});
-  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const callRef = useRef<HTMLButtonElement>(null);
   const knownGroups = useRef(new Set(groups.map((group) => group.id)));
-  const handledHash = useRef('');
-  const pendingHash = useRef('');
+  const handledHash = useRef<typeof hashTarget | null>(null);
 
   useEffect(() => {
-    const valid = new Set(groups.map((group) => group.id));
+    const valid = new Set<string>();
+    const remember = (group: TranscriptWorkBlock | SubagentRunSummary) => {
+      valid.add(group.id);
+      group.subruns.forEach(remember);
+    };
+    groups.forEach(remember);
     const previousKnown = knownGroups.current;
     setOpenGroups((previous) => {
       const next = new Set([...previous].filter((id) => valid.has(id)));
@@ -2127,12 +2463,19 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
     });
     knownGroups.current = valid;
   }, [groups]);
-  useEffect(
-    () => () => {
-      if (flashTimer.current) clearTimeout(flashTimer.current);
-    },
-    [],
-  );
+  useEffect(() => {
+    if (!flash) return;
+    const row = callRef.current;
+    const node = row ?? turnRefs.current[flash.turnID];
+    if (node) {
+      row?.focus({ preventScroll: true });
+      const sticky = HEADER_H + toolbarH + (row ? TURN_RULE_H + SPEAKER_H : 0);
+      const top = window.scrollY + node.getBoundingClientRect().top - sticky - 24;
+      window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    }
+    const timer = setTimeout(() => setFlash(null), 1400);
+    return () => clearTimeout(timer);
+  }, [flash, toolbarH]);
 
   const turnByGen = useMemo(() => {
     const map = new Map<string, TranscriptTurn>();
@@ -2159,30 +2502,22 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
   }, [groups]);
 
   const jumpTo = useCallback(
-    (id: string) => {
+    (id: string, ordinal?: number, version?: string) => {
       const turn = turnByGen.get(id);
       if (!turn) return;
+      const key = ordinal == null ? null : toolCallKey(id, ordinal, version);
+      const work = turn.blocks.filter((block) => block.kind === 'work');
+      const path = key ? callGroupPath(work, key) : null;
       const groupID = groupByGen.get(id);
-      if (groupID) setOpenGroups((previous) => (previous.has(groupID) ? previous : new Set(previous).add(groupID)));
+      if (path) {
+        setOpenGroups((previous) => new Set([...previous, ...path]));
+      } else if (groupID) {
+        setOpenGroups((previous) => (previous.has(groupID) ? previous : new Set(previous).add(groupID)));
+      }
       setActiveTurn(turn.index);
-      setFlashID(null);
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          const node = turnRefs.current[turn.startGenId];
-          if (node) {
-            const top = window.scrollY + node.getBoundingClientRect().top - (HEADER_H + toolbarH + 24);
-            window.scrollTo({
-              top: Math.max(0, top),
-              behavior: 'smooth',
-            });
-          }
-          setFlashID(turn.startGenId);
-        }),
-      );
-      if (flashTimer.current) clearTimeout(flashTimer.current);
-      flashTimer.current = setTimeout(() => setFlashID(null), 1400);
+      setFlash({ turnID: turn.startGenId, callKey: path ? key : null });
     },
-    [groupByGen, turnByGen, toolbarH],
+    [groupByGen, turnByGen],
   );
   useEffect(() => {
     jumpRef.current = jumpTo;
@@ -2192,11 +2527,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
   }, [jumpRef, jumpTo]);
 
   useEffect(() => {
-    const syncHash = () => {
-      handledHash.current = '';
-      pendingHash.current = '';
-      setHashGenID(generationIDFromHash());
-    };
+    const syncHash = () => setHashTarget(conversationTargetFromHash());
     window.addEventListener('hashchange', syncHash);
     window.addEventListener('popstate', syncHash);
     return () => {
@@ -2205,18 +2536,14 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
     };
   }, []);
   useEffect(() => {
-    if (!hashGenID) {
-      handledHash.current = '';
-      return;
-    }
-    if (handledHash.current === hashGenID || pendingHash.current === hashGenID || !turnByGen.has(hashGenID)) return;
-    pendingHash.current = hashGenID;
-    setTimeout(() => {
-      pendingHash.current = '';
-      handledHash.current = hashGenID;
-      jumpTo(hashGenID);
+    const { generationID, ordinal, version } = hashTarget;
+    if (!generationID || handledHash.current === hashTarget || !turnByGen.has(generationID)) return;
+    const timer = setTimeout(() => {
+      handledHash.current = hashTarget;
+      jumpTo(generationID, ordinal, version);
     }, 0);
-  }, [hashGenID, turnByGen, jumpTo]);
+    return () => clearTimeout(timer);
+  }, [hashTarget, turnByGen, jumpTo]);
 
   // Track the turn under the session bar so the rail's previous/next
   // move relative to what the reader is looking at, not to the last jump.
@@ -2264,6 +2591,7 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
       return next;
     });
 
+  const target = flash?.callKey ? { key: flash.callKey, ref: callRef } : undefined;
   if (turns.length === 0) {
     return (
       <div
@@ -2299,29 +2627,25 @@ function ConversationThread({ turns, jumpRef }: ConversationThreadProps) {
           gap: 8,
         }}
       >
-        {turns.map((turn, index) => (
-          <section
-            key={turn.startGenId}
-            ref={(node) => {
-              turnRefs.current[turn.startGenId] = node;
-            }}
-            className={flashID === turn.startGenId ? 'sigil-step-flash' : undefined}
-            style={{
-              borderRadius: 8,
-              outline: activeTurn === turn.index ? '1px solid transparent' : 'none',
-            }}
-          >
-            <TurnRule turn={turn} slowest={!!slowest && slowest.startGenId === turn.startGenId} first={index === 0} />
-            <UserMessage turn={turn} />
-            <AgentBlock
-              turn={turn}
-              openGroups={openGroups}
-              toggleGroup={toggleGroup}
-              openReasoning={openReasoning}
-              toggleReasoning={toggleReasoning}
-            />
-          </section>
-        ))}
+        <WorkExpansion.Provider value={{ openGroups, toggleGroup, target }}>
+          {turns.map((turn, index) => (
+            <section
+              key={turn.startGenId}
+              ref={(node) => {
+                turnRefs.current[turn.startGenId] = node;
+              }}
+              className={!target && flash?.turnID === turn.startGenId ? 'sigil-step-flash' : undefined}
+              style={{
+                borderRadius: 8,
+                outline: activeTurn === turn.index ? '1px solid transparent' : 'none',
+              }}
+            >
+              <TurnRule turn={turn} slowest={!!slowest && slowest.startGenId === turn.startGenId} first={index === 0} />
+              <UserMessage turn={turn} />
+              <AgentBlock turn={turn} openReasoning={openReasoning} toggleReasoning={toggleReasoning} />
+            </section>
+          ))}
+        </WorkExpansion.Provider>
       </div>
     </div>
   );
@@ -2371,132 +2695,240 @@ function PanelSection({ title, children, aside }: PanelSectionProps) {
   );
 }
 
-interface TimelinePanelProps {
-  turns: TranscriptTurn[];
-  metrics: TranscriptMetrics;
+type CostStatus = 'none' | 'unavailable' | 'partial' | 'complete';
+
+function costStatus(cost: CostBreakdown | null | undefined): CostStatus {
+  if (!cost?.hasUsage) return 'none';
+  if (cost.value == null) return 'unavailable';
+  return cost.complete ? 'complete' : 'partial';
+}
+
+// Partial amounts use the same lower-bound form as Analytics.
+export function formatEstimate(cost: CostBreakdown | null | undefined): string {
+  const status = costStatus(cost);
+  if (!cost || status === 'none' || status === 'unavailable') return NO_VALUE;
+  return formatCostEstimate({ value: cost.value, complete: status === 'complete' });
+}
+
+function estimatePhrase(cost: CostBreakdown | null | undefined): string {
+  const status = costStatus(cost);
+  if (!cost || status === 'none' || status === 'unavailable') return 'estimated cost unavailable';
+  const text = formatEstimate(cost);
+  return status === 'partial' ? `partial estimated cost ${text}` : `estimated cost ${text}`;
+}
+
+// costExclusions says which recorded usage the estimate leaves out.
+function costExclusions(cost: CostBreakdown): string[] {
+  const out: string[] = [];
+  const unpricedTokens = sumTokenBuckets(cost.tokens) - sumTokenBuckets(cost.pricedTokens);
+  if (unpricedTokens > 0) {
+    const models = cost.unpricedModels.map((model) => model || 'an unnamed model').join(', ');
+    out.push(`${formatTokens(unpricedTokens)} tokens from ${models} have no known rate.`);
+  }
+  if (cost.unsplitTokens > 0) {
+    out.push(`${formatTokens(cost.unsplitTokens)} tokens were recorded without a split by type.`);
+  }
+  return out;
+}
+
+function bucketCostText(cost: CostBreakdown, key: keyof TokenBuckets): string {
+  if (cost.pricedTokens[key] === 0) return NO_VALUE;
+  return formatCostEstimate({ value: cost.costs[key], complete: cost.pricedTokens[key] >= cost.tokens[key] });
+}
+
+interface SessionCostPanelProps {
+  cost: SessionCostEstimate;
   onJump: (id: string) => void;
 }
 
-function TimelinePanel({ turns, metrics, onJump }: TimelinePanelProps) {
+function SessionCostPanel({ cost, onJump }: SessionCostPanelProps) {
+  const [open, setOpen] = useState(false);
+  const breakdownId = useId();
+  const { session, top } = cost;
+  const status = costStatus(session);
+  const topCost = top ? cost.turns.get(top.startGenId) : undefined;
+  const expandable = sumTokenBuckets(session.tokens) > 0;
+  const exclusions = status === 'partial' || status === 'unavailable' ? costExclusions(session) : [];
+  const summary = (
+    <>
+      <span className="session-cost-label">Estimated session cost</span>
+      <span className="session-cost-value" title={ESTIMATED_COST_TOOLTIP}>
+        {formatEstimate(session)}
+      </span>
+      {status === 'partial' && <span className="session-cost-flag">Partial</span>}
+    </>
+  );
+  return (
+    <section className="session-cost" aria-label="Estimated session cost">
+      {expandable ? (
+        <button
+          type="button"
+          className="session-cost-summary session-cost-toggle"
+          aria-expanded={open}
+          aria-controls={breakdownId}
+          onClick={() => setOpen((previous) => !previous)}
+        >
+          <Icon name={open ? 'chevron' : 'cright'} size={12} className="session-cost-chevron" />
+          {summary}
+        </button>
+      ) : (
+        <div className="session-cost-summary">{summary}</div>
+      )}
+      {exclusions.length > 0 && (
+        <p className="session-cost-note">
+          {status === 'partial' ? 'Partial: ' : 'Unavailable: '}
+          {exclusions.join(' ')}
+        </p>
+      )}
+      {expandable && (
+        <div id={breakdownId} hidden={!open} className="session-cost-breakdown">
+          <table className="session-cost-table">
+            <caption className="sr-only">Estimated session cost by token type</caption>
+            <thead>
+              <tr>
+                <th scope="col">Token type</th>
+                <th scope="col">Tokens</th>
+                <th scope="col">Est. cost</th>
+              </tr>
+            </thead>
+            <tbody>
+              {TOKEN_SERIES.map((series) => (
+                <tr key={series.key}>
+                  <th scope="row">
+                    <span className="session-cost-swatch" style={{ background: series.color }} />
+                    {series.label}
+                  </th>
+                  <td>{formatTokens(session.tokens[series.key])}</td>
+                  <td>{bucketCostText(session, series.key)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr>
+                <th scope="row">Total</th>
+                <td>{formatTokens(sumTokenBuckets(session.tokens))}</td>
+                <td>{formatEstimate(session)}</td>
+              </tr>
+            </tfoot>
+          </table>
+          <p className="session-cost-note">
+            Input excludes cached tokens. Reasoning is priced at the output rate.
+            {status === 'partial' && ' A ≥ marks an amount that excludes tokens without a known rate.'}
+          </p>
+        </div>
+      )}
+      {top && topCost && (
+        <button type="button" className="session-cost-top" onClick={() => onJump(top.startGenId)}>
+          <span>Most expensive turn</span>
+          <span className="session-cost-top-turn">
+            Turn {top.index} · {formatCost(topCost.value)}
+          </span>
+          <Icon name="cright" size={11} />
+        </button>
+      )}
+    </section>
+  );
+}
+
+interface TimelinePanelProps {
+  turns: TranscriptTurn[];
+  metrics: TranscriptMetrics;
+  cost: SessionCostEstimate | null;
+  onJump: (id: string) => void;
+}
+
+function TimelinePanel({ turns, metrics, cost, onJump }: TimelinePanelProps) {
   const span = Math.max(1, metrics.endMs - metrics.startMs);
   const slowest = turns.reduce<TranscriptTurn | null>(
     (current, turn) => (!current || turn.durationSec > current.durationSec ? turn : current),
     null,
   );
+  const anyPartial = turns.some((turn) => costStatus(cost?.turns.get(turn.startGenId)) === 'partial');
   return (
     <PanelSection title="TIMELINE" aside={`${formatDuration(metrics.idleMs / 1000)} idle`}>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-        {turns.map((turn) => {
-          const left = Math.max(0, ((turn.start - metrics.startMs) / span) * 100);
-          const width = Math.max(1.5, ((turn.end - turn.start) / span) * 100);
-          const isSlow = slowest && slowest.startGenId === turn.startGenId;
-          return (
-            <button
-              type="button"
-              key={turn.startGenId}
-              onClick={() => onJump(turn.startGenId)}
-              title={`Jump to turn ${turn.index}`}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '40px 1fr 52px',
-                alignItems: 'center',
-                gap: 8,
-                width: '100%',
-                padding: 0,
-                border: 'none',
-                background: 'transparent',
-                cursor: 'pointer',
-                textAlign: 'left',
-              }}
-            >
-              <span
-                style={{
-                  fontFamily: 'var(--fontFamilyMonospace)',
-                  fontSize: 10.5,
-                  color: 'var(--fg3)',
-                }}
+      <div className="session-timeline">
+        <div className="session-timeline-grid session-timeline-head" aria-hidden="true">
+          <span />
+          <span />
+          <span>time</span>
+          <span>cost</span>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+          {turns.map((turn) => {
+            const left = Math.max(0, ((turn.start - metrics.startMs) / span) * 100);
+            const width = Math.max(1.5, ((turn.end - turn.start) / span) * 100);
+            const isSlow = !!slowest && slowest.startGenId === turn.startGenId;
+            const isTop = !!cost?.top && cost.top.startGenId === turn.startGenId;
+            const turnCost = cost?.turns.get(turn.startGenId);
+            const label = [
+              `Turn ${turn.index}`,
+              formatDuration(turn.durationSec),
+              estimatePhrase(turnCost),
+              isSlow ? 'slowest' : '',
+              isTop ? 'most expensive' : '',
+            ]
+              .filter(Boolean)
+              .join(', ');
+            return (
+              <button
+                type="button"
+                key={turn.startGenId}
+                className="session-timeline-grid session-timeline-row"
+                onClick={() => onJump(turn.startGenId)}
+                title={`Jump to turn ${turn.index}`}
+                aria-label={label}
               >
-                T{turn.index}
-              </span>
-              <span
-                style={{
-                  position: 'relative',
-                  height: 8,
-                  background: 'var(--timeline-track)',
-                  overflow: 'hidden',
-                }}
-              >
+                <span className="session-timeline-turn">T{turn.index}</span>
                 <span
                   style={{
-                    position: 'absolute',
-                    left: `${left}%`,
-                    width: `${Math.min(100 - left, width)}%`,
-                    top: 0,
-                    bottom: 0,
-                    minWidth: 2,
-                    background: isSlow ? 'var(--warning-main)' : 'var(--viz-blue)',
+                    position: 'relative',
+                    height: 8,
+                    background: 'var(--timeline-track)',
+                    overflow: 'hidden',
                   }}
-                />
-                {turn.failedCount > 0 && (
+                >
                   <span
                     style={{
                       position: 'absolute',
-                      left: `${Math.min(98, left + Math.max(0, width - Math.min(width, 18)))}%`,
-                      width: `${Math.min(width, 18)}%`,
+                      left: `${left}%`,
+                      width: `${Math.min(100 - left, width)}%`,
                       top: 0,
                       bottom: 0,
                       minWidth: 2,
-                      background: 'var(--error-main)',
+                      background: isSlow ? 'var(--warning-main)' : 'var(--viz-blue)',
                     }}
                   />
-                )}
-              </span>
-              <span
-                style={{
-                  fontFamily: 'var(--fontFamilyMonospace)',
-                  fontSize: 10.5,
-                  color: 'var(--fg2)',
-                  textAlign: 'right',
-                }}
-              >
-                {formatDuration(turn.durationSec)}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      <div
-        style={{
-          margin: '10px 60px 0 48px',
-          height: 13,
-          borderTop: '1px solid var(--border-weak)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          paddingTop: 3,
-        }}
-      >
-        <span
-          style={{
-            fontFamily: 'var(--fontFamilyMonospace)',
-            fontSize: 9.5,
-            color: 'var(--fg3)',
-          }}
-        >
-          {metrics.startMs ? formatTime(new Date(metrics.startMs).toISOString()) : NO_VALUE}
-        </span>
-        <span
-          style={{
-            fontFamily: 'var(--fontFamilyMonospace)',
-            fontSize: 9.5,
-            color: 'var(--fg3)',
-          }}
-        >
-          {metrics.endMs ? formatTime(new Date(metrics.endMs).toISOString()) : NO_VALUE}
-        </span>
+                  {turn.failedCount > 0 && (
+                    <span
+                      style={{
+                        position: 'absolute',
+                        left: `${Math.min(98, left + Math.max(0, width - Math.min(width, 18)))}%`,
+                        width: `${Math.min(width, 18)}%`,
+                        top: 0,
+                        bottom: 0,
+                        minWidth: 2,
+                        background: 'var(--error-main)',
+                      }}
+                    />
+                  )}
+                </span>
+                <span className="session-timeline-num">{formatDuration(turn.durationSec)}</span>
+                <span className={isTop ? 'session-timeline-num session-timeline-top' : 'session-timeline-num'}>
+                  {formatEstimate(turnCost)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="session-timeline-axis">
+          <span>{metrics.startMs ? formatTime(new Date(metrics.startMs).toISOString()) : NO_VALUE}</span>
+          <span>{metrics.endMs ? formatTime(new Date(metrics.endMs).toISOString()) : NO_VALUE}</span>
+        </div>
       </div>
       <div
         style={{
           display: 'flex',
+          flexWrap: 'wrap',
           gap: 11,
           marginTop: 7,
           color: 'var(--fg3)',
@@ -2552,6 +2984,7 @@ function TimelinePanel({ turns, metrics, onJump }: TimelinePanelProps) {
           />
           failed
         </span>
+        {anyPartial && <span>≥ partial cost</span>}
       </div>
     </PanelSection>
   );
@@ -2721,6 +3154,8 @@ interface MetricsPanelProps {
   metrics: TranscriptMetrics;
   /** Guard events that match no stored tool call, such as preflight events. */
   guardEvents: GuardEvent[];
+  /** Null while the loaded detail belongs to another session. */
+  cost: SessionCostEstimate | null;
   onJump: (id: string) => void;
 }
 
@@ -2779,7 +3214,7 @@ function GuardsPanel({ events }: GuardsPanelProps) {
   );
 }
 
-function MetricsPanel({ conv, steps, turns, metrics, guardEvents, onJump }: MetricsPanelProps) {
+export function MetricsPanel({ conv, steps, turns, metrics, guardEvents, cost, onJump }: MetricsPanelProps) {
   const toolbarH = useContext(ToolbarHeight);
   const maxToolCount = metrics.toolHistogram.reduce((max, item) => Math.max(max, item.count), 0) || 1;
   const host = agentHosts(conv.agents)[0] || '';
@@ -2868,7 +3303,8 @@ function MetricsPanel({ conv, steps, turns, metrics, guardEvents, onJump }: Metr
           <span>{missingUsageNotice(host)}</span>
         </div>
       )}
-      <TimelinePanel turns={turns} metrics={metrics} onJump={onJump} />
+      {cost?.session.hasUsage && <SessionCostPanel cost={cost} onJump={onJump} />}
+      <TimelinePanel turns={turns} metrics={metrics} cost={cost} onJump={onJump} />
       <WorthALook steps={steps} turns={turns} metrics={metrics} onJump={onJump} />
       {guardEvents.length > 0 && <GuardsPanel events={guardEvents} />}
       <PanelSection title="TOOLS USED">
@@ -2955,10 +3391,12 @@ interface TraceDetailViewProps {
 
 export function TraceDetailView({ conv, detail, loading, error, backHref, backLabel, onBack }: TraceDetailViewProps) {
   const steps = useMemo(() => (detail ? detail.generations : []), [detail]);
-  const turns = useMemo(() => buildTranscript(steps), [steps]);
+  const childIds = detail?.child_generation_ids;
+  const turns = useMemo(() => buildTranscript(steps, childIds), [steps, childIds]);
   // The list row can belong to a newer selection than the loaded detail for
   // one render, and only matching detail may supply a command.
   const resume = detail && detail.id === conv.id ? detail.resume : undefined;
+  const exportReady = !!detail && detail.id === conv.id && !loading && !error;
   const command = resumeCommand(resume);
   const resumeNoteId = useId();
   const resumeUnavailable =
@@ -2966,6 +3404,31 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
       ? resumeUnavailableMessage(resume.status === 'unavailable' ? resume.reason : 'invalid_workspace')
       : null;
   const metrics = useMemo(() => buildTranscriptMetrics(steps, turns), [steps, turns]);
+  const prices = useModelPrices();
+  const detailMatches = !!detail && detail.id === conv.id;
+  const cost = useMemo(
+    () => (detailMatches ? estimateSessionCost(turns, prices) : null),
+    [detailMatches, turns, prices],
+  );
+  const profile = useMemo(
+    () => (detailMatches ? buildSubagentProfile(steps, turns, prices, childIds) : null),
+    [detailMatches, steps, turns, prices, childIds],
+  );
+  // The URL holds the view, so opening another session or going back cannot
+  // leave a stale one. History changes only need a render.
+  const [, rerender] = useState(0);
+  useEffect(() => {
+    const sync = () => rerender((n) => n + 1);
+    window.addEventListener('popstate', sync);
+    return () => window.removeEventListener('popstate', sync);
+  }, []);
+  const showProfiler = conversationViewFromLocation() === 'subagents' && !!profile;
+  const openView = (next: ConversationView) => {
+    // The state carries where the back link returns to.
+    window.history.pushState(window.history.state, '', conversationViewPath(conv.id, next));
+    rerender((n) => n + 1);
+    window.scrollTo?.(0, 0);
+  };
   const jumpRef = useRef<(id: string) => void>(() => {});
   const genCount = steps.length;
   const guardSince = useMemo(() => guardEventsSince(steps), [steps]);
@@ -3041,15 +3504,7 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
     whiteSpace: 'nowrap',
   };
   const onExport = () => {
-    const blob = new Blob([JSON.stringify({ ...conv, generations: steps }, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `${conv.id}.json`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadFile(JSON.stringify({ ...conv, generations: steps }, null, 2), `${conv.id}.json`, 'application/json');
   };
   return (
     <ToolbarHeight.Provider value={toolbarH}>
@@ -3146,6 +3601,14 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
             </span>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginLeft: 'auto', justifyContent: 'flex-end' }}>
+            {profile && (
+              <SessionViewSwitch
+                conversationId={conv.id}
+                view={showProfiler ? 'subagents' : 'transcript'}
+                subagents={profile.runs.length - 1}
+                onChange={openView}
+              />
+            )}
             {resume && (
               <ResumeAction
                 conversationId={conv.id}
@@ -3155,17 +3618,13 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
                 buttonStyle={buttonStyle}
               />
             )}
-            <button
-              type="button"
-              title="Download trace as JSON"
-              onClick={onExport}
-              style={buttonStyle}
-              onMouseEnter={(event) => (event.currentTarget.style.background = 'var(--action-hover)')}
-              onMouseLeave={(event) => (event.currentTarget.style.background = 'transparent')}
-            >
-              <Icon name="download" size={12} />
-              Export JSON
-            </button>
+            <ExportAction
+              conversationId={conv.id}
+              detail={exportReady ? detail : null}
+              ready={exportReady}
+              onDownloadJSON={onExport}
+              buttonStyle={buttonStyle}
+            />
           </div>
         </div>
         {resumeUnavailable && (
@@ -3200,19 +3659,23 @@ export function TraceDetailView({ conv, detail, loading, error, backHref, backLa
                 Loading…
               </div>
             )}
-            {!error && !loading && detail && (
+            {!error && !loading && detail && showProfiler && profile && (
+              <SubagentProfiler key={conv.id} profile={profile} />
+            )}
+            {!error && !loading && detail && !showProfiler && (
               <GuardVerdicts.Provider value={guards.byCall}>
                 <ConversationThread turns={turns} jumpRef={jumpRef} />
               </GuardVerdicts.Provider>
             )}
           </main>
-          {!error && !loading && detail && (
+          {!error && !loading && detail && !showProfiler && (
             <MetricsPanel
               conv={conv}
               steps={steps}
               turns={turns}
               metrics={metrics}
               guardEvents={guards.unmatched}
+              cost={cost}
               onJump={(id) => jumpRef.current(id)}
             />
           )}

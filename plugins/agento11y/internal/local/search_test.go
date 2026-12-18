@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/stretchr/testify/assert"
@@ -247,6 +248,26 @@ func TestBuildSnippet(t *testing.T) {
 	got = buildSnippet(huge, huge, "needle")
 	assert.LessOrEqual(t, len(got), snippetMaxLen+4)
 	assert.Contains(t, got, "needle")
+
+	// Unicode case folding that expands byte length (Ⱥ 2B -> ⱥ 3B) must not
+	// panic or split a UTF-8 rune, and must still locate the match.
+	expanded := strings.Repeat("Ⱥ", 120) + " needle " + strings.Repeat("Ⱥ", 120)
+	got = buildSnippet(expanded, strings.ToLower(expanded), "needle")
+	assert.True(t, utf8.ValidString(got), "snippet must stay valid UTF-8")
+	assert.Contains(t, got, "needle")
+
+	// Case folding that shrinks byte length (İ 2B -> i 1B under strings.ToLower)
+	// must stay safe and valid UTF-8.
+	dottedI := strings.Repeat("İ", 120) + " needle " + strings.Repeat("İ", 20)
+	got = buildSnippet(dottedI, strings.ToLower(dottedI), "needle")
+	assert.True(t, utf8.ValidString(got), "snippet must stay valid UTF-8")
+	assert.Contains(t, got, "needle")
+
+	// Multi-byte UTF-8 around both snippet window boundaries must never split a rune.
+	multibyte := strings.Repeat("🚀", 100) + " needle " + strings.Repeat("漢", 100)
+	got = buildSnippet(multibyte, multibyte, "needle")
+	assert.True(t, utf8.ValidString(got), "snippet must stay valid UTF-8")
+	assert.Contains(t, got, "needle")
 }
 
 // TestStorageReads_StopWhenContextEnds covers the viewer reads that walk every
@@ -295,5 +316,69 @@ func TestStorageReads_StopWhenContextEnds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			require.ErrorIs(t, read(), context.Canceled)
 		})
+	}
+}
+
+func TestSearchBase64ToolInputAndEscapedUnicode(t *testing.T) {
+	s := newStorage(t)
+
+	// Store a generation in protojson wire format where input_json is base64
+	// encoded on disk, so any search optimization must decode tool payloads.
+	rawGen := json.RawMessage(`{
+		"id": "g-b64",
+		"conversation_id": "conv-b64",
+		"agent_name": "claude-code",
+		"started_at": "2026-05-21T10:00:00Z",
+		"completed_at": "2026-05-21T10:00:01Z",
+		"output": [{
+			"role": "ROLE_ASSISTANT",
+			"parts": [{
+				"kind": "PART_KIND_TOOL_CALL",
+				"tool_call": {
+					"id": "call-b64",
+					"name": "Bash",
+					"input_json": "eyJjb21tYW5kIjoia3ViZWN0bCBnZXQgcG9kcyJ9"
+				}
+			}]
+		}]
+	}`)
+	require.NoError(t, s.Append(ConversationsDir+"/conv-b64.jsonl", map[string]any{
+		"received_at":     "2026-05-21T10:00:01Z",
+		"generation_id":   "g-b64",
+		"conversation_id": "conv-b64",
+		"generation":      rawGen,
+	}))
+
+	// Include JSON-escapable punctuation (<, >, &, ") and non-ASCII Unicode.
+	writeGenWithMessages(t, s, "conv-escaped", "g2",
+		[]agento11y.Message{textMsg(agento11y.RoleUser, `Check <tag>&"café" handling`)},
+		nil,
+		"2026-05-21T10:01:00Z")
+
+	hits, err := s.SearchConversations(context.Background(), "kubectl", 0)
+	require.NoError(t, err)
+	require.Len(t, hits, 1)
+	assert.Equal(t, "conv-b64", hits[0].ID)
+
+	for _, q := range []string{`<tag>`, `café`, `"café"`, `<tag>&"café"`} {
+		hits, err := s.SearchConversations(context.Background(), q, 0)
+		require.NoError(t, err, q)
+		require.Len(t, hits, 1, q)
+		assert.Equal(t, "conv-escaped", hits[0].ID, q)
+	}
+}
+
+func TestDecodeSummaryRecord_RejectsMissingOrNullGeneration(t *testing.T) {
+	for _, raw := range []string{
+		`{}`,
+		`{"generation_id":"g1","generation":null}`,
+		`{"generation_id":"g1","generation":"not-an-object"}`,
+	} {
+		if _, ok := decodeSummaryRecord([]byte(raw)); ok {
+			t.Fatalf("decodeSummaryRecord(%s) = ok, want false", raw)
+		}
+		if _, ok := decodeGenerationRecord([]byte(raw)); ok {
+			t.Fatalf("decodeGenerationRecord(%s) = ok, want false", raw)
+		}
 	}
 }

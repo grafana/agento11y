@@ -10,7 +10,14 @@ import {
   heaviestCostRankingIsExact,
 } from '../internal/local/web/src/analytics';
 import { App } from '../internal/local/web/src/app';
-import { conversationsPath, workspaceFromLocation } from '../internal/local/web/src/routing';
+import {
+  type BranchSessionFilters,
+  branchSessionFiltersFromLocation,
+  branchSessionsPath,
+  conversationsPath,
+  executionSessionFiltersFromLocation,
+  workspaceFromLocation,
+} from '../internal/local/web/src/routing';
 import type {
   ConversationMetricsAggregate,
   ConversationSummary,
@@ -135,6 +142,8 @@ function viewProps(overrides: Partial<AnalyticsViewProps> = {}): AnalyticsViewPr
     refreshing: false,
     onOpenConversation: vi.fn(),
     onOpenWorkspace: vi.fn(),
+    resultScope: null,
+    onOpenBranch: vi.fn(),
     onOpenBucket: vi.fn(),
     now: NOW,
     prices: PRICES,
@@ -178,6 +187,230 @@ describe('analytics workspace routing', () => {
     expect(workspaceFromLocation()).toBe('');
     window.history.replaceState({}, '', '/?workspace=%2Fwork%2Fa');
     expect(workspaceFromLocation()).toBe('/work/a');
+  });
+});
+
+describe('analytics branch routing', () => {
+  it.each<BranchSessionFilters>([
+    {
+      kind: 'branch',
+      name: 'fix/queue',
+      workspace: '/repo',
+      agent: 'pi',
+      since: '2026-04-11T12:00:00.000Z',
+      before: '2026-04-12T12:00:00.000Z',
+    },
+    { kind: 'branch', name: '', workspace: '', agent: null, before: '2026-04-12T12:00:00.000Z' },
+    {
+      kind: 'branch',
+      name: 'feat/a&b=c?#雪 +',
+      workspace: '/w s/a&b',
+      agent: null,
+      before: '2026-04-12T12:00:00.000Z',
+    },
+  ])('round-trips the branch route %#', (filters) => {
+    const path = branchSessionsPath(filters);
+    window.history.replaceState({}, '', path);
+    expect(branchSessionFiltersFromLocation()).toEqual(filters);
+    expect(executionSessionFiltersFromLocation()).toBeNull();
+    expect(workspaceFromLocation()).toBe(filters.workspace);
+  });
+
+  it('keeps the unknown branch and the unknown workspace as present empty values', () => {
+    expect(
+      branchSessionsPath({ kind: 'branch', name: '', workspace: '', agent: null, before: '2026-04-12T12:00:00.000Z' }),
+    ).toBe('/?workspace=&branch=&before=2026-04-12T12%3A00%3A00.000Z');
+    window.history.replaceState({}, '', '/?workspace=%2Frepo');
+    expect(branchSessionFiltersFromLocation()).toBeNull();
+  });
+});
+
+describe('App analytics branch links', () => {
+  const FIX: BranchSessionFilters = { kind: 'branch', name: 'fix/queue', workspace: '/repo', agent: 'pi' };
+  const branchSession = conversation({ id: 'session-fix', workspace: '/repo', branch: 'fix/queue' });
+  const branchAggregate: ConversationMetricsAggregate = {
+    calls: branchSession.calls,
+    errored: 0,
+    agents: 1,
+    agent_hosts: ['pi'],
+    workspaces: 1,
+    token_buckets: branchSession.token_buckets,
+    token_buckets_by_model: branchSession.token_buckets_by_model || {},
+    models: branchSession.models,
+    branch_rows: [
+      {
+        name: 'fix/queue',
+        workspace: '/repo',
+        sessions: 1,
+        token_buckets: branchSession.token_buckets,
+        token_buckets_by_model: branchSession.token_buckets_by_model || {},
+        duration_seconds: 60,
+        last_activity: branchSession.last_activity,
+      },
+    ],
+  };
+
+  function setup() {
+    let clock = Date.parse('2026-04-12T12:00:00Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const stored = new Map([
+      ['sigil.local.analyticsRange', '24h'],
+      ['sigil.local.analyticsAgent', 'pi'],
+    ]);
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const response = (body: unknown): Response =>
+      ({ ok: true, status: 200, json: () => Promise.resolve(body), text: () => Promise.resolve('') }) as Response;
+    const held: Array<() => void> = [];
+    let holdAnalytics = false;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://local');
+      const echo = url.searchParams.has('branch') ? { applied_branch: url.searchParams.get('branch') } : {};
+      let body: unknown = {};
+      if (url.pathname === '/api/v1/metrics/conversations') {
+        body = { conversations: [branchSession], matched_conversations: 1, aggregate: branchAggregate, ...echo };
+      } else if (url.pathname === '/api/v1/conversations') {
+        body = { conversations: [branchSession], total_conversations: 3, ...echo };
+      } else if (url.pathname === '/api/v1/metrics/tokens') {
+        body = { points: [], interval_seconds: 3600, ...echo };
+      }
+      if (holdAnalytics && url.pathname.startsWith('/api/v1/metrics/') && !url.searchParams.has('branch')) {
+        return new Promise<Response>((resolve) => held.push(() => resolve(response(body))));
+      }
+      return Promise.resolve(response(body));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return {
+      fetchMock,
+      advance: (ms: number) => {
+        clock += ms;
+      },
+      hold: () => {
+        holdAnalytics = true;
+      },
+      release: () => {
+        holdAnalytics = false;
+        for (const resolve of held.splice(0)) resolve();
+      },
+      latest: (pathname: string) =>
+        fetchMock.mock.calls
+          .map(([input]) => new URL(String(input), 'http://local'))
+          .filter((url) => url.pathname === pathname)
+          .at(-1),
+    };
+  }
+
+  function currentAnalyticsRequest(fetchMock: ReturnType<typeof setup>['fetchMock'], index = -1) {
+    const requests = fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), 'http://local'))
+      .filter(
+        (url) =>
+          url.pathname === '/api/v1/metrics/conversations' &&
+          !url.searchParams.has('order') &&
+          url.searchParams.get('agent') === 'pi' &&
+          url.searchParams.get('limit') === '2000' &&
+          Date.parse(url.searchParams.get('since') || '') + 24 * 60 * 60 * 1000 ===
+            Date.parse(url.searchParams.get('before') || ''),
+      );
+    const request = requests.at(index);
+    if (!request) throw new Error('missing current Analytics request');
+    return request;
+  }
+
+  async function branchLink() {
+    return waitFor(() => {
+      const link = document.querySelector<HTMLAnchorElement>('a[data-branch-row="/repo::fix/queue"]');
+      if (!link) throw new Error('missing branch row');
+      return link;
+    });
+  }
+
+  function expectSessionRequests(stub: ReturnType<typeof setup>, filters: BranchSessionFilters) {
+    for (const endpoint of ['/api/v1/conversations', '/api/v1/metrics/conversations', '/api/v1/metrics/tokens']) {
+      const request = stub.latest(endpoint);
+      expect(request?.searchParams.get('branch'), endpoint).toBe(filters.name);
+      expect(request?.searchParams.get('workspace'), endpoint).toBe(filters.workspace);
+      expect(request?.searchParams.get('agent'), endpoint).toBe(filters.agent);
+      expect(request?.searchParams.get('since'), endpoint).toBe(filters.since);
+      expect(request?.searchParams.get('before'), endpoint).toBe(filters.before);
+    }
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('opens the same sessions from a click and from a later new tab', async () => {
+    window.history.replaceState({}, '', '/analytics');
+    const stub = setup();
+    render(<App />);
+    const link = await branchLink();
+    const analytics = currentAnalyticsRequest(stub.fetchMock);
+    const expected: BranchSessionFilters = {
+      ...FIX,
+      since: analytics.searchParams.get('since') ?? undefined,
+      before: analytics.searchParams.get('before') ?? undefined,
+    };
+    const href = branchSessionsPath(expected);
+    expect(link.getAttribute('href')).toBe(href);
+
+    stub.advance(5 * 60 * 1000);
+    // The overview remounts once model prices load, so re-query the row.
+    await waitFor(async () => {
+      fireEvent.click(await branchLink(), { button: 0 });
+      expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull();
+    });
+    expect(`${window.location.pathname}${window.location.search}`).toBe(href);
+    expect(await screen.findByRole('button', { name: 'Clear branch filter' })).toBeTruthy();
+    await waitFor(() => expectSessionRequests(stub, expected));
+
+    cleanup();
+    stub.fetchMock.mockClear();
+    stub.advance(60 * 60 * 1000);
+    window.history.replaceState({}, '', href);
+    render(<App />);
+    expect(await screen.findByRole('button', { name: 'Clear branch filter' })).toBeTruthy();
+    await waitFor(() => expectSessionRequests(stub, expected));
+  });
+
+  it('keeps the last successful request on a row while a refresh is pending', async () => {
+    window.history.replaceState({}, '', '/analytics');
+    const stub = setup();
+    render(<App />);
+    await branchLink();
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: 'Refresh analytics' }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    const settled = currentAnalyticsRequest(stub.fetchMock);
+    const expected = branchSessionsPath({
+      ...FIX,
+      since: settled.searchParams.get('since') ?? undefined,
+      before: settled.searchParams.get('before') ?? undefined,
+    });
+
+    stub.hold();
+    stub.advance(10 * 60 * 1000);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh analytics' }));
+    await waitFor(() => expect(currentAnalyticsRequest(stub.fetchMock)).not.toEqual(settled));
+    const link = await branchLink();
+    expect(link.getAttribute('href')).toBe(expected);
+
+    stub.release();
+    await waitFor(() => {
+      const refreshed = currentAnalyticsRequest(stub.fetchMock);
+      const href = document.querySelector('a[data-branch-row="/repo::fix/queue"]')?.getAttribute('href');
+      expect(href).toBe(
+        branchSessionsPath({
+          ...FIX,
+          since: refreshed.searchParams.get('since') ?? undefined,
+          before: refreshed.searchParams.get('before') ?? undefined,
+        }),
+      );
+      expect(href).not.toBe(expected);
+    });
   });
 });
 
@@ -388,9 +621,26 @@ describe('App analytics loading', () => {
   });
 
   it.each([
-    ['workspace row', () => document.querySelector<HTMLElement>('a[href="/?workspace=%2Fworktrees%2Fcostly"]')],
-    ['chart bucket', () => screen.queryAllByRole('button', { name: /Open this time bucket/ })[0] ?? null],
-  ])('carries the Analytics agent into the Sessions drill-down from a %s', async (_name, findTarget) => {
+    [
+      'workspace row',
+      () => document.querySelector<HTMLElement>('a[href="/?workspace=%2Fworktrees%2Fcostly"]'),
+      (urls: URL[]) => urls.filter((url) => url.searchParams.get('paged') === '1').at(-1),
+    ],
+    // A bucket narrows the list to its own bounds. The parent-range request,
+    // the widest one, is the one that shares the totals' scope.
+    [
+      'chart bucket',
+      () => screen.queryAllByRole('button', { name: /Open this time bucket/ })[0] ?? null,
+      (urls: URL[]) => {
+        const width = (url: URL) =>
+          Date.parse(url.searchParams.get('before') ?? '') - Date.parse(url.searchParams.get('since') ?? '');
+        return urls.reduce<URL | undefined>(
+          (widest, url) => (!widest || width(url) >= width(widest) ? url : widest),
+          undefined,
+        );
+      },
+    ],
+  ])('carries the Analytics agent into the Sessions drill-down from a %s', async (_name, findTarget, scopedList) => {
     window.history.replaceState({}, '', '/analytics');
     const stored = new Map([['sigil.local.analyticsAgent', 'pi']]);
     vi.stubGlobal('localStorage', {
@@ -441,6 +691,108 @@ describe('App analytics loading', () => {
       expect(listRequests.length).toBeGreaterThan(0);
       expect(listRequests.map((url) => url.searchParams.get('agent'))).toEqual(listRequests.map(() => 'pi'));
     });
+    await waitFor(() => {
+      const [list, totals, tokens] = [
+        '/api/v1/conversations',
+        '/api/v1/metrics/conversations',
+        '/api/v1/metrics/tokens',
+      ].map((pathname) => {
+        const urls = fetchMock.mock.calls
+          .slice(before)
+          .map(([input]) => new URL(String(input), 'http://local'))
+          .filter((url) => url.pathname === pathname);
+        return (pathname === '/api/v1/conversations' ? scopedList(urls) : urls.at(-1))?.searchParams;
+      });
+      expect(list && totals && tokens).toBeTruthy();
+      for (const key of ['since', 'before', 'workspace', 'agent']) {
+        expect(totals?.get(key), key).toBe(list?.get(key));
+        expect(tokens?.get(key), key).toBe(list?.get(key));
+      }
+      expect(tokens?.get('agent')).toBe('pi');
+    });
+  });
+
+  it('opens a Cost over time bucket whose only session is past the first Sessions page', async () => {
+    window.history.replaceState({}, '', '/analytics');
+    // The tokens unit names each bucket's tokens, which do not depend on the
+    // price catalog that an earlier test may have cached.
+    const stored = new Map<string, string>([['sigil.local.analyticsUnit', 'tokens']]);
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const response = (body: unknown): Response =>
+      ({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(body),
+        text: () => Promise.resolve(''),
+      }) as Response;
+    const HOUR = 60 * 60 * 1000;
+    const recentAt = new Date(Date.now() - HOUR).toISOString();
+    const oldAt = new Date(Date.now() - 6 * HOUR).toISOString();
+    const recent = conversation({ id: 'recent', started_at: recentAt, last_activity: recentAt });
+    const old = conversation({ id: 'old', title: 'Old bucket session', started_at: oldAt, last_activity: oldAt });
+    const width = (url: URL) =>
+      Date.parse(url.searchParams.get('before') ?? '') - Date.parse(url.searchParams.get('since') ?? '');
+    // The parent range is 24 hours. A narrower list request is a bucket request.
+    const isBucket = (url: URL) => width(url) < 23 * HOUR;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://local');
+      if (url.pathname === '/api/v1/metrics/conversations') {
+        return Promise.resolve(response({ conversations: [recent], matched_conversations: 201 }));
+      }
+      if (url.pathname === '/api/v1/metrics/tokens') {
+        return Promise.resolve(
+          response({
+            points: [
+              point({ t: recentAt, fresh_input: 100_000, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }),
+              point({ t: oldAt, fresh_input: 700_000, cache_read: 0, cache_write: 0, output: 0, reasoning: 0 }),
+            ],
+            interval_seconds: 3600,
+          }),
+        );
+      }
+      if (url.pathname === '/api/v1/conversations') {
+        if (isBucket(url)) {
+          const since = Date.parse(url.searchParams.get('since') ?? '');
+          const before = Date.parse(url.searchParams.get('before') ?? '');
+          const rows = [recent, old].filter((c) => {
+            const t = Date.parse(c.last_activity);
+            return t >= since && t < before;
+          });
+          return Promise.resolve(response({ conversations: rows, total_conversations: 201, paged: true }));
+        }
+        return Promise.resolve(
+          response({ conversations: [recent], total_conversations: 201, paged: true, next_cursor: 'c1' }),
+        );
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+
+    // The overview remounts once model prices load, so a target found earlier
+    // can be detached by the time it is clicked.
+    await waitFor(() => {
+      const target = screen.queryByRole('button', { name: /700k tokens.*Open this time bucket/ });
+      if (!target) throw new Error('missing Cost over time bucket');
+      fireEvent.click(target, { button: 0 });
+      expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull();
+    });
+
+    await waitFor(() => expect(document.querySelector('a[href="/conversations/old"]')).toBeTruthy());
+    const lists = fetchMock.mock.calls
+      .map(([input]) => new URL(String(input), 'http://local'))
+      .filter((url) => url.pathname === '/api/v1/conversations');
+    const bucket = lists.filter(isBucket);
+    expect(bucket.length).toBeGreaterThan(0);
+    expect(Date.parse(bucket[0]?.searchParams.get('since') ?? '')).toBeLessThanOrEqual(Date.parse(oldAt));
+    expect(Date.parse(bucket[0]?.searchParams.get('before') ?? '')).toBeGreaterThan(Date.parse(oldAt));
+    expect(lists.some((url) => url.searchParams.has('cursor'))).toBe(false);
+    expect(document.querySelector('a[href="/conversations/recent"]')).toBeNull();
   });
 
   it('renders overview before git merge status returns', async () => {
@@ -519,6 +871,92 @@ describe('App analytics loading', () => {
       branches: [{ name: 'feat', workspace: '/worktrees/costly', merge_status: 'open' }],
     });
     await waitFor(() => expect(firstAttribute('[data-merge-status="open"]', 'data-merge-status')).toBe('open'));
+  });
+
+  it('asks merge status for a pushed branch by repo and pushed commit', async () => {
+    window.history.replaceState({}, '', '/analytics');
+    const stored = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+    });
+    const response = (body: unknown): Response =>
+      ({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(body),
+        text: () => Promise.resolve(''),
+      }) as Response;
+    const listed = conversation({ branch: 'feat' });
+    const head = 'a'.repeat(40);
+    const row = {
+      name: 'feat',
+      workspace: '/src/deploy',
+      sessions: 1,
+      token_buckets: listed.token_buckets,
+      token_buckets_by_model: listed.token_buckets_by_model || {},
+      duration_seconds: 60,
+      last_activity: listed.last_activity,
+    };
+    const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/v1/metrics/branch-merges') {
+        return Promise.resolve(
+          response({
+            branches: [
+              { name: 'feat', repo: 'acme/deploy', workspace: '/src/deploy', merge_status: 'merged' },
+              { name: 'feat', workspace: '/src/deploy', merge_status: 'closed' },
+            ],
+          }),
+        );
+      }
+      if (url.startsWith('/api/v1/metrics/conversations')) {
+        return Promise.resolve(
+          response({
+            conversations: [listed],
+            matched_conversations: 1,
+            aggregate: {
+              calls: listed.calls,
+              errored: 0,
+              agents: 1,
+              agent_hosts: ['pi'],
+              workspaces: 1,
+              token_buckets: listed.token_buckets,
+              token_buckets_by_model: listed.token_buckets_by_model || {},
+              models: listed.models,
+              branch_rows: [{ ...row, repo: 'acme/deploy', head }, row],
+            },
+          }),
+        );
+      }
+      if (url.startsWith('/api/v1/metrics/tokens')) {
+        return Promise.resolve(response({ points: [point()], interval_seconds: 3600 }));
+      }
+      if (url.startsWith('/api/v1/conversations')) {
+        return Promise.resolve(response({ conversations: [], total_conversations: 0 }));
+      }
+      return Promise.resolve(response({}));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      const rows = [...document.querySelectorAll('[data-testid="branches"] [data-branch-row]')];
+      expect(rows.map((el) => el.getAttribute('data-branch-repo'))).toEqual(['acme/deploy', null]);
+      expect(rows.map((el) => el.querySelector('[data-merge-status]')?.getAttribute('data-merge-status'))).toEqual([
+        'merged',
+        'closed',
+      ]);
+    });
+    const request = fetchMock.mock.calls.find(([url]) => String(url) === '/api/v1/metrics/branch-merges');
+    expect(JSON.parse(String(request?.[1]?.body))).toEqual({
+      branches: [
+        { name: 'feat', repo: 'acme/deploy', workspace: '/src/deploy', head },
+        { name: 'feat', workspace: '/src/deploy' },
+      ],
+    });
   });
 
   it('grows the token-ordered page until the cost ranking is proven', async () => {
@@ -1107,6 +1545,86 @@ describe('AnalyticsView', () => {
     ).toEqual(['open', 'merged', 'default', 'closed', 'unknown']);
   });
 
+  it('labels a pushed branch with its repo and opens its sessions by repo', () => {
+    const listed = conversation({ branch: 'feat' });
+    const row = {
+      sessions: 1,
+      token_buckets: listed.token_buckets,
+      token_buckets_by_model: listed.token_buckets_by_model || {},
+      duration_seconds: 60,
+      last_activity: listed.last_activity,
+    };
+    render(
+      <AnalyticsView
+        {...viewProps({
+          conversations: [listed],
+          aggregate: {
+            calls: 3,
+            errored: 0,
+            agents: 1,
+            agent_hosts: ['pi'],
+            workspaces: 1,
+            token_buckets: listed.token_buckets,
+            token_buckets_by_model: listed.token_buckets_by_model || {},
+            models: listed.models,
+            branch_rows: [
+              { ...row, name: 'feat/rollout', repo: 'acme/deploy', workspace: '/src/deploy', merge_status: 'open' },
+              { ...row, name: 'fix-a', repo: 'acme/elsewhere' },
+            ],
+          },
+        })}
+      />,
+    );
+    const pushed = document.querySelector('[data-branch-repo="acme/deploy"]') as HTMLAnchorElement;
+    expect(pushed.textContent).toContain('acme/deploy');
+    // Its sessions can come from any checkout, so the link names the repo
+    // rather than the checkout merge status reads.
+    expect(pushed.getAttribute('href')).toBe('/?repo=acme%2Fdeploy&branch=feat%2Frollout');
+    expect(pushed.querySelector('[title="feat/rollout · acme/deploy · /src/deploy"]')).toBeTruthy();
+    const noCheckout = document.querySelector('[data-branch-repo="acme/elsewhere"]') as HTMLAnchorElement;
+    expect(noCheckout.textContent).toContain('acme/elsewhere');
+    expect(noCheckout.getAttribute('href')).toBe('/?repo=acme%2Felsewhere&branch=fix-a');
+  });
+
+  it('keeps the Analytics workspace when it opens a pushed branch row', () => {
+    const listed = conversation({ branch: 'feat' });
+    render(
+      <AnalyticsView
+        {...viewProps({
+          conversations: [listed],
+          resultScope: { agent: null, workspace: '/src/app' },
+          aggregate: {
+            calls: 3,
+            errored: 0,
+            agents: 1,
+            agent_hosts: ['pi'],
+            workspaces: 1,
+            token_buckets: listed.token_buckets,
+            token_buckets_by_model: listed.token_buckets_by_model || {},
+            models: listed.models,
+            branch_rows: [
+              {
+                name: 'feat/rollout',
+                repo: 'acme/deploy',
+                workspace: '/src/deploy',
+                sessions: 1,
+                token_buckets: listed.token_buckets,
+                token_buckets_by_model: listed.token_buckets_by_model || {},
+                duration_seconds: 60,
+                last_activity: listed.last_activity,
+              },
+            ],
+          },
+        })}
+      />,
+    );
+    // The row counted only /src/app's sessions, so its link keeps that scope
+    // rather than the checkout merge status reads.
+    expect(document.querySelector('[data-branch-repo="acme/deploy"]')?.getAttribute('href')).toBe(
+      '/?workspace=%2Fsrc%2Fapp&repo=acme%2Fdeploy&branch=feat%2Frollout',
+    );
+  });
+
   it('rolls branch spend up by git merge status', () => {
     const listed = conversation({ branch: 'feat' });
     render(
@@ -1163,6 +1681,41 @@ describe('AnalyticsView', () => {
     ).toEqual(['open', 'default']);
     expect(document.querySelector('[data-merge-status-row="open"]')?.textContent).toContain('open');
     expect(document.querySelector('[data-testid="token-mix"]')).toBeNull();
+  });
+
+  it('links branch rows to their branch and the displayed request scope', () => {
+    const onOpenBranch = vi.fn();
+    const onOpenWorkspace = vi.fn();
+    render(
+      <AnalyticsView
+        {...viewProps({
+          conversations: [conversation({ branch: 'feat' }), efficientConversation({ branch: '' })],
+          resultScope: { agent: 'pi', since: '2026-04-11T12:00:00.000Z', before: '2026-04-12T12:00:00.000Z' },
+          onOpenBranch,
+          onOpenWorkspace,
+        })}
+      />,
+    );
+    const feat = document.querySelector<HTMLAnchorElement>('a[data-branch-row="/worktrees/costly::feat"]');
+    const unknown = document.querySelector<HTMLAnchorElement>('a[data-branch-row="/worktrees/efficient::"]');
+    const featFilters = {
+      kind: 'branch',
+      name: 'feat',
+      workspace: '/worktrees/costly',
+      agent: 'pi',
+      since: '2026-04-11T12:00:00.000Z',
+      before: '2026-04-12T12:00:00.000Z',
+    } as const;
+    expect(feat?.getAttribute('href')).toBe(branchSessionsPath(featFilters));
+    expect(unknown?.getAttribute('href')).toBe(
+      branchSessionsPath({ ...featFilters, name: '', workspace: '/worktrees/efficient' }),
+    );
+    if (!feat) throw new Error('missing feat row');
+    fireEvent.click(feat, { button: 0, ctrlKey: true });
+    expect(onOpenBranch).not.toHaveBeenCalled();
+    fireEvent.click(feat, { button: 0 });
+    expect(onOpenBranch).toHaveBeenCalledWith(featFilters);
+    expect(onOpenWorkspace).not.toHaveBeenCalled();
   });
 
   it('keeps branch tables visible while git merge status is still loading', () => {

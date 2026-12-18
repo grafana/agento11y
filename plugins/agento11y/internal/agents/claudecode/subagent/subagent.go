@@ -160,6 +160,25 @@ func DropCoveredSidechain(lines []transcript.Line, files []string, selfPath stri
 	return out
 }
 
+// DropCoveredCompactions applies the same ownership rule as
+// DropCoveredSidechain to boundaries returned outside the turn list.
+func DropCoveredCompactions(items []transcript.Compaction, files []string, self string) []transcript.Compaction {
+	if len(items) == 0 || len(files) == 0 {
+		return items
+	}
+	refs := RefsForFiles(files)
+	own := AgentIDFromPath(self)
+	var out []transcript.Compaction
+	for _, c := range items {
+		line := c.Boundary
+		if line.IsSidechain && line.AgentID != own && refs.hasAgentID(line.AgentID) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // BlockingCompletedKeys is [CompletedKeys] minus Agent calls that ran in the
 // background. A background tool_result arrives when the child is spawned, not
 // when its transcript is finished.
@@ -239,7 +258,7 @@ func markCompletedKeys(keys map[string]bool, content string, refs Refs, files []
 
 func eachToolResult(lines []transcript.Line, fn func(transcript.UserContentBlock, string)) {
 	for _, line := range lines {
-		if line.Type != "user" {
+		if line.Type != "user" || line.IsCompactSummary {
 			continue
 		}
 		var msg transcript.UserMessage
@@ -266,6 +285,9 @@ type Transcript struct {
 // Parents maps a subagent run to the generation that spawned it, keyed both
 // by transcript directory and by agent ID.
 type Parents struct {
+	// links records the chains already finalized in this batch. A tool
+	// result can mention its own directory or another ancestor.
+	links              map[string]string
 	byDir              map[string]string
 	byAgentID          map[string]string
 	agentNameByAgentID map[string]string
@@ -274,6 +296,7 @@ type Parents struct {
 // ParentMap builds [Parents] from every mapped transcript of the session.
 func ParentMap(processed []Transcript, refs Refs) Parents {
 	parents := Parents{
+		links:              map[string]string{},
 		byDir:              map[string]string{},
 		byAgentID:          map[string]string{},
 		agentNameByAgentID: map[string]string{},
@@ -424,10 +447,8 @@ func cleanPath(raw string) string {
 }
 
 func parentFor(path string, parents Parents) string {
-	if agentID := AgentIDFromPath(path); agentID != "" {
-		if parentID := parents.byAgentID[agentID]; parentID != "" {
-			return parentID
-		}
+	if parentID := parents.byAgentID[FileKey(path)]; parentID != "" {
+		return parentID
 	}
 	path = filepath.Clean(path)
 	var bestDir, bestParent string
@@ -457,6 +478,20 @@ func Finalize(path string, gens []agento11y.Generation, parents Parents, session
 		}
 	}
 	parentID := parentFor(path, parents)
+	// Spawn links are inferred from free text. Keep the explicit chain
+	// intact and reject a spawn that leads back into this transcript.
+	if parentID != "" && len(gens) > 0 && len(gens[0].ParentGenerationIDs) == 0 {
+		root := parentID
+		for hops := 0; parents.links[root] != "" && hops < len(parents.links); hops++ {
+			root = parents.links[root]
+		}
+		for _, g := range gens {
+			if g.ID == root {
+				parentID = ""
+				break
+			}
+		}
+	}
 	for i := range gens {
 		if gens[i].AgentName == "" || gens[i].AgentName == baseAgent {
 			gens[i].AgentName = agentName
@@ -464,6 +499,9 @@ func Finalize(path string, gens []agento11y.Generation, parents Parents, session
 		gens[i].ConversationID = sessionID
 		if parentID != "" && len(gens[i].ParentGenerationIDs) == 0 {
 			gens[i].ParentGenerationIDs = []string{parentID}
+		}
+		if parents.links != nil && len(gens[i].ParentGenerationIDs) != 0 {
+			parents.links[gens[i].ID] = gens[i].ParentGenerationIDs[0]
 		}
 		parentID = gens[i].ID
 	}
@@ -500,16 +538,42 @@ func (u *IDs) Observe(gens []agento11y.Generation) {
 	}
 }
 
+// Reserve records IDs the way [IDs.Observe] records generations, for parent
+// turns that are exported in a later chunk or were exported by an earlier
+// hook, so a subagent turn does not take one of their IDs.
+func (u *IDs) Reserve(ids []string) {
+	if u == nil {
+		return
+	}
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if u.seen[id] == 0 {
+			u.seen[id] = 1
+		}
+		if _, ok := u.current[id]; !ok {
+			u.current[id] = id
+		}
+	}
+}
+
 // Unique renames the duplicate IDs in one transcript's turns, continuing from
 // the transcripts already seen. A parent link always names an earlier turn, so
 // the first turn under an ID keeps it and every repeat takes a suffixed one.
+//
+// Only parents that name a turn of this transcript follow its rename. A parent
+// from outside it, such as the turn from an earlier hook that a subagent's
+// compaction links to, keeps its ID even when another transcript renamed a
+// turn with the same original ID.
 func (u *IDs) Unique(gens []agento11y.Generation) {
 	if u == nil {
 		return
 	}
+	renamed := map[string]string{}
 	for i := range gens {
 		for j, parent := range gens[i].ParentGenerationIDs {
-			if id, ok := u.current[parent]; ok {
+			if id, ok := renamed[parent]; ok {
 				gens[i].ParentGenerationIDs[j] = id
 			}
 		}
@@ -522,5 +586,6 @@ func (u *IDs) Unique(gens []agento11y.Generation) {
 		}
 		u.seen[id]++
 		u.current[id] = gens[i].ID
+		renamed[id] = gens[i].ID
 	}
 }

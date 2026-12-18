@@ -2,11 +2,14 @@ package local
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -574,6 +578,39 @@ func TestServer_BranchMerges(t *testing.T) {
 		require.Len(t, got.Branches, 1)
 		assert.Equal(t, "main", got.Branches[0].Name)
 		assert.Equal(t, "default", got.Branches[0].MergeStatus)
+
+		// A pull request branch that merged and was then deleted reads as
+		// closed by name, and as merged from the commit a session pushed.
+		run("checkout", "-b", "feat")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "feat"), []byte("feat\n"), 0o644))
+		run("add", "feat")
+		run("commit", "-m", "feat")
+		head, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+		require.NoError(t, err)
+		run("checkout", "main")
+		run("merge", "--no-ff", "-m", "merge feat", "feat")
+		run("branch", "-D", "feat")
+
+		resp = post(t, srv, "/api/v1/metrics/branch-merges", "application/json",
+			`{"branches":[`+
+				`{"name":"feat","repo":"acme/app","workspace":`+strconv.Quote(dir)+`,"head":`+strconv.Quote(strings.TrimSpace(string(head)))+`},`+
+				`{"name":"feat","workspace":`+strconv.Quote(dir)+`}]}`)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var pushed struct {
+			Branches []struct {
+				Name        string `json:"name"`
+				Repo        string `json:"repo"`
+				Head        string `json:"head"`
+				MergeStatus string `json:"merge_status"`
+			} `json:"branches"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&pushed))
+		require.Len(t, pushed.Branches, 2)
+		assert.Equal(t, "acme/app", pushed.Branches[0].Repo)
+		assert.Empty(t, pushed.Branches[0].Head, "the response names the row, it does not echo the commit")
+		assert.Equal(t, "merged", pushed.Branches[0].MergeStatus)
+		assert.Equal(t, "closed", pushed.Branches[1].MergeStatus)
 	})
 }
 
@@ -626,6 +663,30 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 					assert.Equal(t, len(tc.want), got.MatchedConversations, path)
 				}
 			}
+
+			period := "since=2026-08-21T09:00:00Z&before=2026-08-21T11:00:00Z&" + tc.query
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/conversations?limit=1&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var metrics struct {
+				Aggregate ConversationMetricsAggregate `json:"aggregate"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &metrics)
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens?interval=60&"+period, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			var tokens struct {
+				Points  []TokenUsagePoint `json:"points"`
+				Applied *bool             `json:"session_facets_applied"`
+			}
+			decodeJSON(t, io.NopCloser(rr.Body), &tokens)
+			require.NotNil(t, tokens.Applied, "the receiver confirms it applied the session filters")
+			assert.True(t, *tokens.Applied)
+			var total TokenBuckets
+			for _, p := range tokens.Points {
+				total = total.plus(p.TokenBuckets)
+			}
+			assert.Equal(t, metrics.Aggregate.TokenBuckets, total, "the chart sums to the totals for the same filters")
 		})
 	}
 
@@ -655,6 +716,9 @@ func TestServer_ConversationFacetParams(t *testing.T) {
 			"/api/v1/conversations?subagents=-1",
 			"/api/v1/metrics/conversations?status=maybe",
 			"/api/v1/metrics/conversations?subagents=many",
+			"/api/v1/metrics/tokens?status=maybe",
+			"/api/v1/metrics/tokens?subagents=many",
+			"/api/v1/metrics/tokens?subagents=-1",
 		} {
 			rr := httptest.NewRecorder()
 			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, path, nil))
@@ -1209,7 +1273,7 @@ func TestServer_DocumentThemeStamping(t *testing.T) {
 			if tt.env != nil {
 				require.NoError(t, dotenv.WriteDotenv(srv.configPath, tt.env, nil))
 			}
-			for _, path := range []string{"/", "/conversations/conv-1", "/conversations/conv-1/", "/settings", "/settings/", "/security", "/security/", "/analytics", "/analytics/"} {
+			for _, path := range []string{"/", "/conversations/conv-1", "/conversations/conv-1/", "/settings", "/settings/", "/security", "/security/", "/security/replay", "/security/replay/", "/analytics", "/analytics/"} {
 				rr := httptest.NewRecorder()
 				srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, path, nil))
 				require.Equal(t, http.StatusOK, rr.Code, path)
@@ -1750,13 +1814,157 @@ func TestServer_APITokenMetricsPeriodFilters(t *testing.T) {
 	}
 }
 
+// TestServer_BranchDrilldown checks that all three Sessions endpoints select
+// one workspace and branch before the default row limit.
+func TestServer_BranchDrilldown(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	since := mustParse(t, "2026-05-21T10:00:00Z")
+	write := func(conv, workspace, branch string, at time.Time, tokens int64) {
+		tags := map[string]string{"cwd": workspace}
+		if branch != "" {
+			tags["git.branch"] = branch
+		}
+		writeGen(t, storage, conv, "g", agento11y.Generation{
+			AgentName: "claude-code", StartedAt: at, Tags: tags,
+			Usage: agento11y.TokenUsage{InputTokens: tokens},
+		}, at.Format(time.RFC3339Nano))
+	}
+	write("match", "/repo", "fix/queue", since.Add(time.Minute), 10)
+	write("cased", "/repo", "Fix/Queue", since.Add(2*time.Minute), 20)
+	write("other", "/other", "fix/queue", since.Add(3*time.Minute), 40)
+	write("unknown", "/repo", "", since.Add(4*time.Minute), 7)
+	const newer = conversationListLimit + 1
+	for i := range newer {
+		write("main-"+strconv.Itoa(i), "/repo", "main", since.Add(10*time.Minute+time.Duration(i)*time.Second), 1)
+	}
+	period := "since=2026-05-21T10:00:00Z&before=2026-05-21T11:00:00Z&agent=claude-code&workspace=%2Frepo"
+
+	for _, tc := range []struct {
+		name, query string
+		applied     *string
+		want        []string
+		sessions    int
+		tokens      int64
+	}{
+		{name: "branch", query: "&branch=fix%2Fqueue", applied: new("fix/queue"), want: []string{"match"}, sessions: 1, tokens: 10},
+		{name: "other case", query: "&branch=Fix%2FQueue", applied: new("Fix/Queue"), want: []string{"cased"}, sessions: 1, tokens: 20},
+		{name: "unknown branch", query: "&branch=", applied: new(""), want: []string{"unknown"}, sessions: 1, tokens: 7},
+		{name: "no match", query: "&branch=gone", applied: new("gone"), sessions: 0, tokens: 0},
+		{name: "any branch", sessions: newer + 3, tokens: 10 + 20 + 7 + newer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Every filtered response confirms the branch, empty ones included;
+			// an unfiltered one carries no confirmation.
+			assertApplied := func(endpoint string, body []byte) {
+				var payload map[string]any
+				require.NoError(t, json.Unmarshal(body, &payload))
+				got, echoed := payload["applied_branch"]
+				if tc.applied == nil {
+					assert.False(t, echoed, endpoint)
+					return
+				}
+				assert.Equal(t, *tc.applied, got, endpoint)
+			}
+			rr := httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/conversations?"+period+tc.query, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			assertApplied("conversations", rr.Body.Bytes())
+			var list struct {
+				Conversations []ConversationSummary `json:"conversations"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &list))
+			if tc.want != nil || tc.sessions == 0 {
+				assert.Equal(t, tc.want, summaryIDs(list.Conversations))
+			} else {
+				assert.Len(t, list.Conversations, conversationListLimit)
+			}
+
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/conversations?"+period+tc.query, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			assertApplied("metrics", rr.Body.Bytes())
+			var metrics struct {
+				Conversations        []ConversationSummary        `json:"conversations"`
+				MatchedConversations int                          `json:"matched_conversations"`
+				Aggregate            ConversationMetricsAggregate `json:"aggregate"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &metrics))
+			assert.Equal(t, tc.sessions, metrics.MatchedConversations)
+			assert.Equal(t, tc.tokens, metrics.Aggregate.TokenBuckets.FreshInput)
+
+			rr = httptest.NewRecorder()
+			srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens?"+period+tc.query, nil))
+			require.Equal(t, http.StatusOK, rr.Code)
+			assertApplied("tokens", rr.Body.Bytes())
+			var tokens struct {
+				Points []TokenUsagePoint `json:"points"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &tokens))
+			assert.Equal(t, tc.tokens, sumFreshInput(tokens.Points))
+		})
+	}
+}
+
+// TestServer_PushedBranchDrilldown opens a pushed branch row by repo: its
+// sessions come from any checkout, and every endpoint confirms the repo.
+func TestServer_PushedBranchDrilldown(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	since := mustParse(t, "2026-05-21T10:00:00Z")
+	write := func(conv string, tags map[string]string, at time.Time, tokens int64) {
+		writeGen(t, storage, conv, "g", agento11y.Generation{
+			AgentName: "claude-code", StartedAt: at, Tags: tags,
+			Usage: agento11y.TokenUsage{InputTokens: tokens},
+		}, at.Format(time.RFC3339Nano))
+	}
+	write("pusher", map[string]string{"cwd": "/src/app", "git.branch": "main", "git.pushes": "acme/deploy:feat@"}, since.Add(time.Minute), 10)
+	write("joiner", map[string]string{"cwd": "/src/deploy", "git.branch": "feat", "repo": "acme/deploy"}, since.Add(2*time.Minute), 20)
+	write("on-main", map[string]string{"cwd": "/src/app", "git.branch": "main"}, since.Add(3*time.Minute), 40)
+	period := "since=2026-05-21T10:00:00Z&before=2026-05-21T11:00:00Z"
+
+	for _, tc := range []struct {
+		name, query string
+		want        []string
+		tokens      int64
+	}{
+		{name: "pushed row", query: "&repo=acme%2Fdeploy&branch=feat", want: []string{"joiner", "pusher"}, tokens: 30},
+		{name: "workspace row leaves out the pusher", query: "&workspace=%2Fsrc%2Fapp&branch=main", want: []string{"on-main"}, tokens: 40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, endpoint := range []string{"/api/v1/conversations", "/api/v1/metrics/conversations", "/api/v1/metrics/tokens"} {
+				rr := httptest.NewRecorder()
+				srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, endpoint+"?"+period+tc.query, nil))
+				require.Equal(t, http.StatusOK, rr.Code, endpoint)
+				var body struct {
+					AppliedRepo   *string               `json:"applied_repo"`
+					Conversations []ConversationSummary `json:"conversations"`
+					Points        []TokenUsagePoint     `json:"points"`
+				}
+				require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body), endpoint)
+				if strings.Contains(tc.query, "repo=") {
+					require.NotNil(t, body.AppliedRepo, endpoint)
+					assert.Equal(t, "acme/deploy", *body.AppliedRepo, endpoint)
+				} else {
+					assert.Nil(t, body.AppliedRepo, endpoint)
+				}
+				if endpoint == "/api/v1/metrics/tokens" {
+					assert.Equal(t, tc.tokens, sumFreshInput(body.Points))
+					continue
+				}
+				ids := summaryIDs(body.Conversations)
+				slices.Sort(ids)
+				assert.Equal(t, tc.want, ids, endpoint)
+			}
+		})
+	}
+}
+
 func TestServer_APITokenMetrics_EmptyStorage(t *testing.T) {
 	srv, _ := newTestServer(t)
 	req := newLocalRequest(http.MethodGet, "/api/v1/metrics/tokens", nil)
 	rr := httptest.NewRecorder()
 	srv.ServeHTTP(rr, req)
 	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, `{"interval_seconds":10,"points":[]}`, strings.TrimSpace(rr.Body.String()))
+	assert.Equal(t, `{"interval_seconds":10,"points":[],"session_facets_applied":true}`, strings.TrimSpace(rr.Body.String()))
 }
 
 // configPathFor returns the dotenv path newTestServer wired into the server,
@@ -4505,4 +4713,363 @@ func TestServer_Guards_UnknownPackRejected(t *testing.T) {
 	resp := doReq(t, s, http.MethodPut, "/api/v1/guards", `{"packs":{"nope":true}}`)
 	defer resp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+const isolationReplayPath = "/api/v1/guards:replay"
+
+func TestServer_GuardReplayOriginAndMediaType(t *testing.T) {
+	s, _ := newTestServer(t)
+	t.Cleanup(s.Close)
+	for _, tc := range []struct {
+		name, origin, site, media string
+		status                    int
+	}{
+		{"foreign origin", "https://example.test", "", wire.ContentTypeJSON, http.StatusForbidden},
+		{"other local port", "http://127.0.0.1:8766", "", wire.ContentTypeJSON, http.StatusForbidden},
+		{"cross-site fetch", "", "cross-site", wire.ContentTypeJSON, http.StatusForbidden},
+		{"missing type", "", "", "", http.StatusUnsupportedMediaType},
+		{"plain text", "", "", "text/plain", http.StatusUnsupportedMediaType},
+		{"form", "", "", "application/x-www-form-urlencoded", http.StatusUnsupportedMediaType},
+		{"protobuf", "", "", wire.ContentTypeProto, http.StatusUnsupportedMediaType},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newLocalRequest(http.MethodPost, isolationReplayPath, strings.NewReader(`{"op":"scope","scope":{"days":30}}`))
+			req.Header.Set("Origin", tc.origin)
+			req.Header.Set("Sec-Fetch-Site", tc.site)
+			if tc.media != "" {
+				req.Header.Set("Content-Type", tc.media)
+			}
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, req)
+			assert.Equal(t, tc.status, rr.Code)
+			assertFixedSecurityHeaders(t, rr.Header())
+		})
+	}
+}
+
+func isolationPost(t *testing.T, s *Server, body map[string]any, out any) {
+	t.Helper()
+	data, err := json.Marshal(body)
+	require.NoError(t, err)
+	req := newLocalRequest(http.MethodPost, isolationReplayPath, bytes.NewReader(data))
+	req.Header.Set("Origin", "http://"+req.Host)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	require.NotContains(t, rr.Body.String(), replayTestSecret)
+	require.NotContains(t, rr.Body.String(), transcriptAWSKey)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	assert.Equal(t, "no-store", rr.Header().Get("Cache-Control"))
+	assert.Equal(t, wire.ContentTypeJSON, rr.Header().Get("Content-Type"))
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), out))
+}
+
+func isolationFiles(t *testing.T, roots ...string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	for _, root := range roots {
+		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			files[path] = string(data)
+			return err
+		}))
+	}
+	return files
+}
+
+func TestServer_GuardReplayIsolationAndPrivacy(t *testing.T) {
+	cloud := newHookCloud(t)
+	s, dir := newForwardingTestServer(t, cloud.srv, hookEnv(cloud.srv.URL, map[string]string{
+		"AGENTO11Y_AUTH_TOKEN": transcriptAWSKey, "AGENTO11Y_DEBUG": "true",
+	}))
+	t.Cleanup(s.Close)
+	var logs bytes.Buffer
+	s.logger.SetOutput(&logs)
+	require.True(t, s.forward.status().Hooks)
+
+	// A live denial seeds Guard activity without contacting Cloud. Change the file
+	// afterward so using the live cache would return stale rules or replace the engine.
+	git, err := packRule(packGit)
+	require.NoError(t, err)
+	require.NoError(t, guardeval.WriteRules(s.guards.RulesPath, []guardeval.Rule{git}))
+	status, verdict := postHook(t, s, hookToolJSON("Bash", `{"command":"git push --force"}`), nil)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, "pack.git", verdict.RuleID)
+	require.NotEmpty(t, readGuardFiles(t, s))
+	live, digest := s.guardsEngine, s.guardsDigest
+	require.NotNil(t, live)
+	writeGuardsFileFor(t, s, blockRmRules)
+
+	marker := filepath.Join(t.TempDir(), "executed")
+	redirect := fmt.Sprintf(" > %q", filepath.ToSlash(marker))
+	replayFixture(t, s, s.now().Add(-time.Hour), "session", "generation",
+		"git push --force --dry-run . "+replayTestSecret+redirect, "echo ran"+redirect)
+	before := isolationFiles(t, dir, filepath.Dir(s.configPath))
+
+	var scope replayScopeResponse
+	isolationPost(t, s, map[string]any{"op": "scope", "scope": map[string]int{"days": 30}}, &scope)
+	require.Equal(t, 2, scope.Coverage.Calls)
+	run := replayRunResponse{replayRun: &replayRun{replayComparison: &replayComparison{}}}
+	isolationPost(t, s, map[string]any{
+		"op": "run", "scope": scope.Scope, "revision": scope.Revision,
+		"draft": guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}},
+	}, &run)
+	require.Equal(t, 2, run.Stats.Current[replayAllowed])
+	require.Equal(t, 1, run.Stats.Proposed[replayBlocked])
+	require.Len(t, run.Page.Rows, 1)
+	row := run.Page.Rows[0]
+	assert.Contains(t, row.Title, "[REDACTED:github-pat]")
+	require.NotEmpty(t, row.Attempt)
+	assert.Contains(t, row.Attempt[0].Text, "[REDACTED:github-pat]")
+
+	var detail replayDetail
+	isolationPost(t, s, map[string]any{"op": "detail", "runId": run.RunID, "key": row.Key}, &detail)
+	assert.Equal(t, row, detail.Row)
+	var visible, hidden replayPage
+	isolationPost(t, s, map[string]any{"op": "page", "runId": run.RunID, "search": "--dry-run"}, &visible)
+	assert.Equal(t, run.Page.Rows, visible.Rows)
+	isolationPost(t, s, map[string]any{"op": "page", "runId": run.RunID, "search": replayTestSecret}, &hidden)
+	assert.Zero(t, hidden.Total)
+	assert.Empty(t, hidden.Rows)
+	cached := s.replays.get(run.RunID, s.now())
+	require.NotNil(t, cached)
+	assert.Equal(t, run.Page.Rows, cached.rows)
+	assert.NotContains(t, fmt.Sprintf("%+v", cached.rows), replayTestSecret)
+
+	s.forward.wait()
+	assert.Zero(t, cloud.count())
+	assert.NoFileExists(t, marker)
+	assert.Same(t, live, s.guardsEngine)
+	assert.Equal(t, digest, s.guardsDigest)
+	assert.Equal(t, before, isolationFiles(t, dir, filepath.Dir(s.configPath)))
+	assert.NotContains(t, logs.String(), replayTestSecret)
+	assert.NotContains(t, logs.String(), transcriptAWSKey)
+}
+
+type pagedListResponse struct {
+	Conversations      []ConversationSummary `json:"conversations"`
+	TotalConversations int                   `json:"total_conversations"`
+	Paged              *bool                 `json:"paged"`
+	NextCursor         *string               `json:"next_cursor"`
+}
+
+func getConversationList(t *testing.T, srv *Server, query string) (int, pagedListResponse, map[string]json.RawMessage) {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, "/api/v1/conversations?"+query, nil))
+	var body pagedListResponse
+	var fields map[string]json.RawMessage
+	if rr.Code == http.StatusOK {
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &fields))
+	}
+	return rr.Code, body, fields
+}
+
+func TestServer_ListConversationsPaged(t *testing.T) {
+	srv, storage, _ := newTestServerStorage(t)
+	base := time.Date(2026, 8, 21, 10, 0, 0, 0, time.UTC)
+	seedPagedConversations(t, storage, base, 201, 2, 1)
+
+	t.Run("unpaged response keeps its shape", func(t *testing.T) {
+		code, body, fields := getConversationList(t, srv, "")
+		require.Equal(t, http.StatusOK, code)
+		assert.Len(t, body.Conversations, conversationListLimit)
+		assert.Equal(t, 201, body.TotalConversations)
+		assert.NotContains(t, fields, "paged")
+		assert.NotContains(t, fields, "next_cursor")
+		code, _, fields = getConversationList(t, srv, "paged=0")
+		require.Equal(t, http.StatusOK, code)
+		assert.NotContains(t, fields, "paged")
+	})
+
+	t.Run("pages through 201 matches", func(t *testing.T) {
+		code, first, _ := getConversationList(t, srv, "paged=1")
+		require.Equal(t, http.StatusOK, code)
+		require.Len(t, first.Conversations, conversationListLimit)
+		require.NotNil(t, first.Paged)
+		assert.True(t, *first.Paged)
+		require.NotNil(t, first.NextCursor)
+		assert.Equal(t, 201, first.TotalConversations)
+
+		code, second, fields := getConversationList(t, srv, "paged=1&cursor="+url.QueryEscape(*first.NextCursor))
+		require.Equal(t, http.StatusOK, code)
+		require.Len(t, second.Conversations, 1)
+		require.NotNil(t, second.Paged)
+		assert.True(t, *second.Paged)
+		assert.NotContains(t, fields, "next_cursor")
+
+		ids := append(summaryIDs(first.Conversations), summaryIDs(second.Conversations)...)
+		unique := map[string]bool{}
+		for _, id := range ids {
+			unique[id] = true
+		}
+		assert.Len(t, unique, 201)
+	})
+
+	t.Run("an insertion between pages does not repeat or skip rows", func(t *testing.T) {
+		srv, storage, _ := newTestServerStorage(t)
+		seedPagedConversations(t, storage, base, 5, 1, 1)
+		code, first, _ := getConversationList(t, srv, "paged=1&limit=2")
+		require.Equal(t, http.StatusOK, code)
+		require.NotNil(t, first.NextCursor)
+		writeGen(t, storage, "conv-new", "g-new", agento11y.Generation{Model: agento11y.ModelRef{Name: "m"}}, base.Add(time.Hour).Format(time.RFC3339Nano))
+		setConversationModTime(t, storage, "conv-new", base.Add(time.Hour))
+
+		seen := summaryIDs(first.Conversations)
+		cursor := *first.NextCursor
+		for cursor != "" {
+			code, page, _ := getConversationList(t, srv, "paged=1&limit=2&cursor="+url.QueryEscape(cursor))
+			require.Equal(t, http.StatusOK, code)
+			seen = append(seen, summaryIDs(page.Conversations)...)
+			cursor = ""
+			if page.NextCursor != nil {
+				cursor = *page.NextCursor
+			}
+		}
+		assert.Equal(t, []string{"conv-004", "conv-003", "conv-002", "conv-001", "conv-000"}, seen)
+	})
+
+	for _, query := range []string{
+		"paged=1&cursor=not-a-cursor",
+		"paged=1&cursor=",
+		"paged=1&cursor=" + base64.RawURLEncoding.EncodeToString([]byte(`{"id":"conv-001"}`)),
+		"cursor=" + url.QueryEscape(encodeConversationCursor(ConversationCursor{ModTime: base, ID: "conv-001"})),
+		"paged=maybe",
+	} {
+		t.Run("rejects "+query, func(t *testing.T) {
+			code, _, _ := getConversationList(t, srv, query)
+			assert.Equal(t, http.StatusBadRequest, code)
+		})
+	}
+}
+
+// The values below are synthetic: the AWS documentation example key and an
+// alphabet-only GitHub token shape.
+const (
+	transcriptAWSKey   = "AKIAIOSFODNN7EXAMPLE"
+	transcriptGitHubPA = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"
+	transcriptEmail    = "dev.person@example.test"
+)
+
+func TestServer_RedactTranscript(t *testing.T) {
+	s, _ := newTestServer(t)
+	in := []string{
+		"Use key " + transcriptAWSKey + " and mail " + transcriptEmail,
+		"No secrets here.",
+		"",
+		"token=" + transcriptGitHubPA,
+	}
+	body, err := json.Marshal(map[string]any{"messages": in})
+	require.NoError(t, err)
+	resp := postBytes(t, s, "/api/v1/transcripts:redact", "application/json", body)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	var got struct {
+		Messages []string `json:"messages"`
+	}
+	decodeJSON(t, resp.Body, &got)
+	require.Len(t, got.Messages, len(in))
+	assert.Equal(t, "Use key [REDACTED:aws-access-token] and mail [REDACTED:email]", got.Messages[0])
+	assert.Equal(t, "No secrets here.", got.Messages[1])
+	assert.Equal(t, "", got.Messages[2])
+	assert.NotContains(t, got.Messages[3], transcriptGitHubPA)
+	assert.Contains(t, got.Messages[3], "[REDACTED:")
+
+	empty := post(t, s, "/api/v1/transcripts:redact", "application/json", `{"messages":[]}`)
+	defer empty.Body.Close()
+	require.Equal(t, http.StatusOK, empty.StatusCode)
+	raw, err := io.ReadAll(empty.Body)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"messages":[]}`, string(raw))
+}
+
+func TestServer_RedactTranscriptRejects(t *testing.T) {
+	secret := "mail " + transcriptEmail
+	oversized := `{"messages":["` + strings.Repeat("a", maxHookBodyBytes) + `"]}`
+	for _, tc := range []struct {
+		name, method, contentType, origin, body string
+		status                                  int
+	}{
+		{name: "not JSON", body: `{"messages":["` + secret + `"`, status: http.StatusBadRequest},
+		{name: "missing messages", body: `{}`, status: http.StatusBadRequest},
+		{name: "null messages", body: `{"messages":null}`, status: http.StatusBadRequest},
+		{name: "non-string message", body: `{"messages":["` + secret + `",42]}`, status: http.StatusBadRequest},
+		{name: "session context attached", body: `{"messages":["` + secret + `"],"conversation_id":"conv-A"}`, status: http.StatusBadRequest},
+		{name: "trailing value", body: `{"messages":["` + secret + `"]}{"messages":[]}`, status: http.StatusBadRequest},
+		{name: "array body", body: `["` + secret + `"]`, status: http.StatusBadRequest},
+		{name: "over 4 MiB", body: oversized, status: http.StatusRequestEntityTooLarge},
+		{name: "form content type", contentType: "application/x-www-form-urlencoded", body: `{"messages":["` + secret + `"]}`, status: http.StatusUnsupportedMediaType},
+		{name: "cross-origin page", origin: "https://example.test", body: `{"messages":["` + secret + `"]}`, status: http.StatusForbidden},
+		{name: "GET", method: http.MethodGet, status: http.StatusMethodNotAllowed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newTestServer(t)
+			method := cmp.Or(tc.method, http.MethodPost)
+			req := newLocalRequest(method, "/api/v1/transcripts:redact", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", cmp.Or(tc.contentType, "application/json"))
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rr := httptest.NewRecorder()
+			s.ServeHTTP(rr, req)
+			assert.Equal(t, tc.status, rr.Code)
+			assert.NotContains(t, rr.Body.String(), transcriptEmail, "an error must not echo the text")
+		})
+	}
+}
+
+// TestServer_RedactTranscriptKeepsNoCopy sends text through a daemon that
+// forwards to Cloud and logs everything, then checks that the text reached
+// neither Cloud, the log, nor any file under the store or config directory.
+func TestServer_RedactTranscriptKeepsNoCopy(t *testing.T) {
+	hits := make(chan string, 8)
+	cloud := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cloud.Close()
+	clearForwardEnv(t)
+	dir := filepath.Join(t.TempDir(), "local")
+	storage, err := NewStorage(dir)
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	configPath := writeConfigEnvFile(t, map[string]string{
+		"AGENTO11Y_LOCAL_FORWARD": "true", "AGENTO11Y_ENDPOINT": cloud.URL,
+		"AGENTO11Y_AUTH_TENANT_ID": "t", "AGENTO11Y_AUTH_TOKEN": "k", "AGENTO11Y_DEBUG": "true",
+	})
+	s := NewServer(storage, log.New(&logs, "", 0), configPath)
+	s.forward.client = cloud.Client()
+
+	marker := "transcript-marker-7f3a"
+	for _, body := range []string{
+		`{"messages":["` + marker + ` ` + transcriptAWSKey + `","` + marker + ` ` + transcriptEmail + `"]}`,
+		`{"messages":["` + marker + `"],"conversation_id":"conv-A"}`,
+	} {
+		resp := post(t, s, "/api/v1/transcripts:redact", "application/json", body)
+		resp.Body.Close()
+	}
+	s.forward.wait()
+
+	assert.Empty(t, hits, "redaction must not contact Cloud")
+	for _, leaked := range []string{marker, transcriptAWSKey, transcriptEmail} {
+		assert.NotContains(t, logs.String(), leaked)
+	}
+	for _, root := range []string{dir, filepath.Dir(configPath)} {
+		require.NoError(t, filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), marker, path)
+			return nil
+		}))
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/copilot/transcript"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 )
 
@@ -67,9 +68,50 @@ type Session struct {
 	LastEventAt    string `json:"lastEventAt,omitempty"`
 	NextTurnIndex  int    `json:"nextTurnIndex,omitempty"`
 	ActiveTurnID   string `json:"activeTurnId,omitempty"`
+
+	// Keep one key per compaction for the lifetime of the session. A replay
+	// after a path change can reach any of them, even under a new capture mode.
+	ExportedCompactions []string `json:"exportedCompactions,omitempty"`
+	// TurnMarks are the start times of recently exported turns. A compaction
+	// starts inside a turn but is often read only at a later Stop, so its
+	// parent is found by time.
+	TurnMarks []TurnMark `json:"turnMarks,omitempty"`
+	// LastCompaction is the exported compaction that completed last. The next
+	// compaction chains to it when no turn started in between, and the next
+	// turn follows it when it completed after the turn before started.
+	LastCompaction *CompactionMark `json:"lastCompaction,omitempty"`
+	// CompactionScan is how far the transcript was read for compactions, so
+	// each Stop reads only what was written since the last one. sessionEnd
+	// keeps it, with the export lists, StartedAt and NextTurnIndex, for a
+	// resume.
+	CompactionScan *transcript.CompactionScan `json:"compactionScan,omitempty"`
+	// LastModel and AgentVersion come from the last exported turn. sessionEnd
+	// has no turn to take them from when it exports a late compaction.
+	LastModel    string `json:"lastModel,omitempty"`
+	AgentVersion string `json:"agentVersion,omitempty"`
 }
 
+// TurnMark ties an exported turn generation to the time it started.
+type TurnMark struct {
+	GenerationID string `json:"generationId"`
+	StartedAt    string `json:"startedAt"`
+}
+
+// CompactionMark ties an exported compaction generation to the time it
+// completed.
+type CompactionMark struct {
+	GenerationID string `json:"generationId"`
+	CompletedAt  string `json:"completedAt"`
+}
+
+// MaxTurnMarks bounds the recent turn history used to find parents.
+const MaxTurnMarks = 32
+
 type Fragment struct {
+	// A sessionEnd before Stop may already have exported this turn's parent
+	// and another compaction that completed during the turn.
+	CompactionParentID string `json:"compactionParentId,omitempty"`
+
 	SessionID       string           `json:"sessionId"`
 	TurnID          string           `json:"turnId"`
 	Cwd             string           `json:"cwd,omitempty"`

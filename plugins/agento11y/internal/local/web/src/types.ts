@@ -26,6 +26,8 @@ export interface ConversationSummary {
   title?: string;
   started_at: string;
   last_activity: string;
+  /** Latest start or completion time of a captured model call. History imports do not count. */
+  last_capture_at?: string;
   calls: number;
   input_tokens: number;
   output_tokens: number;
@@ -43,8 +45,14 @@ export interface ConversationSummary {
 
 export interface ConversationListResponse {
   applied_skill?: string;
+  applied_branch?: string;
+  applied_repo?: string;
   conversations: ConversationSummary[];
   total_conversations: number;
+  /** Set when the receiver honoured ?paged=1; an older receiver omits it. */
+  paged?: boolean;
+  /** Present while another matching row exists past this page. */
+  next_cursor?: string;
 }
 
 export interface WorkspaceMetricsAggregate {
@@ -58,7 +66,11 @@ export interface WorkspaceMetricsAggregate {
 
 export interface BranchMetricsAggregate {
   name: string;
+  /** Set when a session pushed this branch: rows are then keyed by repo, and workspace is a checkout of it. */
+  repo?: string;
   workspace?: string;
+  /** Newest commit a session pushed to the branch. */
+  head?: string;
   sessions: number;
   token_buckets: TokenBuckets;
   token_buckets_by_model: Record<string, TokenBuckets>;
@@ -68,7 +80,7 @@ export interface BranchMetricsAggregate {
 }
 
 export interface BranchMergeResponse {
-  branches: Array<Pick<BranchMetricsAggregate, 'name' | 'workspace' | 'merge_status'>>;
+  branches: Array<Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'merge_status'>>;
 }
 
 export interface LanguageMetricsAggregate {
@@ -100,6 +112,8 @@ export interface ConversationMetricsAggregate {
 
 export interface ConversationMetricsResponse {
   applied_skill?: string;
+  applied_branch?: string;
+  applied_repo?: string;
   aggregate: ConversationMetricsAggregate;
   conversations: ConversationSummary[];
   matched_conversations: number;
@@ -159,6 +173,7 @@ interface SkillView {
 /** GenerationView in query.go: one step of a conversation thread. */
 export interface Generation {
   generation_id: string;
+  record_version?: string;
   agent_name?: string;
   model?: string;
   provider?: string;
@@ -188,6 +203,11 @@ export interface ConversationDetail {
   generations: Generation[];
   /** Absent for unsupported agents and from an older daemon. */
   resume?: ResumeInfo;
+  /**
+   * Generations recorded as subagent runs, including those only a tag marks.
+   * Not part of the JSON export.
+   */
+  child_generation_ids?: string[];
 }
 
 export type ResumeUnavailableReason =
@@ -219,9 +239,16 @@ export interface TokenUsagePoint extends TokenBuckets {
   calls: number;
 }
 
+/** Whether the Sessions token chart holds data for the active filters. */
+export type TokenChartStatus = 'loading' | 'ready' | 'unsupported' | 'error';
+
 export interface TokenUsageResponse {
+  applied_branch?: string;
+  applied_repo?: string;
   points: TokenUsagePoint[];
   interval_seconds: number;
+  /** Set by receivers that filter points by agent, model, status and subagents. */
+  session_facets_applied?: boolean;
 }
 
 export interface ToolAnalyticsTotals {
@@ -402,6 +429,143 @@ export interface GuardPack {
   detail: string;
   preview?: string[];
   enabled: boolean;
+  excluded?: string[];
+  readOnly?: boolean;
+}
+
+export interface ReplayCommand {
+  id: string;
+  label: string;
+  explanation: string;
+}
+
+export interface ReplayScope {
+  days: number;
+  before: string;
+  projects: string[];
+  agents: string[];
+}
+
+export interface ReplayFrequency {
+  calls: number;
+  sessions: number;
+}
+
+export interface ReplayFacet {
+  id: string;
+  label: string;
+}
+
+export interface ReplayCoverage extends ReplayFrequency {
+  unreadable: number;
+  unplaced: number;
+  projects: ReplayFacet[];
+  agents: ReplayFacet[];
+}
+
+export interface ReplayBaseline {
+  scope: ReplayScope;
+  coverage: ReplayCoverage;
+  revision: string;
+  enabled: boolean;
+  packs: GuardPack[];
+  commands: Record<string, ReplayCommand[]>;
+}
+
+export interface ReplayEdit {
+  enabled: boolean;
+  excluded?: string[];
+}
+
+export interface ReplayDraft {
+  enabled: boolean;
+  edits: Record<string, ReplayEdit>;
+}
+
+export interface ReplayConfirmations {
+  enableMaster: boolean;
+  existingRules: boolean;
+  newForwarding: boolean;
+  promptChange: boolean;
+}
+
+export interface ReplayApply {
+  replay: {
+    runId: string;
+    revision: string;
+    fingerprint: string;
+    enforce: true;
+    confirmations: ReplayConfirmations;
+  };
+}
+
+export interface ReplayReview extends ReplayDraft {
+  fingerprint: string;
+  enableMaster: boolean;
+  forwarding: boolean;
+  newForwarding: boolean;
+  promptChange: boolean;
+  existingRules: number;
+}
+
+export type ReplayOutcome = 'allowed' | 'blocked' | 'redacted' | 'unknown';
+
+export interface ReplayDecision {
+  outcome: ReplayOutcome;
+  rule?: string;
+  transforms?: string[];
+}
+
+export interface ReplayRow {
+  key: string;
+  at: string;
+  tool: string;
+  title: string;
+  agent: string;
+  project: string;
+  conversation?: string;
+  generation?: string;
+  record_version?: string;
+  ordinal: number;
+  current: ReplayDecision;
+  proposed: ReplayDecision;
+  guard: string;
+  command?: string;
+  explanation: string;
+  attempt: { text: string; match?: boolean }[] | null;
+}
+
+export interface ReplayStats {
+  current: Record<ReplayOutcome, number>;
+  proposed: Record<ReplayOutcome, number>;
+  changed: ReplayFrequency;
+  transitions: Record<string, number>;
+  guards: Record<string, ReplayFrequency>;
+  commands: Record<string, ReplayFrequency>;
+  gaps: Record<string, number>;
+}
+
+export interface ReplayPage {
+  rows: ReplayRow[];
+  total: number;
+  cursor?: string;
+}
+
+export interface ReplayDetail {
+  row: ReplayRow;
+  frequency: ReplayFrequency;
+}
+
+export interface ReplayRun {
+  runId: string;
+  revision: string;
+  scope: ReplayScope;
+  review: ReplayReview;
+  elapsedMs: number;
+  page: ReplayPage;
+  stats: ReplayStats;
+  coverage: ReplayCoverage;
+  inputs: string;
 }
 
 /** guardsFileResponse in guardsfile.go: GET /api/v1/guards. */

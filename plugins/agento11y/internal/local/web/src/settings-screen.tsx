@@ -2,6 +2,7 @@ import type { CSSProperties, ReactNode } from 'react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { markdownURL } from './detail';
 import { formatInteger } from './formatters';
+import { ReplayError, type ReplaySave } from './guard-replay-state';
 import { HistoryDatePicker, localDateStartISO } from './history-date-picker';
 import type { NoticeKind } from './notices';
 import {
@@ -15,7 +16,8 @@ import {
   SURFACE_BG,
   SurfaceCard,
 } from './notices';
-import { fieldInput, isPlainLeftClick } from './routing';
+import { fieldInput, isPlainLeftClick, type OpenTarget } from './routing';
+import { ReplaySaveNotice, SecurityReplay } from './security-replay';
 import { SecurityView } from './security-screen';
 import type { LocalGuardsUpdate } from './settings-local-guards';
 import {
@@ -39,6 +41,7 @@ import type {
   HistoryOffer,
   HistoryPlan,
   ImportRun,
+  ReplayApply,
   Settings,
   Tag,
   ThemePreference,
@@ -3179,9 +3182,11 @@ function SettingsTabPanels({
 }
 
 interface SettingsSecurityViewProps {
-  activeSection: 'settings' | 'security';
+  activeSection: 'settings' | 'security' | 'replay' | null;
+  visitingReplayCall?: boolean;
   onOpenSecurity?: () => void;
-  onOpenConversation?: (c: { id: string }) => void;
+  onOpenReplay?: (pack?: string) => void;
+  onOpenConversation?: (c: OpenTarget) => void;
   history: HistoryImport;
   config: ConfigResponse | null;
   configError: string | null;
@@ -3192,12 +3197,34 @@ interface SettingsSecurityViewProps {
   onThemePreview?: (theme: ThemePreference | null) => void;
 }
 
-// SettingsSecurityView edits config.env. App() polls
-// /api/v1/config for the header chip, and this view hydrates from the same
-// response so one poll serves both.
-export function SettingsSecurityView({
+// Apply can finish after the user leaves Replay. Keep the write and its
+// result outside the page, including when a conversation hides the draft.
+export function SettingsSecurityView(props: SettingsSecurityViewProps) {
+  const [status, setStatus] = useState<ReplaySave>();
+  const report = (next: ReplaySave) => setStatus((current) => (current === 'pending' && !next ? current : next));
+  return (
+    <>
+      {status && status !== 'pending' && (
+        <PageShell maxWidth={1400} style={{ paddingTop: 0, paddingBottom: 0 }}>
+          <ReplaySaveNotice status={status} dismiss={() => report(undefined)} />
+        </PageShell>
+      )}
+      {(props.activeSection || status === 'pending') && (
+        <div hidden={props.visitingReplayCall}>
+          <SettingsSecurityContent {...props} onReplaySave={report} />
+        </div>
+      )}
+    </>
+  );
+}
+
+// App polls /api/v1/config for the header chip and the settings form.
+function SettingsSecurityContent({
   activeSection,
+  visitingReplayCall,
+  onReplaySave,
   onOpenSecurity,
+  onOpenReplay,
   onOpenConversation,
   history,
   config,
@@ -3207,7 +3234,7 @@ export function SettingsSecurityView({
   onConfig,
   onConfigWriteStart,
   onThemePreview,
-}: SettingsSecurityViewProps) {
+}: SettingsSecurityViewProps & { onReplaySave: (status: ReplaySave) => void }) {
   const [form, setForm] = useState<Settings | null>(null);
   const [saved, setSaved] = useState<Settings | null>(null);
   const [preview, setPreview] = useState('');
@@ -3369,12 +3396,20 @@ export function SettingsSecurityView({
   }, [previewTheme, onThemePreview]);
   useLayoutEffect(() => () => onThemePreview?.(null), [onThemePreview]);
 
+  if (!activeSection) return null;
   const pageStyle = { paddingBottom: 110 };
   if (!form) {
     // Both Security returns render SecurityView at the root, so GuardActivity
     // keeps its state when the config arrives.
     if (activeSection === 'security')
-      return <SecurityView localGuards={null} configError={configError} onOpenConversation={onOpenConversation} />;
+      return (
+        <SecurityView
+          localGuards={null}
+          configError={configError}
+          onOpenReplay={onOpenReplay}
+          onOpenConversation={onOpenConversation}
+        />
+      );
     return (
       <PageShell maxWidth={1400} style={pageStyle}>
         {configError ? (
@@ -3397,8 +3432,12 @@ export function SettingsSecurityView({
   // The Local Guards switch writes AGENTO11Y_GUARDS_ENABLED immediately. Keep
   // the Cloud fail-mode field in step so a later Save does not overwrite it,
   // and so the form does not look dirty from this toggle alone.
-  const putGuards = async (update: LocalGuardsUpdate) => {
-    if (writingRef.current || guardsEnabledPending !== null || !guardsData) return;
+  const putGuards = async (update: LocalGuardsUpdate | ReplayApply) => {
+    const replay = 'replay' in update;
+    if (writingRef.current || guardsEnabledPending !== null || (!replay && !guardsData)) {
+      if (replay) throw new ReplayError('Wait for Settings to finish saving.', 429);
+      return;
+    }
     writingRef.current = true;
     setWriting(true);
     setGuardsError(null);
@@ -3406,32 +3445,63 @@ export function SettingsSecurityView({
     writeController.current = controller;
     finishConfigWrite.current = onConfigWriteStart?.() || null;
     let needsConfig = false;
+    let failure: ReplayError | undefined;
     try {
       const response = await fetch('/api/v1/guards', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(update),
         signal: controller.signal,
+      }).catch((err) => {
+        if (!replay) throw err;
+        return null;
       });
-      if (!response.ok) throw new Error((await response.text()).trim() || `HTTP ${response.status}`);
-      const next = (await response.json()) as GuardsFile;
+      if (!response) {
+        failure = new ReplayError('Could not confirm the save. Check Security before replaying.', 503);
+      } else if (!response.ok) {
+        const error = new ReplayError((await response.text()).trim() || `HTTP ${response.status}`, response.status);
+        if (!replay || response.status < 500) throw error;
+        failure = error;
+      }
       if (!mounted.current || controller.signal.aborted) return;
-      setGuardsData(next);
-      setGuardsEnabledPending(next.enabled);
+      if (replay) {
+        setGuardsData(null);
+        setGuardsEnabledPending(failure ? saved?.guards !== 'off' : true);
+      } else if (response) {
+        const next = (await response.json()) as GuardsFile;
+        if (!mounted.current || controller.signal.aborted) return;
+        setGuardsData(next);
+        setGuardsEnabledPending(next.enabled);
+      }
       needsConfig = true;
       // Discard polls started before the PUT completed. Fetch the saved failure
       // mode because config's "off" value does not reveal it.
       const beforeRefresh = latestConfig.current;
       seenConfig.current = beforeRefresh;
-      guardsRefresh.current = { before: beforeRefresh, ownsGuards: update.enabled !== undefined };
+      const ownsGuards = replay ? !failure && update.replay.confirmations.enableMaster : update.enabled !== undefined;
+      guardsRefresh.current = { before: beforeRefresh, ownsGuards };
       if (beforeRefresh) onConfig(beforeRefresh);
-      const refresh = await fetch('/api/v1/config', { signal: controller.signal });
+      const [refresh, packs] = await Promise.all([
+        fetch('/api/v1/config', { signal: controller.signal }),
+        replay ? fetch('/api/v1/guards', { signal: controller.signal }) : null,
+      ]);
       if (!refresh.ok) throw new Error((await refresh.text()).trim() || `HTTP ${refresh.status}`);
       const body = (await refresh.json()) as ConfigResponse;
-      if (!mounted.current || controller.signal.aborted) return;
-      adoptGuardConfig(body, update.enabled !== undefined);
-      onConfig(body);
+      if (mounted.current && !controller.signal.aborted) {
+        adoptGuardConfig(body, ownsGuards);
+        onConfig(body);
+        if (packs) {
+          if (!packs.ok) throw new Error('Could not reload guard packs.');
+          const data = (await packs.json()) as GuardsFile;
+          if (mounted.current && !controller.signal.aborted) setGuardsData(data);
+        }
+      }
     } catch (err) {
+      if (replay) {
+        if (!needsConfig) throw err;
+        const message = failure?.message ?? 'Guards saved.';
+        throw new ReplayError(`${message} Could not refresh Settings. Check Security before replaying.`, 503);
+      }
       if (mounted.current && !controller.signal.aborted) {
         const detail = err instanceof Error ? err.message : String(err);
         setGuardsError(
@@ -3443,6 +3513,7 @@ export function SettingsSecurityView({
     } finally {
       finishWrite(controller);
     }
+    if (failure) throw failure;
   };
   // A failed poll drops the hero stat and the Cloud status line to Unknown,
   // the way it drops the header chip. The form keeps hydrating from the
@@ -3627,9 +3698,22 @@ export function SettingsSecurityView({
         .catch(() => {});
     }
   };
+  if (activeSection === 'replay') {
+    return (
+      <SecurityReplay
+        active={!visitingReplayCall}
+        onSaveStatus={onReplaySave}
+        onOpenSecurity={onOpenSecurity}
+        onOpenConversation={onOpenConversation}
+        onApply={putGuards}
+        writesBlocked={writesBlocked}
+      />
+    );
+  }
   if (activeSection === 'security') {
     return (
       <SecurityView
+        onOpenReplay={onOpenReplay}
         configError={configError}
         onOpenConversation={onOpenConversation}
         localGuards={{

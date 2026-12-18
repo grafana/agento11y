@@ -15,13 +15,13 @@ import {
   chartBucketMs,
   DEFAULT_TIME_RANGE,
   LIST_PAGE_SIZE,
-  requestWindow,
   TIME_RANGES,
   TOKEN_SERIES,
   timeRangeOption,
   useModelPrices,
 } from './formatters';
 import {
+  type AnalyticsResultScope,
   type AnalyticsTab,
   analyticsPath,
   analyticsRouteActive,
@@ -29,18 +29,21 @@ import {
   conversationIDFromPath,
   conversationPath,
   conversationsPath,
-  type ExecutionSessionFilters,
-  executionSessionFiltersFromLocation,
-  executionSessionsPath,
   IMPORT_ACTIVE_TTL_MS,
   IMPORT_REFRESH_DEBOUNCE_MS,
+  type OpenTarget,
   REFRESH_DEBOUNCE_MS,
+  replayRouteActive,
+  type SessionDrilldown,
   securityRouteActive,
+  sessionDrilldownFromLocation,
+  sessionDrilldownPath,
   settingsRouteActive,
   summaryFromDetail,
   usePersistedState,
   workspaceFromLocation,
 } from './routing';
+import { replayPath } from './settings-local-guards';
 import {
   applyDocumentTheme,
   documentThemePreference,
@@ -73,6 +76,7 @@ import type {
   SkillsToolsMetricsResponse,
   ThemePreference,
   TokenBucketKey,
+  TokenChartStatus,
   TokenUsagePoint,
   TokenUsageResponse,
 } from './types';
@@ -87,10 +91,25 @@ export interface ListSort {
 }
 
 interface DetailReturnState {
-  view?: 'analytics' | 'conversations' | 'security';
+  view?: 'analytics' | 'conversations' | 'security' | 'replay';
   workspace?: string | null;
   returnPath?: string;
 }
+
+function settingsSectionFromLocation(): 'settings' | 'security' | 'replay' | null {
+  if (settingsRouteActive()) return 'settings';
+  if (securityRouteActive()) return 'security';
+  if (replayRouteActive()) return 'replay';
+  return null;
+}
+
+const VIEW_LABELS = {
+  analytics: 'Analytics',
+  conversations: 'Sessions',
+  replay: 'Guard Replay',
+  security: 'Security',
+  settings: 'Settings',
+};
 
 const ANALYTICS_LIST_SIZE = 2000;
 const HEAVIEST_INITIAL_LIMIT = 64;
@@ -108,18 +127,22 @@ function encodeAnalyticsWorkspace(value: string | null): string {
   return value == null ? ALL_WORKSPACES : `${WORKSPACE_PREFIX}${value}`;
 }
 
-function branchMergeKey(workspace: string | undefined, name: string) {
-  return `${workspace || ''}::${name}`;
+function branchMergeKey(row: Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace'>) {
+  return `${row.repo || ''}::${row.workspace || ''}::${row.name}`;
 }
 
 function branchMergeRefs(rows: BranchMetricsAggregate[] | undefined) {
   const seen = new Set<string>();
-  const refs: Array<Pick<BranchMetricsAggregate, 'name' | 'workspace'>> = [];
+  const refs: Array<Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'head'>> = [];
   for (const row of rows || []) {
-    const key = branchMergeKey(row.workspace, row.name);
+    const key = branchMergeKey(row);
     if (seen.has(key)) continue;
     seen.add(key);
-    refs.push(row.workspace ? { name: row.name, workspace: row.workspace } : { name: row.name });
+    const ref: Pick<BranchMetricsAggregate, 'name' | 'repo' | 'workspace' | 'head'> = { name: row.name };
+    if (row.repo) ref.repo = row.repo;
+    if (row.workspace) ref.workspace = row.workspace;
+    if (row.head) ref.head = row.head;
+    refs.push(ref);
     if (refs.length >= MAX_BRANCH_MERGES) break;
   }
   return refs;
@@ -130,11 +153,11 @@ function applyBranchMergeStatuses(
   statuses: BranchMergeResponse['branches'],
 ): ConversationMetricsAggregate | null {
   if (!aggregate?.branch_rows) return aggregate;
-  const byKey = new Map(statuses.map((row) => [branchMergeKey(row.workspace, row.name), row.merge_status]));
+  const byKey = new Map(statuses.map((row) => [branchMergeKey(row), row.merge_status]));
   return {
     ...aggregate,
     branch_rows: aggregate.branch_rows.map((row) => {
-      const key = branchMergeKey(row.workspace, row.name);
+      const key = branchMergeKey(row);
       if (!byKey.has(key)) return row;
       return { ...row, merge_status: byKey.get(key) };
     }),
@@ -158,9 +181,15 @@ function applySessionFacets(params: URLSearchParams, facets: SessionFacets) {
   else if (facets.status === 'subagents') params.set('subagents', '1');
 }
 
+// A branch drill-down carries the Analytics agent in its route, so the agent
+// facet starts from it and a reload restores it.
+function drilldownAgent(drilldown: SessionDrilldown | null): string {
+  return drilldown?.kind === 'branch' && drilldown.agent ? drilldown.agent : 'all';
+}
+
 interface SessionScope {
   timeRange: string;
-  executionSessionFilters: ExecutionSessionFilters | null;
+  sessionDrilldown: SessionDrilldown | null;
   workspace: string | null;
   facets: SessionFacets;
 }
@@ -177,10 +206,11 @@ interface SessionScope {
 // happens to be recent, which is the rule the totals already use.
 function sessionRequestParams(scope: SessionScope, now: number): URLSearchParams {
   const params = new URLSearchParams({ limit: String(LIST_PAGE_SIZE) });
-  if (scope.executionSessionFilters) {
-    const filters = scope.executionSessionFilters;
+  if (scope.sessionDrilldown) {
+    const filters = scope.sessionDrilldown;
     params.set(filters.kind, filters.name);
     if (filters.workspace != null) params.set('workspace', filters.workspace);
+    if (filters.kind === 'branch' && filters.repo) params.set('repo', filters.repo);
     if (filters.since) params.set('since', filters.since);
     if (filters.before) params.set('before', filters.before);
   } else {
@@ -195,13 +225,103 @@ function sessionRequestParams(scope: SessionScope, now: number): URLSearchParams
   return params;
 }
 
+// bucketListParams narrows the parent query to a selected chart bucket, so the
+// receiver returns the bucket's sessions however deep they sit in the parent
+// range. The lower bound stays inside the header range, because the chart grid
+// floors its first bucket to before the range start. A rolling range can pass
+// the whole bucket, which leaves an empty window rather than an inverted one.
+function bucketListParams(parent: URLSearchParams, bucket: TimeSpan): URLSearchParams {
+  const params = new URLSearchParams(parent);
+  const parentSince = Date.parse(parent.get('since') ?? '');
+  const start = Number.isFinite(parentSince) ? Math.max(bucket.start, parentSince) : bucket.start;
+  params.set('since', new Date(start).toISOString());
+  params.set('before', new Date(Math.max(bucket.end, start)).toISOString());
+  return params;
+}
+
+// tokenRequestParams derives the chart query from the cycle's shared session
+// query, so the chart reads the same bounds, workspace and facets as the rows
+// and totals. The chart omits the tool or skill identity: it shows usage
+// across the workspace and range, not usage attributed to one execution. A
+// branch selects whole sessions, so the chart keeps it.
+function tokenRequestParams(sessionParams: URLSearchParams): URLSearchParams {
+  const params = new URLSearchParams(sessionParams);
+  params.delete('limit');
+  params.delete('tool');
+  params.delete('skill');
+  const since = Date.parse(params.get('since') || '');
+  const before = Date.parse(params.get('before') || '');
+  if (Number.isFinite(since) && Number.isFinite(before) && since < before) {
+    params.set('interval', String(Math.round(chartBucketMs(before - since) / 1000)));
+  }
+  return params;
+}
+
+// SessionRequest is one load or refresh cycle: the query every Sessions
+// request shares, the clock reading it was built from, and the scope key the
+// responses belong to.
+interface SessionRequest {
+  params: URLSearchParams;
+  now: number;
+  scope: string;
+}
+
+const SESSION_FACET_PARAMS = ['agent', 'model', 'status', 'subagents'];
+
+function sessionRequest(scope: SessionScope): SessionRequest {
+  const now = Date.now();
+  return { params: sessionRequestParams(scope, now), now, scope: sessionRequestParams(scope, 0).toString() };
+}
+
+// TokenChartState ties the chart's points to the request that produced them.
+// requestedAt anchors the chart grid, so a render after the clock crosses a
+// bucket boundary still shows the window the server counted.
+interface TokenChartState {
+  scope: string;
+  status: TokenChartStatus;
+  points: TokenUsagePoint[];
+  intervalMs: number;
+  requestedAt: number | null;
+}
+
 interface SessionConfirmation {
   scope: string;
   supported: boolean;
 }
 
-function confirmsAppliedSkill(body: { applied_skill?: string }, params: URLSearchParams): boolean {
-  return !params.has('skill') || body.applied_skill === params.get('skill');
+// SessionListPaging remembers the first page's exact query so later pages
+// cover the same set. The query holds the first page's `before`, so a later
+// page cannot pick up sessions that started after it.
+interface SessionListPaging {
+  scope: string;
+  params: string;
+  nextCursor: string | null;
+  paged: boolean;
+  /** True when later pages also extend the workspace options. */
+  extendsWorkspaceOptions: boolean;
+}
+
+function appendNewConversations(prev: ConversationSummary[], page: ConversationSummary[]): ConversationSummary[] {
+  const seen = new Set(prev.map((c) => c.id));
+  const fresh = page.filter((c) => {
+    if (seen.has(c.id)) return false;
+    seen.add(c.id);
+    return true;
+  });
+  return fresh.length > 0 ? [...prev, ...fresh] : prev;
+}
+
+// A daemon that predates a filter ignores it and answers with the unfiltered
+// set, so a filtered response counts only when it echoes the exact value.
+function confirmsAppliedFilters(
+  body: { applied_skill?: string; applied_branch?: string; applied_repo?: string },
+  params: URLSearchParams,
+): boolean {
+  return (
+    (!params.has('skill') || body.applied_skill === params.get('skill')) &&
+    (!params.has('branch') || body.applied_branch === params.get('branch')) &&
+    (!params.has('repo') || body.applied_repo === params.get('repo'))
+  );
 }
 
 /** One frame of the /api/v1/events stream. */
@@ -218,14 +338,11 @@ export function App() {
   const [settingsThemePreview, setSettingsThemePreview] = useState<ThemePreference | null>(null);
   const [shortcutTheme, setShortcutTheme] = useState<ThemePreference | null>(null);
   const [selectedID, setSelectedID] = useState(conversationIDFromPath);
-  const [showSettings, setShowSettings] = useState(settingsRouteActive);
-  const [showSecurity, setShowSecurity] = useState(securityRouteActive);
+  const [settingsSection, setSettingsSection] = useState(settingsSectionFromLocation);
   const [showAnalytics, setShowAnalytics] = useState(analyticsRouteActive);
   const [analyticsTab, setAnalyticsTab] = useState<AnalyticsTab>(analyticsTabFromLocation);
   const [mcpToolsOnly, setMcpToolsOnly] = useState(false);
-  const [executionSessionFilters, setExecutionSessionFilters] = useState<ExecutionSessionFilters | null>(
-    executionSessionFiltersFromLocation,
-  );
+  const [sessionDrilldown, setSessionDrilldown] = useState<SessionDrilldown | null>(sessionDrilldownFromLocation);
   // The settings tab is part of the route, so it is owned here with the rest
   // of it: the header chip opens the Cloud tab from any view, including from
   // Settings itself, where pushState alone leaves the panel where it was.
@@ -235,14 +352,31 @@ export function App() {
   const [listConfirmation, setListConfirmation] = useState<SessionConfirmation | null>(null);
   const [metricsConfirmation, setMetricsConfirmation] = useState<SessionConfirmation | null>(null);
   const [workspaceFacetScope, setWorkspaceFacetScope] = useState<string | null>(null);
+  // parentRows holds the parent range's loaded rows: its first page and any
+  // older pages. While a bucket narrows the list, the activity chart draws
+  // these rows so it keeps the whole range.
+  const [parentRows, setParentRows] = useState<{ scope: string; rows: ConversationSummary[] } | null>(null);
   // storeCount is the number of conversations the daemon holds, before
   // the list's page and range bounds. The list itself is range-scoped,
   // so only this count distinguishes an empty store from a quiet range.
   const [storeCount, setStoreCount] = useState<number | null>(null);
-  const [tokenPoints, setTokenPoints] = useState<TokenUsagePoint[]>([]);
-  const [tokenIntervalMs, setTokenIntervalMs] = useState(0);
+  const [tokenChart, setTokenChart] = useState<TokenChartState | null>(null);
   const [loadingList, setLoadingList] = useState(true);
   const [errList, setErrList] = useState<string | null>(null);
+  const [listPaging, setListPagingState] = useState<SessionListPaging | null>(null);
+  const listPagingRef = useRef<SessionListPaging | null>(null);
+  const setListPaging = useCallback((paging: SessionListPaging | null) => {
+    listPagingRef.current = paging;
+    setListPagingState(paging);
+  }, []);
+  const [loadingMoreList, setLoadingMoreList] = useState(false);
+  const [errMoreList, setErrMoreList] = useState<string | null>(null);
+  // Once the reader asks for older rows, a live refresh would swap the list
+  // back to the newest page under them. listHeldRef stops that, and
+  // listUpdatesPending records that a refresh was skipped so the page can
+  // offer one.
+  const listHeldRef = useRef(false);
+  const [listUpdatesPending, setListUpdatesPending] = useState(false);
   // Session headline numbers come from the conversation-metrics aggregate for
   // the full range, workspace, tool filter, and facets, not the list page.
   const [sessionAggregate, setSessionAggregate] = useState<ConversationMetricsAggregate | null>(null);
@@ -252,7 +386,7 @@ export function App() {
   // The agent, model and status facets live here because both the list and
   // the metrics request carry them; a page-local predicate could only ever
   // narrow the rows the server already returned.
-  const [agentFilter, setAgentFilter] = useState('all');
+  const [agentFilter, setAgentFilter] = useState(() => drilldownAgent(sessionDrilldownFromLocation()));
   const [modelFilter, setModelFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const resetSessionFacets = useCallback(() => {
@@ -323,6 +457,9 @@ export function App() {
   const [analyticsConversations, setAnalyticsConversations] = useState<ConversationSummary[]>([]);
   const [analyticsPreviousConversations, setAnalyticsPreviousConversations] = useState<ConversationSummary[]>([]);
   const [analyticsAggregate, setAnalyticsAggregate] = useState<ConversationMetricsAggregate | null>(null);
+  // The agent and window of the request behind analyticsAggregate. Branch links
+  // read it rather than the controls, which can already name a newer request.
+  const [analyticsResultScope, setAnalyticsResultScope] = useState<AnalyticsResultScope | null>(null);
   const [analyticsPreviousAggregate, setAnalyticsPreviousAggregate] = useState<ConversationMetricsAggregate | null>(
     null,
   );
@@ -429,15 +566,10 @@ export function App() {
     };
   }, [loadConfig]);
 
-  const view = showSecurity
-    ? 'security'
-    : showSettings
-      ? 'settings'
-      : showAnalytics
-        ? 'analytics'
-        : selectedID
-          ? 'conversation'
-          : 'conversations';
+  const view = settingsSection ?? (showAnalytics ? 'analytics' : selectedID ? 'conversation' : 'conversations');
+  const detailReturnState = window.history.state as DetailReturnState | null;
+  const visitingReplayCall = view === 'conversation' && detailReturnState?.view === 'replay';
+  const mountedSection = visitingReplayCall ? 'replay' : settingsSection;
   const selected = selectedID
     ? conversations.find((c) => c.id === selectedID) || summaryFromDetail(detail, selectedID)
     : null;
@@ -479,34 +611,53 @@ export function App() {
       });
   }, [applyConfig, config]);
 
+  // Entering a drill-down drops selections made for the previous set.
+  const resetForDrilldown = useCallback(
+    (drilldown: SessionDrilldown) => {
+      resetSessionFacets();
+      setAgentFilter(drilldownAgent(drilldown));
+      setQuery('');
+      setBucketSel(null);
+      setTokenModel('all');
+    },
+    [resetSessionFacets],
+  );
+  // A branch route names its agent, so the agent facet and the URL change
+  // together and a reload or Back restores the selection. The route comes
+  // from the URL: a workspace change in the same event may have just left it.
+  const changeAgentFilter = useCallback((value: string) => {
+    setAgentFilter(value);
+    const current = sessionDrilldownFromLocation();
+    if (current?.kind !== 'branch') return;
+    const next = { ...current, agent: value === 'all' ? null : value };
+    window.history.replaceState(window.history.state, '', sessionDrilldownPath(next));
+    setSessionDrilldown(next);
+  }, []);
+
   // Changing the time range invalidates a bucket drill-down: the
   // bucket boundaries belong to the old window.
   const changeTimeRange = useCallback(
     (v: string) => {
-      if (executionSessionFilters) {
+      if (sessionDrilldown) {
         window.history.pushState({}, '', conversationsPath(workspace));
-        setExecutionSessionFilters(null);
+        setSessionDrilldown(null);
       }
       setBucketSel(null);
       setTimeRange(v);
     },
-    [setTimeRange, executionSessionFilters, workspace],
+    [setTimeRange, sessionDrilldown, workspace],
   );
-  const clearExecutionSessionFilter = useCallback(() => {
+  const clearSessionDrilldown = useCallback(() => {
     window.history.pushState({}, '', conversationsPath(workspace));
-    setExecutionSessionFilters(null);
+    setSessionDrilldown(null);
   }, [workspace]);
 
   const pageTitle =
-    view === 'security'
-      ? 'Security · agento11y local'
-      : view === 'settings'
-        ? 'Settings · agento11y local'
-        : view === 'analytics'
-          ? 'Analytics · agento11y local'
-          : view === 'conversation' && selected
-            ? `${selected.title || selected.id} · agento11y local`
-            : 'agento11y · local';
+    view === 'conversations'
+      ? 'agento11y · local'
+      : view === 'conversation'
+        ? `${selected?.title || selectedID} · agento11y local`
+        : `${VIEW_LABELS[view]} · agento11y local`;
   useEffect(() => {
     document.title = pageTitle;
   }, [pageTitle]);
@@ -515,8 +666,8 @@ export function App() {
   // response, which is otherwise up to 30s old, and the panel it picks
   // depends on whether a connection is saved.
   useEffect(() => {
-    if (view === 'settings' || view === 'security') loadConfig();
-  }, [view, loadConfig]);
+    if (settingsSection) loadConfig();
+  }, [settingsSection, loadConfig]);
 
   // fetchList is driven from four sources (mount, a range change, an SSE
   // flush, the 60s backstop), so a slower older response could otherwise
@@ -532,77 +683,149 @@ export function App() {
   // response lands.
   // Exclude refresh timestamps from the scope key so refreshes keep visible data.
   // Scope changes hide stale data before effects run.
-  const sessionScopeKey = sessionRequestParams(
-    {
+  const sessionScope = useMemo<SessionScope>(
+    () => ({
       timeRange,
-      executionSessionFilters,
+      sessionDrilldown,
       workspace,
       facets: { agent: agentFilter, model: modelFilter, status: statusFilter },
-    },
-    0,
-  ).toString();
-  const skillScope = executionSessionFilters?.kind === 'skill';
-  const skillScopeConfirmed =
-    !skillScope ||
-    (listConfirmation?.scope === sessionScopeKey &&
+    }),
+    [timeRange, sessionDrilldown, workspace, agentFilter, modelFilter, statusFilter],
+  );
+  const sessionScopeKey = sessionRequestParams(sessionScope, 0).toString();
+  // The view ignores a bucket under a drill-down, which keeps the window it
+  // was opened with.
+  const listBucket = sessionDrilldown ? null : bucketSel;
+  // The bucket narrows the list scope only. The totals and the token chart
+  // stay on the parent range.
+  const listScopeKey = listBucket ? `${sessionScopeKey}&bucket=${listBucket.start}-${listBucket.end}` : sessionScopeKey;
+  // Skill and branch drill-downs show data only once both the list and the
+  // totals confirm the filter for the current request.
+  const confirmedScope = sessionDrilldown?.kind === 'skill' || sessionDrilldown?.kind === 'branch';
+  // A failed chart request leaves the list in place, but a chart response that
+  // does not confirm the branch comes from a receiver without branch filtering.
+  const tokenScopeRejected =
+    sessionDrilldown?.kind === 'branch' && tokenChart?.scope === sessionScopeKey && tokenChart.status === 'unsupported';
+  const sessionScopeConfirmed =
+    !confirmedScope ||
+    (!tokenScopeRejected &&
+      listConfirmation?.scope === listScopeKey &&
       listConfirmation.supported &&
       metricsConfirmation?.scope === sessionScopeKey &&
       metricsConfirmation.supported);
-  const sessionRowsVisible = skillScopeConfirmed && listConfirmation?.scope === sessionScopeKey;
-  const sessionMetricsVisible = skillScopeConfirmed && metricsConfirmation?.scope === sessionScopeKey;
-  const skillScopeUnsupported =
-    skillScope &&
-    ((listConfirmation?.scope === sessionScopeKey && !listConfirmation.supported) ||
-      (metricsConfirmation?.scope === sessionScopeKey && !metricsConfirmation.supported));
-  const sessionVerificationPending = !errList && !errSessionMetrics && !skillScopeUnsupported;
+  const sessionRowsVisible = sessionScopeConfirmed && listConfirmation?.scope === listScopeKey;
+  const sessionMetricsVisible = sessionScopeConfirmed && metricsConfirmation?.scope === sessionScopeKey;
+  const sessionScopeUnsupported =
+    confirmedScope &&
+    ((listConfirmation?.scope === listScopeKey && !listConfirmation.supported) ||
+      (metricsConfirmation?.scope === sessionScopeKey && !metricsConfirmation.supported) ||
+      tokenScopeRejected);
+  const sessionVerificationPending = !errList && !errSessionMetrics && !sessionScopeUnsupported;
   const listSeqRef = useRef(0);
+  // listScopeSeqRef sequences fetchList calls alone. The workspace-option and
+  // bucket-parent requests check it, so an older page loaded meanwhile does
+  // not drop their rows.
+  const listScopeSeqRef = useRef(0);
+  // listMoreSeqRef sequences older-page requests. A first-page request bumps
+  // it too, so a pending older page never appends to rows it did not extend.
+  const listMoreSeqRef = useRef(0);
+  // workspaceOptionsScopeRef keeps the workspace options through a bucket
+  // change, which does not change the parent range they cover.
+  const workspaceOptionsScopeRef = useRef<string | null>(null);
   const fetchList = useCallback(
-    (reset = false) => {
+    (parentParams: URLSearchParams, reset = false) => {
       const seq = ++listSeqRef.current;
+      const scopeSeq = ++listScopeSeqRef.current;
+      listMoreSeqRef.current++;
+      listHeldRef.current = false;
+      setListUpdatesPending(false);
       setLoadingList(true);
       setErrList(null);
+      setLoadingMoreList(false);
+      setErrMoreList(null);
       if (reset) {
         setConversations([]);
-        setWorkspaceFacetConversations([]);
         setListConfirmation(null);
-        setWorkspaceFacetScope(null);
+        setListPaging(null);
+        if (workspaceOptionsScopeRef.current !== sessionScopeKey) {
+          setWorkspaceFacetConversations([]);
+          setWorkspaceFacetScope(null);
+        }
       }
-      const params = sessionRequestParams(
-        {
-          timeRange,
-          executionSessionFilters,
-          workspace,
-          facets: { agent: agentFilter, model: modelFilter, status: statusFilter },
-        },
-        Date.now(),
-      );
-      if (params.has('workspace')) {
-        const facetParams = new URLSearchParams(params);
+      const optionsKept = workspaceOptionsScopeRef.current === sessionScopeKey;
+      workspaceOptionsScopeRef.current = sessionScopeKey;
+      const params = listBucket ? bucketListParams(parentParams, listBucket) : parentParams;
+      // The workspace options and the activity chart cover the parent range,
+      // so a bucket costs one more first-page request for them.
+      const listIsWorkspaceOptions = !listBucket && !parentParams.has('workspace');
+      if (listBucket) {
+        const parentPageParams = new URLSearchParams(parentParams);
+        parentPageParams.set('paged', '1');
+        void fetch(`/api/v1/conversations?${parentPageParams}`)
+          .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
+          .then((body: ConversationListResponse) => {
+            if (listScopeSeqRef.current !== scopeSeq || !confirmsAppliedFilters(body, parentParams)) return;
+            // While the receiver reports more rows, older rows already loaded
+            // for this range stay after the fresh first page, so a bucket does
+            // not drop them from the chart or the workspace options. A
+            // complete first page holds every match and replaces them.
+            const rows = body.conversations || [];
+            const more = body.paged === true && !!body.next_cursor;
+            setParentRows((prev) => ({
+              scope: sessionScopeKey,
+              rows: more && prev?.scope === sessionScopeKey ? appendNewConversations(rows, prev.rows) : rows,
+            }));
+            if (!parentParams.has('workspace')) {
+              setWorkspaceFacetConversations((prev) =>
+                more && optionsKept ? appendNewConversations(rows, prev) : rows,
+              );
+              setWorkspaceFacetScope(sessionScopeKey);
+            }
+          })
+          .catch(() => undefined);
+      }
+      if (parentParams.has('workspace')) {
+        const facetParams = new URLSearchParams(parentParams);
         facetParams.delete('workspace');
+        // Another workspace leaves the branch, so its options span all branches.
+        facetParams.delete('branch');
+        facetParams.delete('repo');
         void fetch(`/api/v1/conversations?${facetParams}`)
           .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
           .then((body: ConversationListResponse) => {
-            if (listSeqRef.current !== seq) return;
-            const supported = confirmsAppliedSkill(body, facetParams);
+            if (listScopeSeqRef.current !== scopeSeq) return;
+            const supported = confirmsAppliedFilters(body, facetParams);
             setWorkspaceFacetConversations(supported ? body.conversations || [] : []);
             setWorkspaceFacetScope(supported ? sessionScopeKey : null);
           })
           .catch(() => undefined);
       }
-      return fetch(`/api/v1/conversations?${params}`)
+      const pageParams = new URLSearchParams(params);
+      pageParams.set('paged', '1');
+      return fetch(`/api/v1/conversations?${pageParams}`)
         .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
         .then((body: ConversationListResponse) => {
           if (listSeqRef.current !== seq) return;
-          const supported = confirmsAppliedSkill(body, params);
-          setListConfirmation({ scope: sessionScopeKey, supported });
+          const supported = confirmsAppliedFilters(body, params);
+          setListConfirmation({ scope: listScopeKey, supported });
           if (!supported) {
             setConversations([]);
             setStoreCount(null);
+            setListPaging(null);
             return;
           }
           const rows = body.conversations || [];
           setConversations(rows);
-          if (!params.has('workspace')) {
+          const paged = body.paged === true;
+          setListPaging({
+            scope: listScopeKey,
+            params: pageParams.toString(),
+            nextCursor: paged && body.next_cursor ? body.next_cursor : null,
+            paged,
+            extendsWorkspaceOptions: listIsWorkspaceOptions,
+          });
+          if (!listBucket) setParentRows({ scope: sessionScopeKey, rows });
+          if (listIsWorkspaceOptions) {
             setWorkspaceFacetConversations(rows);
             setWorkspaceFacetScope(sessionScopeKey);
           }
@@ -610,7 +833,7 @@ export function App() {
         })
         .catch((e) => {
           if (listSeqRef.current !== seq) return;
-          if (params.has('skill')) setListConfirmation(null);
+          if (params.has('skill') || params.has('branch')) setListConfirmation(null);
           setErrList(String(e.message || e));
         })
         .finally(() => {
@@ -618,8 +841,57 @@ export function App() {
           setLoadingList(false);
         });
     },
-    [timeRange, executionSessionFilters, workspace, agentFilter, modelFilter, statusFilter, sessionScopeKey],
+    [sessionScopeKey, listBucket, listScopeKey, setListPaging],
   );
+
+  // loadMoreList appends the page after the saved cursor. It starts a new list
+  // sequence, so a first-page refresh already in flight cannot replace the
+  // rows it extends. A failure keeps the rows and the cursor for a retry, and
+  // releases the hold if no older page was loaded before.
+  const loadMoreList = useCallback(() => {
+    const paging = listPagingRef.current;
+    if (!paging?.nextCursor || paging.scope !== listScopeKey) return;
+    const base = ++listSeqRef.current;
+    const seq = ++listMoreSeqRef.current;
+    const wasHeld = listHeldRef.current;
+    listHeldRef.current = true;
+    setLoadingList(false);
+    setLoadingMoreList(true);
+    setErrMoreList(null);
+    const params = new URLSearchParams(paging.params);
+    params.set('cursor', paging.nextCursor);
+    const current = () => listSeqRef.current === base && listMoreSeqRef.current === seq;
+    return fetch(`/api/v1/conversations?${params}`)
+      .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
+      .then((body: ConversationListResponse) => {
+        if (!current()) return;
+        if (!confirmsAppliedFilters(body, params)) throw new Error('The receiver did not apply the session filter.');
+        const rows = body.conversations || [];
+        setConversations((prev) => appendNewConversations(prev, rows));
+        // A bucket list's scope names its bucket, so only the parent list
+        // extends the parent rows.
+        setParentRows((prev) =>
+          prev?.scope === paging.scope ? { ...prev, rows: appendNewConversations(prev.rows, rows) } : prev,
+        );
+        if (paging.extendsWorkspaceOptions) {
+          setWorkspaceFacetConversations((prev) => appendNewConversations(prev, rows));
+        }
+        if (Number.isFinite(body.total_conversations)) setStoreCount(body.total_conversations);
+        setListPaging({
+          ...paging,
+          nextCursor: body.paged === true && body.next_cursor ? body.next_cursor : null,
+        });
+      })
+      .catch((e) => {
+        if (!current()) return;
+        setErrMoreList(String(e.message || e));
+        if (!wasHeld) listHeldRef.current = false;
+      })
+      .finally(() => {
+        if (!current()) return;
+        setLoadingMoreList(false);
+      });
+  }, [listScopeKey, setListPaging]);
 
   // fetchSessionMetrics is what makes the Sessions headline numbers exact:
   // the response's aggregate and matched_conversations are computed over
@@ -628,7 +900,7 @@ export function App() {
   // list request selected, including the ones its page could not hold.
   const sessionMetricsSeqRef = useRef(0);
   const fetchSessionMetrics = useCallback(
-    (reset = false) => {
+    (params: URLSearchParams, reset = false) => {
       const seq = ++sessionMetricsSeqRef.current;
       setLoadingSessionMetrics(true);
       setErrSessionMetrics(null);
@@ -637,20 +909,11 @@ export function App() {
         setSessionMatched(null);
         setMetricsConfirmation(null);
       }
-      const params = sessionRequestParams(
-        {
-          timeRange,
-          executionSessionFilters,
-          workspace,
-          facets: { agent: agentFilter, model: modelFilter, status: statusFilter },
-        },
-        Date.now(),
-      );
       return fetch(`/api/v1/metrics/conversations?${params}`)
         .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(new Error(t || `HTTP ${r.status}`)))))
         .then((body: ConversationMetricsResponse) => {
           if (sessionMetricsSeqRef.current !== seq) return;
-          const supported = confirmsAppliedSkill(body, params);
+          const supported = confirmsAppliedFilters(body, params);
           setMetricsConfirmation({ scope: sessionScopeKey, supported });
           if (!supported) {
             setSessionAggregate(null);
@@ -672,64 +935,62 @@ export function App() {
           setLoadingSessionMetrics(false);
         });
     },
-    [timeRange, executionSessionFilters, workspace, agentFilter, modelFilter, statusFilter, sessionScopeKey],
+    [sessionScopeKey],
   );
 
   // Token points back the usage chart. The server aggregates them per
   // bucket and model over the requested range, so the payload follows
-  // the number of bars, not the number of generations. A failure here is
-  // swallowed: the chart is supplementary, and a hiccup shouldn't surface
-  // an error banner over the conversation list.
+  // the number of bars, not the number of generations. A failure leaves the
+  // list and totals in place.
   //
-  // The response is range-specific, and this runs from mount, an SSE
-  // flush, the 60s backstop and a range change. It therefore carries the
-  // same sequence guard as fetchList: a slow response for the previous
-  // range must not replace a fast one for the current range.
+  // This runs from mount, an SSE flush, the 60s backstop and every scope
+  // change. Only the latest request may fill the chart or report a failure,
+  // and the points render only while their scope is the active one.
   const tokenSeqRef = useRef(0);
-  const fetchTokens = useCallback(
-    (reset = false) => {
-      const seq = ++tokenSeqRef.current;
-      // As with the list, a range change invalidates the points and the
-      // interval they were aggregated on. Clearing them keeps a narrower
-      // window's chart from reading as the new range's usage, which a
-      // swallowed failure would otherwise leave in place until the next
-      // flush or backstop.
-      if (reset) {
-        setTokenPoints([]);
-        setTokenIntervalMs(0);
-      }
-      const w = requestWindow(timeRange, LIST_PAGE_SIZE);
-      const params = new URLSearchParams();
-      if (executionSessionFilters) {
-        if (executionSessionFilters.since) params.set('since', executionSessionFilters.since);
-        if (executionSessionFilters.before) params.set('before', executionSessionFilters.before);
-        if (executionSessionFilters.workspace != null) params.set('workspace', executionSessionFilters.workspace);
-        const since = executionSessionFilters.since ? Date.parse(executionSessionFilters.since) : Number.NaN;
-        const before = executionSessionFilters.before ? Date.parse(executionSessionFilters.before) : Number.NaN;
-        if (Number.isFinite(since) && Number.isFinite(before) && since < before) {
-          params.set('interval', String(Math.round(chartBucketMs(before - since) / 1000)));
-        }
-      } else {
-        if (w.since) params.set('since', w.since);
-        if (w.intervalSec) params.set('interval', String(w.intervalSec));
-        if (workspace != null) params.set('workspace', workspace);
-      }
-      const query = params.toString();
-      return fetch(`/api/v1/metrics/tokens${query ? `?${query}` : ''}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((body: TokenUsageResponse | null) => {
-          if (!body || tokenSeqRef.current !== seq) return;
-          setTokenPoints(body.points || []);
-          // The chart never draws a bar finer than the width the server
-          // aggregated on, so read it back instead of assuming the
-          // requested one ("All" requests none).
-          const seconds = Number(body.interval_seconds);
-          setTokenIntervalMs(Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0);
-        })
-        .catch(() => {});
-    },
-    [timeRange, executionSessionFilters, workspace],
-  );
+  const fetchTokens = useCallback((request: SessionRequest, reset = false) => {
+    const seq = ++tokenSeqRef.current;
+    // A scope change invalidates the points and the interval they were
+    // aggregated on. A refresh in the same scope keeps them until the
+    // response replaces them.
+    setTokenChart((prev) =>
+      reset || prev?.scope !== request.scope
+        ? { scope: request.scope, status: 'loading', points: [], intervalMs: 0, requestedAt: null }
+        : prev,
+    );
+    const params = tokenRequestParams(request.params);
+    const query = params.toString();
+    return fetch(`/api/v1/metrics/tokens${query ? `?${query}` : ''}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((body: TokenUsageResponse) => {
+        if (tokenSeqRef.current !== seq) return;
+        // An older receiver ignores the session filters or the branch and
+        // returns the whole workspace, which would read as the filtered usage.
+        const unverified =
+          (body?.session_facets_applied !== true && SESSION_FACET_PARAMS.some((key) => request.params.has(key))) ||
+          !confirmsAppliedFilters(body ?? {}, params);
+        // The chart never draws a bar finer than the width the server
+        // aggregated on, so read it back instead of assuming the
+        // requested one ("All" requests none).
+        const seconds = Number(body?.interval_seconds);
+        setTokenChart({
+          scope: request.scope,
+          status: unverified ? 'unsupported' : 'ready',
+          points: unverified ? [] : body?.points || [],
+          intervalMs: Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 0,
+          requestedAt: request.now,
+        });
+      })
+      .catch(() => {
+        if (tokenSeqRef.current !== seq) return;
+        // A failed refresh keeps the points it would have replaced.
+        setTokenChart((prev) =>
+          prev?.scope === request.scope && prev.status === 'ready'
+            ? prev
+            : { scope: request.scope, status: 'error', points: [], intervalMs: 0, requestedAt: null },
+        );
+      });
+  }, []);
+  const tokenChartVisible = tokenChart?.scope === sessionScopeKey ? tokenChart : null;
 
   const analyticsSeqRef = useRef(0);
   const analyticsAgentOptionsScopeRef = useRef('');
@@ -853,6 +1114,7 @@ export function App() {
         setAnalyticsConversations([]);
         setAnalyticsPreviousConversations([]);
         setAnalyticsAggregate(null);
+        setAnalyticsResultScope(null);
         setAnalyticsPreviousAggregate(null);
         setAnalyticsFacetConversations([]);
         setAnalyticsFacetAggregate(null);
@@ -938,6 +1200,12 @@ export function App() {
           (value) => {
             setAnalyticsConversations(value.conversations || []);
             setAnalyticsAggregate(value.aggregate || null);
+            setAnalyticsResultScope({
+              agent: analyticsAgent === 'all' ? null : analyticsAgent,
+              workspace: currentParams.has('workspace') ? (currentParams.get('workspace') ?? '') : null,
+              since: currentParams.get('since') ?? undefined,
+              before,
+            });
             setAnalyticsTotalConversations(
               Number.isFinite(value.matched_conversations) ? value.matched_conversations : null,
             );
@@ -1114,33 +1382,86 @@ export function App() {
   // six-connection limit stops them, and each one is a full-store read.
   const refreshInFlightRef = useRef(false);
   const refreshDirtyRef = useRef(false);
+  const refreshDirtyLiveRef = useRef(false);
   // The follow-up runs through refreshAllRef rather than through the
   // captured refreshAll: a range change during the cycle replaces the
   // callback, and the follow-up has to request the range the header now
   // names. The effect below fills the ref on the first render, before any
   // response can land.
-  const refreshAllRef = useRef<(() => void) | null>(null);
-  const refreshAll = useCallback(() => {
-    if (refreshInFlightRef.current) {
-      refreshDirtyRef.current = true;
+  //
+  // A held list (see listHeldRef) is left out of automatic cycles. The chart
+  // and totals still refresh. Only a live event marks the held list as out of
+  // date; the 60s backstop has seen no change.
+  const refreshAllRef = useRef<((opts?: { live?: boolean }) => void) | null>(null);
+  const refreshAll = useCallback(
+    (opts?: { live?: boolean }) => {
+      if (opts?.live && listHeldRef.current) setListUpdatesPending(true);
+      if (refreshInFlightRef.current) {
+        refreshDirtyRef.current = true;
+        if (opts?.live) refreshDirtyLiveRef.current = true;
+        return;
+      }
+      refreshInFlightRef.current = true;
+      const request = sessionRequest(sessionScope);
+      let list: Promise<void> | undefined;
+      if (!listHeldRef.current) list = fetchList(request.params);
+      Promise.all([list, fetchTokens(request), fetchSessionMetrics(request.params)]).finally(() => {
+        refreshInFlightRef.current = false;
+        if (!refreshDirtyRef.current) return;
+        refreshDirtyRef.current = false;
+        const live = refreshDirtyLiveRef.current;
+        refreshDirtyLiveRef.current = false;
+        refreshAllRef.current?.({ live });
+      });
+    },
+    [sessionScope, fetchList, fetchTokens, fetchSessionMetrics],
+  );
+  // refreshSessions is the reader's own refresh: it releases a held list, so
+  // the cycle, or the follow-up of one already in flight, restarts at the
+  // newest page.
+  const refreshSessions = useCallback(() => {
+    listHeldRef.current = false;
+    setListUpdatesPending(false);
+    refreshAll();
+  }, [refreshAll]);
+
+  // One load sends the list, token and totals requests with one query built
+  // from one clock reading, so all three count the same [since, before)
+  // window. A scope change resets the rows and the chart. Entering Sessions
+  // reloads all three without the reset, because the totals are armed only
+  // while the Sessions view is active: Analytics uses separate totals. An SSE
+  // flush can still update Sessions metrics while a conversation is open; the
+  // 60-second list backstop cannot. Entering Sessions keeps a held list, as an
+  // automatic refresh does.
+  //
+  // A bucket narrows only the list, so a bucket change in the same view
+  // reloads the list alone and the chart and totals keep the parent range.
+  const conversationsActive = view === 'conversations';
+  const loadedSessionScopeRef = useRef<string | null>(null);
+  const loadedListScopeRef = useRef<string | null>(null);
+  const loadedConversationsActiveRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const scopeChanged = loadedSessionScopeRef.current !== sessionScopeKey;
+    const listScopeChanged = loadedListScopeRef.current !== listScopeKey;
+    const activeChanged = loadedConversationsActiveRef.current !== conversationsActive;
+    loadedSessionScopeRef.current = sessionScopeKey;
+    loadedListScopeRef.current = listScopeKey;
+    loadedConversationsActiveRef.current = conversationsActive;
+    if (listScopeChanged && !scopeChanged && !activeChanged) {
+      fetchList(sessionRequest(sessionScope).params, true);
       return;
     }
-    refreshInFlightRef.current = true;
-    Promise.all([fetchList(), fetchTokens(), fetchSessionMetrics()]).finally(() => {
-      refreshInFlightRef.current = false;
-      if (!refreshDirtyRef.current) return;
-      refreshDirtyRef.current = false;
-      refreshAllRef.current?.();
-    });
-  }, [fetchList, fetchTokens, fetchSessionMetrics]);
-
-  // Arm Sessions metrics only while the Sessions view is active. Analytics
-  // uses separate totals. An SSE flush can still update Sessions metrics while
-  // a conversation is open; the 60-second list backstop cannot.
-  const conversationsActive = view === 'conversations';
-  useEffect(() => {
-    if (conversationsActive) fetchSessionMetrics(true);
-  }, [conversationsActive, fetchSessionMetrics]);
+    if (!scopeChanged && !conversationsActive) return;
+    // The chart's model selector inspects one scope; a new scope starts
+    // from all models.
+    if (scopeChanged) setTokenModel('all');
+    const request = sessionRequest(sessionScope);
+    if (scopeChanged || listScopeChanged || !listHeldRef.current) {
+      fetchList(request.params, scopeChanged || listScopeChanged);
+    }
+    fetchTokens(request, scopeChanged);
+    if (conversationsActive) fetchSessionMetrics(request.params, true);
+  }, [sessionScope, sessionScopeKey, listScopeKey, conversationsActive, fetchList, fetchTokens, fetchSessionMetrics]);
 
   // fetchDetailCore is the shared fetch body for both an explicit
   // open (quiet=false: shows a spinner and clears stale content) and
@@ -1192,17 +1513,6 @@ export function App() {
   const fetchDetail = useCallback((id: string) => fetchDetailCore(id, false), [fetchDetailCore]);
   const quietRefreshDetail = useCallback((id: string) => fetchDetailCore(id, true), [fetchDetailCore]);
 
-  // Reset list rows and token points only when each request's scope changes.
-  // Token metrics do not use the agent, model, or status facets, so facet
-  // changes must not clear or refetch the chart.
-  useEffect(() => {
-    fetchList(true);
-  }, [fetchList]);
-
-  useEffect(() => {
-    fetchTokens(true);
-  }, [fetchTokens]);
-
   useEffect(() => {
     if (view !== 'analytics' || analyticsTab !== 'overview') return;
     const now = Date.now();
@@ -1222,30 +1532,24 @@ export function App() {
   useEffect(() => {
     const onPopState = () => {
       const nextSelectedID = conversationIDFromPath();
-      const nextSettings = settingsRouteActive();
-      const nextSecurity = securityRouteActive();
+      const nextSection = settingsSectionFromLocation();
       const nextAnalytics = analyticsRouteActive();
-      if (!nextSelectedID && !nextSettings && !nextSecurity && !nextAnalytics && view !== 'conversations') {
+      if (!nextSelectedID && !nextSection && !nextAnalytics && view !== 'conversations') {
         resetSessionFacets();
       }
       setSelectedID(nextSelectedID);
-      setShowSettings(nextSettings);
-      setShowSecurity(nextSecurity);
+      setSettingsSection(nextSection);
       setShowAnalytics(nextAnalytics);
       setSettingsTab(settingsTabFromLocation());
       setAnalyticsTab(analyticsTabFromLocation());
-      const filters = executionSessionFiltersFromLocation();
-      if (filters) {
-        resetSessionFacets();
-        setQuery('');
-        setBucketSel(null);
-      }
-      setExecutionSessionFilters(filters);
+      const filters = sessionDrilldownFromLocation();
+      if (filters) resetForDrilldown(filters);
+      setSessionDrilldown(filters);
       setWorkspace(workspaceFromLocation());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [resetSessionFacets, view]);
+  }, [resetSessionFacets, resetForDrilldown, view]);
 
   useEffect(() => {
     if (!selectedID) {
@@ -1313,9 +1617,12 @@ export function App() {
     const importActive = () => importActiveUntilRef.current > Date.now();
     const flushList = () => {
       listTimer = null;
+      // Returning to Sessions keeps a held list, so an event on any screen
+      // marks it out of date.
+      if (listHeldRef.current) setListUpdatesPending(true);
       if (!onConversations()) return;
       if (viewRef.current === 'analytics') refreshAnalyticsRef.current();
-      else refreshAllRef.current?.();
+      else refreshAllRef.current?.({ live: true });
     };
     const flushDetail = () => {
       detailTimer = null;
@@ -1381,64 +1688,59 @@ export function App() {
     return () => clearInterval(id);
   }, [view]);
 
-  const openConv = (c: { id: string }) => {
-    setShowSecurity(false);
+  const openConv = (c: OpenTarget) => {
     const returnState: DetailReturnState = {
-      view: view === 'analytics' ? 'analytics' : view === 'security' ? 'security' : 'conversations',
+      view: view === 'analytics' || view === 'security' || view === 'replay' ? view : 'conversations',
       workspace: view === 'conversations' ? workspace : null,
       returnPath: `${window.location.pathname}${window.location.search}`,
     };
-    window.history.pushState(returnState, '', conversationPath(c.id));
-    setShowSettings(false);
+    window.history.pushState(returnState, '', conversationPath(c.id, c.generation_id, c.ordinal, c.record_version));
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(c.id);
   };
   const goConversations = () => {
-    setShowSecurity(false);
     window.history.pushState({}, '', conversationsPath());
     resetSessionFacets();
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
     setWorkspace(null);
-    setExecutionSessionFilters(null);
+    setSessionDrilldown(null);
   };
+  const detailOrigin = detailReturnState?.view ?? 'conversations';
+  const returnWorkspace = detailReturnState?.workspace ?? null;
+  const detailBackHref =
+    detailReturnState?.returnPath ||
+    {
+      analytics: analyticsPath('overview'),
+      security: '/security',
+      replay: replayPath(),
+      conversations: conversationsPath(returnWorkspace),
+    }[detailOrigin];
   const backFromDetail = () => {
-    setShowSecurity(false);
-    const state = window.history.state as DetailReturnState | null;
-    setShowSettings(false);
+    window.history.pushState({}, '', detailBackHref);
     setSelectedID(null);
-    if (state?.view === 'security') {
-      // The query string carries the Security filters.
-      window.history.pushState({}, '', state.returnPath || '/security');
+    if (detailOrigin === 'security' || detailOrigin === 'replay') {
       setShowAnalytics(false);
-      setShowSecurity(true);
+      setSettingsSection(detailOrigin);
       return;
     }
-    if (state?.view === 'analytics') {
-      const path = state.returnPath || analyticsPath('overview');
-      window.history.pushState({}, '', path);
+    if (detailOrigin === 'analytics') {
       setAnalyticsTab(analyticsTabFromLocation());
       setShowAnalytics(true);
       return;
     }
-    const returnWorkspace = state?.workspace ?? null;
-    const path = state?.returnPath || conversationsPath(returnWorkspace);
-    window.history.pushState({}, '', path);
     resetSessionFacets();
     setShowAnalytics(false);
-    const filters = executionSessionFiltersFromLocation();
+    const filters = sessionDrilldownFromLocation();
     setWorkspace(filters ? filters.workspace : returnWorkspace);
-    setExecutionSessionFilters(filters);
-    if (filters) {
-      setQuery('');
-      setBucketSel(null);
-    }
+    setSessionDrilldown(filters);
+    if (filters) resetForDrilldown(filters);
   };
   const goAnalytics = () => {
-    setShowSecurity(false);
     window.history.pushState({}, '', analyticsPath('overview'));
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(true);
     setAnalyticsTab('overview');
     setSelectedID(null);
@@ -1447,55 +1749,49 @@ export function App() {
     window.history.pushState({}, '', analyticsPath(tab));
     setAnalyticsTab(tab);
   };
-  const openExecutionSessions = (filters: ExecutionSessionFilters) => {
-    setShowSecurity(false);
-    window.history.pushState({}, '', executionSessionsPath(filters));
-    resetSessionFacets();
+  const openSessionDrilldown = (filters: SessionDrilldown) => {
+    window.history.pushState({}, '', sessionDrilldownPath(filters));
+    resetForDrilldown(filters);
     setTimeRange(analyticsRange);
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
     setWorkspace(filters.workspace);
-    setExecutionSessionFilters(filters);
-    setQuery('');
-    setBucketSel(null);
+    setSessionDrilldown(filters);
   };
   const openAnalyticsBucket = (span: TimeSpan) => {
-    setShowSecurity(false);
     window.history.pushState({}, '', conversationsPath(analyticsWorkspace));
     resetSessionFacets();
     setAgentFilter(analyticsAgent);
     setTimeRange(analyticsRange);
     setWorkspace(analyticsWorkspace);
     setBucketSel(span);
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
-    setExecutionSessionFilters(null);
+    setSessionDrilldown(null);
   };
   const openAnalyticsWorkspace = (path: string) => {
-    setShowSecurity(false);
     window.history.pushState({}, '', conversationsPath(path));
     resetSessionFacets();
     setAgentFilter(analyticsAgent);
     setTimeRange(analyticsRange);
     setWorkspace(path);
     setBucketSel(null);
-    setShowSettings(false);
+    setSettingsSection(null);
     setShowAnalytics(false);
     setSelectedID(null);
-    setExecutionSessionFilters(null);
+    setSessionDrilldown(null);
   };
+  // A branch belongs to its workspace, so another workspace leaves the branch
+  // drill-down. Tool and skill drill-downs keep their filter in the new one.
   const selectConversationWorkspace = (path: string | null) => {
-    const filters = executionSessionFilters ? { ...executionSessionFilters, workspace: path } : null;
-    window.history.pushState({}, '', filters ? executionSessionsPath(filters) : conversationsPath(path));
+    const filters =
+      sessionDrilldown && sessionDrilldown.kind !== 'branch' ? { ...sessionDrilldown, workspace: path } : null;
+    window.history.pushState({}, '', filters ? sessionDrilldownPath(filters) : conversationsPath(path));
     setWorkspace(path);
-    setExecutionSessionFilters(filters);
-    if (filters) {
-      resetSessionFacets();
-      setQuery('');
-      setBucketSel(null);
-    }
+    setSessionDrilldown(filters);
+    if (filters) resetForDrilldown(filters);
   };
   const goSecurity = () => {
     // A bare /security would drop the filters the page mirrors into the query.
@@ -1503,18 +1799,20 @@ export function App() {
     window.history.pushState({}, '', '/security');
     setSelectedID(null);
     setShowAnalytics(false);
-    setShowSettings(false);
-    setShowSecurity(true);
+    setSettingsSection('security');
+  };
+  const goReplay = (pack?: string) => {
+    window.history.pushState({}, '', replayPath(pack));
+    setSettingsSection('replay');
   };
   // goSettings is also the nav tab's onClick, which passes an event, so
   // anything that is not a tab id opens the Cloud tab.
   const goSettings = (tab?: string | ReactMouseEvent<HTMLAnchorElement>) => {
-    setShowSecurity(false);
     const next = typeof tab === 'string' && SETTINGS_TAB_IDS.has(tab) ? tab : 'cloud';
     window.history.pushState({}, '', settingsPath(next));
     setSelectedID(null);
     setShowAnalytics(false);
-    setShowSettings(true);
+    setSettingsSection('settings');
     setSettingsTab(next);
   };
   const selectSettingsTab = (tab: string) => {
@@ -1530,14 +1828,13 @@ export function App() {
       if (typeof el.select === 'function') el.select();
     };
     if (viewRef.current !== 'conversations') {
-      setShowSecurity(false);
       window.history.pushState({}, '', conversationsPath());
       resetSessionFacets();
       setSelectedID(null);
-      setShowSettings(false);
+      setSettingsSection(null);
       setShowAnalytics(false);
       setWorkspace(null);
-      setExecutionSessionFilters(null);
+      setSessionDrilldown(null);
       setTimeout(focus, 0);
       return;
     }
@@ -1546,8 +1843,14 @@ export function App() {
   const themeShortcutRef = useRef<ThemeShortcutState>({ prefix: '', at: 0 });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // A modal dialog owns the keyboard, even when focus has fallen back to
+      // the page: Cmd+K would navigate away from the session under review.
+      if (document.querySelector('dialog[open]')) {
+        themeShortcutRef.current.prefix = '';
+        return;
+      }
       if (themeShortcutToggles(e, themeShortcutRef.current)) {
-        if ((view === 'settings' || view === 'security') && settingsThemePreview !== null) return;
+        if (mountedSection && settingsThemePreview !== null) return;
         e.preventDefault();
         toggleTheme();
         return;
@@ -1559,7 +1862,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focusConversationSearch, settingsThemePreview, toggleTheme, view]);
+  }, [focusConversationSearch, mountedSection, settingsThemePreview, toggleTheme]);
 
   const tabs = [
     {
@@ -1587,17 +1890,7 @@ export function App() {
       onClick: goSettings,
     },
   ];
-  const activeTab = view === 'security' || view === 'settings' || view === 'analytics' ? view : 'conversations';
-  const detailReturnState = window.history.state as DetailReturnState | null;
-  const detailReturnsToAnalytics = detailReturnState?.view === 'analytics';
-  const detailReturnsToSecurity = detailReturnState?.view === 'security';
-  const detailBackHref =
-    detailReturnState?.returnPath ||
-    (detailReturnsToAnalytics
-      ? analyticsPath('overview')
-      : detailReturnsToSecurity
-        ? '/security'
-        : conversationsPath(detailReturnState?.workspace ?? null));
+  const activeTab = view === 'replay' ? 'security' : view === 'conversation' ? 'conversations' : view;
 
   return (
     <div
@@ -1618,21 +1911,21 @@ export function App() {
           minHeight: 0,
         }}
       >
-        {(view === 'settings' || view === 'security') && (
-          <SettingsSecurityView
-            activeSection={view}
-            onOpenSecurity={goSecurity}
-            onOpenConversation={openConv}
-            history={history}
-            config={config}
-            configError={configErr}
-            activeSettingsTab={settingsTab}
-            onSelectTab={selectSettingsTab}
-            onConfig={applyConfig}
-            onConfigWriteStart={beginConfigWrite}
-            onThemePreview={setSettingsThemePreview}
-          />
-        )}
+        <SettingsSecurityView
+          activeSection={mountedSection}
+          visitingReplayCall={visitingReplayCall}
+          onOpenSecurity={goSecurity}
+          onOpenReplay={goReplay}
+          onOpenConversation={openConv}
+          history={history}
+          config={config}
+          configError={configErr}
+          activeSettingsTab={settingsTab}
+          onSelectTab={selectSettingsTab}
+          onConfig={applyConfig}
+          onConfigWriteStart={beginConfigWrite}
+          onThemePreview={setSettingsThemePreview}
+        />
         {view === 'analytics' && (
           <AnalyticsPage
             stats={
@@ -1696,6 +1989,8 @@ export function App() {
                 refreshing={loadingAnalytics || loadingAnalyticsHeaviest || loadingAnalyticsHeatmap}
                 onOpenConversation={openConv}
                 onOpenWorkspace={openAnalyticsWorkspace}
+                resultScope={analyticsResultScope}
+                onOpenBranch={openSessionDrilldown}
                 onOpenBucket={openAnalyticsBucket}
               />
             ) : (
@@ -1712,7 +2007,7 @@ export function App() {
                 window={skillsToolsWindow}
                 onRefresh={refreshAnalytics}
                 refreshing={loadingSkillsTools}
-                onOpenSessions={openExecutionSessions}
+                onOpenSessions={openSessionDrilldown}
                 mcpToolsOnly={mcpToolsOnly}
                 onMcpToolsOnlyChange={setMcpToolsOnly}
               />
@@ -1722,6 +2017,13 @@ export function App() {
         {view === 'conversations' && (
           <ConversationsView
             conversations={sessionRowsVisible ? conversations : []}
+            chartConversations={
+              !listBucket
+                ? undefined
+                : sessionRowsVisible && parentRows?.scope === sessionScopeKey
+                  ? parentRows.rows
+                  : []
+            }
             workspaceFacetConversations={
               sessionRowsVisible && workspaceFacetScope === sessionScopeKey ? workspaceFacetConversations : []
             }
@@ -1729,10 +2031,12 @@ export function App() {
             aggregate={sessionMetricsVisible ? sessionAggregate : null}
             matchedConversations={sessionMetricsVisible ? sessionMatched : null}
             metricsLoading={loadingSessionMetrics || (!sessionMetricsVisible && sessionVerificationPending)}
-            unsupported={skillScopeUnsupported}
+            unsupported={sessionScopeUnsupported}
             metricsError={errSessionMetrics}
-            tokenPoints={tokenPoints}
-            tokenIntervalMs={tokenIntervalMs}
+            tokenPoints={tokenChartVisible?.points ?? []}
+            tokenIntervalMs={tokenChartVisible?.intervalMs ?? 0}
+            tokenRequestedAt={tokenChartVisible?.requestedAt ?? null}
+            tokenStatus={tokenChartVisible?.status ?? 'loading'}
             loading={loadingList || (!sessionRowsVisible && sessionVerificationPending)}
             error={errList}
             query={query}
@@ -1751,7 +2055,7 @@ export function App() {
             groupBy={groupBy}
             setGroupBy={setGroupBy}
             agentFilter={agentFilter}
-            setAgentFilter={setAgentFilter}
+            setAgentFilter={changeAgentFilter}
             modelFilter={modelFilter}
             setModelFilter={setModelFilter}
             statusFilter={statusFilter}
@@ -1759,13 +2063,19 @@ export function App() {
             listSort={listSort}
             setListSort={setListSort}
             onOpen={openConv}
-            onRefresh={refreshAll}
+            onRefresh={refreshSessions}
             refreshing={loadingList}
+            listUpdatesPending={sessionRowsVisible && listUpdatesPending}
+            listPaged={sessionRowsVisible && listPaging?.scope === listScopeKey && listPaging.paged}
+            hasMoreSessions={sessionRowsVisible && listPaging?.scope === listScopeKey && listPaging.nextCursor != null}
+            onLoadMoreSessions={loadMoreList}
+            loadingMoreSessions={loadingMoreList}
+            loadMoreSessionsError={errMoreList}
             onOpenSettings={goSettings}
             history={history}
-            {...(executionSessionFilters
-              ? { executionSessionFilters, onClearExecutionFilter: clearExecutionSessionFilter }
-              : { executionSessionFilters: null })}
+            {...(sessionDrilldown
+              ? { drilldown: sessionDrilldown, onClearDrilldown: clearSessionDrilldown }
+              : { drilldown: null })}
           />
         )}
         {view === 'conversation' && selected && (
@@ -1775,7 +2085,7 @@ export function App() {
             loading={loadingDetail}
             error={errDetail}
             backHref={detailBackHref}
-            backLabel={detailReturnsToAnalytics ? 'Analytics' : detailReturnsToSecurity ? 'Security' : 'Sessions'}
+            backLabel={VIEW_LABELS[detailOrigin]}
             onBack={backFromDetail}
           />
         )}

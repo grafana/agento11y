@@ -580,6 +580,33 @@ func TestRefString(t *testing.T) {
 	}
 }
 
+func TestParseRef(t *testing.T) {
+	cases := []struct {
+		value string
+		want  Ref
+		ok    bool
+	}{
+		{"o/n:b/c@abc", Ref{Repo: "o/n", Branch: "b/c", SHA: "abc"}, true},
+		{"o/n:b@", Ref{Repo: "o/n", Branch: "b"}, true},
+		{"o/n:dependabot/npm_and_yarn/@types/node-20@", Ref{Repo: "o/n", Branch: "dependabot/npm_and_yarn/@types/node-20"}, true},
+		{"o/n:@types/x@abc", Ref{Repo: "o/n", Branch: "@types/x", SHA: "abc"}, true},
+		{"o/n:b", Ref{}, false},
+		{"o/n:@abc", Ref{}, false},
+		{":b@abc", Ref{}, false},
+		{"b@abc", Ref{}, false},
+		{"", Ref{}, false},
+	}
+	for _, tc := range cases {
+		got, ok := ParseRef(tc.value)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("ParseRef(%q) = %+v, %v; want %+v, %v", tc.value, got, ok, tc.want, tc.ok)
+		}
+		if ok && got.String() != tc.value {
+			t.Errorf("ParseRef(%q).String() = %q", tc.value, got.String())
+		}
+	}
+}
+
 // pushDirs lists the directories of the pushes in command.
 func pushDirs(cwd, command string) []string {
 	var dirs []string

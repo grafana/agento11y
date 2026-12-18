@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/guardeval"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/localhealth"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -71,7 +73,12 @@ type Server struct {
 	mux       *http.ServeMux
 	forward   *forwardLoader
 	hub       *eventHub
+	replays   replayRuns
 	shutdown  func()
+	// healthKey answers /healthz challenges. startServer sets it before the
+	// listener serves and never changes it, so reads take no lock. Empty
+	// leaves challenges unanswered.
+	healthKey string
 	// eventPingInterval overrides defaultEventPingInterval for tests; zero
 	// uses the default.
 	eventPingInterval time.Duration
@@ -169,6 +176,7 @@ func (s *Server) useEnv(env map[string]string) {
 // of holding the HTTP shutdown deadline. Safe to call more than once.
 func (s *Server) Close() {
 	s.cancel()
+	s.replays.clear()
 	s.hub.closeAll()
 }
 
@@ -223,6 +231,8 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /settings/{$}", s.handleIndex)
 	mux.HandleFunc("GET /security", s.handleIndex)
 	mux.HandleFunc("GET /security/{$}", s.handleIndex)
+	mux.HandleFunc("GET /security/replay", s.handleIndex)
+	mux.HandleFunc("GET /security/replay/{$}", s.handleIndex)
 	mux.HandleFunc("GET /analytics", s.handleIndex)
 	mux.HandleFunc("GET /analytics/{$}", s.handleIndex)
 	mux.HandleFunc("GET /assets/app.css", s.handleAppCSS)
@@ -237,6 +247,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	mux.HandleFunc("GET /api/v1/metrics/conversations", s.handleConversationMetrics)
 	mux.HandleFunc("POST /api/v1/metrics/branch-merges", s.handleBranchMerges)
+	mux.HandleFunc("POST /api/v1/transcripts:redact", s.handleRedactTranscript)
 	mux.HandleFunc("GET /api/v1/metrics/tokens", s.handleTokenMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/tools", s.handleToolMetrics)
 	mux.HandleFunc("GET /api/v1/metrics/skills-tools", s.handleSkillsToolsMetrics)
@@ -247,6 +258,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("PATCH /api/v1/config", s.handlePatchConfig)
 	mux.HandleFunc("GET /api/v1/guards", s.handleGetGuards)
 	mux.HandleFunc("PUT /api/v1/guards", s.handlePutGuards)
+	mux.HandleFunc("POST /api/v1/guards:replay", s.handleGuardReplay)
 	mux.HandleFunc("GET /api/v1/guards/events", s.handleGuardEvents)
 	mux.HandleFunc("GET /api/v1/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.handleConversationDetail(w, r, r.PathValue("id"))
@@ -424,11 +436,16 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, dir, ext, c
 	_, _ = w.Write(body)
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	s.writeJSON(w, http.StatusOK, map[string]any{
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	body := map[string]any{
 		"status":       "ok",
 		"capabilities": []string{localhealth.OTelGenerationCapability},
-	})
+	}
+	challenge := r.URL.Query().Get(healthChallengeParam)
+	if s.healthKey != "" && challenge != "" && len(challenge) <= maxHealthChallenge {
+		body["proof"] = healthProof(s.healthKey, challenge)
+	}
+	s.writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, _ *http.Request) {
@@ -1202,9 +1219,13 @@ const conversationListLimit = 200
 
 // handleListConversations returns the aggregated conversation list as JSON.
 // The response is newest-first. ?limit= caps matching rows. Exact time,
-// workspace, and tool/skill filters, plus the ?agent=, ?model=, ?status= and
+// workspace, branch, and tool/skill filters, plus the ?agent=, ?model=, ?status= and
 // ?subagents= facets, are applied to each decoded candidate before it counts
 // toward that cap; see ConversationListOptions.
+//
+// ?paged=1 opts into cursor paging: the response echoes "paged": true and,
+// while more rows match, a next_cursor to pass back as ?cursor= with the same
+// other parameters. Without paged the response shape is unchanged.
 //
 // total_conversations counts the conversation files in the store, before
 // either bound. The viewer needs it to tell an empty store from an empty
@@ -1230,10 +1251,24 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	_, hasBefore := r.URL.Query()["before"]
 	// A since-only request without facets is the normal ranged list and uses last
 	// activity. Facets still use period-clipped summaries.
-	exact := hasBefore || workspace != nil || tool != nil || skill != nil
+	branch, repo := branchParam(r), repoParam(r)
+	exact := hasBefore || workspace != nil || branch != nil || tool != nil || skill != nil
 	facets.Limit, facets.Since, facets.Before = limit, since, before
-	facets.Workspace, facets.Tool, facets.Skill, facets.Exact = workspace, tool, skill, exact
-	convs, total, err := s.storage.ListConversations(r.Context(), facets)
+	facets.Workspace, facets.Branch, facets.Repo, facets.Tool, facets.Skill, facets.Exact = workspace, branch, repo, tool, skill, exact
+	paged, cursor, ok := conversationPageParams(w, r)
+	if !ok {
+		return
+	}
+	var convs []ConversationSummary
+	var next *ConversationCursor
+	var total int
+	var err error
+	if paged {
+		facets.After = cursor
+		convs, next, total, err = s.storage.ListConversationsPage(r.Context(), facets)
+	} else {
+		convs, total, err = s.storage.ListConversations(r.Context(), facets)
+	}
 	if err != nil {
 		s.logger.Printf("local: list conversations: %v", err)
 		http.Error(w, "list conversations: "+err.Error(), http.StatusInternalServerError)
@@ -1252,8 +1287,93 @@ func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request)
 	if skill != nil {
 		response["applied_skill"] = *skill
 	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+		if repo != nil {
+			response["applied_repo"] = *repo
+		}
+	}
+	if paged {
+		// The last page has no next_cursor either, so only this field tells an
+		// older receiver, which ignores paged, from the end of the list.
+		response["paged"] = true
+		if next != nil {
+			response["next_cursor"] = encodeConversationCursor(*next)
+		}
+	}
 	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
+}
+
+// branchParam reads the presence-sensitive ?branch= filter. A present but
+// empty value selects sessions without a recorded branch. Handlers echo it as
+// applied_branch so clients can confirm filter support.
+func branchParam(r *http.Request) *string {
+	values, present := r.URL.Query()["branch"]
+	if !present {
+		return nil
+	}
+	value := ""
+	if len(values) > 0 {
+		value = values[0]
+	}
+	return &value
+}
+
+// repoParam reads ?repo=, the repo of a pushed branch row. It only applies
+// with ?branch=, and an empty value is no repo, because no pushed row has one.
+// Handlers echo it as applied_repo next to applied_branch.
+func repoParam(r *http.Request) *string {
+	value := r.URL.Query().Get("repo")
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+// conversationPageParams reads the opt-in ?paged= flag and the ?cursor= a
+// previous paged response returned. A cursor without paged is rejected so a
+// client cannot mistake an unpaged first page for the page it asked for.
+func conversationPageParams(w http.ResponseWriter, r *http.Request) (paged bool, cursor *ConversationCursor, ok bool) {
+	query := r.URL.Query()
+	if raw := query.Get("paged"); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			http.Error(w, "invalid paged: want 1 or 0", http.StatusBadRequest)
+			return false, nil, false
+		}
+		paged = value
+	}
+	if !query.Has("cursor") {
+		return paged, nil, true
+	}
+	if !paged {
+		http.Error(w, "cursor requires paged=1", http.StatusBadRequest)
+		return false, nil, false
+	}
+	c, valid := decodeConversationCursor(query.Get("cursor"))
+	if !valid {
+		http.Error(w, "invalid cursor", http.StatusBadRequest)
+		return false, nil, false
+	}
+	return true, &c, true
+}
+
+func encodeConversationCursor(c ConversationCursor) string {
+	data, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func decodeConversationCursor(raw string) (ConversationCursor, bool) {
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return ConversationCursor{}, false
+	}
+	var c ConversationCursor
+	if err := json.Unmarshal(data, &c); err != nil || c.ModTime.IsZero() || c.ID == "" {
+		return ConversationCursor{}, false
+	}
+	return c, true
 }
 
 // toolParam reads the presence-sensitive ?tool= filter. A present but empty
@@ -1333,7 +1453,7 @@ func limitParam(w http.ResponseWriter, r *http.Request, def int) (int, bool) {
 // when the client does not pass a limit. The cap exists to bound the
 // response body on stores with thousands of conversations; the viewer
 // renders the full list it receives.
-const searchResultLimit = 100
+const searchResultLimit = DefaultSearchLimit
 
 // handleSearch runs a full-text search across every recorded conversation
 // and returns the hits as JSON. Empty/whitespace queries are not an
@@ -1391,10 +1511,15 @@ func (s *Server) handleSearchCapabilities(w http.ResponseWriter, _ *http.Request
 // range and ?interval= sets the bucket width in seconds; when the client
 // omits the interval the server derives one from the span it found and
 // reports it as interval_seconds, which the viewer widens its bars to so a
-// server bucket never straddles two of them. An empty store returns an
-// empty array, never null.
+// server bucket never straddles two of them. ?agent=, ?model=, ?status= and
+// ?subagents= select sessions as the conversation endpoints do. An empty
+// store returns an empty array, never null.
 func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	since, before, workspace, ok := metricsPeriodParams(w, r)
+	if !ok {
+		return
+	}
+	facets, ok := conversationFacetParams(w, r)
 	if !ok {
 		return
 	}
@@ -1407,9 +1532,10 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
+	branch, repo := branchParam(r), repoParam(r)
 	points, used, err := s.storage.TokenUsagePoints(r.Context(), TokenUsageOptions{
-		Since: since, Before: before, Workspace: workspace, Interval: interval,
-		Agent: r.URL.Query().Get("agent"),
+		Since: since, Before: before, Workspace: workspace, Branch: branch, Repo: repo, Interval: interval,
+		Agent: facets.Agent, Model: facets.Model, Status: facets.Status, MinSubagents: facets.MinSubagents,
 	})
 	if err != nil {
 		s.logger.Printf("local: token metrics: %v", err)
@@ -1419,10 +1545,21 @@ func (s *Server) handleTokenMetrics(w http.ResponseWriter, r *http.Request) {
 	if points == nil {
 		points = []TokenUsagePoint{}
 	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"points":           points,
-		"interval_seconds": int64(used.Seconds()),
-	})
+	// session_facets_applied tells the viewer this receiver filtered the
+	// points by agent, model, status and subagents. An older receiver
+	// ignores those parameters and omits the field.
+	response := map[string]any{
+		"points":                 points,
+		"interval_seconds":       int64(used.Seconds()),
+		"session_facets_applied": true,
+	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+		if repo != nil {
+			response["applied_repo"] = *repo
+		}
+	}
+	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
 }
 
@@ -1454,7 +1591,8 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	facets.Limit, facets.Since, facets.Before = limit, since, before
-	facets.Workspace, facets.Tool, facets.Skill, facets.Order = workspace, tool, skill, order
+	branch, repo := branchParam(r), repoParam(r)
+	facets.Workspace, facets.Branch, facets.Repo, facets.Tool, facets.Skill, facets.Order = workspace, branch, repo, tool, skill, order
 	rows, matched, aggregate, err := s.storage.ConversationMetrics(r.Context(), facets)
 	if err != nil {
 		s.logger.Printf("local: conversation metrics: %v", err)
@@ -1472,14 +1610,68 @@ func (s *Server) handleConversationMetrics(w http.ResponseWriter, r *http.Reques
 	if skill != nil {
 		response["applied_skill"] = *skill
 	}
+	if branch != nil {
+		response["applied_branch"] = *branch
+		if repo != nil {
+			response["applied_repo"] = *repo
+		}
+	}
 	s.writeJSON(w, http.StatusOK, response)
 	s.warmSummariesInBackground()
 }
 
+// branchMergeRow is one BranchAggregate row the viewer asks merge status for.
+// Repo only names the row back to the viewer; Workspace and Head are read.
 type branchMergeRow struct {
 	Name        string `json:"name"`
+	Repo        string `json:"repo,omitempty"`
 	Workspace   string `json:"workspace,omitempty"`
+	Head        string `json:"head,omitempty"`
 	MergeStatus string `json:"merge_status,omitempty"`
+}
+
+// transcriptRedactor matches email addresses too, because a shared
+// transcript names people more often than a tool call does. The cost is
+// that it can replace text in prose that only looks like an address.
+var transcriptRedactor = redact.NewWithOptions(redact.Options{RedactEmailAddresses: true})
+
+type transcriptMessages struct {
+	Messages []string `json:"messages"`
+}
+
+// handleRedactTranscript returns the viewer's transcript messages with known
+// secrets and email addresses replaced, in request order. The text is only
+// held for the request: it is not logged, stored, cached or forwarded, and
+// errors never echo it.
+func (s *Server) handleRedactTranscript(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	body, ok := s.readHookSizedBody(w, r)
+	if !ok {
+		return
+	}
+	var req transcriptMessages
+	dec := json.NewDecoder(bytes.NewReader(body))
+	// The request holds only the text, so session identifiers cannot ride
+	// along with it.
+	dec.DisallowUnknownFields()
+	err := dec.Decode(&req)
+	if err == nil {
+		_, err = dec.Token()
+		if errors.Is(err, io.EOF) {
+			err = nil
+		} else if err == nil {
+			err = errors.New("trailing data")
+		}
+	}
+	if err != nil || req.Messages == nil {
+		http.Error(w, `invalid request: want {"messages": [string, ...]}`, http.StatusBadRequest)
+		return
+	}
+	out := transcriptMessages{Messages: make([]string, len(req.Messages))}
+	for i, message := range req.Messages {
+		out.Messages[i] = transcriptRedactor.Redact(message)
+	}
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 // handleBranchMerges fills git merge status for branch rows the overview
@@ -1509,12 +1701,12 @@ func (s *Server) handleBranchMerges(w http.ResponseWriter, r *http.Request) {
 	}
 	rows := make([]BranchAggregate, len(req.Branches))
 	for i, branch := range req.Branches {
-		rows[i] = BranchAggregate{Name: branch.Name, Workspace: branch.Workspace}
+		rows[i] = BranchAggregate{Name: branch.Name, Repo: branch.Repo, Workspace: branch.Workspace, Head: branch.Head}
 	}
 	annotateBranchMergeStatus(rows)
 	out := make([]branchMergeRow, len(rows))
 	for i, row := range rows {
-		out[i] = branchMergeRow{Name: row.Name, Workspace: row.Workspace, MergeStatus: row.MergeStatus}
+		out[i] = branchMergeRow{Name: row.Name, Repo: row.Repo, Workspace: row.Workspace, MergeStatus: row.MergeStatus}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{"branches": out})
 }

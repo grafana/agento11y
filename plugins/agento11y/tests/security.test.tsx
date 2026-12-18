@@ -1,17 +1,43 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
-import { securityRouteActive } from '../internal/local/web/src/routing';
-import { guardEventsResponse, guardMetricsResponse, metricsResponse } from './fixtures';
+import { conversationPath, replayRouteActive, securityRouteActive } from '../internal/local/web/src/routing';
+import type { ReplayBaseline, ReplayRow } from '../internal/local/web/src/types';
+import { guardEventsResponse, guardFixtureConversation, guardMetricsResponse, metricsResponse } from './fixtures';
 
-function installFetch(responses: Record<string, () => Promise<Response>> = {}) {
-  const fetchMock = vi.fn((input: RequestInfo | URL) => {
+const baseline: ReplayBaseline = {
+  scope: { days: 30, before: '2026-12-16T12:00:00Z', projects: [], agents: [] },
+  revision: 'original',
+  enabled: false,
+  coverage: {
+    calls: 12476,
+    sessions: 318,
+    agents: [
+      { id: 'a', label: 'Claude Code' },
+      { id: 'b', label: 'Codex' },
+    ],
+    projects: [],
+    unreadable: 0,
+    unplaced: 0,
+  },
+  packs: [
+    { id: 'git', title: 'Git safety', enabled: false, kind: 'deny', description: '', detail: '' },
+    { id: 'secrets', title: 'Secret redaction', enabled: false, kind: 'redact', description: '', detail: '' },
+  ],
+  commands: {},
+};
+
+function installFetch(responses: Record<string, (init?: RequestInit) => Promise<Response>> = {}) {
+  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    if (responses[url]) return responses[url]();
+    if (responses[url]) return responses[url](init);
     let body: unknown = {};
     if (url === '/api/v1/config')
       body = { settings: { theme: 'dark', guards: 'off', tags: [] }, preview: '', path: '/tmp/config.env' };
-    if (url === '/api/v1/guards') body = { enabled: false, packs: [], rules: [] };
+    if (url === '/api/v1/guards') body = { enabled: false, packs: baseline.packs, rules: [] };
+    if (url === '/api/v1/guards:replay') body = baseline;
+    if (url.startsWith('/api/v1/conversations/'))
+      body = guardFixtureConversation(url.slice('/api/v1/conversations/'.length));
     if (url.startsWith('/api/v1/conversations?')) body = { conversations: [], total_conversations: 0 };
     if (url.startsWith('/api/v1/metrics/conversations?')) body = metricsResponse();
     if (url.startsWith('/api/v1/metrics/tokens')) body = { interval_seconds: 10, points: [] };
@@ -55,6 +81,37 @@ describe('Security page', () => {
     expect(await screen.findByText(title)).toBeTruthy();
     expect(screen.getByText('config unavailable')).toBeTruthy();
     expect(screen.queryByRole('switch', { name: 'Enable guards' })).toBeNull();
+  });
+
+  it('loads the 30-day count without waiting for config or running a comparison', async () => {
+    const fetchMock = installFetch({ '/api/v1/config': () => new Promise<Response>(() => {}) });
+    window.history.replaceState({}, '', '/security');
+    render(<App />);
+    const card = screen.getByRole('link', { name: /Test guard packs with Guard Replay/ });
+    expect(card.getAttribute('href')).toBe('/security/replay');
+    expect(within(card).getByText('Experimental')).toBeTruthy();
+    expect(
+      await within(card).findByText('12,476 recorded tool calls · 318 sessions · Claude Code, Codex'),
+    ).toBeTruthy();
+    const requests = fetchMock.mock.calls.filter(([url]) => url === '/api/v1/guards:replay');
+    expect(requests.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ op: 'scope' }]);
+    expect(requests[0]?.[1]?.method).toBe('POST');
+    const pushState = vi.spyOn(window.history, 'pushState');
+    expect(fireEvent.click(card, { ctrlKey: true })).toBe(true);
+    expect(pushState).not.toHaveBeenCalled();
+  });
+
+  it('keeps Guard activity, packs and the Replay link available if the count fails', async () => {
+    installFetch({ '/api/v1/guards:replay': async () => new Response('busy', { status: 429 }) });
+    window.history.replaceState({}, '', '/security');
+    render(<App />);
+    const card = await screen.findByRole('link', { name: /Test guard packs with Guard Replay/ });
+    expect(await within(card).findByText(/counts are unavailable/)).toBeTruthy();
+    expect(await screen.findByRole('switch', { name: 'Enable guards' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Guard activity' })).toBeTruthy();
+    fireEvent.click(card);
+    expect(window.location.pathname).toBe('/security/replay');
+    expect(await screen.findByRole('heading', { name: 'Guard Replay' })).toBeTruthy();
   });
 
   it('shows pack loading separately from config loading', async () => {
@@ -131,6 +188,102 @@ describe('Security navigation', () => {
     expect(await screen.findByRole('switch', { name: 'Enable guards' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Save to config.env' })).toBeNull();
     expect(screen.queryByText('config.env preview')).toBeNull();
+  });
+
+  it.each([
+    '/security/replay',
+    '/security/replay/',
+  ])('opens %s under Security without starting Guard activity', async (path) => {
+    const fetchMock = installFetch();
+    window.history.replaceState({}, '', `${path}?pack=git`);
+    expect(replayRouteActive()).toBe(true);
+    expect(securityRouteActive()).toBe(false);
+    render(<App />);
+    expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Git safety' })).checked).toBe(true);
+    expect(document.title).toBe('Guard Replay · agento11y local');
+    const security = screen.getAllByRole('link', { name: 'Security' });
+    expect(security.some((link) => link.getAttribute('aria-current') === 'page')).toBe(true);
+    expect(window.location.search).toBe('?pack=git');
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('/api/v1/metrics/guards'))).toBe(false);
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Breadcrumb' })).getByRole('link'));
+    expect(await screen.findByRole('heading', { name: 'Security' })).toBeTruthy();
+    await act(async () => window.history.back());
+    expect(await screen.findByRole('heading', { name: 'Guard Replay' })).toBeTruthy();
+    expect(window.location.search).toBe('?pack=git');
+  });
+
+  it('keeps unsaved Settings edits, the draft and the run across a visit to a replayed call', async () => {
+    const row: ReplayRow = {
+      key: 'first',
+      at: '2026-12-10T10:00:00Z',
+      agent: 'claude-code',
+      project: 'demo',
+      title: 'Squash release branch',
+      conversation: 's4',
+      generation: 's4-gen',
+      ordinal: 0,
+      tool: 'Bash',
+      attempt: [{ text: 'git push --force origin release/1.9' }],
+      current: { outcome: 'allowed' },
+      proposed: { outcome: 'blocked', rule: 'pack.git' },
+      guard: 'pack.git',
+      explanation: 'A force push can replace remote commits.',
+    };
+    const changed = { calls: 1, sessions: 1 };
+    const ops: string[] = [];
+    const fetchMock = installFetch({
+      '/api/v1/guards:replay': async (init) => {
+        const { op, draft } = JSON.parse(String(init?.body));
+        ops.push(op);
+        if (op === 'scope') return Response.json(baseline);
+        if (op === 'detail') return Response.json({ row, frequency: changed });
+        return Response.json({
+          ...baseline,
+          runId: 'run',
+          elapsedMs: 20,
+          review: draft,
+          page: { rows: [row], total: 1 },
+          stats: {
+            current: { allowed: 12476, blocked: 0, redacted: 0, unknown: 0 },
+            proposed: { allowed: 12475, blocked: 1, redacted: 0, unknown: 0 },
+            changed,
+            transitions: { 'allowed:blocked': 1 },
+            guards: { 'pack.git': changed },
+            commands: {},
+            gaps: {},
+          },
+        });
+      },
+    });
+    window.history.replaceState({}, '', '/settings?tab=local');
+    render(<App />);
+    fireEvent.click(await screen.findByRole('switch', { name: 'Debug logging' }));
+    fireEvent.click(within(screen.getByText(/Manage local guards in/)).getByRole('link'));
+    fireEvent.click(await screen.findByRole('link', { name: 'Try in Guard Replay: Git safety' }));
+    expect(window.location.search).toBe('?pack=git');
+    expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Git safety' })).checked).toBe(true);
+    const extra = screen.getByRole<HTMLInputElement>('checkbox', { name: 'Secret redaction' });
+    expect(extra.checked).toBe(false);
+    fireEvent.click(extra);
+    fireEvent.click(screen.getByRole('button', { name: 'Run replay' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Inspect call/ }));
+    fireEvent.click(await screen.findByRole('link', { name: /Open conversation/ }));
+    const back = await screen.findByRole('link', { name: 'Back to Guard Replay' });
+    expect(back.getAttribute('href')).toBe('/security/replay?pack=git');
+    expect(`${location.pathname}${location.search}${location.hash}`).toBe(conversationPath('s4', 's4-gen', 0));
+    expect(screen.queryByRole('heading', { name: 'Guard Replay' })).toBeNull();
+    await act(async () => window.history.back());
+    expect(await screen.findByRole('heading', { name: 'Guard Replay' })).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Secret redaction' }).checked).toBe(true);
+    await act(async () => window.history.forward());
+    fireEvent.click(await screen.findByRole('link', { name: 'Back to Guard Replay' }));
+    expect(await screen.findByRole('button', { name: 'Replay again' })).toBeTruthy();
+    expect(window.location.search).toBe('?pack=git');
+    expect(ops).toEqual(['scope', 'scope', 'run', 'detail']);
+    fireEvent.click(screen.getByRole('link', { name: 'Settings' }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Local Tags/ }));
+    expect(screen.getByRole('switch', { name: 'Debug logging' }).getAttribute('aria-checked')).toBe('true');
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
   });
 
   it.each(['/settings', '/security/nested', '/'])('rejects unrelated routes at %s', (path) => {

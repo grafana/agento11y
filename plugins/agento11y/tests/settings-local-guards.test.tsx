@@ -118,6 +118,49 @@ function setup(guardMode = 'failopen') {
   };
   const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = String(input);
+    if (url === '/api/v1/guards:replay') {
+      const { op, draft } = JSON.parse(String(init?.body));
+      const scope = { days: 30, before: '2026-12-16T12:00:00Z', projects: [], agents: [] };
+      const coverage = { calls: 1, sessions: 1, projects: [], agents: [], unreadable: 0, unplaced: 0 };
+      if (op === 'run') {
+        const totals = { allowed: 1, blocked: 0, redacted: 0, unknown: 0 };
+        return Promise.resolve(
+          jsonResponse({
+            runId: 'run',
+            revision: 'start',
+            elapsedMs: 1,
+            scope,
+            coverage,
+            review: { ...draft, fingerprint: 'review', enableMaster: true, existingRules: 0 },
+            stats: {
+              current: totals,
+              proposed: totals,
+              changed: { calls: 0, sessions: 0 },
+              guards: {},
+              gaps: {},
+              transitions: {},
+              commands: {},
+            },
+            page: { rows: [], total: 0 },
+          }),
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          scope,
+          coverage,
+          revision: 'start',
+          enabled: server.guards.enabled,
+          packs: server.guards.packs,
+          commands: {
+            git: [
+              { id: 'force-push', label: 'git push --force, -f' },
+              { id: 'reset-hard', label: 'git reset --hard' },
+            ],
+          },
+        }),
+      );
+    }
     if (url === '/api/v1/guards') {
       if (init?.method !== 'PUT') return server.guardGets.shift() || Promise.resolve(jsonResponse(server.guards));
       const queued = server.guardPuts.shift();
@@ -160,12 +203,14 @@ function setup(guardMode = 'failopen') {
   vi.stubGlobal('EventSource', undefined);
   let publish!: (body: ConfigResponse) => void;
   const onConfig = vi.fn();
-  function Host({ section, tab = 'local' }: { section: 'settings' | 'security'; tab?: string }) {
+  const onOpenReplay = vi.fn();
+  function Host({ section, tab = 'local' }: { section: 'settings' | 'security' | 'replay'; tab?: string }) {
     const [body, setBody] = useState(() => config(server.settings));
     publish = setBody;
     return (
       <SettingsSecurityView
         activeSection={section}
+        onOpenReplay={onOpenReplay}
         history={history}
         config={body}
         configError={null}
@@ -184,6 +229,7 @@ function setup(guardMode = 'failopen') {
     server,
     fetchMock,
     onConfig,
+    onOpenReplay,
     Host,
     calls,
     poll: async () => {
@@ -206,6 +252,47 @@ async function ready() {
 }
 
 describe('SettingsLocalGuardsCard in SettingsSecurityView', () => {
+  it.each([
+    false,
+    true,
+  ])('refreshes both files after replay without losing pending edits (partial: %s)', async (partial) => {
+    const { Host, server, calls } = setup('off');
+    const view = render(<Host section="settings" />);
+    fireEvent.click(await screen.findByRole('switch', { name: 'Debug logging' }));
+    view.rerender(<Host section="replay" />);
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'Git safety' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run replay' }));
+    await screen.findByText(/Replay 1 ·/);
+    fireEvent.click(screen.getByRole('button', { name: 'Review and apply' }));
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.click(dialog.getByRole('checkbox'));
+    server.settings.guards = partial ? 'off' : 'failclosed';
+    server.guards.enabled = !partial;
+    server.guards.packs = server.guards.packs.map((pack) => ({ ...pack, enabled: pack.id === 'git' }));
+    server.guardPuts.push(
+      Promise.resolve(
+        partial
+          ? new Response('Partial save: guards.toml was saved.', { status: 500 })
+          : new Response(null, { status: 204 }),
+      ),
+    );
+    fireEvent.click(dialog.getByRole('button', { name: 'Apply and enforce' }));
+    await screen.findByText(partial ? /Partial save:/ : 'Guards applied');
+    expect(calls('/api/v1/config')).toHaveLength(1);
+    expect(calls('/api/v1/guards')).toHaveLength(1);
+    const puts = calls('/api/v1/guards', 'PUT');
+    expect(puts).toHaveLength(1);
+    expect(Object.keys(JSON.parse(String(puts[0]?.[1]?.body)))).toEqual(['replay']);
+    expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: 'Git safety' })).checked).toBe(true);
+    view.rerender(<Host section="settings" />);
+    expect(checked('Debug logging')).toBe('true');
+    fireEvent.click(save());
+    await waitFor(() =>
+      expect(lastConfigPut(calls)).toMatchObject({ guards: partial ? 'off' : 'failclosed', debug: true }),
+    );
+    expect(calls('/api/v1/guards', 'PUT')).toHaveLength(1);
+  });
+
   it('fetches packs only on Security, including polls and section re-entry', async () => {
     const { Host, calls, poll } = setup();
     const view = render(<Host section="settings" />);
@@ -269,11 +356,19 @@ describe('SettingsLocalGuardsCard in SettingsSecurityView', () => {
     expect(screen.queryByText('config.env preview')).toBeNull();
   });
 
-  it('hides packs until guards are enabled', async () => {
-    const { Host, calls } = setup('off');
+  it('offers read-only pack previews and Replay links until guards are enabled', async () => {
+    const { Host, calls, onOpenReplay } = setup('off');
     render(<Host section="security" />);
     await ready();
     expect(screen.queryByRole('switch', { name: 'Secret redaction' })).toBeNull();
+    expect(screen.getAllByRole('link', { name: /Try in Guard Replay/ })).toHaveLength(3);
+    const link = screen.getByRole('link', { name: 'Try in Guard Replay: Git safety' });
+    expect(link.getAttribute('href')).toBe('/security/replay?pack=git');
+    expect(fireEvent.click(link, { metaKey: true })).toBe(true);
+    expect(onOpenReplay).not.toHaveBeenCalled();
+    fireEvent.click(link);
+    expect(onOpenReplay).toHaveBeenCalledWith('git');
+    expect(checked('Enable guards')).toBe('false');
     expect(screen.getByText('agento11y skills show setup-local-guards')).toBeTruthy();
     expect(screen.getByText(/and follow it to help me choose, configure, and test local guard packs/)).toBeTruthy();
     expect(calls('/api/v1/guards', 'PUT')).toHaveLength(0);
@@ -283,6 +378,26 @@ describe('SettingsLocalGuardsCard in SettingsSecurityView', () => {
     expect(checked('Enable guards')).toBe('true');
     expect(JSON.parse(String(calls('/api/v1/guards', 'PUT')[0]?.[1]?.body))).toEqual({ enabled: true });
     expect(screen.queryByText('Unsaved changes')).toBeNull();
+  });
+
+  it('shows active exclusions and offers Replay only for editable packs that are off', async () => {
+    const { Host, server, calls, onOpenReplay } = setup();
+    server.guards.packs = [
+      pack(),
+      pack({ id: 'git', title: 'Git safety', enabled: true, excluded: ['force-push'], preview: ['git push -f'] }),
+      pack({ id: 'disk', title: 'Disk wipe', readOnly: true }),
+    ];
+    render(<Host section="security" />);
+    await ready();
+    expect(await screen.findByText('git push --force, -f')).toBeTruthy();
+    expect(screen.getByText(/Turning this pack off and back on restores all its commands/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'View Git safety' }));
+    expect(screen.getByText('git reset --hard')).toBeTruthy();
+    expect(screen.queryByText('git push -f')).toBeNull();
+    fireEvent.click(screen.getByRole('link', { name: /Try in Guard Replay/ }));
+    expect(onOpenReplay).toHaveBeenCalledWith('secrets');
+    expect(checked('Secret redaction')).toBe('false');
+    expect(calls('/api/v1/guards', 'PUT')).toHaveLength(0);
   });
 
   it('lists packs and toggles one on', async () => {

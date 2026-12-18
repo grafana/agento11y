@@ -137,11 +137,10 @@ func (c *claudeImporter) Preview(ctx context.Context, path string) (SessionPrevi
 	return p, true, nil
 }
 
-// claudeAssistantTypeMarker and claudeRequestIDMarker are what a preview counts
-// to estimate turns. Claude Code writes compact JSON with no spaces, so a byte
-// scan finds both fields without decoding the line. That is what holds
-// discovery over 14,507 transcripts to a few seconds.
+// A preview counts requests and compactions. Claude Code writes compact
+// JSON with no spaces, so a byte scan finds both without decoding each line.
 var (
+	claudeCompactionMarker    = []byte(`"subtype":"compact_boundary"`)
 	claudeAssistantTypeMarker = []byte(`"type":"assistant"`)
 	claudeRequestIDMarker     = []byte(`"requestId":"`)
 )
@@ -158,6 +157,9 @@ func countClaudeTurns(lines [][]byte) int {
 	seen := map[string]bool{}
 	for _, raw := range lines {
 		if !bytes.Contains(raw, claudeAssistantTypeMarker) {
+			if bytes.Contains(raw, claudeCompactionMarker) && bytes.Contains(raw, []byte(`"type":"system"`)) {
+				n++
+			}
 			continue
 		}
 		id := claudeRequestIDValue(raw)
@@ -278,7 +280,7 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 				yield(HistoricalGeneration{}, err)
 				return
 			}
-			subLines, _, err := transcript.Read(subPath, 0)
+			subLines, _, subTitles, err := transcript.ReadWithTitles(subPath, 0)
 			if err != nil {
 				yield(HistoricalGeneration{}, fmt.Errorf("read claude subagent transcript %s: %w", subPath, err))
 				return
@@ -287,7 +289,12 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 			// they carry its title. The mapper never takes one from a subagent's
 			// own (sidechain) prompts.
 			sub := *st
-			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{}))
+			// A subagent's compactions link to its own turns, never the parent's.
+			sub.LastGenerationID, sub.LastModel, sub.LastAgentName = "", "", ""
+			sub.Compaction = state.CompactionProgress{}
+			// Only the subagent's compactions: its title lines are not the
+			// session's title.
+			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{Compactions: subTitles.Compactions}))
 		}
 
 		parents := subagent.ParentMap(claudeTranscripts(processed), refs)
@@ -342,6 +349,9 @@ func claudeHistoricalGenerations(sess SessionPreview, processed []claudeProcesse
 				index = p.indexes[i]
 			}
 			hist := claudeHistorical(sess, gen, p.sourcePath, index, user)
+			if i < len(p.skills) {
+				hist.SkillLoads = p.skills[i]
+			}
 			if gen.ID != "" {
 				renamed[gen.ID] = hist.Gen.ID
 			}
@@ -401,6 +411,7 @@ type claudeProcessedTranscript struct {
 	lines      []transcript.Line
 	gens       []agento11y.Generation
 	indexes    []int
+	skills     [][]SkillLoad // per generation, by position in gens
 }
 
 // claudeProcess maps one transcript of the session. st carries the session's
@@ -410,13 +421,20 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 	// CoalesceSession, not Coalesce: an imported transcript is complete, so the
 	// trailing assistant turn is kept instead of being held back for a next
 	// read that never comes.
+	titles.Compactions = subagent.DropCoveredCompactions(titles.Compactions, files, sourcePath)
 	coalesced := subagent.DropCoveredSidechain(mapper.CoalesceSession(lines), files, sourcePath)
 	// The discarded map holds each tool result's arrival time, which the live
-	// hook uses to time separate tool spans. An import emits none: tool activity
-	// travels in the generation's message parts.
+	// hook uses to time separate tool spans. An import emits only skill loads
+	// as spans (claudeSkillLoads); other tool activity travels in the
+	// generation's message parts.
+	sources := map[int]transcript.Line{}
 	gens, _ := mapper.Process(coalesced, st, mapper.Options{
 		SessionID: sess.SessionID,
 		Titles:    titles,
+		// The transcript is complete, so a compaction after the last turn
+		// belongs in the import too.
+		TrailingCompactions: true,
+		Subagent:            sourcePath != sess.SourcePath,
 		// Full capture, as the codex and cursor imports map: the exporter drops
 		// what the target's mode may not carry.
 		ContentCapture: agento11y.ContentCaptureModeFull,
@@ -424,7 +442,8 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		// the parent's one-line Agent summary.
 		SuppressSyntheticSubagentToolCallIDs: subagent.SyntheticToolCallIDs(lines, refs),
 		// The checkouts have moved on, so pushes come from recorded output.
-		PushedRefs: importPushedRefs(),
+		PushedRefs:        importPushedRefs(),
+		GenerationSources: sources,
 		// nil redactor: Turns returns raw content and the framework Sanitizer
 		// redacts once before export. The title is the exception: the mapper
 		// cuts it, so it redacts it first, as the Sanitizer would.
@@ -435,6 +454,7 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 		lines:      lines,
 		gens:       gens,
 		indexes:    claudeTurnIndexes(coalesced, gens),
+		skills:     claudeSkillLoads(subagent.DropCoveredSidechain(lines, files, sourcePath), gens, sources),
 	}
 }
 
@@ -464,6 +484,12 @@ func claudeTurnIndexes(coalesced []transcript.Line, gens []agento11y.Generation)
 	si := 0
 	for i, gen := range gens {
 		indexes[i] = next
+		// A compaction takes no turn number: counting it would renumber every
+		// later turn and give turns imported before this change new IDs. Its
+		// own ID differs from the next turn's through its turn ID.
+		if mapper.IsCompaction(gen) {
+			continue
+		}
 		inc := 1
 		if si < len(slots) && gen.ResponseID != "" && gen.ResponseID == slots[si].requestID {
 			inc = slots[si].groups

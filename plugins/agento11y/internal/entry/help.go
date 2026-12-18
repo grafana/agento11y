@@ -38,10 +38,23 @@ func publicHelpPages() map[string]clihelp.Page {
 	add("chatgpt install", "Register the agento11y-codex plugin through the app's bundled Codex CLI without prompting. Trust its hooks in Settings > Hooks afterwards.", "[--json]")
 	add("chatgpt uninstall", "Remove the agento11y-codex plugin. The plugin is shared with the Codex CLI.", "")
 	add("local", "Manage the local capture daemon and viewer.", "<command>")
-	for _, row := range []clihelp.Row{{Name: "start", Description: "Start the receiver if needed and print its address."}, {Name: "open", Description: "Start the receiver if needed, print its address, and try to open the viewer."}, {Name: "status", Description: "Report whether the receiver is running."}, {Name: "stop", Description: "Stop the receiver."}, {Name: "restart", Description: "Stop and start the receiver."}} {
+	for _, row := range []clihelp.Row{
+		{Name: "start", Description: "Start the receiver if needed and print its address."},
+		{Name: "open", Description: "Start the receiver if needed, print its address, and try to open the viewer."},
+		{Name: "status", Description: "Report whether the receiver is running."},
+		{Name: "stop", Description: "Stop the receiver."},
+		{Name: "restart", Description: "Stop and start the receiver."},
+		{Name: "search", Description: "Search stored local conversations using full-text search."},
+		{Name: "show", Description: "Inspect one stored local conversation or a single generation."},
+	} {
 		usage := ""
-		if row.Name == "status" {
+		switch row.Name {
+		case "status":
 			usage = "[--json]"
+		case "search":
+			usage = "[flags] <query>"
+		case "show":
+			usage = "[flags] <conversation-id>"
 		}
 		add("local "+row.Name, row.Description, usage)
 	}
@@ -91,7 +104,7 @@ func publicHelpPages() map[string]clihelp.Page {
 	children("chatgpt", "Commands", "install", "uninstall")
 	children("grok-build", "Commands", "install", "uninstall")
 	children("cursor", "Commands", "install", "uninstall")
-	children("local", "Commands", "start", "open", "status", "stop", "restart")
+	children("local", "Commands", "start", "open", "status", "stop", "restart", "search", "show")
 	children("history", "Commands", "import")
 	children("skills", "Commands", "list", "show", "get")
 	children("claude eval", "Commands", "import")
@@ -171,6 +184,12 @@ func helpFlags(path string) *flag.FlagSet {
 		return fs
 	case path == "local status":
 		fs, _ := newJSONFlags(path)
+		return fs
+	case path == "local search":
+		fs, _ := newLocalSearchFlags()
+		return fs
+	case path == "local show":
+		fs, _ := newLocalShowFlags()
 		return fs
 	case path == "agents reconcile":
 		fs, _, _ := newReconcileFlags()
@@ -296,6 +315,10 @@ func routeHelp(args []string, stdout, stderr io.Writer) bool {
 	if path == "history import" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		rest = rest[1:]
 	}
+	if path == "local search" || path == "local show" {
+		_, err := parseFlagsInterspersed(fs, rest)
+		return parsedHelp(path, err, stdout, stderr)
+	}
 	err := fs.Parse(rest)
 	if err != nil {
 		return parsedHelp(path, err, stdout, stderr)
@@ -333,7 +356,7 @@ func parsedHelp(path string, err error, stdout, stderr io.Writer) bool {
 		return true
 	}
 	if err != nil {
-		usageError(stderr, path, err.Error())
+		usageError(stderr, path, sanitizeSingleLine(err.Error()))
 		exit(2)
 		return true
 	}

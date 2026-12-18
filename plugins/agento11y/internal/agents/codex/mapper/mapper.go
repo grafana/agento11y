@@ -10,6 +10,7 @@ import (
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/fragment"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/cwdtag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/gitbranch"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/mapperutil"
@@ -57,7 +58,10 @@ type Inputs struct {
 	// Originator is the client named in the rollout's session_meta, such as
 	// "Codex Desktop". blank leaves the codex.originator tag unset.
 	Originator string
-	Now        time.Time
+	// CompactionParentID is the compaction this turn is the first turn after.
+	// It becomes a parent edge, so the graph reads turn, compaction, turn.
+	CompactionParentID string
+	Now                time.Time
 }
 
 type Mapped struct {
@@ -94,6 +98,9 @@ func Map(in Inputs) Mapped {
 	if frag.Source != "" {
 		tags["hook.source"] = frag.Source
 	}
+	if frag.Pushes != "" {
+		tags[autotag.KeyPushes] = frag.Pushes
+	}
 	tags["codex.stop_hook_active"] = strconv.FormatBool(frag.StopHookActive)
 	if o := strings.TrimSpace(in.Originator); o != "" {
 		tags["codex.originator"] = o
@@ -105,6 +112,16 @@ func Map(in Inputs) Mapped {
 		if title == "" {
 			title = conversationID
 		}
+	}
+
+	if id := strings.TrimSpace(in.CompactionParentID); id != "" {
+		parentIDs = append(parentIDs, id)
+	}
+	if src := strings.TrimSpace(frag.SessionStartSource); src != "" {
+		if metadata == nil {
+			metadata = map[string]any{}
+		}
+		metadata[MetaSessionStartSource] = src
 	}
 
 	tools := buildToolDefinitions(frag.Tools)
