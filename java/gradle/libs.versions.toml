@@ -1,7 +1,7 @@
 [versions]
 assertj = "3.27.7"
 jackson = "2.21.7"
-jmh = "0.7.3"
+jmh = "0.7.4"
 junit = "6.0.3"
 otel = "1.68.0"
 protobuf = "4.34.1"
