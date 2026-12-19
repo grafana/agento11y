@@ -464,6 +464,9 @@ export interface ReplayCoverage extends ReplayFrequency {
 }
 
 export interface ReplayBaseline {
+  preparing: boolean;
+  preparationError?: string;
+  limits: { calls: number; readBytes: number };
   scope: ReplayScope;
   coverage: ReplayCoverage;
   revision: string;

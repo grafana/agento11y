@@ -577,6 +577,9 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 	srv.background.Go(func() {
 		storage.PruneGuardLog(time.Now().UTC(), guardLogRetention)
 		opts.migrate(srv.ctx, storage, srv.hub)
+		if err := newStoreMigrator(storage).backfillReplay(srv.ctx); err != nil && !errors.Is(err, context.Canceled) {
+			storage.logf("local: Guard Replay backfill incomplete, will retry on next start: %v", err)
+		}
 	})
 
 	go func() {

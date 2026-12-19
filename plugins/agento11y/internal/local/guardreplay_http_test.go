@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func replayPost(t *testing.T, s *Server, body any, status int, out any) {
+func replayPost(t *testing.T, s *Server, body any, status int, out any) string {
 	t.Helper()
 	text, ok := body.(string)
 	if !ok {
@@ -32,6 +32,7 @@ func replayPost(t *testing.T, s *Server, body any, status int, out any) {
 	if out != nil {
 		require.NoError(t, json.Unmarshal(w.Body.Bytes(), out))
 	}
+	return w.Body.String()
 }
 
 func TestReplayHTTP(t *testing.T) {
@@ -45,6 +46,8 @@ func TestReplayHTTP(t *testing.T) {
 	var scope replayScopeResponse
 	replayPost(t, s, `{"op":"scope"}`, 200, &scope)
 	require.Equal(t, 30, scope.Scope.Days)
+	require.False(t, scope.Preparing)
+	require.Equal(t, replayLimits{Calls: maxReplayCalls, ReadBytes: maxReplayReadBytes}, scope.Limits)
 	require.Equal(t, 19, scope.Coverage.Calls)
 	require.Len(t, scope.Packs, 8)
 	require.NotEmpty(t, scope.Commands[packGit])
@@ -99,6 +102,112 @@ func TestReplayHTTP(t *testing.T) {
 	}
 	now = now.Add(replayIdle)
 	replayPost(t, s, map[string]any{"op": "page", "runId": run.RunID}, 410, nil)
+}
+
+func TestReplaySQLiteWithoutRaw(t *testing.T) {
+	s, _, _ := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	now := s.now()
+	replayFixture(t, s, now.Add(-time.Hour), "s", "g", "echo [REDACTED]", "git reset --hard && rm -rf tmp", "git push --force")
+	edits := map[string]guardEdit{packGit: {Enabled: true}, packDestructive: {Enabled: true}}
+	want := cachedReplay(t, s, now, edits)
+	require.NotEmpty(t, want.Stats.Gaps)
+	require.Len(t, want.Stats.Commands, 3)
+	require.Len(t, want.rows, 2)
+	migrateReplayStorage(t, s.storage)
+	_, err := s.storage.sql.db.Exec(`UPDATE generation SET raw=x'00'`)
+	require.NoError(t, err)
+	got := cachedReplay(t, s, now, edits)
+	require.Equal(t, want.replayComparison, got.replayComparison)
+	replayPut(t, s, replayApply{RunID: got.RunID, Revision: got.Revision, Fingerprint: got.Review.Fingerprint,
+		Enforce: true, Confirmations: replayConfirmations{EnableMaster: got.Review.EnableMaster}}, 204)
+}
+
+func TestReplayPreparing(t *testing.T) {
+	s, _, _ := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	replayFixture(t, s, s.now().Add(-time.Hour), "s", "g", "git reset --hard")
+	draft := guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}}
+	apply := reviewedReplay(t, s, draft)
+	check := func(calls int) {
+		t.Helper()
+		var scope replayScopeResponse
+		replayPost(t, s, `{"op":"scope"}`, 200, &scope)
+		require.True(t, scope.Preparing)
+		require.Empty(t, scope.PreparationError)
+		require.Equal(t, calls, scope.Coverage.Calls)
+		require.NotEmpty(t, scope.Packs)
+		body := replayPost(t, s, map[string]any{"op": "run", "scope": scope.Scope, "revision": scope.Revision, "draft": draft}, 503, nil)
+		require.Contains(t, body, errReplayPreparing.Error())
+		require.Contains(t, replayPut(t, s, apply, 503), errReplayPreparing.Error())
+		_, err := s.storage.scanReplay(t.Context(), scope.Scope, func(replayOccurrence) error {
+			t.Fatal("visited a call during preparation")
+			return nil
+		})
+		require.ErrorIs(t, err, errReplayPreparing)
+	}
+	require.NoError(t, s.storage.openSQL(nil))
+	t.Cleanup(func() { _ = s.storage.Close() })
+	m := newStoreMigrator(s.storage)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m.afterChunk = func() { check(0); cancel() }
+	_, err := m.run(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	var scope replayScopeResponse
+	replayPost(t, s, `{"op":"scope"}`, 200, &scope)
+	require.False(t, scope.Preparing)
+	require.Equal(t, 1, scope.Coverage.Calls)
+	runTestMigration(t, s.storage)
+	restoreSchema3(t, s.storage)
+	require.NoError(t, s.storage.openSQL(nil))
+	check(1)
+	for _, tc := range []struct {
+		probeErr error
+		want     string
+	}{
+		{nil, "Free up disk space"},
+		{fmt.Errorf("probe failed: %s", replayTestSecret), "Check server.log"},
+	} {
+		s.storage.freeBytes = func(string) (uint64, error) { return 0, tc.probeErr }
+		require.Error(t, newStoreMigrator(s.storage).backfillReplay(t.Context()))
+		s.storage.freeBytes = nil
+		replayPost(t, s, `{"op":"scope"}`, 200, &scope)
+		require.Contains(t, scope.PreparationError, tc.want)
+		require.Contains(t, scope.PreparationError, "agento11y local restart")
+		require.True(t, scope.Preparing)
+		require.Equal(t, 1, scope.Coverage.Calls)
+		run := map[string]any{"op": "run", "scope": scope.Scope, "revision": scope.Revision, "draft": draft}
+		require.Contains(t, replayPost(t, s, run, 503, nil), tc.want)
+		require.Contains(t, replayPut(t, s, apply, 503), tc.want)
+		require.NoError(t, s.storage.Close())
+		require.NoError(t, s.storage.openSQL(nil))
+		check(1)
+	}
+	require.NoError(t, newStoreMigrator(s.storage).backfillReplay(t.Context()))
+	replayPut(t, s, apply, 204)
+}
+
+func TestReplayHTTPLimits(t *testing.T) {
+	s, _, _ := newGuardsServer(t)
+	t.Cleanup(s.Close)
+	replayFixture(t, s, s.now().Add(-time.Hour), "s", "g", "pwd")
+	var scope replayScopeResponse
+	replayPost(t, s, `{"op":"scope"}`, 200, &scope)
+	run := map[string]any{"op": "run", "scope": scope.Scope, "revision": scope.Revision, "draft": guardDraft{Enabled: true}}
+	file := conversationFileFor(t, s.storage, "s")
+	entry, err := s.storage.summaries.get(file)
+	require.NoError(t, err)
+	entry.generations[0].outputCalls = maxReplayCalls + 1
+	require.Contains(t, replayPost(t, s, run, 422, nil), fmt.Sprintf("%d calls selected, %d allowed", maxReplayCalls+1, maxReplayCalls))
+	migrateReplayStorage(t, s.storage)
+	_, err = s.storage.sql.db.Exec(`UPDATE replay_record SET record_bytes=?`, maxReplayReadBytes+1)
+	require.NoError(t, err)
+	require.Contains(t, replayPost(t, s, run, 422, nil), fmt.Sprintf("%d bytes requested, %d allowed", maxReplayReadBytes+1, maxReplayReadBytes))
+	w := httptest.NewRecorder()
+	writeReplayError(w, context.DeadlineExceeded)
+	require.Equal(t, 422, w.Code)
+	require.Contains(t, w.Body.String(), "one-minute deadline")
 }
 
 func TestReplayInvalidRequests(t *testing.T) {

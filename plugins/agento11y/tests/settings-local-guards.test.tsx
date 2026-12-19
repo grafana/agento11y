@@ -149,6 +149,8 @@ function setup(guardMode = 'failopen') {
         jsonResponse({
           scope,
           coverage,
+          preparing: false,
+          limits: { calls: 250000, readBytes: 512 << 20 },
           revision: 'start',
           enabled: server.guards.enabled,
           packs: server.guards.packs,

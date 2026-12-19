@@ -6,6 +6,8 @@ import type { ReplayBaseline, ReplayRow } from '../internal/local/web/src/types'
 import { guardEventsResponse, guardFixtureConversation, guardMetricsResponse, metricsResponse } from './fixtures';
 
 const baseline: ReplayBaseline = {
+  preparing: false,
+  limits: { calls: 250000, readBytes: 512 << 20 },
   scope: { days: 30, before: '2026-12-16T12:00:00Z', projects: [], agents: [] },
   revision: 'original',
   enabled: false,

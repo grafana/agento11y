@@ -20,25 +20,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	benchmarkGenerations        = 10
+	benchmarkCallsPerGeneration = 10
+	benchmarkCallsPerSession    = benchmarkGenerations * benchmarkCallsPerGeneration
+)
+
 func seedReplayHistory(b *testing.B, storage *Storage, before time.Time) {
 	b.Helper()
-	const callsPerSession = 100
-	const sessions = maxReplayCalls / callsPerSession
+	const sessions = maxReplayCalls / benchmarkCallsPerSession
 	const spacing = 90 * 24 * time.Hour / sessions
-	commands := []string{
-		"git push --force origin main", "rm -rf build", "echo " + replayTestSecret, "git reset --hard",
-		"git status", "go test ./...", "git diff", "pwd", "ls -la", "git log -1",
-	}
+	const word = "context "
+	input := []agento11y.Message{agento11y.UserTextMessage(strings.Repeat(word, 100*1024/len(word)))}
+	// Three changed calls per session keep the result below 32 MiB at the call limit.
+	commands := []string{"git status", "go test ./...", "git diff", "pwd", "ls -la", "git log -1"}
+	changes := []string{"git push --force origin main", "rm -rf build", "echo " + replayTestSecret}
 	for i := range sessions {
 		id := fmt.Sprintf("session-%03d", i)
 		start := before.Add(-time.Duration(i)*spacing - spacing/2)
-		records := make([]generationRecord, callsPerSession)
+		records := make([]generationRecord, benchmarkGenerations)
 		for j := range records {
-			at := start.Add(time.Duration(j) * time.Minute)
-			args := fmt.Sprintf(`{"command":%q}`, commands[j%len(commands)])
+			at := start.Add(time.Duration(j) * time.Second)
+			parts := make([]agento11y.Part, benchmarkCallsPerGeneration)
+			for k := range parts {
+				command := commands[k%len(commands)]
+				if j == 0 && k < len(changes) {
+					command = changes[k]
+				}
+				args := fmt.Sprintf(`{"command":%q}`, command)
+				parts[k] = agento11y.ToolCallPart(agento11y.ToolCall{
+					ID: fmt.Sprintf("call-%d", k), Name: "Bash", InputJSON: json.RawMessage(args),
+				})
+			}
 			gen := agento11y.Generation{
 				ID: fmt.Sprintf("gen-%03d-%02d", i, j), ConversationID: id, ConversationTitle: "Test a change",
-				AgentName: "claude-code", StartedAt: at, Output: packRequest("Bash", args).Input.Output,
+				AgentName: "claude-code", StartedAt: at, Input: input,
+				Output: []agento11y.Message{{Role: "assistant", Parts: parts}},
 			}
 			raw, err := json.Marshal(gen)
 			require.NoError(b, err)
@@ -74,6 +91,11 @@ func BenchmarkGuardReplay(b *testing.B) {
 	require.NoError(b, err)
 	before := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	seedReplayHistory(b, storage, before)
+	var rawBytes, recordBytes int64
+	require.NoError(b, storage.sql.db.QueryRow(`SELECT (SELECT sum(raw_bytes) FROM generation),
+		sum(record_bytes) FROM replay_record`).Scan(&rawBytes, &recordBytes))
+	require.Greater(b, rawBytes, int64(maxReplayReadBytes))
+	require.Less(b, recordBytes, int64(maxReplayReadBytes))
 	coverage, err := storage.replayScope(b.Context(), replayScope{Days: 90, Before: before})
 	require.NoError(b, err)
 	require.Equal(b, maxReplayCalls, coverage.Calls)
@@ -85,7 +107,7 @@ func BenchmarkGuardReplay(b *testing.B) {
 		})
 		b.ReportMetric(0, "ns/op")
 	})
-	for _, tc := range []struct{ days, calls int }{{30, 16_700}, {90, maxReplayCalls}} {
+	for _, tc := range []struct{ days, calls int }{{30, 83_300}, {90, maxReplayCalls}} {
 		scope := replayScope{Days: tc.days, Before: before}
 		b.Run(fmt.Sprintf("%dd/scan", tc.days), func(b *testing.B) {
 			b.ReportAllocs()
@@ -100,7 +122,7 @@ func BenchmarkGuardReplay(b *testing.B) {
 			}
 			calls := result.Coverage.Calls
 			require.Equal(b, tc.calls, calls)
-			require.Equal(b, 3*calls/10, result.Stats.Changed.Calls)
+			require.Equal(b, 3*calls/benchmarkCallsPerSession, result.Stats.Changed.Calls)
 			var cache replayRuns
 			defer cache.clear()
 			run := &replayRun{replayComparison: result, RunID: "benchmark", Scope: scope, Revision: snap.revision, Review: proposal.review}

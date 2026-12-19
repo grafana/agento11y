@@ -91,7 +91,7 @@ func (r *replayComparison) addRow(row replayRow) error {
 		cap(row.Attempt)*int(unsafe.Sizeof(replaySegment{})) +
 		(cap(row.Current.Transforms)+cap(row.Proposed.Transforms))*int(unsafe.Sizeof(""))
 	if r.rowBytes > maxReplayBytes {
-		return errReplayLimit
+		return errReplayResult
 	}
 	return nil
 }
@@ -104,7 +104,7 @@ func (c *replayRuns) put(run *replayRun, now time.Time) error {
 	// Account for the row storage separately from maps, slices and fixed overhead.
 	size := run.rowBytes + 4*len(metadata) + 4096
 	if size > maxReplayBytes {
-		return errReplayLimit
+		return errReplayResult
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

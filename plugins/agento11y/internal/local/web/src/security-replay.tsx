@@ -65,7 +65,8 @@ function Facets({
 function ScopePicker({ state }: { state: ReplayState }) {
   const { scope, scopeInfo, loading, select, scopeError } = state;
   if (!scope || !scopeInfo) return null;
-  const { coverage } = scopeInfo;
+  const { coverage, limits, preparing, preparationError } = scopeInfo;
+  const counting = !sameScope(scope, scopeInfo.scope) || (loading && !preparing);
   const before = new Date(scope.before);
   const since = new Date(before.getTime() - scope.days * 86400000);
   return (
@@ -91,21 +92,29 @@ function ScopePicker({ state }: { state: ReplayState }) {
         onChange={(agents) => select({ ...scope, agents })}
       />
       <div role="status" className="gr-caption">
-        {loading
-          ? 'Counting calls…'
-          : scopeError || (
-              <>
-                {coverage.calls.toLocaleString()} recorded tool calls in {coverage.sessions.toLocaleString()} sessions,{' '}
-                {since.toLocaleDateString()} to {before.toLocaleString()}.
-                {(coverage.unreadable > 0 || coverage.unplaced > 0) && (
-                  <div>
-                    Across local history: {coverage.unreadable} unreadable records and {coverage.unplaced} generations
-                    without a timestamp.
-                  </div>
-                )}
-                {coverage.calls > 50000 && ' Choose a narrower scope to replay at most 50,000 calls.'}
-              </>
-            )}
+        {scopeError?.message ||
+          preparationError ||
+          (counting ? (
+            'Counting calls…'
+          ) : (
+            <>
+              {preparing && <div>Preparing recorded calls. You can edit guard packs while you wait.</div>}
+              {(!preparing || coverage.calls > 0) && (
+                <>
+                  {coverage.calls.toLocaleString()} recorded tool calls in {coverage.sessions.toLocaleString()}{' '}
+                  sessions, {since.toLocaleDateString()} to {before.toLocaleString()}.
+                </>
+              )}
+              {(coverage.unreadable > 0 || coverage.unplaced > 0) && (
+                <div>
+                  Across local history: {coverage.unreadable} unreadable records and {coverage.unplaced} generations
+                  without a timestamp.
+                </div>
+              )}
+              {coverage.calls > limits.calls &&
+                ` Choose a narrower scope to replay at most ${limits.calls.toLocaleString()} calls.`}
+            </>
+          ))}
       </div>
     </div>
   );
@@ -223,6 +232,7 @@ export function SecurityReplay({
   const state = useReplay(seed, onSaveStatus ?? setNotice);
   const { baseline, scopeInfo, run, loading, scopeError, error, ready, running, stale, expired, number } = state;
   const count = scopeInfo?.coverage.calls ?? 0;
+  const overLimit = scopeInfo && count > scopeInfo.limits.calls;
   useLayoutEffect(() => {
     if (!active) setReviewing(false);
   }, [active]);
@@ -274,7 +284,7 @@ export function SecurityReplay({
           <p role="status">Loading Guard Replay…</p>
         ) : (
           <Notice kind="error" title="Cannot load Guard Replay">
-            {scopeError}{' '}
+            {scopeError?.message}{' '}
             <button type="button" className="gr-link" onClick={state.reset}>
               Retry
             </button>
@@ -306,7 +316,7 @@ export function SecurityReplay({
                 <button
                   type="button"
                   className="gr-action gr-primary"
-                  disabled={!ready || count === 0 || count > 50000}
+                  disabled={!ready || count === 0 || overLimit}
                   onClick={state.execute}
                 >
                   {stale ? 'Run replay' : 'Replay again'}
@@ -323,9 +333,9 @@ export function SecurityReplay({
             <div role="status">
               {running && 'Comparing recorded calls…'}
               {error && <Notice kind="error">{error}</Notice>}
-              {(scopeError || state.staleBaseline) && (
+              {((scopeError && !scopeError.retrying) || state.staleBaseline) && (
                 <Notice kind="warning" title="Refresh the starting configuration">
-                  {scopeError || 'The local configuration changed.'}{' '}
+                  {state.staleBaseline ? 'The local configuration changed.' : scopeError?.message}{' '}
                   <button type="button" className="gr-link" onClick={state.reset}>
                     Reload and discard edits
                   </button>
@@ -345,7 +355,7 @@ export function SecurityReplay({
                   </span>
                 ))}
             </div>
-            {!run && ready && (
+            {!run && ready && !overLimit && (
               <Notice title={count ? 'Run your first replay' : 'No recorded tool calls'}>
                 {count
                   ? 'Choose the guard packs to compare, then run replay.'

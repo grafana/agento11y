@@ -9,6 +9,8 @@ import { guardEventsResponse, guardFixtureConversation, guardMetricsResponse, me
 const scope = { days: 30, before: '2026-12-16T12:00:00Z', projects: [], agents: [] };
 const baseline: ReplayBaseline = {
   scope,
+  preparing: false,
+  limits: { calls: 250000, readBytes: 512 << 20 },
   revision: 'initial',
   enabled: false,
   coverage: {
@@ -154,6 +156,7 @@ function deferred() {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   window.history.replaceState({}, '', '/');
 });
@@ -171,6 +174,126 @@ function confirmApply() {
 }
 
 describe('Guard Replay', () => {
+  it('polls with the original cutoff and keeps the seeded draft and edits while preparing', async () => {
+    vi.useFakeTimers();
+    let preparing = true;
+    const requests = install(({ op }) =>
+      op === 'scope' ? Promise.resolve(Response.json({ ...baseline, preparing })) : undefined,
+    );
+    window.history.replaceState({}, '', '/security/replay?pack=secrets');
+    await act(async () => {
+      render(<SecurityReplay />);
+    });
+    const run = screen.getByRole<HTMLButtonElement>('button', { name: 'Run replay' });
+    expect(run.disabled).toBe(true);
+    expect(screen.getByText(/Preparing recorded calls/)).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Secret redaction' }).checked).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Git safety' }));
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(run.disabled).toBe(true);
+    preparing = false;
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(run.disabled).toBe(false);
+    expect(screen.queryByText(/Preparing recorded calls/)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(requests).toEqual([{ op: 'scope' }, { op: 'scope', scope }, { op: 'scope', scope }]);
+    await act(async () => {
+      fireEvent.click(run);
+    });
+    expect(requests.at(-1)).toMatchObject({
+      op: 'run',
+      scope,
+      draft: { enabled: true, edits: { secrets: { enabled: true }, git: { enabled: true } } },
+    });
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Replay again' }).disabled).toBe(false);
+  });
+
+  it('retries transient scope failures without discarding edits or moving the cutoff', async () => {
+    vi.useFakeTimers();
+    const failures = [
+      new Response('Busy', { status: 429 }),
+      new TypeError('Network error'),
+      new Response(null, { status: 503 }),
+    ];
+    const requests = install(({ op, scope: selected }) => {
+      if (op !== 'scope') return;
+      if (!selected) return Promise.resolve(Response.json({ ...baseline, preparing: true }));
+      const failure = failures.shift();
+      if (failure instanceof Error) return Promise.reject(failure);
+      if (failure) return Promise.resolve(failure);
+    });
+    await act(async () => {
+      render(<SecurityReplay />);
+    });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Secret redaction' }));
+    const run = screen.getByRole<HTMLButtonElement>('button', { name: 'Run replay' });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+      expect(run.disabled).toBe(true);
+      expect(screen.queryByText('Reload and discard edits')).toBeNull();
+    }
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(run.disabled).toBe(false);
+    expect(requests.slice(1)).toEqual(Array(4).fill({ op: 'scope', scope }));
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Secret redaction' }).checked).toBe(true);
+  });
+
+  it('stops polling and shows recovery instructions when preparation fails', async () => {
+    vi.useFakeTimers();
+    const preparationError = 'Free up disk space and run agento11y local restart.';
+    let status: Partial<ReplayBaseline> = { preparing: true };
+    const requests = install(() => Promise.resolve(Response.json({ ...baseline, ...status })));
+    await act(async () => {
+      render(<SecurityReplay />);
+    });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Secret redaction' }));
+    status = { preparing: true, preparationError };
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(screen.getByText(preparationError)).toBeTruthy();
+    expect(screen.queryByText(/Preparing recorded calls/)).toBeNull();
+    const run = screen.getByRole<HTMLButtonElement>('button', { name: 'Run replay' });
+    expect(run.disabled).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(9000));
+    expect(requests).toHaveLength(2);
+    expect(requests.at(-1)).toEqual({ op: 'scope', scope });
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Secret redaction' }).checked).toBe(true);
+  });
+
+  it('hides the old count and limit warning while preparing a different range', async () => {
+    const next = deferred();
+    const initial = { ...baseline, preparing: true, limits: { ...baseline.limits, calls: 48 } };
+    install(({ scope: selected }) => (selected ? next.promise : Promise.resolve(Response.json(initial))));
+    render(<SecurityReplay />);
+    expect(await screen.findByText(/at most 48 calls/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '7 days' }));
+    expect(screen.queryByText(/49 recorded tool calls/)).toBeNull();
+    expect(screen.queryByText(/at most 48 calls/)).toBeNull();
+    await act(async () =>
+      next.resolve(
+        Response.json({ ...initial, scope: { ...scope, days: 7 }, coverage: { ...baseline.coverage, calls: 10 } }),
+      ),
+    );
+    expect(screen.getByText(/10 recorded tool calls/)).toBeTruthy();
+  });
+
+  it('uses the call limit from the selected scope', async () => {
+    install(() => Promise.resolve(Response.json({ ...baseline, limits: { ...baseline.limits, calls: 48 } })));
+    render(<SecurityReplay />);
+    expect(await screen.findByText(/at most 48 calls/)).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Run replay' }).disabled).toBe(true);
+    expect(screen.queryByText('Run your first replay')).toBeNull();
+  });
+
+  it.each([
+    '513 bytes requested, 512 allowed.',
+    'Guard Replay exceeded the one-minute deadline.',
+  ])('shows the server limit message: %s', async (message) => {
+    install(({ op }) => (op === 'run' ? Promise.resolve(new Response(message, { status: 422 })) : undefined));
+    render(<SecurityReplay />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Run replay' }));
+    expect(await screen.findByText(message)).toBeTruthy();
+  });
+
   it('seeds only the named pack, keeps the cutoff, and undoes the draft without a write', async () => {
     const requests = install();
     render(<SecurityReplay />);

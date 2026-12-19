@@ -292,7 +292,7 @@ func TestReplayApplyRefusesStaleOrIncomplete(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
-	}{{"empty", 400}, {"masked", 400}, {"expired", 410}, {"backfill", 409}, {"forwarding", 409}, {"malformed", 409}, {"settings", 409}} {
+	}{{"empty", 400}, {"masked", 400}, {"expired", 410}, {"backfill", 409}, {"SQLite backfill", 409}, {"forwarding", 409}, {"malformed", 409}, {"settings", 409}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, path, env := newGuardsServer(t)
 			t.Cleanup(s.Close)
@@ -305,12 +305,19 @@ func TestReplayApplyRefusesStaleOrIncomplete(t *testing.T) {
 				}
 				replayFixture(t, s, now.Add(-time.Hour), "s", "g", cmd)
 			}
+			if tc.name == "SQLite backfill" {
+				migrateReplayStorage(t, s.storage)
+			}
 			apply := reviewedReplay(t, s, guardDraft{Enabled: true, Edits: map[string]guardEdit{packGit: {Enabled: true}}})
 			switch tc.name {
 			case "expired":
 				now = now.Add(replayIdle)
-			case "backfill":
+			case "backfill", "SQLite backfill":
+				original := s.replays.get(apply.RunID, now).rows[0].RecordVersion
 				replayFixture(t, s, now.Add(-time.Hour), "s", "g", "echo changed")
+				detail, err := s.storage.ConversationDetail("s")
+				require.NoError(t, err)
+				require.NotEqual(t, original, detail.Generations[0].RecordVersion)
 			case "forwarding":
 				require.NoError(t, os.WriteFile(env, []byte("AGENTO11Y_LOCAL_FORWARD=true\n"), 0600))
 			case "malformed":

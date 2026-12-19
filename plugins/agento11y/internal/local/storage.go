@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/xdg"
@@ -62,9 +63,11 @@ type Storage struct {
 	readOnly bool
 
 	// Activation waits for appends to finish before publishing the new source.
-	modeMu  sync.RWMutex
-	sqlOnly bool
-	modeErr error
+	modeMu            sync.RWMutex
+	sqlOnly           bool
+	migrating         atomic.Bool
+	modeErr           error
+	replayBackfillErr error
 
 	sqlSummaries summaryCache
 

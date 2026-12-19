@@ -198,6 +198,57 @@ func TestStoreMigrator(t *testing.T) {
 	}
 }
 
+func TestReplayBackfill(t *testing.T) {
+	s := newSQLiteStorage(t)
+	const call = `{"output":[{"parts":[{"tool_call":{"name":"old"}}]}]}`
+	initial := []generationRecord{sqlStoreRecord("a", "one", call), sqlStoreRecord("a", "two", call),
+		sqlStoreRecord("a", "", call), sqlStoreRecord("b", "bad", `{"output":42}`), sqlStoreRecord("b", "none", `{}`)}
+	require.NoError(t, s.sql.writeGenerations(initial))
+	restoreSchema3(t, s)
+	require.NoError(t, s.openSQL(nil))
+	m := newStoreMigrator(s)
+	s.freeBytes = func(string) (uint64, error) { return 0, nil }
+	require.ErrorIs(t, m.backfillReplay(t.Context()), errDiskSpace)
+	s.freeBytes = nil
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m.bytes = 1
+	m.afterChunk = cancel
+	require.ErrorIs(t, m.backfillReplay(ctx), context.Canceled)
+	require.Equal(t, 1, testSQLCount(t, s.sql, `SELECT count(*) FROM replay_record`))
+	require.NoError(t, s.Close())
+	require.NoError(t, s.openSQL(nil))
+	require.Equal(t, 1, testSQLCount(t, s.sql, `SELECT v FROM meta WHERE k='replay_checkpoint'`))
+	const replacement = `{"output":[{"parts":[{"tool_call":{"name":"new"}}]}]}`
+	live := []generationRecord{sqlStoreRecord("a", "one", replacement), sqlStoreRecord("a", "two", `{}`), sqlStoreRecord("b", "new", call)}
+	m = newStoreMigrator(s)
+	m.rows = 1
+	m.afterChunk = func() {
+		m.afterChunk = nil
+		require.NoError(t, s.sql.writeGenerations(live))
+	}
+	require.NoError(t, m.backfillReplay(t.Context()))
+	require.Zero(t, testSQLCount(t, s.sql, `SELECT count(*) FROM meta WHERE k IN ('replay_checkpoint','replay_end')`))
+	fresh := newSQLiteStorage(t)
+	require.NoError(t, fresh.sql.writeGenerations(initial))
+	require.NoError(t, fresh.sql.writeGenerations(live))
+	records := func(store *sqlStore) string {
+		var got string
+		require.NoError(t, store.db.QueryRow(`SELECT group_concat(printf('%d:%s:%s:%d:%s:%s',rowid,conv_id,hex(digest),record_bytes,codec,hex(record)),',' ORDER BY rowid) FROM replay_record`).Scan(&got))
+		return got
+	}
+	want := records(fresh.sql)
+	require.Equal(t, want, records(s.sql))
+	_, err := s.sql.db.Exec(`UPDATE meta SET v='old' WHERE k='replay_record_format';
+		INSERT INTO meta VALUES('replay_checkpoint','4'),('replay_end','5'); UPDATE replay_record SET record=NULL`)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+	require.NoError(t, s.openSQL(nil))
+	require.Zero(t, testSQLCount(t, s.sql, `SELECT v FROM meta WHERE k='replay_checkpoint'`))
+	require.NoError(t, newStoreMigrator(s).backfillReplay(t.Context()))
+	require.Equal(t, want, records(s.sql))
+}
+
 func TestMigrationResume(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -15,13 +15,21 @@ const replayScanTimeout = time.Minute
 
 var errReplayBusy = errors.New("Another replay scan is running. Wait for it to finish and try again.")
 
+type replayLimits struct {
+	Calls     int   `json:"calls"`
+	ReadBytes int64 `json:"readBytes"`
+}
+
 type replayScopeResponse struct {
-	Scope    replayScope               `json:"scope"`
-	Coverage replayCoverage            `json:"coverage"`
-	Revision string                    `json:"revision"`
-	Enabled  bool                      `json:"enabled"`
-	Packs    []guardPack               `json:"packs"`
-	Commands map[string][]guardCommand `json:"commands"`
+	Preparing        bool                      `json:"preparing"`
+	PreparationError string                    `json:"preparationError,omitempty"`
+	Limits           replayLimits              `json:"limits"`
+	Scope            replayScope               `json:"scope"`
+	Coverage         replayCoverage            `json:"coverage"`
+	Revision         string                    `json:"revision"`
+	Enabled          bool                      `json:"enabled"`
+	Packs            []guardPack               `json:"packs"`
+	Commands         map[string][]guardCommand `json:"commands"`
 }
 
 type replayRunResponse struct {
@@ -124,8 +132,13 @@ func writeReplayError(w http.ResponseWriter, err error) {
 		status = http.StatusGone
 	case errors.Is(err, errReplayConflict), errors.Is(err, errGuardSnapshot), errors.Is(err, errGuardLoss):
 		status = http.StatusConflict
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, errReplayLimit):
-		status, err = http.StatusUnprocessableEntity, errReplayLimit
+	case errors.Is(err, errReplayPreparing), errors.Is(err, errReplayDiskSpace), errors.Is(err, errReplayBackfill):
+		status = http.StatusServiceUnavailable
+	case errors.Is(err, context.DeadlineExceeded):
+		http.Error(w, "Guard Replay exceeded the one-minute deadline. Choose a narrower scope.", http.StatusUnprocessableEntity)
+		return
+	case errors.Is(err, errReplayCalls), errors.Is(err, errReplayRead), errors.Is(err, errReplayResult):
+		status = http.StatusUnprocessableEntity
 	case errors.Is(err, context.Canceled):
 		http.Error(w, "Replay canceled.", http.StatusRequestTimeout)
 		return
@@ -189,7 +202,14 @@ func (s *Server) replayResponse(parent context.Context, req replayRequest) (any,
 		if err != nil {
 			return nil, err
 		}
-		out := replayScopeResponse{Scope: scope, Coverage: coverage, Revision: snap.revision, Enabled: snap.enabled, Packs: packsFromRules(snap.rules), Commands: map[string][]guardCommand{}}
+		out := replayScopeResponse{
+			Scope: scope, Coverage: coverage, Preparing: coverage.preparing,
+			Limits:   replayLimits{Calls: maxReplayCalls, ReadBytes: maxReplayReadBytes},
+			Revision: snap.revision, Enabled: snap.enabled, Packs: packsFromRules(snap.rules), Commands: map[string][]guardCommand{},
+		}
+		if coverage.preparationErr != nil {
+			out.PreparationError = coverage.preparationErr.Error()
+		}
 		for _, p := range out.Packs {
 			if commands := guardCommands(p.ID); len(commands) > 0 {
 				out.Commands[p.ID] = commands
