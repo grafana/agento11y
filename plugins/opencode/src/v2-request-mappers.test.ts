@@ -747,6 +747,38 @@ describe("compaction request projection", () => {
   });
 });
 
+describe("Responses function call status", () => {
+  const url = "https://example.invalid/v1/responses";
+  const call = {
+    type: "function_call",
+    call_id: "call_1",
+    name: "read",
+    arguments: '{"path":"a"}',
+  };
+
+  it.each(["completed", "in_progress", "incomplete"])(
+    "preserves the guard projection for %s calls",
+    (status) => {
+      const expected = projectHttpBody(url, { input: [call] });
+      const input = [{ ...call, status }];
+      const frame = JSON.stringify({ type: "response.create", input });
+      expect(projectHttpBody(url, { input })).toEqual(expected);
+      expect(projectHttpBody(`${url}/compact`, { input })).toEqual(expected);
+      expect(projectWebSocketFrame(frame)).toEqual(expected);
+    },
+  );
+
+  it.each([
+    { status: "unknown" },
+    { status: null },
+    { status: ["completed"] },
+    { status: "completed", extra: true },
+  ])("rejects unexpected function call metadata %j", (metadata) => {
+    const input = [{ ...call, ...metadata }];
+    expect(refusal(() => projectHttpBody(url, { input })).reason).toBe("shape");
+  });
+});
+
 describe("compaction request bodies", () => {
   const text = JSON.stringify(chatBody());
   const zstd = (zlib as any).zstdCompressSync as
