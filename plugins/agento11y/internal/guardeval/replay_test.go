@@ -13,7 +13,7 @@ import (
 
 func replayParity(t *testing.T, req agento11y.HookEvaluateRequest, rules ...Rule) (Response, ReplayEvidence) {
 	t.Helper()
-	engine := NewRulesEngine(rawRules(t, rules...), nil)
+	engine := NewRulesEngine(rawRules(t, rules...), nil, nil)
 	require.Empty(t, engine.Status().Errors)
 	live, transform, err := engine.EvaluateWithTransform(t.Context(), req)
 	require.NoError(t, err)
@@ -209,7 +209,7 @@ func TestReplayShellSubjectsIncludeOverlappingCommands(t *testing.T) {
 }
 
 func TestReplayEvidenceIsPerEvaluation(t *testing.T) {
-	engine := NewRulesEngine(rawRules(t, redactRule("rewrite", 1, "input", "masked")), nil)
+	engine := NewRulesEngine(rawRules(t, redactRule("rewrite", 1, "input", "masked")), nil, nil)
 	for _, name := range []string{"first", "second"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -227,7 +227,7 @@ func TestReplayEvidenceIsPerEvaluation(t *testing.T) {
 
 func TestReplayEvidenceCancellation(t *testing.T) {
 	for _, raw := range [][]json.RawMessage{nil, rawRules(t, redactRule("rewrite", 1, "input", "masked"))} {
-		engine := NewRulesEngine(raw, nil)
+		engine := NewRulesEngine(raw, nil, nil)
 		var evidence ReplayEvidence
 		ctx, cancel := context.WithCancel(WithReplayEvidence(t.Context(), &evidence))
 		cancel()

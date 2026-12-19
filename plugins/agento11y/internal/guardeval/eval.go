@@ -47,8 +47,9 @@ func WithReplayEvidence(ctx context.Context, e *ReplayEvidence) context.Context 
 // continues. Checks read the original input, so redaction cannot hide content
 // from later rules. Rewrites accumulate separately in transformed_input. For
 // non-deny results, the second return value lets callers reapply local patterns
-// to input rewritten from an unredacted relay. logger may be nil.
-func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *log.Logger, req agento11y.HookEvaluateRequest) (Response, *Transform, error) {
+// to input rewritten from an unredacted relay. logger and metadata may be nil;
+// metadata selects the tool calls that get Bash parsing.
+func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *log.Logger, req agento11y.HookEvaluateRequest, metadata []ShellMetadata) (Response, *Transform, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
@@ -72,6 +73,7 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 		}
 	}
 
+	shellCache := newShellRequestCache(ctx, metadata)
 	original := req.Input
 	working := req.Input
 	// Never nil: the SDKs decode evaluations as an array, so an allow with no
@@ -138,7 +140,7 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 		if evidence != nil && !evidence.Indeterminate && len(rule.match) > 0 {
 			var selector ReplayEvidence
 			matched := matchRule(rule.match, req.Context, &selector)
-			if selector.Indeterminate && rule.canAffectReplay(original, working) {
+			if selector.Indeterminate && rule.canAffectReplay(original, working, shellCache) {
 				evidence.Indeterminate = true
 			}
 			if !matched {
@@ -189,17 +191,20 @@ func evaluateWithTransform(ctx context.Context, rules []CompiledRule, logger *lo
 		// Inline evaluators read the original input. Only deterministic kinds
 		// compile, so this loop never calls a model or network service.
 		for _, ev := range rule.evaluators {
-			ran, passed, explanation := runEvaluator(ev, original, evidence)
+			ran, passed, explanation := ev.evaluate(original, shellCache, evidence)
+			if err := ctx.Err(); err != nil {
+				return Response{}, nil, err
+			}
 			if !ran {
 				continue
 			}
-			he := rule.evaluation(ev.kind, passed)
+			he := rule.evaluation(ev.kind(), passed)
 			he.Explanation = explanation
 			if passed {
 				out = append(out, he)
 				continue
 			}
-			what := fmt.Sprintf("%s evaluator failed", ev.kind)
+			what := fmt.Sprintf("%s evaluator failed", ev.kind())
 			if explanation != "" {
 				what += ": " + explanation
 			}
@@ -272,7 +277,7 @@ func completeReplayInput(in agento11y.HookInput) bool {
 
 // A missing selector matters only if the rule could rewrite or decide this call.
 // Probe the same inputs as the live checks without applying the rule to the result.
-func (r CompiledRule) canAffectReplay(original, working agento11y.HookInput) bool {
+func (r CompiledRule) canAffectReplay(original, working agento11y.HookInput, shellCache *shellRequestCache) bool {
 	if r.transform != nil {
 		if _, changed, dropped := ApplyTransform(working, r.transform, nil); changed || len(dropped) != 0 {
 			return true
@@ -286,7 +291,7 @@ func (r CompiledRule) canAffectReplay(original, working agento11y.HookInput) boo
 	}
 	var probe ReplayEvidence
 	for _, ev := range r.evaluators {
-		ran, passed, _ := runEvaluator(ev, original, &probe)
+		ran, passed, _ := ev.evaluate(original, shellCache, &probe)
 		if probe.Indeterminate || (ran && !passed) {
 			return true
 		}

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -346,7 +346,10 @@ describe('App analytics branch links', () => {
   it('opens the same sessions from a click and from a later new tab', async () => {
     window.history.replaceState({}, '', '/analytics');
     const stub = setup();
-    render(<App />);
+    // Loading model prices triggers a second analytics request. Let it finish before advancing the clock.
+    await act(async () => {
+      render(<App />);
+    });
     const link = await branchLink();
     const analytics = currentAnalyticsRequest(stub.fetchMock);
     const expected: BranchSessionFilters = {
@@ -358,11 +361,8 @@ describe('App analytics branch links', () => {
     expect(link.getAttribute('href')).toBe(href);
 
     stub.advance(5 * 60 * 1000);
-    // The overview remounts once model prices load, so re-query the row.
-    await waitFor(async () => {
-      fireEvent.click(await branchLink(), { button: 0 });
-      expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull();
-    });
+    fireEvent.click(link, { button: 0 });
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Analytics' })).toBeNull());
     expect(`${window.location.pathname}${window.location.search}`).toBe(href);
     expect(await screen.findByRole('button', { name: 'Clear branch filter' })).toBeTruthy();
     await waitFor(() => expectSessionRequests(stub, expected));
