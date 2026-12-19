@@ -2,7 +2,7 @@ module github.com/grafana/agento11y/go
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	go.opentelemetry.io/otel v1.47.0
