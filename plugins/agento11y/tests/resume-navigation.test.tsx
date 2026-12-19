@@ -1,11 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../internal/local/web/src/app';
-import type { ConversationDetail } from '../internal/local/web/src/types';
+import type { ConversationDetail, ResumeAgent } from '../internal/local/web/src/types';
 import { metricsResponse } from './fixtures';
 
 const A = '01a1b6bf-e6c8-7627-a64e-26fbc210f69f';
 const B = '9f3c2a10-4b7e-4d21-9c5a-0e8f6d1b2c3a';
+const OPENCODE = 'ses_1f2e3d4c5b6aAbCdEfGhIjKl09';
 const COPIED = 'Command copied. Paste it into your terminal.';
 const REDACT = '/api/v1/transcripts:redact';
 
@@ -26,7 +27,7 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve };
 }
 
-function detail(id: string, cwd: string, agent: 'claude-code' | 'pi' = 'pi'): ConversationDetail {
+function detail(id: string, cwd: string, agent: ResumeAgent = 'pi'): ConversationDetail {
   return { id, generations: [], resume: { status: 'ready', agent, session_id: id, cwd } };
 }
 
@@ -124,11 +125,18 @@ afterEach(() => {
 
 describe('resume command from a direct link', () => {
   it.each([
-    ['claude-code', `cd '/work/repo' && claude --resume '${A}'`],
-    ['pi', `cd '/work/repo' && pi --session '${A}'`],
-  ] as const)('copies the %s command without a list row', async (agent, want) => {
+    ['claude-code', A, `cd '/work/repo' && claude --resume '${A}'`],
+    ['pi', A, `cd '/work/repo' && pi --session '${A}'`],
+    ['codex', A, `cd '/work/repo' && codex resume '${A}'`],
+    ['opencode', OPENCODE, `cd '/work/repo' && opencode --session '${OPENCODE}'`],
+    ['copilot', A, `cd '/work/repo' && copilot --resume '${A}'`],
+    ['mistral-vibe', A, `cd '/work/repo' && vibe --resume '${A}'`],
+    ['agy', A, `cd '/work/repo' && agy --conversation '${A}'`],
+    ['kiro', A, `cd '/work/repo' && kiro-cli chat --resume-id '${A}'`],
+  ] as const)('copies the %s command without a list row', async (agent, id, want) => {
+    window.history.replaceState({}, '', `/conversations/${id}`);
     installFetch({
-      [A]: [Promise.resolve(jsonResponse(detail(A, '/work/repo', agent)))],
+      [id]: [Promise.resolve(jsonResponse(detail(id, '/work/repo', agent)))],
     });
     const writeText = stubClipboard(() => Promise.resolve());
     await act(async () => {

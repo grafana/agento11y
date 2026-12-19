@@ -1345,6 +1345,14 @@ func TestServer_APIConversations(t *testing.T) {
 		CompletedAt: mustParse(t, "2026-05-20T09:00:01Z"),
 		Tags:        map[string]string{"cwd": "/work/repo"},
 	}, "2026-05-20T09:00:01Z")
+	const codexSession = "019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b"
+	writeGen(t, storage, codexSession, "g4", agento11y.Generation{
+		AgentName:   "codex",
+		Model:       agento11y.ModelRef{Name: "gpt-5.5"},
+		StartedAt:   mustParse(t, "2026-05-20T08:00:00Z"),
+		CompletedAt: mustParse(t, "2026-05-20T08:00:01Z"),
+		Tags:        map[string]string{"cwd": "/work/repo"},
+	}, "2026-05-20T08:00:01Z")
 
 	cases := []struct {
 		name          string
@@ -1387,7 +1395,7 @@ func TestServer_APIConversations(t *testing.T) {
 			name:   "a range holding nothing still counts the store",
 			method: http.MethodGet, path: "/api/v1/conversations?since=2027-01-01T00:00:00Z",
 			want:          http.StatusOK,
-			wantBodyHas:   []string{`"conversations":[]`, `"total_conversations":3`},
+			wantBodyHas:   []string{`"conversations":[]`, `"total_conversations":4`},
 			wantBodyLacks: []string{`"id":"conv-`},
 		},
 		{
@@ -1414,6 +1422,14 @@ func TestServer_APIConversations(t *testing.T) {
 			want: http.StatusOK,
 			wantBodyHas: []string{
 				`"resume":{"status":"ready","agent":"pi","session_id":"` + piSession + `","cwd":"/work/repo"}`,
+			},
+		},
+		{
+			name:   "detail offers a codex resume target",
+			method: http.MethodGet, path: "/api/v1/conversations/" + codexSession,
+			want: http.StatusOK,
+			wantBodyHas: []string{
+				`"resume":{"status":"ready","agent":"codex","session_id":"` + codexSession + `","cwd":"/work/repo"}`,
 			},
 		},
 		{
