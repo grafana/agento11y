@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
-from agento11y import Client, ClientConfig, GenerationExportConfig
+from agento11y import Client, ClientConfig, GenerationExportConfig, GenerationMode
 from agento11y.models import ExportGenerationResult, ExportGenerationsResponse
 from agento11y_gemini import GeminiOptions, GeminiStreamSummary, models
 from opentelemetry.sdk.trace import TracerProvider
@@ -386,3 +386,10 @@ def test_gemini_embedding_mapper_extracts_usage_and_dimensions() -> None:
     assert mapped.input_texts == ["alpha", "beta"]
     assert mapped.input_tokens == 9
     assert mapped.dimensions == 2
+
+
+def test_manual_start_payload_uses_request_fields() -> None:
+    seed = models.start_payload("gemini-test", _contents(), _config(), mode=GenerationMode.STREAM)
+    assert seed.mode == GenerationMode.STREAM
+    assert seed.model.name == "gemini-test"
+    assert seed.tools[0].name == "weather"

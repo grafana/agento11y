@@ -18,6 +18,7 @@ pip install agento11y agento11y-gemini google-genai
   - `models.embed_content(...)`
   - `models.embed_content_async(...)`
 - Mappers:
+  - `models.start_payload(...)`
   - `models.from_request_response(...)`
   - `models.from_stream(...)`
   - `models.embedding_from_response(...)`
@@ -72,6 +73,7 @@ summary = models.generate_content_stream(
 ## Mapper Mode
 
 ```python
+seed = models.start_payload(model, contents, config)
 generation = models.from_request_response(model, contents, config, response)
 stream_generation = models.from_stream(model, contents, config, summary)
 ```
