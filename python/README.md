@@ -18,6 +18,8 @@ pip install agento11y
 
 For a Grafana Cloud setup walkthrough (where to find the endpoint URL, instance ID, and API token), refer to the [Grafana Cloud setup guide](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/get-started/grafana-cloud/).
 
+If you use the experimental generation exporter (`agento11y[otel]`, `protocol="otel"`), `opentelemetry-util-genai` still imports `opentelemetry._logs`. OpenTelemetry Python 1.46 deprecated that module. If your application treats deprecation warnings as errors, creating the client can fail. The default exporter does not import `opentelemetry-util-genai`.
+
 ## Validation
 
 Run the shared core conformance suite for the Python SDK from the repo root:

@@ -55,11 +55,8 @@ def configure_telemetry() -> None:
     if not endpoint:
         logging.getLogger(__name__).warning("OTEL disabled: configure OTEL_EXPORTER_OTLP_ENDPOINT")
         return
-    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
@@ -73,11 +70,31 @@ def configure_telemetry() -> None:
         export_interval_millis=int(os.getenv("OTEL_METRIC_EXPORT_INTERVAL_MS", "10000")),
     )
     metrics.set_meter_provider(MeterProvider(resource=resource, metric_readers=[reader]))
-    logs = LoggerProvider(resource=resource)
-    logs.add_log_record_processor(
+    configure_log_export(resource, endpoint, headers)
+
+
+def configure_log_export(resource: Resource, endpoint: str, headers: dict[str, str]) -> None:
+    try:
+        from opentelemetry.instrumentation.logging.handler import LoggingHandler
+    except ImportError as error:
+        if error.name not in {"opentelemetry.instrumentation.logging", "opentelemetry.instrumentation.logging.handler"}:
+            raise
+        logging.getLogger(__name__).warning(
+            "OTLP log export unavailable: install opentelemetry-instrumentation-logging"
+        )
+        return
+
+    from opentelemetry import logs
+    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+
+    provider = LoggerProvider(resource=resource)
+    provider.add_log_record_processor(
         BatchLogRecordProcessor(OTLPLogExporter(endpoint=f"{endpoint}/v1/logs", headers=headers))
     )
-    logging.getLogger().addHandler(LoggingHandler(level=logging.INFO, logger_provider=logs))
+    logs.set_logger_provider(provider)
+    logging.getLogger().addHandler(LoggingHandler(level=logging.INFO, logger_provider=provider))
     logging.getLogger().setLevel(logging.INFO)
 
 

@@ -6,15 +6,17 @@ dependencies = [
   "fastapi>=0.115",
   "httpx>=0.28",
   "uvicorn[standard]>=0.34",
-  "python-dotenv>=1.0",
-  "opentelemetry-exporter-otlp-proto-http>=1.29",
-  "opentelemetry-instrumentation-fastapi>=0.50b0",
-  "opentelemetry-sdk>=1.29",
+  "python-dotenv>=1.2",
+  "opentelemetry-exporter-otlp-proto-http>=1.46.2",
+  "opentelemetry-instrumentation-fastapi>=0.67b2",
+  "opentelemetry-instrumentation-logging>=0.67b2",
+  "opentelemetry-sdk>=1.46.2",
 ]
 
 [dependency-groups]
 dev = [
   "pytest>=8",
+  "pytest-env>=1.1",
 ]
 
 [tool.uv]
@@ -26,3 +28,6 @@ venv = ".venv"
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+required_plugins = ["pytest-env"]
+# test_service imports the app during collection, before fixtures can disable export.
+env = ["PYTHON_DOTENV_DISABLED=1", "OTEL_EXPORTER_OTLP_ENDPOINT=", "OTEL_EXPORTER_OTLP_HEADERS="]

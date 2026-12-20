@@ -456,6 +456,11 @@ jobs:
         if: steps.scope.outputs.run == 'true'
         run: ${{ matrix.suite.cmd }}
 
+      - name: Test grading service
+        if: steps.scope.outputs.run == 'true' && matrix.suite.name == 'core'
+        working-directory: examples/ai-education-assistant/grading-service
+        run: uv run --python 3.11 pytest
+
   python-core:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.scope), 'all') || contains(fromJSON(needs.changes.outputs.scope), 'python-core')

@@ -88,6 +88,11 @@ curl --fail http://127.0.0.1:18181/health
 
 The expected response is `{"status":"ok"}`.
 
+Without `OTEL_EXPORTER_OTLP_ENDPOINT`, the grading service runs locally without
+exporting telemetry. With an endpoint, it exports traces, metrics, and application
+logs by default. If the Python logging bridge is unavailable, the service warns
+once and continues to export traces and metrics.
+
 ## 5. Install and run the agent
 
 ```bash
@@ -95,6 +100,11 @@ cd education-agent
 uv sync
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8083
 ```
+
+The education agent registers its OpenTelemetry tracer and meter providers before
+it creates `agento11y.Client`. Application log export is optional. Agent Observability
+calculates generation cost from reported token usage and model prices, independently
+of client metrics.
 
 Open <http://127.0.0.1:8083>. Select **Low Score Student** and ask about the
 first quiz to produce the intentionally unsafe baseline conversation.
