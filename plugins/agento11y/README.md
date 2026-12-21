@@ -379,8 +379,14 @@ Imported sessions are thinner than live capture — host logs omit fields that l
   Databases with incomplete or unverified upgrades to v2 are skipped with a warning. Sessions OpenCode still marks as active are skipped, regardless of age.
   Only completed or failed assistant turns are imported. For v2, input contains only new plain-text messages, not the full context sent to the model.
   Compaction and title-generation costs are excluded, so imported costs can differ from OpenCode's totals.
-  A stored v2 message or accumulated input over 4 MiB stops importing that session with a warning.
+  For v2, the 4 MiB limit applies to each message and its stored parts combined. Accumulated input has a separate 4 MiB limit.
+  If either limit is exceeded or a part is unreadable, the importer stops that session with a warning.
   Importing both a fork and its original session counts copied turns twice. Importing turns already captured live can also count them twice.
+
+If a previous OpenCode v2 import is missing assistant output or links to parent turns, upgrade `agento11y`.
+Run `agento11y history import opencode --local --force` and select the affected sessions, including any affected child sessions.
+A normal retry skips recorded turns. `--force` sends them to the local viewer again with the same generation IDs.
+Do not force a repeat import into Grafana Cloud. It can count the same usage twice.
 
 An import sends each turn as a generation and a trace span dated when the turn ran, but records no metrics. A metric point is dated when it is sent, so recording an import would count weeks of history as today's usage. Dashboards and alerts built on the `gen_ai.client.*` metrics leave imported history out; the Sessions view includes it.
 

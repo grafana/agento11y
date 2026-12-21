@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// MaxPayloadBytes is the largest message.data or part.data value decoded.
+// MaxPayloadBytes limits each v1 row and each v2 message including its parts.
 const MaxPayloadBytes = 4 * 1024 * 1024
 
 // Store is an open read-only OpenCode session database.
@@ -224,6 +224,8 @@ var v2Tables = []tableColumns{
 	{table: "session_message", columns: []string{"id", "session_id", "type", "seq", "time_created", "time_updated", "data"}},
 }
 
+var v2PartTable = tableColumns{table: "session_part", columns: []string{"session_id", "message_id", "ordinal", "time_updated", "data"}}
+
 // Open opens path read-only and validates the authoritative layout. The mode
 // reads a live write-ahead log; it may create the missing shared-memory sidecar
 // SQLite needs to index that log.
@@ -235,7 +237,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	store := &Store{db: db, path: path}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err == nil {
-		store.layout, err = inspectLayout(ctx, tx, path)
+		store.layout, _, err = inspectLayout(ctx, tx, path)
 		_ = tx.Rollback()
 	} else {
 		err = fmt.Errorf("sessiondb: read schema of %s: %w", path, err)
@@ -254,13 +256,13 @@ type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func inspectLayout(ctx context.Context, q queryer, path string) (Layout, error) {
+func inspectLayout(ctx context.Context, q queryer, path string) (layout Layout, hasParts bool, err error) {
 	const query = `select m.name, c.name
 		from sqlite_master m, pragma_table_info(m.name) c
-		where m.type = 'table' and m.name in ('session', 'message', 'part', 'session_v2', 'session_message', 'kv')`
+		where m.type = 'table' and m.name in ('session', 'message', 'part', 'session_v2', 'session_message', 'session_part', 'kv')`
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
-		return LayoutUnknown, fmt.Errorf("sessiondb: read schema of %s: %w", path, err)
+		return LayoutUnknown, false, fmt.Errorf("sessiondb: read schema of %s: %w", path, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -268,7 +270,7 @@ func inspectLayout(ctx context.Context, q queryer, path string) (Layout, error) 
 	for rows.Next() {
 		var table, column string
 		if err := rows.Scan(&table, &column); err != nil {
-			return LayoutUnknown, fmt.Errorf("sessiondb: read schema of %s: %w", path, err)
+			return LayoutUnknown, false, fmt.Errorf("sessiondb: read schema of %s: %w", path, err)
 		}
 		if tables[table] == nil {
 			tables[table] = map[string]bool{}
@@ -276,20 +278,26 @@ func inspectLayout(ctx context.Context, q queryer, path string) (Layout, error) 
 		tables[table][column] = true
 	}
 	if err := rows.Err(); err != nil {
-		return LayoutUnknown, fmt.Errorf("sessiondb: read schema of %s: %w", path, err)
+		return LayoutUnknown, false, fmt.Errorf("sessiondb: read schema of %s: %w", path, err)
 	}
 	_ = rows.Close()
 	layout, schemaErr := classifySchema(tables)
 	if schemaErr != nil {
 		schemaErr.Path = path
-		return LayoutUnknown, schemaErr
+		return LayoutUnknown, false, schemaErr
 	}
 	if layout == LayoutV2 {
+		if columns, ok := tables[v2PartTable.table]; ok {
+			if missing := missingColumns(columns, v2PartTable.columns); len(missing) > 0 {
+				return LayoutUnknown, false, &SchemaError{Path: path, Layout: layout, Reason: "table session_part is missing " + named("column", missing)}
+			}
+			hasParts = true
+		}
 		if err := migrationReady(ctx, q, tables, path); err != nil {
-			return LayoutUnknown, err
+			return LayoutUnknown, false, err
 		}
 	}
-	return layout, nil
+	return layout, hasParts, nil
 }
 
 func classifySchema(tables map[string]map[string]bool) (Layout, *SchemaError) {

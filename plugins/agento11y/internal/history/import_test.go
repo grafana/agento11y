@@ -249,7 +249,7 @@ func TestRunImportKeepsALedgerPerDestination(t *testing.T) {
 
 func TestRunImportOpenCodeV2DestinationsAndPartialFailure(t *testing.T) {
 	pinStateHome(t)
-	db := sessiondbtest.New(t, sessiondbtest.WithoutV1(), sessiondbtest.WithSessionV2())
+	db := sessiondbtest.New(t, sessiondbtest.WithoutV1(), sessiondbtest.WithSessionV2(), sessiondbtest.WithSessionPart())
 	db.AddSessionV2("session", "Title", "/work", 1, 10)
 	for i, id := range []string{"first", "second"} {
 		db.AddV2Message(id, "session", "assistant", int64(i*3), 1, 2, `{"time":{"created":1,"completed":2}}`)
@@ -261,16 +261,17 @@ func TestRunImportOpenCodeV2DestinationsAndPartialFailure(t *testing.T) {
 	}
 	identities := map[string]string{}
 	for _, tc := range []struct {
-		name, endpoint            string
-		fail, force               bool
-		imported, skipped, failed int
+		name, endpoint  string
+		fail, force     bool
+		wantTurns       []string
+		skipped, failed int
 	}{
-		{name: "local partial failure", endpoint: "http://127.0.0.1:8765", fail: true, imported: 1, failed: 1},
-		{name: "local retry", endpoint: "http://127.0.0.1:8765", imported: 1, skipped: 1},
-		{name: "cloud independent", endpoint: "https://history.invalid", imported: 2},
+		{name: "local partial failure", endpoint: "http://127.0.0.1:8765", fail: true, wantTurns: []string{"first"}, failed: 1},
+		{name: "local retry", endpoint: "http://127.0.0.1:8765", wantTurns: []string{"second"}, skipped: 1},
+		{name: "cloud independent", endpoint: "https://history.invalid", wantTurns: []string{"first", "second"}},
 		{name: "cloud rerun", endpoint: "https://history.invalid", skipped: 2},
 		{name: "local rerun", endpoint: "http://127.0.0.1:8765", skipped: 2},
-		{name: "local force", endpoint: "http://127.0.0.1:8765", force: true, imported: 2},
+		{name: "local force", endpoint: "http://127.0.0.1:8765", force: true, wantTurns: []string{"first", "second"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			exporter := &recordingExporter{}
@@ -283,8 +284,23 @@ func TestRunImportOpenCodeV2DestinationsAndPartialFailure(t *testing.T) {
 				}
 			}
 			result, err := RunImport(context.Background(), ImportOptions{Agent: AgentOpenCode, Importer: imp, Sessions: sessions, Exporter: exporter, Target: Target{Endpoint: tc.endpoint}, Force: tc.force})
-			if err != nil || result.Imported != tc.imported || result.Skipped != tc.skipped || result.Failed != tc.failed {
+			if err != nil || result.Imported != len(tc.wantTurns) || result.Skipped != tc.skipped || result.Failed != tc.failed {
 				t.Fatalf("import = %+v, %v", result, err)
+			}
+			if !equalStrings(exporter.turnIDs(), tc.wantTurns) {
+				t.Fatalf("exported %v, want %v", exporter.turnIDs(), tc.wantTurns)
+			}
+			if tc.fail {
+				if len(exporter.got[0].Gen.Output) != 0 || exporter.got[0].Gen.ID == "" {
+					t.Fatal("expected the local ledger to record the first turn without output")
+				}
+				// Simulate upgrading from a reader that could not see the stored reply.
+				db.AddV2Part("first", "session", 0, 2, `{"type":"text","text":"restored reply"}`)
+			}
+			if tc.force {
+				if out := exporter.got[0].Gen.Output; len(out) != 1 || out[0].Parts[0].Text != "restored reply" {
+					t.Fatalf("forced output = %+v", out)
+				}
 			}
 			for _, gen := range exporter.got {
 				if previous := identities[gen.Source.TurnID]; previous != "" && previous != gen.Gen.ID {

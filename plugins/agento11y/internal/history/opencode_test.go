@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/opencode/sessiondb"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/opencode/sessiondb/sessiondbtest"
 )
 
@@ -359,6 +360,69 @@ func TestOpenCodeV2ClaimActivityAndSelectedSourceChanges(t *testing.T) {
 			}
 			if strings.Contains(result.Warnings[0], "secret") || !strings.Contains(result.Warnings[0], db.Path) {
 				t.Fatalf("warning = %q", result.Warnings[0])
+			}
+		})
+	}
+}
+
+func TestOpenCodeV2PartImport(t *testing.T) {
+	const first = `{"type":"text","text":"` + openCodeV2ExportSecret + `"}`
+	const second = `{"type":"text","text":"second"}`
+	atLimit := second + strings.Repeat(" ", sessiondb.MaxPayloadBytes-len(openCodeV2CompletedForTest)-len(first)-len(second))
+	for _, tc := range []struct{ name, data, reason string }{
+		{"exact limit", atLimit, ""},
+		{"malformed", `{"type":"text","text":"` + openCodeV2ExportSecret + `",`, "invalid part JSON projection"},
+		{"missing type", `{"text":"` + openCodeV2ExportSecret + `"}`, "invalid part JSON projection"},
+		{"null", `null`, "invalid part JSON projection"},
+		{"missing text", `{"type":"text"}`, "invalid part JSON projection"},
+		{"null reasoning", `{"type":"reasoning","text":null}`, "invalid part JSON projection"},
+		{"null tool state", `{"type":"tool","id":"call","name":"read","state":null}`, "invalid part JSON projection"},
+		{"missing tool status", `{"type":"tool","id":"call","name":"read","state":{"input":{}}}`, "invalid part JSON projection"},
+		{"missing tool id", `{"type":"tool","name":"read","state":{"status":"running","input":{}}}`, "invalid part JSON projection"},
+		{"null tool name", `{"type":"tool","id":"call","name":null,"state":{"status":"running","input":{}}}`, "invalid part JSON projection"},
+		{"null tool input", `{"type":"tool","id":"call","name":"read","state":{"status":"running","input":null}}`, "invalid part JSON projection"},
+		{"combined overflow", atLimit + " ", "limit is"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := sessiondbtest.New(t, sessiondbtest.WithoutV1(), sessiondbtest.WithSessionV2(), sessiondbtest.WithSessionPart())
+			db.AddSessionV2("session", "title", "/work", 1, 2)
+			db.AddV2Message("reply", "session", "assistant", 0, 1, 2, openCodeV2CompletedForTest)
+			db.AddV2Part("reply", "session", 0, 2, first)
+			db.AddV2Part("reply", "session", 1, 3, tc.data)
+			db.AddV2Message("later", "session", "assistant", 1, 1, 2, openCodeV2CompletedForTest)
+			db.AddSessionV2("good", "title", "/work", 1, 2)
+			db.AddV2Message("ok", "good", "assistant", 0, 1, 2, openCodeV2CompletedForTest)
+			imp := &opencodeImporter{}
+			sessions, err := imp.Previews(context.Background(), db.Path)
+			if err != nil || len(sessions) != 2 {
+				t.Fatalf("previews = %+v, %v", sessions, err)
+			}
+			exporter := &recordingExporter{}
+			opts := ImportOptions{Agent: AgentOpenCode, Importer: imp, Sessions: sessions, Exporter: exporter, Ledger: testLedger(t)}
+			result, err := RunImport(context.Background(), opts)
+			if tc.reason == "" {
+				if err != nil || result.Imported != 3 || len(result.Warnings) != 0 || !slices.Equal(exporter.turnIDs(), []string{"reply", "later", "ok"}) {
+					t.Fatalf("import = %+v, %v, exported %v", result, err, exporter.turnIDs())
+				}
+				out := exporter.got[0].Gen.Output
+				if len(out) != 3 || out[0].Parts[0].Text != "[REDACTED:github-pat]" || out[1].Parts[0].Text != "second" || out[2].Parts[0].Text != "copied prefix" {
+					t.Fatalf("boundary output = %+v", out)
+				}
+				return
+			}
+			if err != nil || result.Imported != 1 || result.Failed != 1 || !slices.Equal(exporter.turnIDs(), []string{"ok"}) || len(result.Warnings) != 1 {
+				t.Fatalf("import = %+v, %v, exported %v", result, err, exporter.turnIDs())
+			}
+			warning := result.Warnings[0]
+			if !strings.Contains(warning, "message reply") || !strings.Contains(warning, tc.reason) || strings.Contains(warning, openCodeV2ExportSecret) || strings.Contains(warning, "copied prefix") {
+				t.Fatalf("unexpected part warning: %q", warning)
+			}
+			if _, err := db.DB.Exec(`update session_part set data = ? where message_id = 'reply' and ordinal = 1`, second); err != nil {
+				t.Fatal(err)
+			}
+			result, err = RunImport(context.Background(), opts)
+			if err != nil || result.Imported != 2 || result.Skipped != 1 || !slices.Equal(exporter.turnIDs(), []string{"ok", "reply", "later"}) {
+				t.Fatalf("retry after repair = %+v, %v, exported %v", result, err, exporter.turnIDs())
 			}
 		})
 	}

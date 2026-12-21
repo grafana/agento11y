@@ -75,18 +75,42 @@ func TestV2MigrationReadiness(t *testing.T) {
 	}
 }
 
+func TestV2OptionalPartTable(t *testing.T) {
+	db := nativeV2(t, sessiondbtest.WithSessionPart())
+	db.AddSessionV2("session", "title", "/work", 1, 2)
+	store := openTestStore(t, db.Path)
+	snapshot := selected(t, store, "session")
+	if !snapshot.hasParts {
+		t.Fatal("missed session_part")
+	}
+	if err := snapshot.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`drop table session_part`); err != nil {
+		t.Fatal(err)
+	}
+	if selected(t, store, "session").hasParts {
+		t.Fatal("snapshot reused stale part support")
+	}
+
+	legacy := sessiondbtest.New(t, sessiondbtest.WithSessionPart(), sessiondbtest.WithoutColumn("session_part", "data"))
+	if openTestStore(t, legacy.Path).Layout() != LayoutV1 {
+		t.Fatal("unexpected v1 layout")
+	}
+}
+
 func TestV2RequiresEveryQueriedColumn(t *testing.T) {
-	tables := append(append([]tableColumns{}, v2Tables...), tableColumns{table: "kv", columns: []string{"key", "value"}})
+	tables := append(append([]tableColumns{}, v2Tables...), v2PartTable, tableColumns{table: "kv", columns: []string{"key", "value"}})
 	for _, table := range tables {
 		for _, column := range table.columns {
 			t.Run(table.table+"/"+column, func(t *testing.T) {
-				db := sessiondbtest.New(t, sessiondbtest.WithSessionV2(), sessiondbtest.WithMigrationState())
+				db := sessiondbtest.New(t, sessiondbtest.WithSessionV2(), sessiondbtest.WithSessionPart(), sessiondbtest.WithMigrationState())
 				db.AddSession("legacy", "", "secret", "/legacy", 1, 1)
 				if _, err := db.DB.Exec(fmt.Sprintf(`alter table %q rename column %q to unused`, table.table, column)); err != nil {
 					t.Fatal(err)
 				}
 				store, err := Open(context.Background(), db.Path)
-				if store != nil || !errors.Is(err, ErrUnsupportedSchema) || !strings.Contains(err.Error(), column) {
+				if store != nil || !errors.Is(err, ErrUnsupportedSchema) || !strings.Contains(err.Error(), "table "+table.table+" is missing column "+column) {
 					t.Fatalf("Open = (%v, %v)", store, err)
 				}
 			})
@@ -95,7 +119,7 @@ func TestV2RequiresEveryQueriedColumn(t *testing.T) {
 }
 
 func TestV2DiscoveryIsContentFreeAndCountsOnlyTerminalAssistants(t *testing.T) {
-	db := nativeV2(t)
+	db := nativeV2(t, sessiondbtest.WithSessionPart())
 	db.AddSessionV2("session", "secret title", "/work", 1, 2)
 	db.AddSessionV2("fork", "secret fork", "/fork", 1, 2)
 	db.SetV2Lineage("session", "parent", "")
@@ -119,15 +143,21 @@ func TestV2DiscoveryIsContentFreeAndCountsOnlyTerminalAssistants(t *testing.T) {
 		size += int64(len(p.data))
 		db.AddV2Message(fmt.Sprint(i), "session", p.kind, int64(i*2), 1, int64(10+i), p.data)
 	}
+	for i, part := range []string{`{"type":"text","text":"secret 界"}`, `{"type":"reasoning","text":"secret"}`} {
+		db.AddV2Part("0", "session", int64(i), int64(30-i), part)
+		size += int64(len(part))
+	}
+	db.AddV2Part("0", "fork", 2, 100, `{"type":"text","text":"wrong session"}`)
+	db.AddV2Part("missing", "session", 0, 100, `{"type":"text","text":"missing message"}`)
 	rows, err := openTestStore(t, db.Path).Sessions(context.Background())
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("Sessions = (%+v, %v)", rows, err)
 	}
 	s := rows[0]
-	if s.ID != "session" || s.Title != "session" || s.ParentID != "parent" || !s.Active || s.MessageCount != len(payloads) || s.TerminalMessageCount != 3 || s.LogicalSizeBytes != size || s.UpdatedAt.UnixMilli() != 19 {
+	if s.ID != "session" || s.Title != "session" || s.ParentID != "parent" || !s.Active || s.MessageCount != len(payloads) || s.TerminalMessageCount != 3 || s.LogicalSizeBytes != size || s.UpdatedAt.UnixMilli() != 30 {
 		t.Fatalf("aggregate = %+v", s)
 	}
-	if rows[1].ForkSessionID != "source" || rows[1].ParentID != "" || rows[1].Active {
+	if rows[1].ForkSessionID != "source" || rows[1].ParentID != "" || rows[1].Active || rows[1].LogicalSizeBytes != 0 || rows[1].UpdatedAt.UnixMilli() != 2 {
 		t.Fatalf("fork = %+v", rows[1])
 	}
 	encoded, _ := json.Marshal(rows)
@@ -278,8 +308,35 @@ func TestV2SnapshotRechecksSelectedSource(t *testing.T) {
 	}
 }
 
+func TestV2StoredParts(t *testing.T) {
+	db := nativeV2(t, sessiondbtest.WithSessionPart())
+	db.AddSessionV2("session", "title", "/work", 1, 2)
+	db.AddV2Message("a", "session", "assistant", 0, 1, 2, `{"time":{"completed":2},"content":[{"type":"text","text":"C"}]}`)
+	db.AddV2Part("a", "session", 2, 2, `{"type":"text","text":"B"}`)
+	db.AddV2Part("a", "session", 3, 2, `{"type":"text","text":""}`)
+	db.AddV2Part("a", "session", 4, 2, `{"type":"reasoning","text":""}`)
+	db.AddV2Part("a", "other", 1, 2, `{"type":"text","text":"wrong session"}`)
+	db.AddV2Part("b", "session", 0, 2, `{"type":"text","text":"wrong message"}`)
+	db.AddV2Part("a", "session", 0, 2, `{"type":"text","text":"A"}`)
+	snapshot := selected(t, openTestStore(t, db.Path), "session")
+	var count int
+	for msg, err := range snapshot.Messages(context.Background(), "session") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		count++
+		if msg.ID != "a" || len(msg.Content) != 5 || msg.Content[0].Text != "A" || msg.Content[1].Text != "B" ||
+			msg.Content[2].Type != "text" || msg.Content[3].Type != "reasoning" || msg.Content[4].Text != "C" {
+			t.Fatalf("mixed message = %+v", msg)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d messages, want 1", count)
+	}
+}
+
 func TestV2SnapshotWALConsistencyAndReadOnly(t *testing.T) {
-	db := nativeV2(t, sessiondbtest.WithMigrationState())
+	db := nativeV2(t, sessiondbtest.WithMigrationState(), sessiondbtest.WithSessionPart())
 	if _, err := db.DB.Exec(`pragma journal_mode = wal; pragma wal_autocheckpoint = 0`); err != nil {
 		t.Fatal(err)
 	}
@@ -287,12 +344,15 @@ func TestV2SnapshotWALConsistencyAndReadOnly(t *testing.T) {
 	db.AddSessionV2("parent", "original parent", "/parent", 1, 2)
 	db.SetV2Lineage("session", "parent", "")
 	db.AddV2Message("a", "session", "user", 0, 1, 2, `{"text":"original input"}`)
+	db.AddV2Message("reply", "session", "assistant", 1, 1, 2, `{"time":{"completed":2}}`)
+	db.AddV2Part("reply", "session", 0, 2, `{"type":"text","text":"original output"}`)
 	store := openTestStore(t, db.Path)
 	snapshot := selected(t, store, "session")
 	if _, err := snapshot.tx.Exec(`update session_v2 set title = 'write'`); err == nil {
 		t.Fatal("snapshot accepted a write")
 	}
-	if _, err := db.DB.Exec(`update session_v2 set title = 'new title'; update session_message set data = '{"text":"new input"}'`); err != nil {
+	if _, err := db.DB.Exec(`update session_v2 set title = 'new title'; update session_message set data = '{"text":"new input"}';
+		update session_part set data = '{"type":"text","text":"new output"}'`); err != nil {
 		t.Fatal(err)
 	}
 	db.AddV2Message("b", "session", "assistant", 4, 3, 4, `{"time":{"completed":4}}`)
@@ -309,12 +369,16 @@ func TestV2SnapshotWALConsistencyAndReadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		count++
-		if msg.ID != "a" || msg.Text != "original input" {
+		if msg.ID == "reply" {
+			if len(msg.Content) != 1 || msg.Content[0].Text != "original output" {
+				t.Fatalf("inconsistent parts: %+v", msg.Content)
+			}
+		} else if msg.ID != "a" || msg.Text != "original input" {
 			t.Fatalf("inconsistent message: %+v", msg)
 		}
 	}
-	if count != 1 {
-		t.Fatalf("snapshot read %d messages, want 1", count)
+	if count != 2 {
+		t.Fatalf("snapshot read %d messages, want 2", count)
 	}
 	assertReleased(t, store)
 	if _, err := store.V2Snapshot(context.Background(), "session"); err == nil {
@@ -441,6 +505,57 @@ func TestV2PayloadByteBoundary(t *testing.T) {
 	}
 }
 
+func TestV2PartPayloadLimit(t *testing.T) {
+	const message = `{"time":{"completed":2},"content":[{"type":"text","text":"suffix"}]}`
+	const prefix = `{"type":"text","text":"界"}`
+	const empty = `{"type":"text","text":""}`
+	remaining := MaxPayloadBytes - len(message) - len(prefix)
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"exact limit", remaining},
+		{"combined overflow", remaining + 1},
+		{"oversized row", MaxPayloadBytes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := nativeV2(t, sessiondbtest.WithSessionPart())
+			db.AddSessionV2("session", "title", "/work", 1, 2)
+			db.AddV2Message("reply", "session", "assistant", 0, 1, 2, message)
+			db.AddV2Part("reply", "session", 0, 2, prefix)
+			text := strings.Repeat("x", tc.size-len(empty))
+			db.AddV2Part("reply", "session", 1, 2, `{"type":"text","text":"`+text+`"}`)
+			store := openTestStore(t, db.Path)
+			snapshot := selected(t, store, "session")
+			if tc.size > MaxPayloadBytes {
+				var size int
+				var data []byte
+				if err := snapshot.tx.QueryRow(v2PartsQuery+` limit 1 offset 1`, MaxPayloadBytes, "session", "reply").Scan(&size, &data); err != nil {
+					t.Fatal(err)
+				}
+				if size != tc.size || data != nil {
+					t.Fatalf("oversized part returned %d bytes to Go", len(data))
+				}
+			}
+			var count int
+			for msg, err := range snapshot.Messages(context.Background(), "session") {
+				count++
+				if tc.size == remaining {
+					if err != nil || len(msg.Content) != 3 || msg.Content[0].Text != "界" || msg.Content[1].Text != text || msg.Content[2].Text != "suffix" {
+						t.Fatalf("boundary message: %d blocks, %v", len(msg.Content), err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), "limit is") || msg.ID != "" {
+					t.Fatalf("oversized message: id=%q, error=%v", msg.ID, err)
+				}
+			}
+			if count != 1 {
+				t.Fatalf("iterator yielded %d rows", count)
+			}
+			assertReleased(t, store)
+		})
+	}
+}
+
 func TestV2ToolStatesAndTerminalCriteria(t *testing.T) {
 	cases := []struct{ state, input string }{
 		{"streaming", `"{malformed input"`},
@@ -472,8 +587,18 @@ func TestV2SnapshotDoesNotImportAnotherSession(t *testing.T) {
 	db := nativeV2(t)
 	db.AddSessionV2("selected", "selected", "/selected", 1, 2)
 	db.AddSessionV2("other", "other", "/other", 1, 2)
+	db.AddV2Message("reply", "other", "assistant", 1, 1, 2, `{"time":{"completed":2}}`)
 	store := openTestStore(t, db.Path)
 	snapshot := selected(t, store, "selected")
+	// Force a query against the absent table during a lineage scan.
+	snapshot.hasParts = true
+	var readErr error
+	for _, err := range snapshot.V2Messages(context.Background(), "other") {
+		readErr = err
+	}
+	if readErr == nil || !strings.Contains(readErr.Error(), "session_part") {
+		t.Fatalf("lineage scan lost the database error: %v", readErr)
+	}
 	var gotErr error
 	for _, err := range snapshot.Messages(context.Background(), "other") {
 		gotErr = err

@@ -19,7 +19,11 @@ func openCodeV2ToolAssistantForTest(tool, metadataKey, input string, terminal bo
 	if terminal {
 		completed = `,"completed":2000`
 	}
-	return fmt.Sprintf(`{"time":{"created":1000%s},"content":[{"type":"tool","id":"call","name":%q,"state":{"status":"completed","input":%s,"metadata":{%q:"child"}}}]}`, completed, tool, input, metadataKey)
+	return fmt.Sprintf(`{"time":{"created":1000%s},"content":[%s]}`, completed, openCodeV2ToolPartForTest(tool, metadataKey, input))
+}
+
+func openCodeV2ToolPartForTest(tool, metadataKey, input string) string {
+	return fmt.Sprintf(`{"type":"tool","id":"call","name":%q,"state":{"status":"completed","input":%s,"metadata":{%q:"child"}}}`, tool, input, metadataKey)
 }
 
 func TestOpenCodeV2LineageCreationAndContinuation(t *testing.T) {
@@ -46,7 +50,7 @@ func TestOpenCodeV2LineageCreationAndContinuation(t *testing.T) {
 					if layout.migrated {
 						opts = []sessiondbtest.Option{sessiondbtest.WithSessionV2(), sessiondbtest.WithMigrationState()}
 					}
-					db := sessiondbtest.New(t, opts...)
+					db := sessiondbtest.New(t, append(opts, sessiondbtest.WithSessionPart())...)
 					if layout.migrated {
 						db.AddSession("root", "", "retained legacy", "/legacy", 1, 2)
 						db.SetMigrationState(`{"phase":"completed"}`)
@@ -60,16 +64,23 @@ func TestOpenCodeV2LineageCreationAndContinuation(t *testing.T) {
 					db.AddV2Message("earlier-continuation", "root", "assistant", 5, 1, 2, openCodeV2ToolAssistantForTest(layout.tool, layout.metadataKey, continuation, true))
 					db.AddV2Message("unfinished-creation", "root", "assistant", 10, 1, 2, openCodeV2ToolAssistantForTest(layout.tool, layout.metadataKey, `{}`, false))
 					if tc.create {
-						db.AddV2Message("spawn", "root", "assistant", 20, 1, 2, openCodeV2ToolAssistantForTest(layout.tool, layout.metadataKey, tc.input, true))
+						db.AddV2Message("spawn", "root", "assistant", 20, 1, 2, `{"time":{"created":1000,"completed":2000},"content":[]}`)
+						db.AddV2Part("spawn", "root", 0, 2, openCodeV2ToolPartForTest(layout.tool, layout.metadataKey, tc.input))
 						db.AddV2Message("repeated-reference", "root", "assistant", 50, 1, 2, openCodeV2ToolAssistantForTest(layout.tool, layout.metadataKey, tc.input, true))
 					}
-					db.AddV2Message("child-first", "child", "assistant", 3, 1, 2, openCodeV2CompletedForTest)
+					db.AddV2Message("child-first", "child", "assistant", 3, 1, 2, `{"time":{"created":1000,"completed":2000},"content":[]}`)
+					db.AddV2Part("child-first", "child", 2, 2, `{"type":"text","text":"reply"}`)
+					db.AddV2Part("child-first", "root", 1, 2, `{"type":"text","text":"wrong session"}`)
+					db.AddV2Part("child-first", "child", 0, 2, `{"type":"text","text":"child"}`)
 					db.AddV2Message("child-incomplete", "child", "assistant", 8, 1, 2, `{"time":{"created":1000}}`)
 					db.AddV2Message("child-second", "child", "assistant", 19, 1, 2, openCodeV2CompletedForTest)
 
 					turns := openCodeV2TurnsForTest(t, db, "child")
 					if len(turns) != 2 {
 						t.Fatalf("child turn count = %d, want 2", len(turns))
+					}
+					if out := turns[0].Gen.Output; len(out) != 2 || out[0].Parts[0].Text != "child" || out[1].Parts[0].Text != "reply" {
+						t.Errorf("first child output = %+v", out)
 					}
 					var wantParents []string
 					if tc.wantSpawn {
@@ -94,6 +105,30 @@ func TestOpenCodeV2LineageCreationAndContinuation(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestOpenCodeV2LineageSkipsUnreadableParentMessages(t *testing.T) {
+	db := sessiondbtest.New(t, sessiondbtest.WithoutV1(), sessiondbtest.WithSessionV2(), sessiondbtest.WithSessionPart())
+	db.AddSessionV2("root", "Root", "/root", 1, 2)
+	db.AddSessionV2("child", "Child", "/child", 1, 2)
+	db.SetV2Lineage("child", "root", "")
+	spawn := openCodeV2ToolAssistantForTest("subagent", "sessionID", `{}`, true)
+	padding := strings.Repeat(" ", sessiondb.MaxPayloadBytes)
+	db.AddV2Message("oversized-part", "root", "assistant", 1, 1, 2, spawn)
+	db.AddV2Part("oversized-part", "root", 0, 2, `{"type":"text","text":"large"}`+padding)
+	db.AddV2Message("bad-part", "root", "assistant", 2, 1, 2, spawn)
+	db.AddV2Part("bad-part", "root", 0, 2, `{"type":"text"}`)
+	db.AddV2Message("oversized-message", "root", "assistant", 3, 1, 2, spawn+padding)
+	db.AddV2Message("bad-message", "root", "assistant", 4, 1, 2, `{"content":false}`)
+	db.AddV2Message("spawn", "root", "assistant", 5, 1, 2, `{"time":{"completed":2}}`)
+	db.AddV2Part("spawn", "root", 0, 2, openCodeV2ToolPartForTest("subagent", "sessionID", `{}`))
+	db.AddV2Message("reply", "child", "assistant", 1, 1, 2, openCodeV2CompletedForTest)
+
+	turns := openCodeV2TurnsForTest(t, db, "child")
+	want := opencodeV2Source("root", db.Path, "spawn", 4).GenerationID()
+	if len(turns) != 1 || !slices.Equal(turns[0].Gen.ParentGenerationIDs, []string{want}) {
+		t.Fatalf("expected child linked to the first readable spawn, got %+v", turns)
 	}
 }
 

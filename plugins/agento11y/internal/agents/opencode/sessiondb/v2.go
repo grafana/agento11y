@@ -157,19 +157,45 @@ type V2Content struct {
 
 // UnmarshalJSON does not interpret text/reasoning provider state as tool state.
 func (c *V2Content) UnmarshalJSON(data []byte) error {
+	return c.decode(data, false)
+}
+
+func (c *V2Content) decode(data []byte, stored bool) error {
 	var base struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-		Time V2Time `json:"time"`
+		Type string  `json:"type"`
+		Text *string `json:"text"`
+		Time V2Time  `json:"time"`
 	}
 	if err := json.Unmarshal(data, &base); err != nil {
 		return err
 	}
-	*c = V2Content{Type: base.Type, Text: base.Text, Time: base.Time}
-	if base.Type == "tool" {
-		type plain V2Content
-		return json.Unmarshal(data, (*plain)(c))
+	*c = V2Content{Type: base.Type, Time: base.Time}
+	if base.Text != nil {
+		c.Text = *base.Text
+	} else if stored && (base.Type == "text" || base.Type == "reasoning") {
+		return errors.New("missing part text")
 	}
+	if base.Type != "tool" {
+		return nil
+	}
+	var tool struct {
+		ID    *string     `json:"id"`
+		Name  *string     `json:"name"`
+		State V2ToolState `json:"state"`
+	}
+	if err := json.Unmarshal(data, &tool); err != nil {
+		return err
+	}
+	if stored && (tool.ID == nil || tool.Name == nil || tool.State.Status == "" || len(tool.State.Input) == 0 || string(tool.State.Input) == "null") {
+		return errors.New("incomplete tool part")
+	}
+	if tool.ID != nil {
+		c.ID = *tool.ID
+	}
+	if tool.Name != nil {
+		c.Name = *tool.Name
+	}
+	c.State = tool.State
 	return nil
 }
 
@@ -266,17 +292,27 @@ func (s *Store) v2Sessions(ctx context.Context) ([]Session, error) {
 		return nil, fmt.Errorf("sessiondb: list sessions from %s: %w", s.path, err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := requireV2(ctx, tx, s.path); err != nil {
+	hasParts, err := requireV2(ctx, tx, s.path)
+	if err != nil {
 		return nil, err
 	}
-	const query = `select s.id, s.directory, coalesce(s.parent_id, ''), coalesce(s.fork_session_id, ''),
-		s.time_created, max(s.time_updated, coalesce(max(m.time_updated), 0)), s.time_suspended is not null,
+	// Joining individual parts to messages would count an assistant once per block.
+	partTotals := `select null, 0, 0 where false`
+	if hasParts {
+		partTotals = `select p.session_id, sum(length(cast(p.data as blob))), max(p.time_updated)
+			from session_part p join session_message m on m.id = p.message_id and m.session_id = p.session_id
+			where m.type = 'assistant' group by p.session_id`
+	}
+	query := `with part_totals(session_id, size, updated) as (` + partTotals + `)
+		select s.id, s.directory, coalesce(s.parent_id, ''), coalesce(s.fork_session_id, ''),
+		s.time_created, max(s.time_updated, coalesce(max(m.time_updated), 0), coalesce(p.updated, 0)), s.time_suspended is not null,
 		count(m.id), coalesce(sum(case when json_valid(m.data) then case
 			when m.type = 'assistant' and (json_type(m.data, '$.time.completed') in ('integer', 'real')
 				or json_type(m.data, '$.error') = 'object') then 1 else 0 end else 0 end), 0),
-		coalesce(sum(length(cast(m.data as blob))), 0),
+		coalesce(sum(length(cast(m.data as blob))), 0) + coalesce(p.size, 0),
 		min(case when not json_valid(m.data) then m.id end)
 		from session_v2 s left join session_message m on m.session_id = s.id
+		left join part_totals p on p.session_id = s.id
 		group by s.id order by 6 desc, s.id`
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
@@ -305,15 +341,15 @@ func (s *Store) v2Sessions(ctx context.Context) ([]Session, error) {
 	return sessions, nil
 }
 
-func requireV2(ctx context.Context, q queryer, path string) (Layout, error) {
-	layout, err := inspectLayout(ctx, q, path)
+func requireV2(ctx context.Context, q queryer, path string) (bool, error) {
+	layout, hasParts, err := inspectLayout(ctx, q, path)
 	if err != nil {
-		return layout, err
+		return false, err
 	}
 	if layout != LayoutV2 {
-		return layout, &SchemaError{Path: path, Layout: layout, Reason: "selected v2 layout is no longer present"}
+		return false, &SchemaError{Path: path, Layout: layout, Reason: "selected v2 layout is no longer present"}
 	}
-	return layout, nil
+	return hasParts, nil
 }
 
 func v2Session(ctx context.Context, q queryer, path, id string) (Session, bool, error) {
@@ -339,6 +375,7 @@ type V2Snapshot struct {
 	tx        *sql.Tx
 	path      string
 	sessionID string
+	hasParts  bool
 	once      sync.Once
 	closeErr  error
 }
@@ -349,7 +386,7 @@ func (s *Store) V2Snapshot(ctx context.Context, sessionID string) (*V2Snapshot, 
 		return nil, fmt.Errorf("sessiondb: open snapshot for %s from %s: %w", sessionID, s.path, err)
 	}
 	snapshot := &V2Snapshot{tx: tx, path: s.path, sessionID: sessionID}
-	if _, err = requireV2(ctx, tx, s.path); err != nil {
+	if snapshot.hasParts, err = requireV2(ctx, tx, s.path); err != nil {
 		_ = snapshot.Close()
 		return nil, err
 	}
@@ -401,6 +438,60 @@ func (s *V2Snapshot) Messages(ctx context.Context, id string) iter.Seq2[V2Messag
 	}
 }
 
+type v2PayloadError string
+
+func (e v2PayloadError) Error() string { return string(e) }
+
+const v2PartsQuery = `select length(cast(data as blob)), case when length(cast(data as blob)) <= ? then data end
+	from session_part where session_id = ? and message_id = ? order by ordinal`
+
+func (s *V2Snapshot) parts(ctx context.Context, sessionID, messageID string, size int64) ([]V2Content, error) {
+	rows, err := s.tx.QueryContext(ctx, v2PartsQuery, MaxPayloadBytes-size, sessionID, messageID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var parts []V2Content
+	for rows.Next() {
+		var partSize int64
+		var data []byte
+		if err := rows.Scan(&partSize, &data); err != nil {
+			return nil, err
+		}
+		size += partSize
+		if size > MaxPayloadBytes {
+			return nil, v2PayloadError(fmt.Sprintf("combined payload is at least %d bytes, limit is %d", size, MaxPayloadBytes))
+		}
+		var part V2Content
+		if err := part.decode(data, true); err != nil || part.Type == "" {
+			return nil, v2PayloadError("invalid part JSON projection")
+		}
+		parts = append(parts, part)
+	}
+	return parts, rows.Err()
+}
+
+func (s *V2Snapshot) decodeMessage(ctx context.Context, msg *V2Message, size int64, data []byte) error {
+	if size > MaxPayloadBytes {
+		return v2PayloadError(fmt.Sprintf("payload is %d bytes, limit is %d", size, MaxPayloadBytes))
+	}
+	if err := decodeV2(data, msg); err != nil {
+		return v2PayloadError("invalid JSON projection")
+	}
+	if !s.hasParts || msg.Type != "assistant" {
+		return nil
+	}
+	parts, err := s.parts(ctx, msg.SessionID, msg.ID, size)
+	if err != nil {
+		return err
+	}
+	// An older OpenCode build can append inline content after the stored parts.
+	if len(parts) != 0 {
+		msg.Content = append(parts, msg.Content...)
+	}
+	return nil
+}
+
 const v2MessagesQuery = `select id, session_id, type, seq, time_created, time_updated,
 	length(cast(data as blob)), case when length(cast(data as blob)) <= ? then data end
 	from session_message where session_id = ? order by seq`
@@ -427,12 +518,12 @@ func (s *V2Snapshot) V2Messages(ctx context.Context, id string) iter.Seq2[V2Mess
 				yield(V2Message{}, fmt.Errorf("sessiondb: read messages for %s from %s: %w", id, s.path, err))
 				return
 			}
-			if size > MaxPayloadBytes {
-				yield(V2Message{}, fmt.Errorf("sessiondb: decode message %s from %s: payload is %d bytes, limit is %d", msg.ID, s.path, size, MaxPayloadBytes))
-				return
-			}
-			if err := decodeV2(data, &msg); err != nil {
-				yield(V2Message{}, fmt.Errorf("sessiondb: decode message %s from %s: invalid JSON projection", msg.ID, s.path))
+			if err := s.decodeMessage(ctx, &msg, size, data); err != nil {
+				// A later parent message can still identify the tool call that started this child.
+				if _, invalid := errors.AsType[v2PayloadError](err); id != s.sessionID && invalid {
+					continue
+				}
+				yield(V2Message{}, fmt.Errorf("sessiondb: decode message %s from %s: %w", msg.ID, s.path, err))
 				return
 			}
 			msg.RowCreated, msg.RowUpdated = time.UnixMilli(created), time.UnixMilli(updated)
