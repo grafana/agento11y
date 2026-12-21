@@ -12,27 +12,40 @@ import (
 // A note in plugins/pi applies to plugins/pi and its children in linked
 // worktrees. Never equate two clones by their remote URL or repository name.
 func memoryProject(dir string) string {
-	root, common := memoryWorktree(dir)
-	return memoryProjectKey(root, common, dir)
+	root, repo := memoryRepository(dir)
+	return memoryProjectKey(root, repo, dir)
 }
 
-func memoryProjectKey(root, common, dir string) string {
-	if root == "" || common == "" {
+func memoryRepository(dir string) (root, repo string) {
+	root, common := memoryWorktree(dir)
+	if common == "" {
+		return "", ""
+	}
+	// A different repository can take over the same .git path.
+	id := memoryDirectoryID(common)
+	if id == "" {
+		return "", ""
+	}
+	return root, common + "\x00" + id
+}
+
+func memoryProjectKey(root, repo, dir string) string {
+	if root == "" || repo == "" {
 		return ""
 	}
 	rel, err := filepath.Rel(root, dir)
 	if err != nil || !filepath.IsLocal(rel) {
 		return ""
 	}
-	return memoryDigest(common + "\x00" + rel)
+	return memoryDigest(repo + "\x00" + rel)
 }
 
 func memorySearchScope(dir string) (string, []any) {
-	root, common := memoryWorktree(dir)
+	root, repo := memoryRepository(dir)
 	var dirs, projects []any
 	for {
 		dirs = append(dirs, dir)
-		if key := memoryProjectKey(root, common, dir); key != "" {
+		if key := memoryProjectKey(root, repo, dir); key != "" {
 			projects = append(projects, key)
 		}
 		parent := filepath.Dir(dir)

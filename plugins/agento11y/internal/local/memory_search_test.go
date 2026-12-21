@@ -147,7 +147,23 @@ func TestMemoryLinkedScope(t *testing.T) {
 	memoryDo(t, s, "POST", ":call", req, 400)
 	require.Zero(t, lookup(b.Directory))
 	require.NoError(t, os.RemoveAll(linked))
+	common := filepath.Join(main, ".git")
+	writeMemoryGitFile(t, filepath.Join(common, "HEAD"), "ref: refs/heads/topic\n")
 	require.Equal(t, 1, lookup(filepath.Join(main, "api")))
+
+	b.Directory, b.Call = filepath.Join(main, "api"), "replaced"
+	req = memoryBind(t, s, b)
+	replacement := filepath.Join(other, ".git")
+	writeMemoryGitFile(t, filepath.Join(replacement, "HEAD"), "ref: refs/heads/topic\n")
+	require.NoError(t, os.Rename(common, common+".old"))
+	require.NoError(t, os.Rename(replacement, common))
+	checkMemoryWorktree(t, main, main, common)
+	memoryDo(t, s, "POST", ":call", req, 400)
+	require.Zero(t, lookup(filepath.Join(main, "api")))
+	require.NoError(t, os.Rename(common, replacement))
+	require.NoError(t, os.Rename(common+".old", common))
+	require.Equal(t, 1, lookup(filepath.Join(main, "api")))
+
 	memoryDo(t, s, "DELETE", "/"+n.ID, `{"revision":2}`, 200)
 	require.Zero(t, testSQLCount(t, s.storage.sql, `SELECT count(*) FROM memory_project`))
 }
