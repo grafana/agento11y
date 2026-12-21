@@ -31,6 +31,13 @@ export async function replayRequest<T>(body: object, signal?: AbortSignal): Prom
   return response.json();
 }
 
+function transientScopeError(err: unknown) {
+  return (
+    err instanceof TypeError ||
+    (err instanceof ReplayError && (err.status === 408 || err.status === 429 || err.status >= 500))
+  );
+}
+
 export function toggleSelection(ids: string[], id: string) {
   return ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id].sort();
 }
@@ -83,7 +90,7 @@ export function useReplay(seed: string | null, setSaveNotice: (status: ReplaySav
   const [scopeRequest, setScopeRequest] = useState<{ scope?: ReplayScope }>({});
   const [scopeInfo, setScopeInfo] = useState<ReplayBaseline>();
   const [draft, setDraft] = useState<ReplayDraft>({ enabled: false, edits: {} });
-  const [scopeError, setScopeError] = useState('');
+  const [scopeError, setScopeError] = useState<{ message: string; retrying: boolean }>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
@@ -100,12 +107,17 @@ export function useReplay(seed: string | null, setSaveNotice: (status: ReplaySav
   const scope = scopeRequest.scope ?? baseline?.scope;
   useEffect(() => {
     const controller = new AbortController();
+    let poll: number | undefined;
+    const pollScope = (scope: ReplayScope) => {
+      poll = window.setTimeout(() => setScopeRequest({ scope }), 3000);
+    };
     setLoading(true);
-    setScopeError('');
+    setScopeError(undefined);
     replayRequest<ReplayBaseline>({ op: 'scope', ...scopeRequest }, controller.signal)
       .then((info) => {
         if (controller.signal.aborted) return;
-        if (!info.revision || !info.coverage) throw new Error('Guard Replay is unavailable. Restart the local daemon.');
+        if (!info.revision || !info.coverage || !info.limits)
+          throw new Error('Guard Replay is unavailable. Restart the local daemon.');
         if (!scopeRequest.scope) {
           setBaseline(info);
           setDraft(initialDraft(info, pendingSeed.current));
@@ -117,14 +129,24 @@ export function useReplay(seed: string | null, setSaveNotice: (status: ReplaySav
             : last,
         );
         setScopeInfo(info);
+        if (info.preparing && !info.preparationError) pollScope(info.scope);
       })
       .catch((err) => {
-        if (!controller.signal.aborted) setScopeError(err.message);
+        if (controller.signal.aborted) return;
+        if (scopeRequest.scope && transientScopeError(err)) {
+          pollScope(scopeRequest.scope);
+          setScopeError({ message: 'Could not check recorded calls. Retrying…', retrying: true });
+        } else {
+          setScopeError({ message: err.message, retrying: false });
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false);
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      window.clearTimeout(poll);
+    };
   }, [scopeRequest]);
 
   const cancel = () => {
@@ -155,6 +177,8 @@ export function useReplay(seed: string | null, setSaveNotice: (status: ReplaySav
     !scopeError &&
     !staleBaseline &&
     !!scopeInfo &&
+    !scopeInfo.preparing &&
+    !scopeInfo.preparationError &&
     sameScope(scope, scopeInfo.scope);
   const stale =
     !run ||
@@ -228,7 +252,7 @@ export function useReplay(seed: string | null, setSaveNotice: (status: ReplaySav
       if (controller.signal.aborted) return;
       setPrevious(run && run.inputs === next.inputs && run.revision === next.revision ? run : null);
       setRun(next);
-      setScopeInfo({ ...baseline, scope: next.scope, coverage: next.coverage });
+      setScopeInfo({ ...scopeInfo, scope: next.scope, coverage: next.coverage });
       setNumber((n) => n + 1);
       setExpired(false);
     } catch (err) {

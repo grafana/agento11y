@@ -52,7 +52,7 @@ func TestReplayRuns(t *testing.T) {
 	put := func(id string, size int) error {
 		return c.put(&replayRun{RunID: id, replayComparison: &replayComparison{rowBytes: size}}, now)
 	}
-	require.ErrorIs(t, put("large", maxReplayBytes), errReplayLimit)
+	require.ErrorIs(t, put("large", maxReplayBytes), errReplayResult)
 	require.NoError(t, put("first", maxReplayBytes/3))
 	require.NoError(t, put("second", maxReplayBytes/3))
 	now = now.Add(9 * time.Minute)

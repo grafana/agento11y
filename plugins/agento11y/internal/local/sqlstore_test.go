@@ -151,6 +151,36 @@ func TestSQLStoreReadOnly(t *testing.T) {
 	}
 }
 
+func restoreSchema3(t *testing.T, s *Storage) {
+	t.Helper()
+	_, err := s.sql.db.Exec(`DROP TABLE replay_record; DELETE FROM meta WHERE k='replay_record_format'; UPDATE meta SET v='3' WHERE k='schema_version'`)
+	require.NoError(t, err)
+	require.NoError(t, s.Close())
+}
+
+func TestSQLStoreUpgrade(t *testing.T) {
+	s := newSQLiteStorage(t)
+	require.NoError(t, s.sql.writeGenerations([]generationRecord{sqlStoreRecord("a", "g", `{}`)}))
+	restoreSchema3(t, s)
+	before, err := os.ReadFile(s.Path(DatabaseFile))
+	require.NoError(t, err)
+	reader, err := OpenStorageReadOnly(s.Dir())
+	require.NoError(t, err)
+	page, total, err := reader.ListConversations(t.Context(), ConversationListOptions{})
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, page, 1)
+	require.Equal(t, 3, testSQLCount(t, reader.sql, `SELECT v FROM meta WHERE k='schema_version'`))
+	require.NoError(t, reader.Close())
+	after, err := os.ReadFile(s.Path(DatabaseFile))
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.NoError(t, s.openSQL(nil))
+	require.Equal(t, 4, testSQLCount(t, s.sql, `SELECT v FROM meta WHERE k='schema_version'`))
+	require.Zero(t, testSQLCount(t, s.sql, `SELECT v FROM meta WHERE k='replay_checkpoint'`))
+	require.Equal(t, 1, testSQLCount(t, s.sql, `SELECT v FROM meta WHERE k='replay_end'`))
+}
+
 func TestSQLStoreRejectsUnknownSchemaWithoutChanges(t *testing.T) {
 	const data = sqlSchema + `INSERT INTO migrated_file(conv_id,size,mtime,digest,skipped) VALUES('c',1,2,x'ABCD',0);`
 	const current = `INSERT INTO meta VALUES('schema_version','` + sqlSchemaVersion + `');`
@@ -161,6 +191,7 @@ func TestSQLStoreRejectsUnknownSchemaWithoutChanges(t *testing.T) {
 		"no projection":   data + `INSERT INTO meta VALUES('schema_version','2');`,
 		"future version":  data + `INSERT INTO meta VALUES('schema_version','999');`,
 		"missing table":   data + current + `DROP TABLE generation;`,
+		"missing replay":  data + current + `DROP TABLE replay_record;`,
 		"missing index":   data + current + `DROP INDEX idx_generation_point;`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -307,9 +338,43 @@ func TestSQLStoreBatchPopulatesRowIDs(t *testing.T) {
 	}
 }
 
+func TestSQLStoreReplayRecords(t *testing.T) {
+	s, store := newMigrationTestStore(t)
+	s.sql = store
+	const first = `{"output":[{"parts":[{"tool_call":{"name":"first"}}]}]}`
+	const next = `{"input":[{"parts":[{"text":"prompt"}]}],"output":[{"parts":[{"text":"answer"},{"tool_call":{"name":"next"}}]}]}`
+	require.NoError(t, store.writeGenerations([]generationRecord{
+		sqlStoreRecord("a", "g", first), sqlStoreRecord("a", "remove", first),
+		sqlStoreRecord("a", "", first), sqlStoreRecord("a", "", first),
+		sqlStoreRecord("b", "bad", `{"output":42}`),
+	}))
+	id := testSQLCount(t, store, `SELECT rowid FROM generation WHERE gen_id='g'`)
+	require.Equal(t, 5, testSQLCount(t, store, `SELECT count(*) FROM replay_record`))
+	require.NoError(t, store.writeGenerations([]generationRecord{
+		sqlStoreRecord("a", "g", next), sqlStoreRecord("a", "remove", `{}`),
+	}))
+	var digest, data []byte
+	var codec string
+	require.NoError(t, store.db.QueryRow(`SELECT digest,codec,record FROM replay_record WHERE rowid=?`, id).Scan(&digest, &codec, &data))
+	line, err := decodeSQLRaw(codec, data)
+	require.NoError(t, err)
+	require.Contains(t, string(line), `"next"`)
+	for _, removed := range []string{"first", "prompt", "answer"} {
+		require.NotContains(t, string(line), removed)
+	}
+	raw, err := encodeJSONLRecord(sqlStoreRecord("a", "g", next))
+	require.NoError(t, err)
+	require.Equal(t, recordVersion(raw[:len(raw)-1]), recordVersionFromDigest(digest))
+	require.Equal(t, 4, testSQLCount(t, store, `SELECT count(*) FROM replay_record`))
+	require.Equal(t, 2, testSQLCount(t, store, `SELECT count(*) FROM replay_record r JOIN generation g ON g.rowid=r.rowid WHERE g.gen_id IS NULL`))
+	require.NoError(t, newStoreMigrator(s).reset(t.Context(), "a"))
+	require.Equal(t, 1, testSQLCount(t, store, `SELECT count(*) FROM replay_record`))
+	require.Equal(t, 1, testSQLCount(t, store, `SELECT count(*) FROM replay_record WHERE conv_id='b' AND record IS NULL`))
+}
+
 func TestSQLStoreRollsBackGenerationSummaryAndFTS(t *testing.T) {
 	store, _ := newTestSQLStore(t)
-	require.NoError(t, store.writeGenerations([]generationRecord{sqlStoreRecord("c", "g", `{"conversation_title":"original"}`)}))
+	require.NoError(t, store.writeGenerations([]generationRecord{sqlStoreRecord("c", "g", `{"conversation_title":"original","output":[{"parts":[{"tool_call":{}}]}]}`)}))
 	before := testSQLConversation(t, store, "c")
 	_, err := store.db.Exec(`CREATE TRIGGER reject_summary BEFORE UPDATE ON conversation BEGIN SELECT RAISE(ABORT,'summary failed'); END`)
 	require.NoError(t, err)
@@ -319,6 +384,7 @@ func TestSQLStoreRollsBackGenerationSummaryAndFTS(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "summary failed")
 	assert.Equal(t, before, testSQLConversation(t, store, "c"))
+	assert.Equal(t, 1, testSQLCount(t, store, `SELECT count(*) FROM replay_record WHERE record IS NOT NULL`))
 	assert.Equal(t, 1, testSQLCount(t, store, `SELECT count(*) FROM generation`))
 	assert.Equal(t, 1, testSQLCount(t, store, `SELECT count(*) FROM generation WHERE body='original'`))
 	assert.Equal(t, 1, testSQLCount(t, store, `SELECT count(*) FROM gen_fts WHERE gen_fts MATCH 'original'`))

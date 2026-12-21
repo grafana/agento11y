@@ -1625,8 +1625,13 @@ func decodeGenerationRecord(line []byte) (scannedGenerationRecord, bool) {
 // A backfill can reuse both the generation ID and the call position. The
 // keyed digest lets links detect replacements without exposing the input.
 func recordVersion(line []byte) string {
+	digest := sha256.Sum256(line)
+	return recordVersionFromDigest(digest[:])
+}
+
+func recordVersionFromDigest(digest []byte) string {
 	h := hmac.New(sha256.New, []byte(replayKey))
-	h.Write(line)
+	h.Write(digest)
 	return hex.EncodeToString(h.Sum(nil))
 }
 

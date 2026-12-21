@@ -2,6 +2,7 @@ package local
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
@@ -26,8 +27,16 @@ const (
 	schemaVersionKey = "schema_version"
 	// Version 1 used a global generation ID and stored only the inner generation.
 	// Version 2 had no summary projection, so summaries decoded every raw record.
-	sqlSchemaVersion = "3"
+	// Version 3 had no Replay records.
+	sqlSchemaVersion = "4"
+	replayFormatKey  = "replay_record_format"
 )
+
+const replaySchema = `
+CREATE TABLE replay_record (
+	rowid INTEGER PRIMARY KEY, conv_id TEXT NOT NULL, digest BLOB NOT NULL,
+	record_bytes INTEGER NOT NULL, codec TEXT NOT NULL, record BLOB
+);`
 
 const sqlSchema = `
 CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -68,7 +77,7 @@ CREATE INDEX idx_generation_point ON generation(point_ns, model, provider, fresh
 CREATE VIRTUAL TABLE gen_fts USING fts5(
 	gen_id UNINDEXED, conv_id UNINDEXED, body,
 	content='', contentless_unindexed=1, contentless_delete=1, tokenize='unicode61'
-);`
+);` + replaySchema
 
 type sqlConversation struct {
 	conversationTotals
@@ -106,6 +115,13 @@ type sqlGeneration struct {
 	RawCodec    string
 	Body        string
 	Raw         []byte
+	Replay      *sqlReplayRecord
+}
+
+type sqlReplayRecord struct {
+	digest [sha256.Size]byte
+	size   int
+	data   []byte
 }
 
 type sqlStore struct {
@@ -187,10 +203,13 @@ func openSQLStore(dir string, logger *log.Logger) (*sqlStore, error) {
 		return nil, fmt.Errorf("local sqlite: %s uses journal mode %q, want WAL", path, mode)
 	}
 	if existing == nil {
-		if err := store.createSchema(); err != nil {
-			_ = store.Close()
-			return nil, fmt.Errorf("local sqlite: create schema: %w", err)
-		}
+		err = store.createSchema()
+	} else {
+		err = store.upgradeSchema()
+	}
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("local sqlite: initialize schema: %w", err)
 	}
 	return store, nil
 }
@@ -204,7 +223,40 @@ func (s *sqlStore) createSchema() error {
 	if _, err := tx.Exec(sqlSchema); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO meta(k, v) VALUES (?, ?)`, schemaVersionKey, sqlSchemaVersion); err != nil {
+	if _, err := tx.Exec(`INSERT INTO meta(k, v) VALUES (?, ?), (?, ?)`, schemaVersionKey, sqlSchemaVersion, replayFormatKey, replayRecordFormat); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *sqlStore) upgradeSchema() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var version, format string
+	if err := tx.QueryRow(`SELECT v, coalesce((SELECT v FROM meta WHERE k=?),'') FROM meta WHERE k=?`,
+		replayFormatKey, schemaVersionKey).Scan(&version, &format); err != nil {
+		return err
+	}
+	switch version {
+	case "3":
+		if _, err := tx.Exec(replaySchema); err != nil {
+			return err
+		}
+	case sqlSchemaVersion:
+		if format == replayRecordFormat {
+			return nil
+		}
+	default:
+		return fmt.Errorf("unsupported schema version %q", version)
+	}
+	// Later inserts already have records. Rebuild older rows in the background,
+	// including any left over from an interrupted rebuild of a different format.
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(k,v) VALUES (?,?), (?,?),
+		('replay_checkpoint',0), ('replay_end',(SELECT coalesce(max(rowid),0) FROM generation))`,
+		schemaVersionKey, sqlSchemaVersion, replayFormatKey, replayRecordFormat); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -246,8 +298,13 @@ func checkSQLSchema(db *sql.DB) error {
 	if err := db.QueryRow(`SELECT v FROM meta WHERE k = ?`, schemaVersionKey).Scan(&version); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
-	if version != sqlSchemaVersion {
-		return fmt.Errorf("unsupported schema version %q, want %q", version, sqlSchemaVersion)
+	if version != sqlSchemaVersion && version != "3" {
+		return fmt.Errorf("unsupported schema version %q, want 3 or %s", version, sqlSchemaVersion)
+	}
+	if version == sqlSchemaVersion {
+		if _, err := db.Exec(`SELECT rowid,conv_id,digest,record_bytes,codec,record FROM replay_record LIMIT 0`); err != nil {
+			return fmt.Errorf("invalid Replay schema: %w", err)
+		}
 	}
 	_, err := db.Exec(`
 		SELECT ` + conversationColumns + ` FROM conversation INDEXED BY idx_conversation_activity LIMIT 0;
@@ -336,8 +393,13 @@ func sqlGenerationFromStored(rec generationRecord, gen storedGeneration, line []
 	if err != nil {
 		return sqlGeneration{}, err
 	}
+	replay, err := reduceReplayRecord(line)
+	if err != nil {
+		return sqlGeneration{}, err
+	}
 	return sqlGeneration{
 		generationStats: stats,
+		Replay:          replay,
 		ConvID:          rec.ConversationID,
 		GenID:           genID,
 		ReceivedAt:      received,
@@ -455,6 +517,11 @@ func putSQLGeneration(ctx context.Context, tx *sql.Tx, row *sqlGeneration) (repl
 	if err != nil {
 		return false, false, err
 	}
+	if replaced || row.Replay != nil {
+		if err := putReplayRecord(ctx, tx, row.RowID, row.ConvID, row.Replay); err != nil {
+			return false, false, err
+		}
+	}
 	if replaced {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM gen_fts WHERE rowid = ?`, row.RowID); err != nil {
 			return false, false, err
@@ -463,6 +530,18 @@ func putSQLGeneration(ctx context.Context, tx *sql.Tx, row *sqlGeneration) (repl
 	_, err = tx.ExecContext(ctx, `INSERT INTO gen_fts(rowid, gen_id, conv_id, body) VALUES (?, ?, ?, ?)`,
 		row.RowID, row.GenID, row.ConvID, ftsIndexText(row.Body))
 	return replaced, moved, err
+}
+
+func putReplayRecord(ctx context.Context, tx *sql.Tx, id int64, convID string, rec *sqlReplayRecord) error {
+	if rec == nil {
+		_, err := tx.ExecContext(ctx, `DELETE FROM replay_record WHERE rowid=?`, id)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO replay_record(rowid,conv_id,digest,record_bytes,codec,record)
+		VALUES(?,?,?,?,?,?) ON CONFLICT(rowid) DO UPDATE SET conv_id=excluded.conv_id, digest=excluded.digest,
+		record_bytes=excluded.record_bytes, codec=excluded.codec, record=excluded.record`,
+		id, convID, rec.digest[:], rec.size, rawCodecDeflate, rec.data)
+	return err
 }
 
 type sqlConversationSummary struct {

@@ -44,6 +44,7 @@ func (s *Storage) openSQL(logger *log.Logger) error {
 		return err
 	}
 	s.sql = store
+	s.replayBackfillErr = nil
 	if err := s.selectSource(); err != nil {
 		_ = s.Close()
 		return err
@@ -195,6 +196,94 @@ func migrateStoreOnStartup(ctx context.Context, storage *Storage, hub *eventHub)
 	}
 }
 
+func (m *storeMigrator) backfillReplay(ctx context.Context) error {
+	for {
+		done, err := m.backfillReplayChunk(ctx)
+		if err != nil || done {
+			m.storage.modeMu.Lock()
+			m.storage.replayBackfillErr = err
+			m.storage.modeMu.Unlock()
+			return err
+		}
+		if m.afterChunk != nil {
+			m.afterChunk()
+		}
+	}
+}
+
+func (m *storeMigrator) backfillReplayChunk(ctx context.Context) (bool, error) {
+	store := m.storage.sql
+	store.writeMu.Lock()
+	defer store.writeMu.Unlock()
+	// BEGIN IMMEDIATE excludes re-exports until the derived records and the
+	// checkpoint commit together. Release the writer between chunks.
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var last, end int64
+	err = tx.QueryRowContext(ctx, `SELECT v, (SELECT v FROM meta WHERE k='replay_end') FROM meta WHERE k='replay_checkpoint'`).Scan(&last, &end)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := m.checkFreeSpace(migrationDiskReserve); err != nil {
+		return false, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT rowid,conv_id,raw_bytes,raw_codec,raw FROM generation
+		WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?`, last, end, m.rows)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var total int
+	var batch []sqlGeneration
+	for rows.Next() {
+		var row sqlGeneration
+		var size int
+		var codec string
+		var raw []byte
+		if err := rows.Scan(&row.RowID, &row.ConvID, &size, &codec, &raw); err != nil {
+			return false, err
+		}
+		if len(batch) > 0 && total+size > m.bytes {
+			break
+		}
+		line, err := decodeSQLRaw(codec, raw)
+		if err != nil {
+			return false, err
+		}
+		row.Replay, err = reduceReplayRecord(line)
+		if err != nil {
+			return false, err
+		}
+		batch = append(batch, row)
+		total += size
+		last = row.RowID
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	for _, row := range batch {
+		if err := putReplayRecord(ctx, tx, row.RowID, row.ConvID, row.Replay); err != nil {
+			return false, err
+		}
+	}
+	done := last >= end || len(batch) == 0
+	if done {
+		_, err = tx.ExecContext(ctx, `DELETE FROM meta WHERE k IN ('replay_checkpoint','replay_end')`)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE meta SET v=? WHERE k='replay_checkpoint'`, last)
+	}
+	if err != nil {
+		return false, err
+	}
+	return done, tx.Commit()
+}
+
 var errDiskSpace = errors.New("insufficient disk space")
 
 func (m *storeMigrator) checkFreeSpace(need uint64) error {
@@ -218,6 +307,10 @@ func (m *storeMigrator) run(ctx context.Context) (bool, error) {
 	m.additive, err = s.sqliteReadsReady()
 	if err != nil {
 		return false, err
+	}
+	if !m.additive {
+		s.migrating.Store(true)
+		defer s.migrating.Store(false)
 	}
 	m.states, err = s.sql.checkpoints(ctx)
 	if err != nil {
@@ -342,6 +435,7 @@ func (m *storeMigrator) reset(ctx context.Context, id string) error {
 	defer func() { _ = tx.Rollback() }()
 	for _, stmt := range []string{
 		`DELETE FROM gen_fts WHERE rowid IN (SELECT rowid FROM generation WHERE conv_id=?)`,
+		`DELETE FROM replay_record WHERE rowid IN (SELECT rowid FROM generation WHERE conv_id=?)`,
 		`DELETE FROM generation WHERE conv_id=?`,
 		`DELETE FROM conversation WHERE conv_id=?`,
 		`DELETE FROM migrated_file WHERE conv_id=?`,

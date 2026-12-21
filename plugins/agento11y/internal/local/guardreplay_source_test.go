@@ -1,10 +1,12 @@
 package local
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,8 +23,56 @@ func replaySourceCall(id, input string) agento11y.Part {
 	return agento11y.ToolCallPart(agento11y.ToolCall{ID: id, Name: "Bash", InputJSON: json.RawMessage(input)})
 }
 
+func checkReplayReduction(t *testing.T, s *Storage) {
+	t.Helper()
+	files, err := s.conversationFiles()
+	require.NoError(t, err)
+	for _, file := range files {
+		data, err := os.ReadFile(file.path)
+		require.NoError(t, err)
+		for line := range bytes.Lines(data) {
+			line = bytes.TrimRight(line, "\r\n")
+			reduced, err := reduceReplayRecord(line)
+			require.NoError(t, err)
+			var full replayRecord
+			if json.Unmarshal(line, &full) != nil {
+				require.NotNil(t, reduced)
+				require.Nil(t, reduced.data)
+				continue
+			}
+			n := replayOutputCount(line)
+			if n == 0 {
+				require.Nil(t, reduced)
+				continue
+			}
+			require.NotNil(t, reduced)
+			compact, err := decodeSQLRaw(rawCodecDeflate, reduced.data)
+			require.NoError(t, err)
+			require.Len(t, compact, reduced.size)
+			var got replayRecord
+			require.NoError(t, json.Unmarshal(compact, &got))
+			require.Equal(t, full.adapter(), got.adapter())
+			require.Equal(t, full.hookContext(full.adapter()), got.hookContext(got.adapter()))
+			visit := func(data []byte, version string) []replayOccurrence {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				session := replaySession{file: file, records: map[int]*periodGeneration{0: {outputCalls: n}}}
+				var calls []replayOccurrence
+				session.visitRecord(ctx, cancel, 0, data, version, func(c replayOccurrence) error {
+					calls = append(calls, c)
+					return nil
+				})
+				require.NoError(t, context.Cause(ctx))
+				return calls
+			}
+			require.Equal(t, visit(line, recordVersion(line)), visit(compact, recordVersionFromDigest(reduced.digest[:])))
+		}
+	}
+}
+
 func replaySourceRead(t *testing.T, s *Storage, scope replayScope) (replayCoverage, []replayOccurrence) {
 	t.Helper()
+	checkReplayReduction(t, s)
 	want, err := s.replayScope(t.Context(), scope)
 	require.NoError(t, err)
 	var calls []replayOccurrence
@@ -38,6 +88,7 @@ func replaySourceRead(t *testing.T, s *Storage, scope replayScope) (replayCovera
 
 func replaySourceCompare(t *testing.T, s *Storage, scope replayScope, rules ...guardeval.Rule) *replayComparison {
 	t.Helper()
+	checkReplayReduction(t, s)
 	data, err := guardeval.EncodeRules(rules)
 	require.NoError(t, err)
 	snap := guardSnapshot{data: data, rules: rules}
@@ -471,12 +522,13 @@ func TestReplaySourceLimits(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(data), 0600))
 		got, err := s.replayScope(t.Context(), scope)
 		require.NoError(t, err)
-		require.Equal(t, 50_001, got.Calls)
+		require.Equal(t, maxReplayCalls+1, got.Calls)
 		got, err = s.scanReplay(t.Context(), scope, func(replayOccurrence) error {
 			t.Fatal("visited oversized scope")
 			return nil
 		})
-		require.ErrorIs(t, err, errReplayLimit)
+		require.ErrorIs(t, err, errReplayCalls)
+		require.ErrorContains(t, err, fmt.Sprintf("%d calls selected, %d allowed", maxReplayCalls+1, maxReplayCalls))
 		require.Zero(t, got)
 	})
 	t.Run("cold bytes", func(t *testing.T) {
@@ -485,7 +537,7 @@ func TestReplaySourceLimits(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, nil, 0600))
 		require.NoError(t, os.Truncate(path, maxReplayReadBytes+1))
 		_, err := s.replayScope(t.Context(), scope)
-		require.ErrorIs(t, err, errReplayLimit)
+		require.ErrorIs(t, err, errReplayRead)
 		require.Empty(t, s.summaries.inflight)
 		require.Empty(t, s.summaries.entries)
 	})
@@ -500,7 +552,32 @@ func TestReplaySourceLimits(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, got.Calls)
 		_, err = s.scanReplay(t.Context(), scope, func(replayOccurrence) error { return nil })
-		require.ErrorIs(t, err, errReplayLimit, "the run still reads the selected records")
+		require.NoError(t, err)
+	})
+	t.Run("bytes across all selected sessions", func(t *testing.T) {
+		forEachStorage(t, func(t *testing.T, s *Storage) {
+			const size = maxReplayReadBytes/2 + 1
+			for _, id := range []string{"a", "b", "c"} {
+				writeGen(t, s, id, "g", agento11y.Generation{Output: packRequest("Bash", `{"command":"pwd"}`).Input.Output}, "2026-10-10T00:00:00Z")
+				if s.sqlOnly {
+					_, err := s.sql.db.Exec(`UPDATE replay_record SET record_bytes=?,record=x'00' WHERE conv_id=?`, size, id)
+					require.NoError(t, err)
+				} else {
+					file := conversationFileFor(t, s, id)
+					entry, err := s.summaries.get(file)
+					require.NoError(t, err)
+					require.NoError(t, os.Truncate(file.path, size))
+					// Simulate a warm summary without parsing hundreds of MiB.
+					entry.size, entry.modTime = size, conversationFileFor(t, s, id).modTime
+				}
+			}
+			_, err := s.scanReplay(t.Context(), scope, func(replayOccurrence) error {
+				t.Fatal("visited oversized selection")
+				return nil
+			})
+			require.ErrorIs(t, err, errReplayRead)
+			require.ErrorContains(t, err, fmt.Sprintf("%d bytes requested, %d allowed", 3*size, maxReplayReadBytes))
+		})
 	})
 	t.Run("cancel while waiting for a cold summary", func(t *testing.T) {
 		s := newStorage(t)

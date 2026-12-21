@@ -126,7 +126,9 @@ To turn guards off, use **Security** > **Guards**. This removes all known packs.
 
 ### Recover from a failed replay or save
 
-- If the scan reaches a limit, shorten the time range or select fewer projects or agents. Replay accepts up to 50,000 calls.
+- If you see **Preparing recorded calls**, you can edit guard packs while you wait. The viewer checks progress automatically and keeps your edits and time range.
+- If low disk space stops preparation, free up disk space and run `agento11y local restart`. The daemon resumes from the last checkpoint. Reload Guard Replay and repeat your edits.
+- If the scan reaches a limit, shorten the time range or select fewer projects or agents. Replay accepts up to 250,000 calls, reads up to 512 MiB, and keeps up to 32 MiB of results. Each scan has a one-minute deadline.
 - If no calls qualify or Replay can't evaluate any, widen the range or clear filters. You can also [test saved rules offline](#test-without-running-a-dangerous-command).
 - If you edit the draft, change the scope, or get a warning that recorded calls changed, run the comparison again.
 - If results expire, run the comparison again. The daemon keeps masked results in memory for up to 10 minutes of inactivity.

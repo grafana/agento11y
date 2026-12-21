@@ -3,9 +3,11 @@ package local
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"regexp"
@@ -19,14 +21,19 @@ import (
 )
 
 const (
-	maxReplayCalls     = 50_000
+	maxReplayCalls     = 250_000
 	maxReplayReadBytes = 512 << 20
 )
 
 var (
-	errReplayLimit  = errors.New("Guard Replay reached a scan limit. Choose a narrower scope.")
-	errReplayScope  = errors.New("Check the Guard Replay window, projects and agents.")
-	replayShellTool = regexp.MustCompile(`(?i)^` + shellToolPattern + `$`)
+	errReplayPreparing = errors.New("Guard Replay is preparing recorded calls. Try again when preparation finishes.")
+	errReplayDiskSpace = errors.New("Low disk space stopped Guard Replay. Free up disk space, run 'agento11y local restart', then reload Guard Replay.")
+	errReplayBackfill  = errors.New("Guard Replay couldn't prepare recorded calls. Check server.log, run 'agento11y local restart', then reload Guard Replay.")
+	errReplayCalls     = errors.New("Guard Replay call limit exceeded")
+	errReplayRead      = errors.New("Guard Replay read limit exceeded")
+	errReplayResult    = errors.New("Guard Replay results exceed 32 MiB. Choose a narrower scope.")
+	errReplayScope     = errors.New("Check the Guard Replay window, projects and agents.")
+	replayShellTool    = regexp.MustCompile(`(?i)^` + shellToolPattern + `$`)
 )
 
 type replayScope struct {
@@ -42,12 +49,14 @@ type replayFacet struct {
 }
 
 type replayCoverage struct {
-	Calls      int           `json:"calls"`
-	Sessions   int           `json:"sessions"`
-	Unreadable int           `json:"unreadable"`
-	Unplaced   int           `json:"unplaced"`
-	Projects   []replayFacet `json:"projects"`
-	Agents     []replayFacet `json:"agents"`
+	preparing      bool
+	preparationErr error
+	Calls          int           `json:"calls"`
+	Sessions       int           `json:"sessions"`
+	Unreadable     int           `json:"unreadable"`
+	Unplaced       int           `json:"unplaced"`
+	Projects       []replayFacet `json:"projects"`
+	Agents         []replayFacet `json:"agents"`
 }
 
 type replayOccurrence struct {
@@ -145,20 +154,29 @@ type replaySession struct {
 	tx             *sql.Tx
 }
 
+func checkReplayFile(file conversationFile) error {
+	// The directory listing can predate an append. Do not follow a link or
+	// block on a pipe named like a conversation file.
+	info, err := os.Lstat(file.path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < file.size {
+		return errReplayScope
+	}
+	return nil
+}
+
+func replayReadLimit(planned int64) error {
+	return fmt.Errorf("%w: %d bytes requested, %d allowed. Choose a narrower scope.", errReplayRead, planned, maxReplayReadBytes)
+}
+
 func reserveReplayRead(file conversationFile, remaining *int64) error {
-	if !file.sql {
-		// The directory listing can predate an append. Do not follow a link or
-		// block on a pipe named like a conversation file.
-		info, err := os.Lstat(file.path)
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() || info.Size() < file.size {
-			return errReplayLimit
-		}
+	if err := checkReplayFile(file); err != nil {
+		return err
 	}
 	if file.size > *remaining {
-		return errReplayLimit
+		return replayReadLimit(maxReplayReadBytes - *remaining + file.size)
 	}
 	*remaining -= file.size
 	return nil
@@ -184,6 +202,32 @@ func (s *Storage) walkReplay(ctx context.Context, scope replayScope, visit func(
 		return replayCoverage{}, err
 	}
 	defer v.close()
+	var coverage replayCoverage
+	if v.tx != nil {
+		if err := v.tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE k='replay_checkpoint')`).Scan(&coverage.preparing); err != nil {
+			return replayCoverage{}, err
+		}
+		if coverage.preparing {
+			s.modeMu.RLock()
+			failure := s.replayBackfillErr
+			s.modeMu.RUnlock()
+			switch {
+			case errors.Is(failure, errDiskSpace):
+				coverage.preparationErr = errReplayDiskSpace
+			case failure != nil:
+				coverage.preparationErr = errReplayBackfill
+			}
+		}
+	} else if s.migrating.Load() {
+		coverage.preparing = true
+		if visit == nil {
+			coverage.Projects, coverage.Agents = []replayFacet{}, []replayFacet{}
+			return coverage, nil
+		}
+	}
+	if coverage.preparing && visit != nil {
+		return replayCoverage{}, cmp.Or(coverage.preparationErr, errReplayPreparing)
+	}
 	files, err := v.queryConversationFiles()
 	if err != nil {
 		return replayCoverage{}, err
@@ -191,13 +235,12 @@ func (s *Storage) walkReplay(ctx context.Context, scope replayScope, visit func(
 	since := scope.Before.Add(-time.Duration(scope.Days) * 24 * time.Hour)
 	projects := newReplayFacetFilter("project", scope.Projects)
 	agents := newReplayFacetFilter("agent", scope.Agents)
-	var coverage replayCoverage
 	var sessions []replaySession
 	// A warm count does not read the file. Bound cold summaries and the
 	// separate pass over selected conversations independently. A cold SQLite
 	// summary reads the stored projection, not the records, so only JSONL
 	// summaries take from the cold budget.
-	cold, scan := int64(maxReplayReadBytes), int64(maxReplayReadBytes)
+	cold := int64(maxReplayReadBytes)
 	for _, file := range files {
 		var reserve func() error
 		if !file.sql {
@@ -229,10 +272,7 @@ func (s *Storage) walkReplay(ctx context.Context, scope replayScope, visit func(
 				continue
 			}
 			coverage.Calls += gen.outputCalls
-			if visit != nil {
-				if coverage.Calls > maxReplayCalls {
-					return replayCoverage{}, errReplayLimit
-				}
+			if visit != nil && coverage.Calls <= maxReplayCalls {
 				if session.records == nil {
 					session.records = map[int]*periodGeneration{}
 				}
@@ -250,10 +290,21 @@ func (s *Storage) walkReplay(ctx context.Context, scope replayScope, visit func(
 		return replayCoverage{}, errReplayScope
 	}
 	coverage.Projects, coverage.Agents = projects.facets(), agents.facets()
+	if visit != nil && coverage.Calls > maxReplayCalls {
+		return replayCoverage{}, fmt.Errorf("%w: %d calls selected, %d allowed. Choose a narrower scope.", errReplayCalls, coverage.Calls, maxReplayCalls)
+	}
+	var planned int64
 	for _, session := range sessions {
-		if err := reserveReplayRead(session.file, &scan); err != nil {
+		size, err := session.readBytes(ctx)
+		if err != nil {
 			return replayCoverage{}, err
 		}
+		planned += size
+	}
+	if planned > maxReplayReadBytes {
+		return replayCoverage{}, replayReadLimit(planned)
+	}
+	for _, session := range sessions {
 		if err := session.scan(ctx, visit); err != nil {
 			return replayCoverage{}, err
 		}
@@ -296,14 +347,69 @@ func replayOutputCount(line []byte) int {
 	return n
 }
 
+// Bump the format when replayRecord or its reduction changes. Existing stores
+// rebuild these records from the original generation lines.
+const replayRecordFormat = "1"
+
 type replayRecord struct {
 	GenerationID   string `json:"generation_id"`
 	ConversationID string `json:"conversation_id"`
 	Generation     struct {
 		summaryGenerationCore
 		AgentVersion json.RawMessage `json:"agent_version"`
-		Output       replayOutput    `json:"output"`
+		Output       replayOutput    `json:"output,omitempty"`
 	} `json:"generation"`
+}
+
+func reduceReplayRecord(line []byte) (*sqlReplayRecord, error) {
+	var rec replayRecord
+	if json.Unmarshal(line, &rec) != nil {
+		return &sqlReplayRecord{digest: sha256.Sum256(line)}, nil
+	}
+	output := rec.Generation.Output
+	rec.Generation.Output = nil
+	var data []byte
+	for call := range output.calls {
+		if data == nil {
+			header, err := json.Marshal(rec)
+			if err != nil {
+				return nil, err
+			}
+			// Reopen generation and append calls without re-encoding their JSON.
+			// Whitespace and escaping count against the hook input size limit.
+			data = append(header[:len(header)-2], `,"output":[{"parts":[`...)
+		} else {
+			data = append(data, ',')
+		}
+		data = append(data, `{"tool_call":`...)
+		data = append(data, call...)
+		data = append(data, '}')
+	}
+	if data == nil {
+		return nil, nil
+	}
+	data = append(data, `]}]}}`...)
+	return &sqlReplayRecord{digest: sha256.Sum256(line), size: len(data), data: deflateRaw(data)}, nil
+}
+
+func (s replaySession) readBytes(ctx context.Context) (int64, error) {
+	if s.tx == nil {
+		return s.file.size, checkReplayFile(s.file)
+	}
+	var total int64
+	for batch := range slices.Chunk(slices.Sorted(maps.Keys(s.records)), sqlInBatchSize) {
+		where, args := s.sqlSelection(batch)
+		var size int64
+		var count int
+		if err := s.tx.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(record_bytes),0) FROM replay_record `+where, args...).Scan(&count, &size); err != nil {
+			return 0, err
+		}
+		if count != len(batch) {
+			return 0, errReplayScope
+		}
+		total += size
+	}
+	return total, nil
 }
 
 // A re-export can replace a generation between passes. Both passes must
@@ -311,7 +417,9 @@ type replayRecord struct {
 func (s replaySession) scan(ctx context.Context, visit func(replayOccurrence) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	read := func(record int, line []byte) { s.visitRecord(ctx, cancel, record, line, visit) }
+	read := func(record int, line []byte, version string) {
+		s.visitRecord(ctx, cancel, record, line, version, visit)
+	}
 	var err error
 	if s.tx != nil {
 		ids := slices.Sorted(maps.Keys(s.records))
@@ -325,7 +433,7 @@ func (s replaySession) scan(ctx context.Context, visit func(replayOccurrence) er
 		_, err = scanJSONLBytes(ctx, s.file.path, s.file.size, func(line []byte) ([]byte, bool) {
 			record++
 			return line, s.records[record] != nil
-		}, func(line []byte) { read(record, line) })
+		}, func(line []byte) { read(record, line, recordVersion(line)) })
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
@@ -336,14 +444,18 @@ func (s replaySession) scan(ctx context.Context, visit func(replayOccurrence) er
 	return err
 }
 
-func (s replaySession) scanSQL(ctx context.Context, ids []int, visit func(int, []byte)) error {
+func (s replaySession) sqlSelection(ids []int) (string, []any) {
 	args := make([]any, len(ids)+1)
 	args[0] = s.file.id
 	for i, id := range ids {
 		args[i+1] = id
 	}
-	query := `SELECT rowid, raw_codec, raw FROM generation
-		WHERE conv_id = ? AND rowid IN (` + strings.Repeat("?,", len(ids)-1) + `?) ORDER BY rowid`
+	return `WHERE conv_id = ? AND rowid IN (` + strings.Repeat("?,", len(ids)-1) + `?)`, args
+}
+
+func (s replaySession) scanSQL(ctx context.Context, ids []int, visit func(int, []byte, string)) error {
+	where, args := s.sqlSelection(ids)
+	query := `SELECT rowid, digest, codec, record FROM replay_record ` + where + ` ORDER BY rowid`
 	rows, err := s.tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -352,15 +464,18 @@ func (s replaySession) scanSQL(ctx context.Context, ids []int, visit func(int, [
 	for rows.Next() {
 		var record int
 		var codec string
-		var raw []byte
-		if err := rows.Scan(&record, &codec, &raw); err != nil {
+		var digest, raw []byte
+		if err := rows.Scan(&record, &digest, &codec, &raw); err != nil {
 			return err
+		}
+		if raw == nil || len(digest) != sha256.Size {
+			return errReplayScope
 		}
 		line, err := decodeSQLRaw(codec, raw)
 		if err != nil {
 			return err
 		}
-		visit(record, line)
+		visit(record, line, recordVersionFromDigest(digest))
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -368,7 +483,7 @@ func (s replaySession) scanSQL(ctx context.Context, ids []int, visit func(int, [
 	return rows.Err()
 }
 
-func (s replaySession) visitRecord(ctx context.Context, cancel context.CancelCauseFunc, record int, line []byte, visit func(replayOccurrence) error) {
+func (s replaySession) visitRecord(ctx context.Context, cancel context.CancelCauseFunc, record int, line []byte, version string, visit func(replayOccurrence) error) {
 	var rec replayRecord
 	if json.Unmarshal(line, &rec) != nil {
 		cancel(errReplayScope)
@@ -379,7 +494,7 @@ func (s replaySession) visitRecord(ctx context.Context, cancel context.CancelCau
 	header := summaryRecord{GenerationID: rec.GenerationID}
 	header.Generation.ID = rec.Generation.ID
 	call := replayOccurrence{
-		Conversation: s.file.id, Generation: header.generationID(), Record: record, RecordVersion: recordVersion(line),
+		Conversation: s.file.id, Generation: header.generationID(), Record: record, RecordVersion: version,
 		At: gen.timestamp, Agent: gen.agent, Project: cmp.Or(gen.workspace, s.project), Title: s.title,
 	}
 	host := rec.adapter()
