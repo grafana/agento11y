@@ -758,7 +758,7 @@ const openCodeV2ExportSecret = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"
 
 func openCodeV2ExportFixture(t *testing.T) *sessiondbtest.Builder {
 	t.Helper()
-	db := sessiondbtest.New(t, sessiondbtest.WithoutV1(), sessiondbtest.WithSessionV2())
+	db := sessiondbtest.New(t, sessiondbtest.WithoutV1(), sessiondbtest.WithSessionV2(), sessiondbtest.WithSessionPart())
 	db.AddSessionV2("root", "title "+openCodeV2ExportSecret, "/synthetic/work", 1000, 9000)
 	db.AddV2Message("user", "root", "user", 1, 1000, 1000, fmt.Sprintf(`{
 		"text":"prompt %s", "files":[{"uri":"FILE-MUST-NOT-EXPORT"}],
@@ -772,18 +772,22 @@ func openCodeV2ExportFixture(t *testing.T) *sessiondbtest.Builder {
 		"metadata":{"private":"ASSISTANT-METADATA-MUST-NOT-EXPORT"},
 		"snapshot":{"private":"SNAPSHOT-MUST-NOT-EXPORT"},
 		"content":[
-			{"type":"text","text":"answer SECRET","state":{"signature":"SIGNATURE-MUST-NOT-EXPORT"}},
-			{"type":"reasoning","text":"thought SECRET","state":{"private":"REASONING-STATE-MUST-NOT-EXPORT"}},
-			{"type":"tool","id":"completed","name":"read","state":{"status":"completed",
-				"input":{"query":"argument SECRET"},
-				"content":[{"type":"text","text":"result SECRET"},{"type":"file","uri":"TOOL-FILE-MUST-NOT-EXPORT"}],
-				"metadata":{"private":"TOOL-METADATA-MUST-NOT-EXPORT"}}},
 			{"type":"tool","id":"failed","name":"fetch","state":{"status":"error","input":{},
 				"error":{"type":"network","message":"fallback SECRET","response":{"body":"TOOL-ERROR-BODY-MUST-NOT-EXPORT"}}}},
 			{"type":"tool","id":"streaming","name":"read","state":{"status":"streaming","input":"{\"query\":\"stream SECRET\""}},
 			{"type":"file","uri":"ASSISTANT-FILE-MUST-NOT-EXPORT"}
 		]
 	}`, "SECRET", openCodeV2ExportSecret))
+	for ordinal, part := range []string{
+		`{"type":"text","text":"answer SECRET","state":{"signature":"SIGNATURE-MUST-NOT-EXPORT"}}`,
+		`{"type":"reasoning","text":"thought SECRET","state":{"private":"REASONING-STATE-MUST-NOT-EXPORT"}}`,
+		`{"type":"tool","id":"completed","name":"read","state":{"status":"completed",
+			"input":{"query":"argument SECRET"},
+			"content":[{"type":"text","text":"result SECRET"},{"type":"file","uri":"TOOL-FILE-MUST-NOT-EXPORT"}],
+			"metadata":{"private":"TOOL-METADATA-MUST-NOT-EXPORT"}}}`,
+	} {
+		db.AddV2Part("first", "root", int64(ordinal), 3000, strings.ReplaceAll(part, "SECRET", openCodeV2ExportSecret))
+	}
 	db.AddV2Message("zero", "root", "assistant", 5, 4000, 6000, `{
 		"model":{"id":"test-model","providerID":"test-provider"},
 		"time":{"created":4000,"completed":6000}, "cost":0,

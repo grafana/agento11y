@@ -116,6 +116,20 @@ func WithSessionV2() Option {
 	return func(c *config) { c.statements = append(c.statements, sessionV2Schema, sessionMessageSchema) }
 }
 
+func WithSessionPart() Option {
+	return func(c *config) {
+		c.statements = append(c.statements, `create table session_part (
+			message_id text not null,
+			session_id text not null,
+			ordinal integer not null,
+			time_updated integer not null,
+			data text not null,
+			primary key (message_id, ordinal)
+		);
+		create index session_part_session_message_idx on session_part(session_id, message_id, ordinal);`)
+	}
+}
+
 func WithMigrationState() Option {
 	return func(c *config) {
 		c.statements = append(c.statements, `create table kv (key text primary key, value text)`)
@@ -219,6 +233,15 @@ func (b *Builder) AddV2Message(id, sessionID, kind string, seq, created, updated
 		(id, session_id, type, seq, time_created, time_updated, data) values (?, ?, ?, ?, ?, ?, ?)`,
 		id, sessionID, kind, seq, created, updated, data); err != nil {
 		b.t.Fatalf("sessiondbtest: insert session_message: %v", err)
+	}
+}
+
+func (b *Builder) AddV2Part(messageID, sessionID string, ordinal, updated int64, data string) {
+	b.t.Helper()
+	if _, err := b.DB.Exec(`insert into session_part
+		(message_id, session_id, ordinal, time_updated, data) values (?, ?, ?, ?, ?)`,
+		messageID, sessionID, ordinal, updated, data); err != nil {
+		b.t.Fatalf("sessiondbtest: insert session_part: %v", err)
 	}
 }
 
