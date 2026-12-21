@@ -1118,13 +1118,15 @@ def test_agento11y_pydantic_ai_agent_run_survives_a_response_that_cannot_be_reco
         FunctionModel(_done), capabilities=[Agento11yPydanticAICapability(_FailsToRecordResponses(client=client))]
     )
 
+    logger_name = "agento11y_pydantic_ai.capability"
     try:
-        with caplog.at_level("WARNING", logger="agento11y_pydantic_ai.capability"):
+        with caplog.at_level("WARNING", logger=logger_name):
             assert agent.run_sync("Go.").output == "Done."
     finally:
         client.shutdown()
 
-    assert [record.getMessage() for record in caplog.records] == ["agento11y: model response not recorded"]
+    messages = [record.getMessage() for record in caplog.records if record.name == logger_name]
+    assert messages == ["agento11y: model response not recorded"]
 
 
 _REASONING_USAGE: list[dict[str, Any]] = (

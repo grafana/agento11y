@@ -65,7 +65,7 @@ The OTel SDK exporters read `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTL
 
 ### Python
 
-Requires `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`.
+Install `opentelemetry-sdk` and `opentelemetry-exporter-otlp-proto-http`. Register the tracer and meter providers before creating `agento11y.Client`. The meter supplies token usage and latency metrics. Agent Observability calculates cost from each generation's reported token usage and the model price, even without client metrics.
 
 ```python
 from opentelemetry import trace, metrics
@@ -89,6 +89,8 @@ meter_provider = MeterProvider(
 )
 metrics.set_meter_provider(meter_provider)
 ```
+
+Application log export is optional. Starting with OpenTelemetry Python 1.46, import `LoggingHandler` from `opentelemetry.instrumentation.logging.handler` in the `opentelemetry-instrumentation-logging` package. The [grading service](../../examples/ai-education-assistant/grading-service/app/main.py) configures the logging bridge separately so traces and metrics still work if the bridge is unavailable.
 
 ### JS/TS
 

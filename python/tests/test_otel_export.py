@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -312,19 +316,11 @@ def test_sanitizer_fallback_closes_once_without_content(telemetry, failure):
 @pytest.mark.parametrize("error_source", ["recorder", "generation"])
 @pytest.mark.parametrize("mode", list(ContentCaptureMode))
 @pytest.mark.parametrize("sanitizer_action", ["redact", "clear", "replace", "raises"])
-def test_sanitized_content_only_and_no_operation_logs(telemetry, monkeypatch, error_source, mode, sanitizer_action):
-    from opentelemetry.sdk._logs import LoggerProvider
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
-
+def test_sanitized_content_only(telemetry, monkeypatch, error_source, mode, sanitizer_action):
     provider, exporter = telemetry
-    logs = InMemoryLogRecordExporter()
-    logger_provider = LoggerProvider()
-    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(logs))
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT")
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT", "true")
     monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_COMPLETION_HOOK", "test-hook")
-    # Avoid the one-shot global setter so pytest can restore the provider.
-    monkeypatch.setattr("opentelemetry._logs._internal._LOGGER_PROVIDER", logger_provider)
     monkeypatch.setattr(
         "opentelemetry.util.genai.completion_hook.entry_points", Mock(side_effect=AssertionError("hook discovery"))
     )
@@ -356,7 +352,6 @@ def test_sanitized_content_only_and_no_operation_logs(telemetry, monkeypatch, er
     metadata = json.loads(span.attributes["agento11y.generation.metadata"])
     assert "call_error" not in metadata
     assert "agento11y.conversation.title" not in metadata
-    assert logs.get_finished_logs() == ()
     assert rec.err() is None
     assert span.attributes["error.type"] == "provider_call_error"
     assert span.status.status_code == StatusCode.ERROR
@@ -368,9 +363,68 @@ def test_sanitized_content_only_and_no_operation_logs(telemetry, monkeypatch, er
                 for point in metric.data.data_points:
                     assert point.attributes["error.category"] == "rate_limit"
                     assert point.attributes["error.type"] == "provider_call_error"
-    logger_provider.shutdown()
     client.shutdown()
     meter_provider.shutdown()
+
+
+def test_no_operation_logs():
+    runtime_keys = ("PATH", "SystemRoot", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+    # OpenTelemetry only allows one global logger provider per process.
+    result = subprocess.run(
+        [sys.executable, __file__],
+        env={
+            **{key: os.environ[key] for key in runtime_keys if key in os.environ},
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES": "true",
+            "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT": "SPAN_AND_EVENT",
+            "OTEL_INSTRUMENTATION_GENAI_EMIT_EVENT": "true",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _check_application_logs():
+    try:
+        from opentelemetry.logs import get_logger, set_logger_provider
+        from opentelemetry.sdk.logs import LoggerProvider
+        from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+    except ModuleNotFoundError as exc:
+        if exc.name != "opentelemetry.logs":
+            raise
+        from opentelemetry._logs import get_logger, set_logger_provider
+        from opentelemetry.sdk._logs import LoggerProvider
+        from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter, SimpleLogRecordProcessor
+
+    logs = InMemoryLogRecordExporter()
+    logger_provider = LoggerProvider()
+    logger_provider.add_log_record_processor(SimpleLogRecordProcessor(logs))
+    set_logger_provider(logger_provider)
+    get_logger("application").emit(body="control")
+    assert [record.log_record.body for record in logs.get_finished_logs()] == ["control"]
+
+    spans = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    client = new_client(
+        provider, content_capture=ContentCaptureMode.FULL, generation_sanitizer=create_secret_redaction_sanitizer()
+    )
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    for failed in (False, True):
+        rec = client.start_generation(seed(conversation_title=secret))
+        rec.set_result(output=[assistant_text_message(secret)])
+        if failed:
+            rec.set_call_error(ValueError(f"HTTP 429 {secret}"))
+        rec.end()
+        assert rec.err() is None
+    client.shutdown()
+    provider.shutdown()
+    logger_provider.shutdown()
+    assert len(spans.get_finished_spans()) == 2
+    assert all(secret not in span.to_json() for span in spans.get_finished_spans())
+    assert [record.log_record.body for record in logs.get_finished_logs()] == ["control"]
 
 
 @pytest.mark.parametrize("outcome", ["none", "missing", "false", "true", "raises"])
@@ -457,3 +511,7 @@ def test_discarded_generation_ends_its_span_unrecorded(telemetry):
     ]
     assert points == []
     meter_provider.shutdown()
+
+
+if __name__ == "__main__":
+    _check_application_logs()

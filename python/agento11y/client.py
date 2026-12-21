@@ -436,14 +436,14 @@ class Client:
                 self._log_warn(
                     "OTel metrics are not configured: register a global MeterProvider or pass one to "
                     "ClientConfig(meter_provider=...). ClientConfig(meter=...) does not configure generation "
-                    "metrics with protocol='otel'. Generation export can still work, but token usage, cost, "
-                    "and latency metrics will be missing."
+                    "metrics with protocol='otel'. Generation export can still work, but the client will not "
+                    "report token usage and latency metrics."
                 )
             else:
                 self._log_warn(
-                    "OTel metrics are not configured: register a MeterProvider and pass its meter to "
-                    "ClientConfig(meter=...). Generation export can still work, but token usage, cost, "
-                    "and latency metrics will be missing."
+                    "OTel metrics are not configured: register a global MeterProvider or pass a meter to "
+                    "ClientConfig(meter=...). Generation export can still work, but the client will not report "
+                    "token usage and latency metrics."
                 )
         self._meter = (
             self._config.meter
@@ -3379,7 +3379,7 @@ def _global_meter_provider_is_proxy() -> bool:
 
     # Avoid importing OpenTelemetry's private implementation type. The public
     # API intentionally exposes the provider but not the proxy class.
-    return metrics.get_meter_provider().__class__.__name__ == "ProxyMeterProvider"
+    return type(metrics.get_meter_provider()).__name__ in ("_ProxyMeterProvider", "ProxyMeterProvider")
 
 
 def _rating_error_text(body: str, status: int) -> str:

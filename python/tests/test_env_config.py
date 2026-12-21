@@ -16,7 +16,7 @@ from opentelemetry.trace import NoOpTracerProvider
 _DEFAULT_EXPORT_TIMEOUT = timedelta(seconds=30)
 
 
-@pytest.mark.parametrize("protocol", ["none", "otel"])
+@pytest.mark.parametrize("protocol", ["http", "otel"])
 @pytest.mark.parametrize("direct_meter", [False, True])
 @pytest.mark.parametrize("provider_source", ["none", "explicit", "global"])
 def test_client_warns_when_metrics_provider_is_not_registered(
@@ -25,14 +25,9 @@ def test_client_warns_when_metrics_provider_is_not_registered(
     if protocol == "otel":
         pytest.importorskip("opentelemetry.util.genai", reason="requires agento11y[otel]")
 
-    class ProxyMeterProvider(NoOpMeterProvider):
-        pass
-
     provider = NoOpMeterProvider()
-    monkeypatch.setattr(
-        "agento11y.client.metrics.get_meter_provider",
-        lambda: provider if provider_source == "global" else ProxyMeterProvider(),
-    )
+    if provider_source == "global":
+        monkeypatch.setattr("agento11y.client.metrics.get_meter_provider", lambda: provider)
     with caplog.at_level(logging.WARNING, logger="agento11y"):
         client = Client(
             ClientConfig(
@@ -51,6 +46,8 @@ def test_client_warns_when_metrics_provider_is_not_registered(
     if should_warn:
         hint = "ClientConfig(meter_provider=...)" if protocol == "otel" else "ClientConfig(meter=...)"
         assert hint in warnings[0]
+        assert "token usage and latency metrics" in warnings[0]
+        assert "cost" not in warnings[0].lower()
 
 
 def _check_no_env(cfg: ClientConfig) -> None:

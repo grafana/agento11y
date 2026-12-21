@@ -47,7 +47,12 @@ _THINKING_BUDGET = "agento11y.gen_ai.request.thinking.budget_tokens"
 
 def build_otel_handler(config: ClientConfig) -> TelemetryHandler:
     require_experimental(FEATURE_OTEL_GENERATION_EXPORT)
-    from opentelemetry._logs import NoOpLoggerProvider
+    try:
+        from opentelemetry.logs import NoOpLoggerProvider
+    except ModuleNotFoundError as exc:
+        if exc.name != "opentelemetry.logs":
+            raise
+        from opentelemetry._logs import NoOpLoggerProvider
 
     try:
         from opentelemetry.util.genai.handler import TelemetryHandler

@@ -1557,6 +1557,14 @@ def test_client_without_preflight_records_no_verdict(hook_server, hooks):
     assert "standard_logging_guardrail_information" not in data["metadata"]
 
 
+def _guardrail_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "agento11y_litellm.guard" and record.levelno == logging.WARNING
+    ]
+
+
 @pytest.mark.parametrize(
     ("kwargs", "hooks", "want"),
     [
@@ -1593,11 +1601,11 @@ def test_guardrail_warns_at_construction_about_an_unconfigured_phase(hook_server
     with caplog.at_level(logging.WARNING):
         Agento11yLiteLLMGuardrail(client=client, default_on=True, guardrail_name="agento11y-guard", **kwargs)
 
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    warnings = _guardrail_warnings(caplog)
     assert len(warnings) == 1
-    assert "agento11y-guard" in warnings[0].getMessage()
+    assert "agento11y-guard" in warnings[0]
     for fragment in want:
-        assert fragment in warnings[0].getMessage()
+        assert fragment in warnings[0]
 
 
 def test_a_guardrail_whose_every_phase_is_configured_warns_about_nothing(hook_server, caplog):
@@ -1606,7 +1614,7 @@ def test_a_guardrail_whose_every_phase_is_configured_warns_about_nothing(hook_se
     with caplog.at_level(logging.WARNING):
         Agento11yLiteLLMGuardrail(client=client, default_on=True, event_hook=["pre_call", "post_call"])
 
-    assert [record for record in caplog.records if record.levelno == logging.WARNING] == []
+    assert _guardrail_warnings(caplog) == []
 
 
 def test_guardrail_not_enabled_for_request_is_skipped(hook_server):
