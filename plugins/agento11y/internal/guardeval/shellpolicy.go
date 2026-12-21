@@ -75,9 +75,9 @@ type shellPolicyParsedOptions struct {
 	flags    map[string]bool
 	operands []shellWord
 	// modes holds chmod modes written as options, such as -w.
-	modes    []shellWord
-	boundary bool
-	unknown  bool
+	modes                    []shellWord
+	hasOperandsAfterBoundary bool
+	unknown                  bool
 }
 
 func (o shellPolicyParsedOptions) has(name string) bool { return o.flags[name] }
@@ -116,7 +116,7 @@ func shellPolicyOptions(args []shellWord, spec shellPolicyOptionSpec) shellPolic
 	}
 	for i := 0; i < len(args); i++ {
 		word := args[i]
-		if out.boundary || (spec.stopAtOperand && len(out.operands) > 0) {
+		if spec.stopAtOperand && len(out.operands) > 0 {
 			out.operands = append(out.operands, word)
 			continue
 		}
@@ -128,8 +128,9 @@ func shellPolicyOptions(args []shellWord, spec shellPolicyOptionSpec) shellPolic
 		}
 		value := word.value
 		if value == "--" {
-			out.boundary = true
-			continue
+			out.hasOperandsAfterBoundary = i+1 < len(args)
+			out.operands = append(out.operands, args[i+1:]...)
+			break
 		}
 		// getopt reads a lone - as an operand and a leading -- as a long option.
 		if spec.negativeMode && len(value) > 1 && value[0] == '-' && value[1] != '-' && strings.Trim(value[1:], "rwxXstugo,+-=") == "" {
@@ -247,7 +248,7 @@ func shellPolicyGit(args []shellWord) (bool, bool) {
 	case "clean":
 		denied = (opts.has("f") || opts.has("force")) && !opts.has("dry-run")
 	case "checkout":
-		denied = opts.boundary || opts.has("f") || opts.has("force")
+		denied = opts.hasOperandsAfterBoundary || opts.has("f") || opts.has("force")
 		for _, operand := range opts.operands {
 			if operand.static {
 				switch operand.value {
