@@ -1,0 +1,21 @@
+# This example has its own lockfile, outside the root workspace.
+packages: []
+overrides:
+  '@hono/node-server': 2.1.6
+  minimatch: 11.0.10
+  glob: 14.0.6
+  cross-spawn: 7.1.1
+  ws: 8.23.0
+
+minimumReleaseAge: 4320
+trustPolicy: no-downgrade
+blockExoticSubdeps: true
+strictDepBuilds: true
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@hono/node-server@2.1.6'
+  - minimatch@11.0.10
+  - glob@14.0.6
+  - cross-spawn@7.1.1
+  - ws@8.23.0
