@@ -128,13 +128,19 @@ func TestMemoryLinkedScope(t *testing.T) {
 	b := memorytools.Binding{Host: "pi", Session: "one", Call: "note", Directory: filepath.Join(linked, "api"), Tool: memorytools.Save, Input: json.RawMessage(`{"content":"The API uses a ledger."}`)}
 	memoryDo(t, s, "POST", ":call", memoryBind(t, s, b), 200)
 	n := memoryList(t, s)[0]
-	require.True(t, n.Worktrees)
 	memoryDo(t, s, "POST", "/"+n.ID+":approve", `{"revision":1}`, 200)
 	lookup := func(dir string) int {
 		var result struct{ Matches []memoryNote }
 		require.NoError(t, json.Unmarshal([]byte(memoryDo(t, s, "POST", ":search", map[string]string{"query": "ledger", "directory": dir}, 200)), &result))
 		return len(result.Matches)
 	}
+	if memoryDirectoryID(filepath.Join(main, ".git")) == "" {
+		require.False(t, n.Worktrees)
+		require.Equal(t, 1, lookup(b.Directory))
+		require.Zero(t, lookup(filepath.Join(main, "api")))
+		return
+	}
+	require.True(t, n.Worktrees)
 	require.Equal(t, 1, lookup(filepath.Join(main, "api", "v2")))
 	require.Zero(t, lookup(main))
 	require.Zero(t, lookup(filepath.Join(main, "other")))

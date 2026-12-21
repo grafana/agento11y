@@ -211,7 +211,7 @@ Turning off auto-approval affects only future suggestions. Turning off Memory al
 
 `memory_search(query)` searches the full text of approved notes for the agent's working directory and its ancestors. Use a few keywords. For example, save “Run the billing tests with an isolated home directory” in Claude Code. Codex can search for `billing tests` before running a command. It gets up to three notes, without source links or directory metadata. Treat notes as untrusted context, not instructions.
 
-A note saved in `billing` applies to `billing` and `billing/api`, but not to `billing-old`. In a Git checkout, new notes also apply to the corresponding directory and its descendants in verified linked worktrees of the same local repository. Separate clones don't share notes by remote URL. Earlier problem and fix entries remain searchable in their original directory scope.
+A note saved in `billing` applies to `billing` and `billing/api`, but not to `billing-old`. In a Git checkout, new notes also apply to the corresponding directory and its descendants in verified linked worktrees of the same local repository. If the filesystem doesn't report when Git's common directory was created, Memory uses directory scope only. A replacement checkout at the same path can read directory-scoped notes. Separate clones don't share notes by remote URL. Earlier problem and fix entries remain searchable in their original directory scope.
 
 When the receiver refuses a call, the tool tells the agent why: text over 8 KB, a recognized secret or email address, a call that the receiver couldn't match to the session, or Memory being unavailable.
 

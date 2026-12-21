@@ -1,17 +1,6 @@
-//go:build !linux && !darwin && !windows
+//go:build !linux && !darwin && !windows && !freebsd && !netbsd
 
 package local
 
-import (
-	"fmt"
-
-	"golang.org/x/sys/unix"
-)
-
-func memoryDirectoryID(path string) string {
-	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return ""
-	}
-	return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
-}
+// Without a birth time, a reused inode could identify a different repository.
+func memoryDirectoryID(string) string { return "" }
