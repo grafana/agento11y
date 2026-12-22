@@ -548,7 +548,15 @@ function responses(body: Json, p: Projector) {
           "name",
           "namespace",
           "arguments",
+          "status",
         ]);
+        if (
+          item.status !== undefined &&
+          item.status !== "completed" &&
+          item.status !== "in_progress" &&
+          item.status !== "incomplete"
+        )
+          refuse("shape");
         p.add("assistant", [
           toolCall(item.call_id, item.name, args(item.arguments)),
         ]);
