@@ -2404,6 +2404,272 @@ def test_postflight_slow_server_honors_request_timeout_and_names_the_phase(hook_
     assert entry["duration"] >= 0.1
 
 
+# Obvious stand-in for a credential a preflight rule would rewrite inside a
+# tool-call argument. Not a real secret.
+_TOOL_ARGUMENT_SECRET = "PLACEHOLDER_TOOL_SECRET"
+_REDACTED_TOOL_COMMAND = "echo redacted-tool-argument"
+_UNCHANGED_TOOL_COMMAND = "pwd"
+
+
+def _openai_tool_call(call_id: str, name: str, command: str) -> dict[str, Any]:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": json.dumps({"command": command}, separators=(",", ":")),
+        },
+    }
+
+
+def _anthropic_tool_use(call_id: str, name: str, command: str) -> dict[str, Any]:
+    return {"type": "tool_use", "id": call_id, "name": name, "input": {"command": command}}
+
+
+def _transformed_tool_call(call_id: str, name: str, command: str) -> dict[str, Any]:
+    return {
+        "kind": "tool_call",
+        "tool_call": {"id": call_id, "name": name, "input_json": {"command": command}},
+    }
+
+
+def _text_part(text: str) -> dict[str, str]:
+    return {"kind": "text", "text": text}
+
+
+def _evaluated_tool_arguments(payload: dict[str, Any]) -> list[Any]:
+    arguments = []
+    for message in payload.get("input", {}).get("messages", []):
+        for part in message.get("parts") or []:
+            if part.get("kind") == "tool_call":
+                arguments.append((part.get("tool_call") or {}).get("input_json"))
+    return arguments
+
+
+def _forwarded_tool_arguments(body: dict[str, Any]) -> dict[str, Any]:
+    """Tool-call arguments in the request body, keyed by the call's id."""
+    found: dict[str, Any] = {}
+    for message in body.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function") if isinstance(call.get("function"), dict) else {}
+            found[str(call.get("id") or "")] = _parsed_tool_arguments(function.get("arguments"))
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if str(block.get("type") or "").lower() != "tool_use":
+                continue
+            found[str(block.get("id") or "")] = _parsed_tool_arguments(block.get("input"))
+    return found
+
+
+def _parsed_tool_arguments(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    return value
+
+
+def _proxy_request_after_pre_call(response: Any, data: dict[str, Any]) -> dict[str, Any]:
+    """Apply the request body LiteLLM's proxy keeps after a pre-call guardrail.
+
+    ``ProxyLogging.process_pre_call_hook_response`` (litellm 1.112.1 and 1.114.1)
+    returns a dict unchanged and, for ``None``, returns the caller's body. A
+    string response is a rejection and does not forward the request. This is
+    that decision for the dict and ``None`` results this guard returns; the
+    proxy module itself imports FastAPI, which this package's tests do not
+    install.
+    """
+    if isinstance(response, dict):
+        return response
+    if response is None:
+        return data
+    raise AssertionError(f"pre-call hook returned {type(response).__name__}, which the proxy does not forward")
+
+
+async def _body_the_proxy_forwards(
+    guard: Agento11yLiteLLMGuardrail,
+    data: dict[str, Any],
+    call_type: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """Return ``("blocked", None)`` or ``("forwarded", body)``.
+
+    An exception from the guard propagates out of ``ProxyLogging.pre_call_hook``
+    before the response is turned into a request, so the proxy forwards nothing.
+    """
+    try:
+        result = await guard.async_pre_call_hook(
+            user_api_key_dict=_UserAPIKey(),
+            cache=None,
+            data=data,
+            call_type=call_type,
+        )
+    except Exception:  # noqa: BLE001 - any raise stops the proxy before it forwards the request
+        return "blocked", None
+    return "forwarded", _proxy_request_after_pre_call(result, data)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            {
+                "call_type": "acompletion",
+                "messages": [
+                    {"role": "user", "content": "run the command"},
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            _openai_tool_call("call_secret", "shell_exec", f"echo {_TOOL_ARGUMENT_SECRET}"),
+                        ],
+                    },
+                ],
+                "transformed_messages": [
+                    {"role": "user", "parts": [_text_part("run the command")]},
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            _transformed_tool_call("call_secret", "shell_exec", _REDACTED_TOOL_COMMAND),
+                        ],
+                    },
+                ],
+                "want_arguments": {
+                    "call_secret": {"command": _REDACTED_TOOL_COMMAND},
+                },
+            },
+            id="openai_tool_call_only",
+        ),
+        pytest.param(
+            {
+                "call_type": "acompletion",
+                "messages": [
+                    {"role": "user", "content": "run the command"},
+                    {
+                        "role": "assistant",
+                        "content": "running it",
+                        "tool_calls": [
+                            _openai_tool_call("call_plain", "shell_exec", _UNCHANGED_TOOL_COMMAND),
+                            _openai_tool_call("call_secret", "shell_exec", f"echo {_TOOL_ARGUMENT_SECRET}"),
+                        ],
+                    },
+                ],
+                "transformed_messages": [
+                    {"role": "user", "parts": [_text_part("run the command")]},
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            _text_part("running the redacted command"),
+                            _transformed_tool_call("call_plain", "shell_exec", _UNCHANGED_TOOL_COMMAND),
+                            _transformed_tool_call("call_secret", "shell_exec", _REDACTED_TOOL_COMMAND),
+                        ],
+                    },
+                ],
+                "want_arguments": {
+                    "call_plain": {"command": _UNCHANGED_TOOL_COMMAND},
+                    "call_secret": {"command": _REDACTED_TOOL_COMMAND},
+                },
+            },
+            id="openai_tool_calls_beside_rewritten_text",
+        ),
+        pytest.param(
+            {
+                "call_type": "aanthropic_messages",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "run the command"}]},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            _anthropic_tool_use("call_secret", "shell_exec", f"echo {_TOOL_ARGUMENT_SECRET}"),
+                        ],
+                    },
+                ],
+                "transformed_messages": [
+                    {"role": "user", "parts": [_text_part("run the command")]},
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            _transformed_tool_call("call_secret", "shell_exec", _REDACTED_TOOL_COMMAND),
+                        ],
+                    },
+                ],
+                "want_arguments": {
+                    "call_secret": {"command": _REDACTED_TOOL_COMMAND},
+                },
+            },
+            id="anthropic_tool_use_only",
+        ),
+        pytest.param(
+            {
+                "call_type": "aanthropic_messages",
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "run the command"}]},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "running it"},
+                            _anthropic_tool_use("call_plain", "shell_exec", _UNCHANGED_TOOL_COMMAND),
+                            _anthropic_tool_use("call_secret", "shell_exec", f"echo {_TOOL_ARGUMENT_SECRET}"),
+                        ],
+                    },
+                ],
+                "transformed_messages": [
+                    {"role": "user", "parts": [_text_part("run the command")]},
+                    {
+                        "role": "assistant",
+                        "parts": [
+                            _text_part("running the redacted command"),
+                            _transformed_tool_call("call_plain", "shell_exec", _UNCHANGED_TOOL_COMMAND),
+                            _transformed_tool_call("call_secret", "shell_exec", _REDACTED_TOOL_COMMAND),
+                        ],
+                    },
+                ],
+                "want_arguments": {
+                    "call_plain": {"command": _UNCHANGED_TOOL_COMMAND},
+                    "call_secret": {"command": _REDACTED_TOOL_COMMAND},
+                },
+            },
+            id="anthropic_tool_use_beside_rewritten_text",
+        ),
+    ],
+)
+def test_rewritten_tool_call_arguments_are_what_the_proxy_forwards(hook_server, case):
+    """Tool-call arguments a preflight rule rewrote must be the ones the provider receives.
+
+    The guard sends those arguments to hook evaluation. On allow, the returned
+    request is the body LiteLLM forwards upstream. A tool-call-only turn whose
+    arguments changed, and a tool-use block sitting next to rewritten text, are
+    still part of that body: the original argument value must not go out, and
+    the rewritten value has to be on the same call.
+    """
+    hook_server.response = {"action": "allow", "transformed_input": {"messages": case["transformed_messages"]}}
+    client = _new_client(hook_server.url)
+    guard = Agento11yLiteLLMGuardrail(client=client, default_on=True)
+    data = _request_data(messages=case["messages"])
+
+    outcome, forwarded = asyncio.run(_body_the_proxy_forwards(guard, data, case["call_type"]))
+
+    assert hook_server.payloads, "guard never evaluated the tool-call arguments"
+    evaluated = _evaluated_tool_arguments(hook_server.payloads[0])
+    assert any(_TOOL_ARGUMENT_SECRET in json.dumps(arguments) for arguments in evaluated)
+    # Raising from the guard stops the proxy before it forwards. A returned body
+    # is what the provider is sent, including when the guard returned None and
+    # LiteLLM kept the caller's original request.
+    if outcome == "blocked":
+        return
+
+    assert forwarded is not None
+    assert _TOOL_ARGUMENT_SECRET not in json.dumps(forwarded)
+    assert _forwarded_tool_arguments(forwarded) == case["want_arguments"]
+
+
 def test_public_factory_builds_a_configured_guardrail():
     client = _new_client("http://127.0.0.1:1")
     guard = create_agento11y_litellm_guardrail(
