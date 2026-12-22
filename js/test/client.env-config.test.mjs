@@ -14,6 +14,7 @@ const configFromEnvCases = [
       assert.equal(cfg.generationExport.maxRetries, 5);
       assert.equal(cfg.generationExport.maxBackoffMs, 5_000);
       assert.equal(cfg.generationExport.queueSize, 2_000);
+      assert.equal(cfg.generationExport.payloadMaxBytes, 16 << 20);
       assert.equal(cfg.contentCapture, 'default');
       assert.equal(cfg.agentName, undefined);
       assert.equal(cfg.userId, undefined);

@@ -59,6 +59,7 @@ def _check_no_env(cfg: ClientConfig) -> None:
     assert cfg.generation_export.max_retries == 5
     assert cfg.generation_export.max_backoff == timedelta(seconds=5)
     assert cfg.generation_export.queue_size == 2000
+    assert cfg.generation_export.payload_max_bytes == 16 << 20
     assert cfg.agent_name == ""
     assert cfg.debug is False
     assert cfg.use_experimental_otel is False

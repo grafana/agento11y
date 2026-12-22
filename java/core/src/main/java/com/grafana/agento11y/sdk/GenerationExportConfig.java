@@ -46,7 +46,7 @@ public final class GenerationExportConfig {
     private Duration initialBackoff = Duration.ofMillis(100);
     private Duration maxBackoff = DEFAULT_MAX_BACKOFF;
     private boolean maxBackoffExplicit;
-    private int payloadMaxBytes = 4 << 20;
+    private int payloadMaxBytes = 16 << 20;
     private Duration exportTimeout = DEFAULT_EXPORT_TIMEOUT;
     /**
      * Tracks whether {@link #setExportTimeout(Duration)} was called with a

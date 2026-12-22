@@ -129,7 +129,7 @@ class GenerationExportConfig:
     max_retries: int = _DEFAULT_MAX_RETRIES
     initial_backoff: timedelta = timedelta(milliseconds=100)
     max_backoff: timedelta = _DEFAULT_MAX_BACKOFF
-    payload_max_bytes: int = 4 << 20
+    payload_max_bytes: int = 16 << 20
 
 
 @dataclass(slots=True)
