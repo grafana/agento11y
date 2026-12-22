@@ -56,6 +56,7 @@ public sealed class EnvConfigTests
         Assert.Equal("localhost:4317", cfg.GenerationExport.Endpoint);
         Assert.Equal(TimeSpan.FromSeconds(30), cfg.GenerationExport.ExportTimeout);
         Assert.False(cfg.GenerationExport.HasExplicitExportTimeout);
+        Assert.Equal(16 << 20, cfg.GenerationExport.PayloadMaxBytes);
         Assert.Empty(warnings);
     }
 

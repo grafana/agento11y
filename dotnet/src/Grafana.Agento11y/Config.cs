@@ -91,7 +91,7 @@ public sealed class GenerationExportConfig
         set => _maxBackoff = value;
     }
     internal bool HasExplicitMaxBackoff => _maxBackoff.HasValue;
-    public int PayloadMaxBytes { get; set; } = 4 << 20;
+    public int PayloadMaxBytes { get; set; } = 16 << 20;
 
     /// <summary>
     /// Timeout applied to a single export attempt when neither the caller nor

@@ -66,7 +66,7 @@ export const defaultGenerationExportConfig: GenerationExportConfig = {
   maxRetries: 5,
   initialBackoffMs: 100,
   maxBackoffMs: 5_000,
-  payloadMaxBytes: 4 << 20,
+  payloadMaxBytes: 16 << 20,
 };
 
 export const defaultAPIConfig: ApiConfig = {

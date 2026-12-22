@@ -43,6 +43,7 @@ class Agento11yEnvConfigTest {
         assertThat(cfg.getGenerationExport().getInsecure()).isNull();
         assertThat(cfg.getGenerationExport().getEndpoint())
                 .isEqualTo("http://localhost:8080");
+        assertThat(cfg.getGenerationExport().getPayloadMaxBytes()).isEqualTo(16 << 20);
         assertThat(result.warnings()).isEmpty();
     }
 
