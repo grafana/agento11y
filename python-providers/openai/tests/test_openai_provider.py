@@ -6,7 +6,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
-from agento11y import Client, ClientConfig, GenerationExportConfig
+from agento11y import Client, ClientConfig, GenerationExportConfig, GenerationMode
 from agento11y.models import ExportGenerationResult, ExportGenerationsResponse
 from agento11y_openai import (
     ChatCompletionsStreamSummary,
@@ -952,3 +952,34 @@ def test_mappers_accept_openai_sdk_models() -> None:
     assert mapped_responses.usage.cache_read_input_tokens == 2
     assert mapped_responses.usage.cache_write_input_tokens == 4
     assert mapped_responses.usage.reasoning_tokens == 3
+
+
+@pytest.mark.parametrize(
+    ("api", "request_payload", "summary"),
+    [
+        (chat.completions, {"model": "gpt-test", "messages": []}, ChatCompletionsStreamSummary(output_text="done")),
+        (responses, {"model": "gpt-test", "input": "hello"}, ResponsesStreamSummary(output_text="done")),
+    ],
+)
+def test_manual_stream_start_preserves_generation_link(api, request_payload, summary) -> None:
+    exporter = _CapturingExporter()
+    span_exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(span_exporter))
+    client = _new_client(exporter, tracer=provider.get_tracer(__name__))
+    options = OpenAIOptions(conversation_id="conv-1")
+    try:
+        seed = api.start_payload(request_payload, options, GenerationMode.STREAM)
+        seed.parent_generation_ids = ["upstream-generation"]
+        with client.start_streaming_generation(seed) as recorder:
+            recorder.set_result(api.from_stream(request_payload, summary, options))
+        client.flush()
+        generation = exporter.requests[0].generations[0]
+        assert generation.mode == GenerationMode.STREAM
+        assert generation.model.name == "gpt-test"
+        assert generation.conversation_id == "conv-1"
+        assert generation.parent_generation_ids == ["upstream-generation"]
+        (span,) = span_exporter.get_finished_spans()
+        assert span.attributes["agento11y.generation.parent_generation_ids"] == ("upstream-generation",)
+    finally:
+        client.shutdown()
