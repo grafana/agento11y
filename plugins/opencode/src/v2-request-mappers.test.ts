@@ -756,17 +756,18 @@ describe("Responses function call status", () => {
     arguments: '{"path":"a"}',
   };
 
-  it.each(["completed", "in_progress", "incomplete"])(
-    "preserves the guard projection for %s calls",
-    (status) => {
-      const expected = projectHttpBody(url, { input: [call] });
-      const input = [{ ...call, status }];
-      const frame = JSON.stringify({ type: "response.create", input });
-      expect(projectHttpBody(url, { input })).toEqual(expected);
-      expect(projectHttpBody(`${url}/compact`, { input })).toEqual(expected);
-      expect(projectWebSocketFrame(frame)).toEqual(expected);
-    },
-  );
+  it.each([
+    "completed",
+    "in_progress",
+    "incomplete",
+  ])("preserves the guard projection for %s calls", (status) => {
+    const expected = projectHttpBody(url, { input: [call] });
+    const input = [{ ...call, status }];
+    const frame = JSON.stringify({ type: "response.create", input });
+    expect(projectHttpBody(url, { input })).toEqual(expected);
+    expect(projectHttpBody(`${url}/compact`, { input })).toEqual(expected);
+    expect(projectWebSocketFrame(frame)).toEqual(expected);
+  });
 
   it.each([
     { status: "unknown" },
