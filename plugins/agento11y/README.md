@@ -194,6 +194,30 @@ A session page has three ways to take text out of the app. They differ in what t
 
 The Markdown dialog shows the exact file contents before you download it. The download is that preview, even if the session gets new turns while the dialog is open. Redaction only matches known secret formats and email addresses. It can miss names, paths, private code and other secrets, and it can also replace prose that looks like an address. Read the preview before you share the file.
 
+### Resume a session
+
+The session page has **Copy resume command**. It copies one line that changes to the session's recorded working directory and then starts the agent with the session ID, for example `cd '/work/repo' && codex resume '<id>'`. Paste it into a terminal on the machine that ran the session. If the `cd` fails, the agent does not start.
+
+| Agent | Command after `cd` |
+|---|---|
+| Claude Code | `claude --resume '<id>'` |
+| Pi | `pi --session '<id>'` |
+| Codex, including Codex threads from the ChatGPT desktop app | `codex resume '<id>'` |
+| OpenCode | `opencode --session '<id>'` |
+| Copilot CLI | `copilot --resume '<id>'` |
+| Mistral Vibe | `vibe --resume '<id>'` |
+| Antigravity CLI | `agy --conversation '<id>'` |
+| Kiro CLI | `kiro-cli chat --resume-id '<id>'` |
+
+Limits:
+
+- The app builds the command from the recorded sessions. It does not check that the session still exists on this machine. The agent's program must be on `PATH`, including `codex` for threads from the ChatGPT desktop app.
+- The command starts the agent directly, without `agento11y`. Launcher settings such as `--tag`, `--local`, a profile, or a sandbox do not come back.
+- On OpenCode 2, `opencode --session` can attach to the shared background service, which does not have the launcher's settings. To keep them, run `agento11y opencode -- --session '<id>'` in the same directory instead. The launcher then adds `--standalone`.
+- The app shows no button for Grok Build and Cursor sessions, because their hooks do not tell CLI sessions from IDE sessions. It also shows none for Copilot Chat in VS Code and for Antigravity Desktop. The button is also hidden when a Copilot or Antigravity session has a record that does not name the CLI as its client.
+- The button is disabled, with the reason next to it, when the session ID is not the agent's full native ID, when only subagent records exist, or when the main agent recorded no working directory or several that do not nest. For example, imported sessions that received a `histconv-` ID and Kiro cloud sessions with a `sess_` ID are disabled.
+- If cloud sessions are enabled, Kiro checks cloud storage when it cannot find the session locally. If Vibe stopped during a reply, resuming continues that turn.
+
 ### Subagent profiler
 
 A session page with subagent runs has a **Subagents** view next to **Transcript** in the toolbar. The view puts every agent run on one timeline, nested under the agent that started it, with the run's own tokens and estimated cost. A thick bar is time the agent worked, and a thin line is time it waited on a subagent. The main session is idle between turns, so it has no bar there. Select a row to see the run's assignment, the prompt it handed on, and where its tokens went.

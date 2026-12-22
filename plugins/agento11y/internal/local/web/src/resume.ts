@@ -1,13 +1,19 @@
-import type { ResumeInfo, ResumeUnavailableReason } from './types';
+import type { ResumeAgent, ResumeInfo, ResumeUnavailableReason } from './types';
 
 // C0 and C1 controls, DEL, line and paragraph separators, and lone surrogates.
 // A pasted line break would run the command early, and a lone surrogate
 // cannot reach the terminal unchanged.
 const REJECTED = /[\p{Cc}\p{Cs}\u2028\u2029]/u;
 
-const PROGRAMS: Record<string, string> = {
+const PROGRAMS: Record<ResumeAgent, string> = {
   'claude-code': 'claude --resume',
   pi: 'pi --session',
+  codex: 'codex resume',
+  opencode: 'opencode --session',
+  copilot: 'copilot --resume',
+  'mistral-vibe': 'vibe --resume',
+  agy: 'agy --conversation',
+  kiro: 'kiro-cli chat --resume-id',
 };
 
 /**
