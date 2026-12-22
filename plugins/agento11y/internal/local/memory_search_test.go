@@ -157,7 +157,20 @@ func TestMemoryLinkedScope(t *testing.T) {
 	writeMemoryGitFile(t, filepath.Join(common, "HEAD"), "ref: refs/heads/topic\n")
 	require.Equal(t, 1, lookup(filepath.Join(main, "api")))
 
-	b.Directory, b.Call = filepath.Join(main, "api"), "replaced"
+	b.Directory, b.Call, b.Input = filepath.Join(main, "api"), "direct", json.RawMessage(`{"content":"The main checkout keeps the ledger schema."}`)
+	memoryDo(t, s, "POST", ":call", memoryBind(t, s, b), 200)
+	b.Call, b.Tool, b.Input = "legacy", memorytools.Propose, json.RawMessage(`{"problem":"The ledger test failed","fix":"Reset the fixture"}`)
+	memoryDo(t, s, "POST", ":call", memoryBind(t, s, b), 200)
+	notes := memoryList(t, s)
+	require.Len(t, notes, 3)
+	require.True(t, notes[1].Worktrees)
+	require.False(t, notes[2].Worktrees)
+	for _, note := range notes[1:] {
+		memoryDo(t, s, "POST", "/"+note.ID+":approve", `{"revision":1}`, 200)
+	}
+	require.Equal(t, 3, lookup(filepath.Join(main, "api")))
+
+	b.Call, b.Tool, b.Input = "replaced", memorytools.Save, json.RawMessage(`{"content":"The API uses a ledger."}`)
 	req = memoryBind(t, s, b)
 	replacement := filepath.Join(other, ".git")
 	writeMemoryGitFile(t, filepath.Join(replacement, "HEAD"), "ref: refs/heads/topic\n")
@@ -165,11 +178,14 @@ func TestMemoryLinkedScope(t *testing.T) {
 	require.NoError(t, os.Rename(replacement, common))
 	checkMemoryWorktree(t, main, main, common)
 	memoryDo(t, s, "POST", ":call", req, 400)
-	require.Zero(t, lookup(filepath.Join(main, "api")))
+	// Only the problem and fix entry has directory scope.
+	require.Equal(t, 1, lookup(filepath.Join(main, "api")))
 	require.NoError(t, os.Rename(common, replacement))
 	require.NoError(t, os.Rename(common+".old", common))
-	require.Equal(t, 1, lookup(filepath.Join(main, "api")))
+	require.Equal(t, 3, lookup(filepath.Join(main, "api")))
 
-	memoryDo(t, s, "DELETE", "/"+n.ID, `{"revision":2}`, 200)
+	for _, note := range notes {
+		memoryDo(t, s, "DELETE", "/"+note.ID, `{"revision":2}`, 200)
+	}
 	require.Zero(t, testSQLCount(t, s.storage.sql, `SELECT count(*) FROM memory_project`))
 }
