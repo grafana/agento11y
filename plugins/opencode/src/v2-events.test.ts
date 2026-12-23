@@ -1410,18 +1410,28 @@ describe("native tool definitions", () => {
       [{ role: "user", parts: [{ type: "text", text: `see ${span} now` }] }],
       [{ role: "user", parts: [{ type: "text", text: "see [REDACTED] now" }] }],
     );
-    capture.observeToolDefinitions("s", {
-      lookup: {
-        description: "Look up notes",
-        input: { type: "object", description: `Notes from ${span}` },
+    // A schema describes a field, not a credential. The guard callback must
+    // still run on the decoded description inside the property definition.
+    const input = {
+      type: "object",
+      properties: {
+        authorization: { type: "string", description: `Notes from ${span}` },
       },
+    };
+    capture.observeToolDefinitions("s", {
+      lookup: { description: "Look up notes", input },
     });
     await replay(capture, [start(), end()]);
     const [tool] = generations[0]?.seed.tools ?? [];
     expect(JSON.parse(tool?.inputSchemaJSON ?? "")).toEqual({
       type: "object",
-      description: "Notes from [REDACTED]",
+      properties: {
+        authorization: { type: "string", description: "Notes from [REDACTED]" },
+      },
     });
+    expect(input.properties.authorization.description).toBe(
+      `Notes from ${span}`,
+    );
   });
 
   it.each([
@@ -1487,6 +1497,112 @@ describe("native tool definitions", () => {
             },
           ],
     );
+  });
+});
+
+describe("native tool payloads", () => {
+  it.each([
+    ["full", true, true],
+    ["full_with_metadata_spans", true, false],
+    ["no_tool_content", false, false],
+    ["metadata_only", false, false],
+  ] as const)("protects split and independent blocks, failures and replay under %s", async (contentCapture, bodies, spans) => {
+    const { capture, generations, toolResults } = harness(home, {
+      contentCapture,
+      redactInputMessages: false,
+    });
+    const input = { authorization: ["opaque"], inputTokens: 7 };
+    const marker = "[REDACTED:json-secret-field]";
+    const expectedInput = JSON.stringify({
+      authorization: marker,
+      inputTokens: 7,
+    });
+    const expected = [
+      `{"cookie":"${marker}","ok":1}`,
+      `{"authorization":"${marker}"}\nnotes\n[REDACTED:bearer-token]\n{"cookie":"${marker}","token":" "}`,
+      `{"cookie":"${marker}","email":"a@example.com"}`,
+    ];
+    const events: NativeEvent[] = [start()];
+    for (const [id, blocks] of [
+      ["split", ['{"coo', 'kie":"opaque","ok":1}']],
+      [
+        "independent",
+        [
+          '{"authorization":["opaque"]}',
+          "notes",
+          "Bearer",
+          "abcdefghijklmnopqrstuv",
+          '{"cookie":42,"token":" "}',
+        ],
+      ],
+      ["failed", []],
+    ] as const) {
+      const data = {
+        sessionID: "s",
+        assistantMessageID: "a",
+        id,
+        executed: false,
+      };
+      events.push(
+        event("session.tool.input.started", { ...data, name: "lookup" }),
+        event("session.tool.called", { ...data, input }),
+        id === "failed"
+          ? event("session.tool.failed", {
+              ...data,
+              error: {
+                type: "tool.execution",
+                message: '{"cookie":"opaque","email":"a@example.com"}',
+              },
+            })
+          : event("session.tool.success", {
+              ...data,
+              content: [
+                { type: "text", text: blocks[0] },
+                ...blocks
+                  .slice(1)
+                  .map((text) => ({ type: "text" as const, text })),
+              ],
+            }),
+      );
+    }
+    await replay(capture, [
+      ...events,
+      end(),
+      start("s", "next"),
+      end("s", "next"),
+    ]);
+    for (const messages of [
+      generations[0]?.result?.output,
+      generations[1]?.result?.input,
+    ]) {
+      expect(messages).toHaveLength(6);
+      expect(JSON.stringify(messages)).not.toContain("opaque");
+      expect(JSON.stringify(messages)).not.toContain("toolResultBlocks");
+      expected.forEach((content, i) => {
+        expect(messages?.[2 * i]?.parts?.[0]).toMatchObject({
+          toolCall: { inputJSON: bodies ? expectedInput : "" },
+        });
+        expect(messages?.[2 * i + 1]?.parts?.[0]).toMatchObject({
+          toolResult: {
+            content: bodies ? content : "",
+            ...(i === 2 && { isError: true }),
+          },
+        });
+      });
+    }
+    expect(toolResults).toHaveLength(3);
+    toolResults.forEach((record, i) => {
+      if (spans)
+        expect(record).toMatchObject({
+          arguments: expectedInput,
+          result: expected[i],
+        });
+      else {
+        expect(record).not.toHaveProperty("arguments");
+        expect(record).not.toHaveProperty("result");
+      }
+    });
+    expect(input.authorization).toEqual(["opaque"]);
   });
 });
 

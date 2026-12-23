@@ -112,17 +112,9 @@ email handling has not been unified across plugins.
   `[REDACTED:grafana-cloud-token]`: `json-secret-field` replaces the whole
   quoted value, including a marker a tier 1 pattern already wrote there. Nothing
   leaks; only the label is coarser.
-- Tier 2 over JSON text can eat an escape. The value class in
-  `env-secret-value` stops at `"` but not at `\`, so a key/value pair inside an
-  encoded JSON string takes the backslash with it:
-  `{"cmd":"curl -H \"token: hunter2\" host"}` comes out with `hunter2\`
-  replaced, and the surviving `"` ends the string early. The secret is redacted
-  and the JSON no longer parses. This applies wherever an engine redacts encoded
-  JSON as text, which is what the SDKs' sanitizers do to `input_json`, and what
-  the OpenCode and Pi plugins do to tool payloads. The shared `agento11y` binary
-  decodes first (`RedactJSON`), so it is unaffected. Adding `\` to the class
-  would fix the escape and truncate a secret that really does contain a
-  backslash, which is why it has not been changed.
+- Plain text redaction can break JSON escapes. For example, `env-secret-value`
+  can consume the backslash before a quoted value's closing `"`. Use the tool
+  payload path below for JSON.
 - Whitespace stops at U+00A0. The wider Unicode spaces (U+2000 to U+200A,
   U+3000, and the rest) do not count as separators, because Go RE2 spells their
   escapes differently from the other three engines and the table holds one
@@ -135,7 +127,27 @@ email handling has not been unified across plugins.
   (22 tier 1, 3 tier 2, 1 email) with no entropy gating, while Gitleaks ships a
   few hundred rules.
 
+## Tool payloads
+
+The Go, Python, JS and .NET generation sanitizers validate tool arguments and
+results before matching decoded names and strings. They rewrite only changed
+strings so duplicate members and large numbers survive. They also handle one
+JSON document encoded as a string. Invalid JSON gets full text redaction.
+If processing fails after validation, the sanitizer replaces the whole payload
+with a marker. JS and Python use the same path for captured tool span bodies.
+
+The Go launcher, Pi and OpenCode also mask nonempty values under sensitive
+keys, including arrays, objects, numbers and booleans. `structuredKeys` in
+`patterns.json` defines the header names, words, compact substrings and token
+metric exceptions. The generator emits these lists only for the launcher and
+JS. Pi and OpenCode use `redactToolPayload` on export copies. The ordinary SDK
+sanitizers keep the narrower `json-secret-field` rule for string values.
+
 ## Fixtures
+
+`fixtures/tool-json.json` checks the SDKs' serialized tool fields and the
+plugins' decoded values separately. The JS tests also run the SDK sanitizer
+after the plugin helper, as Pi does.
 
 `fixtures/strings.json` holds string-level cases. All six engines load it and
 must produce `expected` byte for byte. Each case pins its own `mode` and its own

@@ -1,5 +1,10 @@
 import { type EnvPair, envRedactInputMessages, envTrimmed } from './config.js';
-import { emailPattern as generatedEmailPattern, tier1Patterns, tier2Patterns } from './redaction-patterns.generated.js';
+import {
+  emailPattern as generatedEmailPattern,
+  structuredKeys,
+  tier1Patterns,
+  tier2Patterns,
+} from './redaction-patterns.generated.js';
 import type { Agento11yLogger, GenerationSanitizer, Message, MessagePart } from './types.js';
 import { cloneGeneration } from './utils.js';
 
@@ -66,10 +71,196 @@ const compiledTier2 = tier2Patterns.map((pattern) => ({
   replacement: pattern.replacement,
 }));
 
+const fieldMarker = '[REDACTED:json-secret-field]';
+const fieldPattern = tier2Patterns.find((pattern) => pattern.id === 'json-secret-field');
+if (!fieldPattern) throw new Error('Missing json-secret-field pattern');
+const secretField = new RegExp(fieldPattern.source, 'i');
+
+function sensitiveKey(key: string): boolean {
+  const parts = key
+    .replace(/([\p{Ll}\p{Nd}])(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, '$1 $2')
+    .split(/[^\p{L}\p{Nd}]+/u)
+    .filter(Boolean)
+    .map((part) => part.toLowerCase());
+  const normalized = parts.join('_');
+  const compact = parts.join('');
+  if (
+    structuredKeys.exact.some((name) => name === normalized) ||
+    structuredKeys.parts.some((word) => parts.includes(word)) ||
+    structuredKeys.compact.some((needle) => compact.includes(needle))
+  )
+    return true;
+  if (!parts.includes('token') && !parts.includes('tokens')) return false;
+  return (
+    !structuredKeys.metrics.some((word) => parts.includes(word)) &&
+    !(parts.includes('tokens') && structuredKeys.pluralMetrics.some((word) => parts.includes(word)))
+  );
+}
+
+const privateKeyPattern = tier1Patterns.find(({ id }) => id === 'private-key');
+if (!privateKeyPattern) throw new Error('Missing private-key pattern');
+const privateKey = new RegExp(privateKeyPattern.source, 'g');
+
+// A PEM can span several JSON strings. Project each match back onto the
+// decoded values so the delimiters, property names and adjacent text survive.
+function pemFragments(raw: string): Map<number, string> {
+  const changes = new Map<number, string>();
+  if (!raw.includes('-') && !raw.includes('\\u')) return changes;
+  const strings = [];
+  let length = 0;
+  for (const match of raw.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
+    if (/^\s*:/.test(raw.slice(match.index + match[0].length))) continue;
+    const value: string = JSON.parse(match[0]);
+    strings.push({ offset: match.index, start: length, value });
+    length += value.length;
+  }
+  const joined = strings.map(({ value }) => value).join('');
+  const matches = joined.matchAll(privateKey);
+  let match = matches.next().value;
+  for (const { offset, start, value } of strings) {
+    if (!match) break;
+    if (!value) continue;
+    let copied = 0;
+    let clean = '';
+    while (match && match.index < start + value.length) {
+      const end = match.index + match[0].length - start;
+      // A self-contained key may be inside a text block's own JSON document.
+      if (match.index < start || end > value.length) {
+        clean += `${value.slice(copied, Math.max(0, match.index - start))}[REDACTED:private-key]`;
+        copied = end;
+      }
+      if (end > value.length) break;
+      match = matches.next().value;
+    }
+    if (copied) changes.set(offset, clean + value.slice(copied));
+  }
+  return changes;
+}
+
+// Validate first, then splice only changed tokens. Serializing the parsed object
+// would discard repeated keys and round integers outside the safe range.
+function redactDocument(raw: string, parsed: unknown, redactor: SecretRedactor, wrapped = false): string {
+  if (typeof parsed === 'string' && !wrapped) {
+    const inner = redactPayload(parsed, redactor, true);
+    return inner === parsed ? raw : JSON.stringify(inner);
+  }
+  const fragments = pemFragments(raw);
+  let key: string | undefined;
+  let maskedDepth = 0;
+  return raw.replace(/"(?:[^"\\]|\\.)*"|[{}[\],:]|\s+|[^\s{}[\],:"]+/g, (token, offset: number) => {
+    const opens = token === '{' || token === '[';
+    if (maskedDepth) {
+      if (opens) maskedDepth++;
+      if (token === '}' || token === ']') maskedDepth--;
+      return '';
+    }
+    if (token === ':' || /^\s/.test(token)) return token;
+    const parentKey = key;
+    key = undefined;
+    const value: string | undefined = token.startsWith('"') ? JSON.parse(token) : undefined;
+    if (parentKey && redactor.pluginKeys && sensitiveKey(parentKey)) {
+      if (token === 'null' || value?.trim() === '' || (opens && /^\s*[}\]]/.test(raw.slice(offset + 1)))) return token;
+      if (opens) maskedDepth = 1;
+      return JSON.stringify(fieldMarker);
+    }
+    if (value === undefined) return token;
+    if (/^\s*:/.test(raw.slice(offset + token.length))) key = value;
+    if (!redactor.pluginKeys && parentKey && value.trim() && secretField.test(`${JSON.stringify(parentKey)}:"x"`)) {
+      return JSON.stringify(fieldMarker);
+    }
+    const text = fragments.get(offset) ?? value;
+    const sanitized =
+      !wrapped && Array.isArray(parsed) && (parentKey === 'text' || (!key && !parentKey && /^\s*[[{"]/.test(text)))
+        ? redactPayload(text, redactor, true)
+        : redactor.redact(text);
+    return sanitized === value ? token : JSON.stringify(sanitized);
+  });
+}
+
+function redactPayload(raw: string, redactor: SecretRedactor, wrapped = false): string {
+  const clean = tryRedactDocument(raw, redactor, wrapped);
+  if (clean !== undefined) return clean;
+  if (!raw.includes('\n')) return redactor.redact(raw);
+  return redactMixedText(raw, redactor, wrapped);
+}
+
+function tryRedactDocument(raw: string, redactor: SecretRedactor, wrapped = false): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    return error instanceof SyntaxError ? undefined : fieldMarker;
+  }
+  try {
+    return redactDocument(raw, parsed, redactor, wrapped);
+  } catch {
+    return fieldMarker;
+  }
+}
+
+// Pi and OpenAI also export the blocks joined with newlines. Keep complete
+// documents out of the prose regexes, which can consume JSON escape characters.
+function redactMixedText(raw: string, redactor: SecretRedactor, wrapped: boolean): string {
+  const lines = raw.split('\n');
+  const ends = new Map<number, number>();
+  const stack: number[] = [];
+  for (const [i, line] of lines.entries()) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('"')) ends.set(i, i + 1);
+    for (const token of trimmed.matchAll(/"(?:[^"\\]|\\.)*"|[[{\]}]/g)) {
+      if (token[0] === '[' || token[0] === '{') stack.push(token.index === 0 ? i : -1);
+      if (token[0] === ']' || token[0] === '}') {
+        const start = stack.pop() ?? -1;
+        if (start >= 0 && /^\s*,?$/.test(trimmed.slice(token.index + 1))) ends.set(start, i + 1);
+      }
+    }
+  }
+  const output: string[] = [];
+  let prose = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const end = ends.get(i);
+    if (end === undefined) continue;
+    const block = lines.slice(i, end).join('\n');
+    const suffix = /,\s*$/.exec(block)?.[0] ?? '';
+    const clean = tryRedactDocument(block.slice(0, block.length - suffix.length), redactor, wrapped);
+    if (clean === undefined) continue;
+    if (i > prose) output.push(redactor.redact(lines.slice(prose, i).join('\n')));
+    output.push(clean + suffix);
+    prose = end;
+    i = end - 1;
+  }
+  if (prose < lines.length) output.push(redactor.redact(lines.slice(prose).join('\n')));
+  return output.join('\n');
+}
+
+/** Redact exported coding-agent tool data using the launcher's sensitive-key policy. */
+export function redactToolPayload(
+  payload: string | readonly string[],
+  options: SecretTextRedactionOptions = {},
+): string {
+  const redactor = new SecretRedactor(options.redactEmailAddresses ?? true, true);
+  if (typeof payload === 'string') return redactPayload(payload, redactor);
+  if (payload.length < 2) return redactPayload(payload[0] ?? '', redactor);
+  const joined = payload.join('\n');
+  const clean = tryRedactDocument(joined, redactor);
+  if (clean !== undefined) return clean;
+  // Only strings and containers can split inside a quoted token. Joining
+  // independent numbers without a separator would change their values.
+  if (/^\s*[[{"]/.test(joined)) {
+    const contiguous = tryRedactDocument(payload.join(''), redactor);
+    if (contiguous !== undefined) return contiguous;
+  }
+  return redactMixedText(joined, redactor, false);
+}
+
 class SecretRedactor {
   private readonly includeEmailAddresses: boolean;
 
-  constructor(includeEmailAddresses: boolean) {
+  constructor(
+    includeEmailAddresses: boolean,
+    readonly pluginKeys = false,
+  ) {
     this.includeEmailAddresses = includeEmailAddresses;
   }
 
@@ -151,13 +342,9 @@ export function createSecretRedactionSanitizer(
       }
       if (tool.inputSchemaJSON !== undefined) {
         try {
-          JSON.parse(tool.inputSchemaJSON);
-          // Scan encoded JSON so secret member names and key/value pairs are covered.
-          const schema = redactor.redact(tool.inputSchemaJSON);
-          JSON.parse(schema);
-          tool.inputSchemaJSON = schema;
+          const schema = tool.inputSchemaJSON;
+          tool.inputSchemaJSON = redactDocument(schema, JSON.parse(schema), redactor);
         } catch {
-          // Redaction can break JSON escapes; never export the raw schema instead.
           delete tool.inputSchemaJSON;
         }
       }
@@ -237,11 +424,19 @@ function isWalkableObject(value: unknown): value is Record<string, unknown> {
 }
 
 function sanitizeMessage(message: Message, redactor: SecretRedactor, defaultTextMode: 'none' | 'light' | 'full'): void {
-  if (typeof message.content === 'string') {
-    message.content = redactString(message.content, redactor, defaultTextMode);
-  }
-  for (const part of message.parts ?? []) {
+  const parts = message.parts ?? [];
+  const renderCalls = () =>
+    parts
+      .flatMap((part) => (part.type === 'tool_call' ? [`${part.toolCall.name}(${part.toolCall.inputJSON ?? ''})`] : []))
+      .join('\n');
+  const generated = message.role === 'assistant' && !!message.content && message.content === renderCalls();
+  for (const part of parts) {
     sanitizePart(part, redactor, defaultTextMode);
+  }
+  if (typeof message.content === 'string') {
+    if (message.role === 'tool') message.content = redactPayload(message.content, redactor);
+    else if (generated) message.content = renderCalls();
+    else message.content = redactString(message.content, redactor, defaultTextMode);
   }
 }
 
@@ -257,16 +452,16 @@ function sanitizePart(part: MessagePart, redactor: SecretRedactor, defaultTextMo
       break;
     case 'tool_call':
       if (defaultTextMode !== 'none' && typeof part.toolCall.inputJSON === 'string') {
-        part.toolCall.inputJSON = redactor.redact(part.toolCall.inputJSON);
+        part.toolCall.inputJSON = redactPayload(part.toolCall.inputJSON, redactor);
       }
       break;
     case 'tool_result':
       if (defaultTextMode !== 'none') {
         if (typeof part.toolResult.content === 'string') {
-          part.toolResult.content = redactor.redact(part.toolResult.content);
+          part.toolResult.content = redactPayload(part.toolResult.content, redactor);
         }
         if (typeof part.toolResult.contentJSON === 'string') {
-          part.toolResult.contentJSON = redactor.redact(part.toolResult.contentJSON);
+          part.toolResult.contentJSON = redactPayload(part.toolResult.contentJSON, redactor);
         }
       }
       break;

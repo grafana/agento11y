@@ -2,6 +2,7 @@ package redact
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -60,14 +61,11 @@ func isSensitiveJSONKey(key string) bool {
 	if len(parts) == 0 {
 		return false
 	}
-	k := strings.Join(parts, "_")
-	switch k {
-	case "authorization", "proxy_authorization", "cookie", "set_cookie":
+	if slices.Contains(structuredKeyExact, strings.Join(parts, "_")) {
 		return true
 	}
 	for _, p := range parts {
-		switch p {
-		case "password", "passwd", "pwd", "secret", "credential":
+		if slices.Contains(structuredKeyParts, p) {
 			return true
 		}
 	}
@@ -75,25 +73,7 @@ func isSensitiveJSONKey(key string) bool {
 		return true
 	}
 	compact := strings.Join(parts, "")
-	for _, needle := range []string{
-		"password",
-		"passwd",
-		"secret",
-		"credential",
-		"apikey",
-		"privatekey",
-		"accesskey",
-		"accesstoken",
-		"apitoken",
-		"clientsecret",
-		"authtoken",
-		"bearertoken",
-		"idtoken",
-		"jwttoken",
-		"refreshtoken",
-		"sessiontoken",
-		"secretkey",
-	} {
+	for _, needle := range structuredKeyCompact {
 		if strings.Contains(compact, needle) {
 			return true
 		}
@@ -155,10 +135,10 @@ func isSensitiveTokenKey(parts []string) bool {
 func isTokenMetricKey(parts []string) bool {
 	hasPluralToken := false
 	for _, part := range parts {
-		switch part {
-		case "count", "counts", "usage", "used", "limit", "budget", "remaining":
+		if slices.Contains(structuredKeyMetrics, part) {
 			return true
-		case "tokens":
+		}
+		if part == "tokens" {
 			hasPluralToken = true
 		}
 	}
@@ -166,8 +146,7 @@ func isTokenMetricKey(parts []string) bool {
 		return false
 	}
 	for _, part := range parts {
-		switch part {
-		case "cache", "cached", "candidate", "candidates", "completion", "content", "input", "max", "output", "prompt", "reasoning", "thought", "thoughts", "total":
+		if slices.Contains(structuredKeyPluralMetrics, part) {
 			return true
 		}
 	}

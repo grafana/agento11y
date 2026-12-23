@@ -26,7 +26,7 @@ function runGenerator(patterns, { format = false, version = 1 } = {}) {
     const patternsFile = path.join(dir, 'patterns.json');
     const outRoot = path.join(dir, 'out');
     fs.mkdirSync(outRoot);
-    fs.writeFileSync(patternsFile, JSON.stringify({ version, patterns }));
+    fs.writeFileSync(patternsFile, JSON.stringify({ version, patterns, structuredKeys: realPatterns.structuredKeys }));
 
     const args = [generator, outRoot, '--patterns', patternsFile];
     if (!format) args.push('--no-format');
@@ -229,6 +229,31 @@ for (const rejection of rejections) {
     assert.deepEqual(result.written, [], 'no output file may be written when validation fails');
   });
 }
+
+test('requires normalized, unique entries in every structured key list', async () => {
+  const { validateTable } = await import('./generate.mjs');
+  const validate = (structuredKeys) => validateTable({ ...realPatterns, structuredKeys });
+  const keys = realPatterns.structuredKeys;
+  assert.throws(() => validate(undefined), /structuredKeys must be an object/);
+  assert.throws(() => validate({ ...keys, typo: ['cookie'] }), /unknown list typo/);
+  for (const name of ['exact', 'parts', 'compact', 'metrics', 'pluralMetrics']) {
+    for (const invalid of [undefined, 'key', [], [1], [''], ['Key'], ['a-b'], ['key', 'key']]) {
+      assert.throws(() => validate({ ...keys, [name]: invalid }), new RegExp(`structuredKeys[.]${name}`));
+    }
+  }
+  assert.throws(() => validate({ ...keys, compact: ['api_key'] }), /compact: invalid entry/);
+  assert.throws(() => validate({ ...keys, exact: ['set__cookie'] }), /exact: invalid entry/);
+});
+
+test('only the Go launcher and TypeScript receive the plugin key policy', async () => {
+  const { render, validateTable } = await import('./generate.mjs');
+  const structuredKeys = { ...realPatterns.structuredKeys, exact: ['probe_header'] };
+  const files = render(validateTable({ ...realPatterns, structuredKeys }));
+  assert.deepEqual(
+    Object.keys(files).filter((file) => files[file].includes('probe_header')),
+    ['js/src/redaction-patterns.generated.ts', 'plugins/agento11y/internal/redact/patterns_gen.go'],
+  );
+});
 
 test('every rendered file is a declared target', async () => {
   const { render, targets, validateTable } = await import('./generate.mjs');

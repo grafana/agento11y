@@ -156,6 +156,37 @@ function planReplacement(id, groupCount, keepGroups) {
   };
 }
 
+const STRUCTURED_KEY_LISTS = ['exact', 'parts', 'compact', 'metrics', 'pluralMetrics'];
+
+function validateStructuredKeys(keys) {
+  if (!keys || typeof keys !== 'object' || Array.isArray(keys)) {
+    throw new PatternError('structuredKeys must be an object');
+  }
+  for (const name of Object.keys(keys)) {
+    if (!STRUCTURED_KEY_LISTS.includes(name)) {
+      throw new PatternError(`structuredKeys: unknown list ${name}`);
+    }
+  }
+  for (const name of STRUCTURED_KEY_LISTS) {
+    const entries = keys[name];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw new PatternError(`structuredKeys.${name} must be a non-empty array`);
+    }
+    const normalized = name === 'exact' ? /^[a-z0-9]+(?:_[a-z0-9]+)*$/ : /^[a-z0-9]+$/;
+    const seen = new Set();
+    for (const entry of entries) {
+      if (typeof entry !== 'string' || !normalized.test(entry)) {
+        throw new PatternError(`structuredKeys.${name}: invalid entry ${JSON.stringify(entry)}`);
+      }
+      if (seen.has(entry)) {
+        throw new PatternError(`structuredKeys.${name}: duplicate entry ${entry}`);
+      }
+      seen.add(entry);
+    }
+  }
+  return keys;
+}
+
 /** Validates the whole table and returns it enriched with derived fields. */
 export function validateTable(table) {
   if (table === null || typeof table !== 'object' || !Array.isArray(table.patterns)) {
@@ -253,7 +284,7 @@ export function validateTable(table) {
     throw new PatternError(`patterns.json must declare exactly one email pattern, found ${email.length}`);
   }
 
-  return { tier1, email: email[0], tier2 };
+  return { tier1, email: email[0], tier2, structuredKeys: validateStructuredKeys(table.structuredKeys) };
 }
 
 // --- rendering --------------------------------------------------------------
@@ -316,6 +347,14 @@ function renderGo(table, pkg) {
     );
   }
   lines.push('}', '');
+  if (pkg === 'redact') {
+    for (const name of STRUCTURED_KEY_LISTS) {
+      const suffix = name[0].toUpperCase() + name.slice(1);
+      lines.push(`var structuredKey${suffix} = []string{`);
+      for (const entry of table.structuredKeys[name]) lines.push(`\t${JSON.stringify(entry)},`);
+      lines.push('}', '');
+    }
+  }
   return lines.join('\n');
 }
 
@@ -421,7 +460,11 @@ function renderTypeScript(table) {
       '  },',
     );
   }
-  lines.push('];', '');
+  lines.push('];', '', '// Plugin-only field policy, shared with the Go launcher.', 'export const structuredKeys = {');
+  for (const name of STRUCTURED_KEY_LISTS) {
+    lines.push(`  ${name}: ${tsString(table.structuredKeys[name])},`);
+  }
+  lines.push('} as const;', '');
   return lines.join('\n');
 }
 

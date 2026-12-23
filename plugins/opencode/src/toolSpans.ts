@@ -3,7 +3,7 @@ import type {
   ToolExecutionRecorder,
   ToolExecutionStart,
 } from "@grafana/agento11y";
-import type { Redactor } from "./mappers.js";
+import { redactToolPayload } from "./redaction.js";
 
 export type ToolExecutionRecord = {
   sessionID: string;
@@ -14,7 +14,7 @@ export type ToolExecutionRecord = {
   startedAt: number;
   completedAt: number;
   input?: unknown;
-  output?: unknown;
+  output?: string | readonly string[];
   isError?: boolean;
   error?: string;
 };
@@ -37,7 +37,6 @@ export function emitToolSpans(
     requestProvider: string;
     requestModel: string;
     contentCapture: ContentCaptureMode;
-    redactor: Redactor;
     debugLog: (msg: string, ...args: unknown[]) => void;
   },
 ): void {
@@ -65,7 +64,10 @@ export function emitToolSpans(
       });
 
       if (record.isError) {
-        rec.setCallError(new Error(record.error || "tool returned error"));
+        // The SDK can also put this message on the exception and span status.
+        rec.setCallError(
+          new Error(redactToolPayload(record.error || "tool returned error")),
+        );
       }
 
       const end: {
@@ -77,10 +79,10 @@ export function emitToolSpans(
       };
 
       if (includeContent && record.input !== undefined) {
-        end.arguments = opts.redactor.redact(JSON.stringify(record.input));
+        end.arguments = redactToolPayload(JSON.stringify(record.input));
       }
       if (includeContent && record.output !== undefined) {
-        end.result = opts.redactor.redact(String(record.output));
+        end.result = redactToolPayload(record.output);
       }
 
       rec.setResult(end);

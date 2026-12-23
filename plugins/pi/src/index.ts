@@ -5,7 +5,7 @@ import type {
   ToolExecutionRecorder,
   ToolExecutionStart,
 } from "@grafana/agento11y";
-import { redactSecretText } from "@grafana/agento11y";
+import { redactToolPayload } from "@grafana/agento11y";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -49,7 +49,7 @@ import {
   redactSpans,
   removedSpans,
   resolveConversationTitle,
-  toolResultText,
+  toolResultBlocks,
 } from "./mappers.js";
 import { RequestObservation } from "./requestObservation.js";
 import {
@@ -826,9 +826,9 @@ export default function (pi: ExtensionAPI) {
         metadata: forkMetadata(parent, origin),
       });
 
-      const toolResults = toolExecutions.safeResults(
-        (event.toolResults ?? []) as PiToolResult[],
-      );
+      // message_end replacements settle after tool_execution_end. Keep the
+      // finalized blocks intact for generation and span redaction.
+      const toolResults = (event.toolResults ?? []) as PiToolResult[];
       const result = mapGenerationResult(
         toolExecutions.safeMessage(msg),
         toolResults,
@@ -1204,8 +1204,8 @@ function toPiUsage(value: unknown): PiUsageLike | undefined {
 /**
  * Emit one `execute_tool` span per tool call in the turn.
  *
- * Generation sanitizers do not process tool spans. Redact live input and final
- * results independently, using both secret-redaction tiers.
+ * Apply the plugin's sensitive-key policy to span copies independently of
+ * generation capture and the SDK's own sanitizer.
  *
  * @internal Exported for testing.
  */
@@ -1285,7 +1285,7 @@ export function emitToolSpans(
           timing.postExecutionInputJSON !== undefined
         ) {
           // Tools can mutate input. This is not an execution-entry snapshot.
-          end.arguments = redactSecretText(
+          end.arguments = redactToolPayload(
             `{"observation":"tool_result.input","input":${timing.postExecutionInputJSON}}`,
           );
         }
@@ -1298,13 +1298,13 @@ export function emitToolSpans(
             ? matches[0]
             : undefined;
         // Nested calls have no transcript entry. Top-level bodies must use finalization.
-        const text =
+        const blocks =
           timing.parentToolCallId !== undefined
-            ? timing.resultText
+            ? timing.resultBlocks
             : finalized === undefined
               ? undefined
-              : toolResultText(finalized.content);
-        if (text !== undefined) end.result = redactSecretText(text);
+              : toolResultBlocks(finalized.content);
+        if (blocks !== undefined) end.result = redactToolPayload(blocks);
       }
 
       if (timing.isError) {

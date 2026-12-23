@@ -24,6 +24,20 @@
     "non-breaking space, which arrives with text pasted from a browser. Wider",
     "Unicode spaces need a \\u escape Go RE2 spells differently, so they are out."
   ],
+  "structuredKeys": {
+    "exact": ["authorization", "proxy_authorization", "cookie", "set_cookie"],
+    "parts": ["password", "passwd", "pwd", "secret", "credential"],
+    "compact": [
+      "password", "passwd", "secret", "credential", "apikey", "privatekey", "accesskey",
+      "accesstoken", "apitoken", "clientsecret", "authtoken", "bearertoken", "idtoken",
+      "jwttoken", "refreshtoken", "sessiontoken", "secretkey"
+    ],
+    "metrics": ["count", "counts", "usage", "used", "limit", "budget", "remaining"],
+    "pluralMetrics": [
+      "cache", "cached", "candidate", "candidates", "completion", "content", "input",
+      "max", "output", "prompt", "reasoning", "thought", "thoughts", "total"
+    ]
+  },
   "patterns": [
     {
       "id": "grafana-cloud-token",

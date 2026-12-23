@@ -4,6 +4,7 @@ import {
   type GenerationStart,
   type Message,
   redactSecretTextLightweight,
+  redactToolPayload,
   type TokenUsage,
   type ToolDefinition,
 } from "@grafana/agento11y";
@@ -672,24 +673,19 @@ function mapAssistantMessageForHook(msg: PiAssistantMessage): Message {
   return { role: "assistant", parts: partList };
 }
 
-/**
- * Join a pi tool result's text content into a single string, dropping
- * non-text parts (e.g. images). Shared by the hook mappers and the tool-span
- * emitter so tool output is flattened the same way everywhere.
- */
-export function toolResultText(
-  content: Array<{ type: string; text?: string }>,
-): string {
+/** Keep blocks separate until export: they may split one JSON value or hold independent documents. */
+export function toolResultBlocks(content: PiToolResult["content"]): string[] {
   return content
     .filter(
-      (c): c is { type: "text"; text: string } => c.type === "text" && !!c.text,
+      (c): c is { type: "text"; text: string } =>
+        c?.type === "text" && typeof c.text === "string" && c.text.length > 0,
     )
-    .map((c) => c.text)
-    .join("\n");
+    .map((c) => c.text);
 }
 
 function mapToolResultForHook(tr: PiToolResult): Message {
-  const text = toolResultText(tr.content);
+  // Guards must see the original text, not the sanitized export copy.
+  const text = toolResultBlocks(tr.content).join("\n");
   return {
     role: "tool",
     parts: [
@@ -1113,7 +1109,7 @@ function mapAssistantOutput(
                 id: block.id,
                 name: block.name,
                 inputJSON: includesToolBodies(contentCapture)
-                  ? (JSON.stringify(block.arguments) ?? "")
+                  ? redactToolPayload(JSON.stringify(block.arguments) ?? "")
                   : "",
               },
             },
@@ -1142,7 +1138,7 @@ function mapToolResultsOutput(
   for (const tr of toolResults) {
     let content = "";
     if (includeBody) {
-      content = toolResultText(tr.content);
+      content = redactToolPayload(toolResultBlocks(tr.content));
     }
 
     messages.push({

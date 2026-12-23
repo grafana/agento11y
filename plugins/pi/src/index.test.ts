@@ -45,7 +45,12 @@ vi.mock("./git.js", () => ({
   resolveGitBranch: resolveGitBranchMock,
 }));
 
-import type { Agento11yClient, HookEvaluateRequest } from "@grafana/agento11y";
+import {
+  type Agento11yClient,
+  createSecretRedactionSanitizer,
+  type GenerationResult,
+  type HookEvaluateRequest,
+} from "@grafana/agento11y";
 import type {
   SessionBeforeCompactEvent,
   SessionBeforeTreeEvent,
@@ -53,7 +58,11 @@ import type {
 import registerExtension, { emitToolSpans } from "./index.js";
 import { stablePiGenerationId } from "./lineage.js";
 import { LocalReceiverError } from "./local.js";
-import type { PiAssistantMessage, PiToolResult } from "./mappers.js";
+import {
+  mapAgentMessagesForHook,
+  type PiAssistantMessage,
+  type PiToolResult,
+} from "./mappers.js";
 import { ToolExecutions, type ToolObservation } from "./toolExecutions.js";
 
 const fakeStartToolExecution = vi.fn(() => ({
@@ -5915,6 +5924,156 @@ describe("skill catalog and tool lifecycle", () => {
     expect(startTool.mock.calls[0]![0].skillName).toBeUndefined();
   });
 
+  it.each([
+    "full",
+    "full_with_metadata_spans",
+    "no_tool_content",
+    "metadata_only",
+  ] as const)("redacts only exported tool copies after guards in %s", async (contentCapture) => {
+    const config = await loadConfigMock();
+    loadConfigMock.mockResolvedValue({
+      ...config,
+      contentCapture,
+      guards: { ...config.guards, enabled: true },
+    });
+    const spans = mockAgento11yClient();
+    const setResult = vi.fn();
+    client.startStreamingGeneration = async (_seed, run) => {
+      await run({
+        setResult,
+        setCallError: vi.fn(),
+        startToolExecution: spans.client.startToolExecution,
+      });
+    };
+    await pi.emit("session_start", {}, ctx);
+    await pi.emit("turn_start", {}, ctx);
+    const parent = { toolCallId: "call-1", toolName: "bash" };
+    const child = {
+      toolCallId: "child",
+      toolName: "read",
+      parentToolCallId: "call-1",
+    };
+    const input = {
+      authorization: { value: "opaque" },
+      email: "test@example.org",
+      input_tokens: 123,
+    };
+    const original = structuredClone(input);
+    for (const call of [parent, child]) {
+      await pi.emit("tool_execution_start", { ...call, args: input }, ctx);
+      await pi.emit("tool_call", { ...call, input }, ctx);
+      expect(JSON.stringify(evaluateHook.mock.calls.at(-1)![0])).toContain(
+        "opaque",
+      );
+    }
+    const content = [
+      { type: "text", text: String.raw`{"coo\u006bie":"split` },
+      { type: "image" },
+      { type: "text", text: `-credential","ok":true}` },
+    ];
+    const finalized = makePiToolResult({ content, isError: true });
+    const before = structuredClone(finalized);
+    const nested = [
+      '{"authorization":["private"]}',
+      "between",
+      String.raw`{"value":"gl\u0063_abcdefghijklmnopqrstuvwxyz"}`,
+    ];
+    for (const call of [child, parent]) {
+      await pi.emit("tool_result", { ...call, input }, ctx);
+      await pi.emit(
+        "tool_execution_end",
+        {
+          ...call,
+          isError: call === parent,
+          result: {
+            content: (call === child ? nested : ["superseded"]).map((text) => ({
+              type: "text",
+              text,
+            })),
+          },
+        },
+        ctx,
+      );
+    }
+    await pi.emit(
+      "turn_end",
+      {
+        message: makePiMsg({
+          content: [
+            {
+              type: "toolCall",
+              id: parent.toolCallId,
+              name: parent.toolName,
+              arguments: input,
+            },
+          ],
+        }),
+        toolResults: [finalized],
+      },
+      ctx,
+    );
+    expect(input).toEqual(original);
+    expect(finalized).toEqual(before);
+    expect(mapAgentMessagesForHook([finalized])[0]?.parts?.[0]).toMatchObject({
+      toolResult: { content: `${content[0]!.text}\n${content[2]!.text}` },
+    });
+    const { output } = setResult.mock.calls[0]![0] as GenerationResult;
+    const bodies =
+      contentCapture === "full" ||
+      contentCapture === "full_with_metadata_spans";
+    const marker = "[REDACTED:json-secret-field]";
+    const safeInput = {
+      authorization: marker,
+      email: "[REDACTED:email]",
+      input_tokens: 123,
+    };
+    const safeResult = { cookie: marker, ok: true };
+    const call = output?.[0]?.parts?.[0];
+    const result = output?.[1]?.parts?.[0];
+    if (call?.type !== "tool_call" || result?.type !== "tool_result") {
+      throw new Error("missing tool parts");
+    }
+    expect(result.toolResult.isError).toBe(true);
+    if (bodies) {
+      expect(JSON.parse(call.toolCall.inputJSON!)).toEqual(safeInput);
+      expect(JSON.parse(result.toolResult.content!)).toEqual(safeResult);
+    } else {
+      expect(call.toolCall.inputJSON).toBe("");
+      expect(result.toolResult.content).toBe("");
+    }
+    const sanitize = createSecretRedactionSanitizer();
+    expect(
+      sanitize({
+        id: "turn",
+        mode: "STREAM",
+        operationName: "streamText",
+        model: { provider: "pi", name: "test" },
+        startedAt: new Date(),
+        completedAt: new Date(),
+        output,
+      }).output,
+    ).toEqual(output);
+    expect(spans.recorders).toHaveLength(2);
+    for (const span of spans.recorders) {
+      if (contentCapture !== "full") {
+        expect(span.result?.arguments).toBeUndefined();
+        expect(span.result?.result).toBeUndefined();
+        continue;
+      }
+      expect(JSON.parse(span.result?.arguments as string)).toEqual({
+        observation: "tool_result.input",
+        input: safeInput,
+      });
+      if (span.start.toolCallId === parent.toolCallId) {
+        expect(JSON.parse(span.result?.result as string)).toEqual(safeResult);
+      } else {
+        expect(span.result?.result).toBe(
+          `{"authorization":"${marker}"}\nbetween\n{"value":"[REDACTED:grafana-cloud-token]"}`,
+        );
+      }
+    }
+  });
+
   it("preserves blocked and failed timings without adding spans for missing boundaries", async () => {
     const config = await loadConfigMock();
     loadConfigMock.mockResolvedValue({
@@ -6124,7 +6283,7 @@ describe("emitToolSpans", () => {
         makePiTiming({
           toolCallId: "c1",
           postExecutionInputJSON: '{"cmd":"ls"}',
-          resultText: "file.txt",
+          resultBlocks: ["file.txt"],
         }),
       ],
       {
@@ -6159,7 +6318,7 @@ describe("emitToolSpans", () => {
         makePiTiming({
           toolCallId: "c1",
           postExecutionInputJSON: '{"private":true}',
-          resultText: "private",
+          resultBlocks: ["private"],
         }),
       ],
       {
@@ -6214,7 +6373,7 @@ describe("emitToolSpans", () => {
     let parent = makePiTiming({
       toolCallId: "parent",
       occurrence: 0,
-      resultText: "removed private content",
+      resultBlocks: ["removed private content"],
     });
     if (name === "unfinished duplicate") {
       const state = new ToolExecutions();
@@ -6245,7 +6404,7 @@ describe("emitToolSpans", () => {
               makePiTiming({
                 toolCallId: "parent",
                 occurrence: 1,
-                resultText: "other private content",
+                resultBlocks: ["other private content"],
               }),
             ]
           : []),
@@ -6253,7 +6412,7 @@ describe("emitToolSpans", () => {
           toolCallId: "child",
           occurrence: 2,
           parentToolCallId: "parent",
-          resultText: "nested live result",
+          resultBlocks: ["nested live result"],
         }),
       ],
       { agentName: "pi", contentCapture: "full" },
@@ -6336,7 +6495,7 @@ describe("emitToolSpans", () => {
             cmd: "deploy.sh",
             env: "API_TOKEN=hunter2",
           }),
-          resultText: `authenticated with ${token}`,
+          resultBlocks: [`authenticated with ${token}`],
         }),
       ],
       { agentName: "pi", contentCapture: "full" },

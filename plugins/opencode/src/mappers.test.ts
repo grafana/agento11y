@@ -230,6 +230,58 @@ describe("mapOutputMessages", () => {
     expect(textContent).toContain("[REDACTED:");
   });
 
+  it.each([
+    ["full", true],
+    ["full_with_metadata_spans", true],
+    ["no_tool_content", false],
+    ["metadata_only", false],
+  ] as const)("protects completed and failed tool payloads in %s", (mode, included) => {
+    const input = { authorization: ["opaque"], cookie: {}, inputTokens: 7 };
+    const payload = String.raw`{"coo\u006bie":{"id":"opaque"},"note":"g\u006cc_abcdefghijklmnopqrstuv","email":"a@example.com"}`;
+    for (const status of ["completed", "error"] as const) {
+      const part = {
+        id: "p",
+        messageID: "m",
+        sessionID: "s",
+        type: "tool",
+        tool: "bash",
+        callID: "c",
+        state: {
+          status,
+          input,
+          output: payload,
+          error: payload,
+          title: "bash",
+          metadata: {},
+          time: { start: 10, end: 20 },
+        },
+      } as Part;
+      const [call, result] = mapOutputMessages([part], redactor, mode);
+      expect(call?.parts?.[0]).toMatchObject({
+        toolCall: {
+          inputJSON: included
+            ? JSON.stringify({
+                ...input,
+                authorization: "[REDACTED:json-secret-field]",
+              })
+            : "",
+        },
+      });
+      const response = result?.parts?.[0];
+      expect(response?.type).toBe("tool_result");
+      if (response?.type !== "tool_result") continue;
+      expect(Boolean(response.toolResult.isError)).toBe(status === "error");
+      if (included)
+        expect(JSON.parse(response.toolResult.content ?? "")).toEqual({
+          cookie: "[REDACTED:json-secret-field]",
+          note: "[REDACTED:grafana-cloud-token]",
+          email: "a@example.com",
+        });
+      else expect(response.toolResult.content).toBe("");
+      expect(input.authorization).toEqual(["opaque"]);
+    }
+  });
+
   it("maps completed ToolParts to tool_call + tool_result with full redaction", () => {
     const parts = [
       {

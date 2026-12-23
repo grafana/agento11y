@@ -18,6 +18,7 @@ import {
   type NativeEvent,
   type NativeEventOf,
   type NativeLocation,
+  type NativeMessage,
   type NativeModel,
   type NativeOfferedTool,
   type NativeTool,
@@ -41,7 +42,7 @@ interface Assistant {
   startedAt: number;
   firstAt?: number;
   streamedAt?: number;
-  input: Message[];
+  input: NativeMessage[];
   systemPrompt?: string;
   tools?: NativeOfferedTool[];
   blocks: NativeBlock[];
@@ -53,7 +54,7 @@ interface Assistant {
   lineage?: Record<string, string>;
 }
 interface SessionState {
-  history: Message[];
+  history: NativeMessage[];
   systemPrompt?: string;
   tools?: NativeOfferedTool[];
   inbox: Map<string, InboxItem>;
@@ -309,7 +310,6 @@ export function createNativeCapture({
           requestProvider: assistant.model.providerID,
           requestModel: assistant.model.id,
           contentCapture: config.contentCapture,
-          redactor,
           debugLog,
         });
       });
@@ -702,9 +702,12 @@ export function createNativeCapture({
         const call = tool(assistant, event.data.id);
         if (!call || call.completedAt !== undefined) return;
         call.completedAt = event.created;
-        call.output = (event.data.content ?? [])
-          .flatMap((content) => (content.type === "text" ? [content.text] : []))
-          .join("\n");
+        const texts = (event.data.content ?? []).flatMap((content) =>
+          content.type === "text" ? [content.text] : [],
+        );
+        // Keep block boundaries until export: a JSON string can span blocks,
+        // or each block may be a separate document.
+        call.output = texts.length > 1 ? texts : (texts[0] ?? "");
         if (event.type === "session.tool.failed") {
           call.isError = true;
           call.errorType = event.data.error.type;

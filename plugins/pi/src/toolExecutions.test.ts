@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { PiAssistantMessage, PiToolResult } from "./mappers.js";
+import {
+  mapGenerationResult,
+  type PiAssistantMessage,
+  type PiToolResult,
+} from "./mappers.js";
 import {
   ToolExecutions,
   type ToolObservation,
@@ -14,6 +18,7 @@ const mutated = { command: "tool mutated input" };
 function message(args: Record<string, unknown> = proposal): PiAssistantMessage {
   return {
     role: "assistant",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
     content: [
       {
         type: "toolCall",
@@ -33,6 +38,20 @@ function result(): PiToolResult {
     isError: false,
     timestamp: 100,
   };
+}
+
+function exportedResults(state: ToolExecutions, results = [result()]) {
+  const generation = mapGenerationResult(
+    state.safeMessage(message()),
+    results,
+    "full",
+  );
+  return generation.output?.flatMap(
+    (msg) =>
+      msg.parts?.flatMap((part) =>
+        part.type === "tool_result" ? [part.toolResult] : [],
+      ) ?? [],
+  );
 }
 
 function node(
@@ -127,16 +146,20 @@ describe("tool observations", () => {
     expect(item.postExecutionInputSafe).toBe(
       !!post && (!transformed || post === input),
     );
-    expect(item.resultText).toBe("live final result");
+    expect(item.resultBlocks).toEqual(["live final result"]);
     expect(item.durationMs).toBe(post ? 2.5 : undefined);
     expect(state.safeMessage(original).content[0]).toMatchObject({
       arguments: safe ? proposal : undefined,
     });
     expect(original.content[0]).toMatchObject({ arguments: proposal });
-    expect(state.safeResults([result()])[0]).toMatchObject({
-      content: [{ type: "text", text: "finalized transcript" }],
-      isError: false,
-    });
+    expect(exportedResults(state)).toEqual([
+      {
+        toolCallId: identity.toolCallId,
+        name: identity.toolName,
+        content: "finalized transcript",
+        isError: false,
+      },
+    ]);
   });
 
   it.each([
@@ -168,7 +191,7 @@ describe("tool observations", () => {
     expect(state.safeMessage(message(mutated)).content[0]).toMatchObject({
       arguments: boundary === "reset" ? mutated : undefined,
     });
-    expect(state.safeResults([result()])[0]!.content).toEqual(result().content);
+    expect(exportedResults(state)?.[0]?.content).toBe("finalized transcript");
   });
 
   it.each([
@@ -193,6 +216,24 @@ describe("tool observations", () => {
     });
   });
 
+  it.each([
+    false,
+    true,
+  ])("compares distinct credentials before masking them (transformed=%s)", (transformed) => {
+    const state = new ToolExecutions();
+    const args = { cookie: "proposal" };
+    const input = { cookie: "prepared" };
+    state.start({ ...identity, args });
+    state.guardInput({ ...identity, input }, [], "/tmp");
+    if (transformed) state.guardChanged(identity, { cookie: "transformed" });
+    state.resultInput({ ...identity, input }, [], "/tmp");
+    state.end({ ...identity, isError: false }, []);
+    expect(state.safeMessage(message(args)).content[0]).toMatchObject({
+      arguments: undefined,
+    });
+    expect(state.completed()[0]?.postExecutionInputSafe).toBe(!transformed);
+  });
+
   it("omits ambiguous proposals but retains finalized results with duplicate IDs", () => {
     const state = new ToolExecutions();
     state.start({ ...identity, args: proposal });
@@ -215,10 +256,9 @@ describe("tool observations", () => {
           (block) => block.type === "toolCall" && block.arguments === undefined,
         ),
     ).toBe(true);
-    expect(state.safeResults([result(), result()])).toEqual([
-      result(),
-      result(),
-    ]);
+    expect(
+      exportedResults(state, [result(), result()])?.map((r) => r.content),
+    ).toEqual(["finalized transcript", "finalized transcript"]);
   });
 
   it.each([
@@ -299,7 +339,7 @@ describe("tool observations", () => {
       proposalJSON: '{"command":"before"}',
       guardInputJSON: '{"command":"prepared"}',
       postExecutionInputJSON: '{"command":"after execution"}',
-      resultText: "final",
+      resultBlocks: ["final"],
     });
   });
 
@@ -332,11 +372,34 @@ describe("tool observations", () => {
     const state = new ToolExecutions();
     state.start(identity);
     state.end({ ...identity, result: observed, isError: true }, []);
-    expect(state.safeResults([result()])[0]).toEqual(result());
+    expect(exportedResults(state)?.[0]?.content).toBe("finalized transcript");
   });
 });
 
 describe("finalized tool results", () => {
+  it("redacts independent documents before joining finalized blocks", () => {
+    const blocks = [
+      String.raw`{"coo\u006bie":"opaque","tokens_used":8}`,
+      "unrelated text",
+      JSON.stringify('{"authorization":false,"cookie":[]}'),
+    ];
+    const finalized = {
+      ...result(),
+      content: blocks.map((text) => ({ type: "text", text })),
+    };
+    const output = exportedResults(new ToolExecutions(), [finalized]);
+    const [first, text, last] = output![0]!.content!.split("\n");
+    expect(JSON.parse(first!)).toEqual({
+      cookie: "[REDACTED:json-secret-field]",
+      tokens_used: 8,
+    });
+    expect(text).toBe("unrelated text");
+    expect(JSON.parse(JSON.parse(last!))).toEqual({
+      authorization: "[REDACTED:json-secret-field]",
+      cookie: [],
+    });
+  });
+
   it.each([
     { text: "final replacement", isError: false },
     { text: "", isError: false },
@@ -364,19 +427,16 @@ describe("finalized tool results", () => {
       isError,
     };
     const original = structuredClone(finalized);
-    expect(state.safeResults([finalized])[0]).toEqual({
-      ...finalized,
-      content: [
-        {
-          type: "text",
-          text: text.startsWith("glc_")
-            ? "[REDACTED:grafana-cloud-token]"
-            : text,
-        },
-      ],
+    expect(exportedResults(state, [finalized])?.[0]).toMatchObject({
+      isError,
+      content: text.startsWith("glc_")
+        ? "[REDACTED:grafana-cloud-token]"
+        : text,
     });
     expect(finalized).toEqual(original);
-    expect(state.completed()[0]!.resultText).toBe("removed private content");
+    expect(state.completed()[0]!.resultBlocks).toEqual([
+      "removed private content",
+    ]);
   });
 });
 
