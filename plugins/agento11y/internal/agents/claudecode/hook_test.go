@@ -316,7 +316,7 @@ func TestHandlePreToolUse(t *testing.T) {
 			}
 			st := state.Session{Model: "claude-sonnet-4"}
 
-			handlePreToolUse(context.Background(), &stdout, input, st, AgentName, log.New(&logs, "", 0))
+			handlePreToolUse(context.Background(), &stdout, input, st, AgentName, "anthropic", log.New(&logs, "", 0))
 
 			if tt.expectServerCall && calls.Load() == 0 {
 				t.Errorf("expected server call, got 0")
@@ -414,7 +414,7 @@ func TestHandleUserPromptSubmit(t *testing.T) {
 			}
 			st := state.Session{Model: "claude-sonnet-4"}
 
-			handleUserPromptSubmit(context.Background(), &stdout, input, st, AgentName, log.New(&logs, "", 0))
+			handleUserPromptSubmit(context.Background(), &stdout, input, st, AgentName, "anthropic", log.New(&logs, "", 0))
 
 			if tt.expectServerCall && calls.Load() == 0 {
 				t.Errorf("expected server call, got 0")

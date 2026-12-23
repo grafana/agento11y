@@ -36,13 +36,62 @@ func init() {
 // so an imported turn matches what live capture would have produced, including
 // the synthesized generations for Agent tool calls.
 type claudeImporter struct {
-	// roots overrides the resolved project directories. Tests set it.
+	// roots overrides the resolved project directories. Tests set it; a
+	// non-Claude identity must bring its own (Roots has no fallback for it).
 	roots []string
+	// id is the agent identity this importer reports. Blank means
+	// AgentClaudeCode, whose behavior the zero value reproduces exactly.
+	id AgentID
+	// provider maps a transcript model name to the exported model provider.
+	// nil keeps the mapper's anthropic default.
+	provider func(model string) string
+	// normalize adapts raw transcript lines in place before coalescing (a
+	// host that omits requestId). nil leaves lines untouched.
+	normalize func([]transcript.Line)
+	// userID resolves the end-user id. nil reads the Claude Code account
+	// files, which only exist for that host.
+	userID func() string
+	// requestMarker opens a turn's request ID in a raw transcript line for
+	// the preview turn count. nil means Claude Code's requestId field.
+	requestMarker []byte
+}
+
+func (c *claudeImporter) agent() AgentID {
+	if c.id != "" {
+		return c.id
+	}
+	return AgentClaudeCode
+}
+
+// mapperAgentName stays blank for Claude Code on purpose: a backfill cannot
+// reconstruct a past per-run override, and claudeFinalizeSubagentGens matches
+// generations against the product name.
+func (c *claudeImporter) mapperAgentName() string {
+	if c.id == "" || c.id == AgentClaudeCode {
+		return ""
+	}
+	return string(c.id)
+}
+
+func (c *claudeImporter) resolveUserID() string {
+	if c.userID != nil {
+		return c.userID()
+	}
+	return userid.Resolve()
+}
+
+func (c *claudeImporter) applyNormalize(lines []transcript.Line) {
+	if c.normalize != nil {
+		c.normalize(lines)
+	}
 }
 
 func (c *claudeImporter) Roots() []string {
 	if len(c.roots) > 0 {
 		return c.roots
+	}
+	if c.id != "" && c.id != AgentClaudeCode {
+		return nil
 	}
 	if dir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); dir != "" {
 		return []string{filepath.Join(dir, "projects")}
@@ -80,7 +129,7 @@ func (c *claudeImporter) Preview(ctx context.Context, path string) (SessionPrevi
 	}
 
 	p := SessionPreview{
-		Agent:      AgentClaudeCode,
+		Agent:      c.agent(),
 		SourcePath: path,
 		SizeBytes:  win.Size,
 	}
@@ -118,7 +167,7 @@ func (c *claudeImporter) Preview(ctx context.Context, path string) (SessionPrevi
 		}
 	}
 
-	p.TurnCount, p.ApproxTurns = win.EstimateTotal(countClaudeTurns(head))
+	p.TurnCount, p.ApproxTurns = win.EstimateTotal(countClaudeTurns(head, c.requestMarker))
 	// Turns imports the session's subagent transcripts too, so a count that
 	// leaves them out understates a subagent-heavy session several times over.
 	subTurns, subApprox, subBytes := c.previewSubagentTurns(ctx, path)
@@ -152,7 +201,10 @@ var (
 // sharing a requestId back into the single turn the import exports. Counting
 // lines instead reported five to twenty times the number of turns an import
 // then produced.
-func countClaudeTurns(lines [][]byte) int {
+func countClaudeTurns(lines [][]byte, requestMarker []byte) int {
+	if requestMarker == nil {
+		requestMarker = claudeRequestIDMarker
+	}
 	n := 0
 	seen := map[string]bool{}
 	for _, raw := range lines {
@@ -162,7 +214,7 @@ func countClaudeTurns(lines [][]byte) int {
 			}
 			continue
 		}
-		id := claudeRequestIDValue(raw)
+		id := claudeRequestIDValue(raw, requestMarker)
 		if id == "" {
 			n++ // no request ID: the line is a turn of its own
 			continue
@@ -175,8 +227,8 @@ func countClaudeTurns(lines [][]byte) int {
 	return n
 }
 
-func claudeRequestIDValue(raw []byte) string {
-	_, rest, found := bytes.Cut(raw, claudeRequestIDMarker)
+func claudeRequestIDValue(raw []byte, marker []byte) string {
+	_, rest, found := bytes.Cut(raw, marker)
 	if !found {
 		return ""
 	}
@@ -210,7 +262,7 @@ func (c *claudeImporter) previewSubagentTurns(ctx context.Context, sessionPath s
 			continue
 		}
 		sizeBytes += win.Size
-		count, scaled := win.EstimateTotal(countClaudeTurns(win.HeadLines()))
+		count, scaled := win.EstimateTotal(countClaudeTurns(win.HeadLines(), c.requestMarker))
 		turns += count
 		approx = approx || scaled
 	}
@@ -264,6 +316,7 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 			yield(HistoricalGeneration{}, fmt.Errorf("read claude transcript %s: %w", sess.SourcePath, err))
 			return
 		}
+		c.applyNormalize(lines)
 		subagentFiles, err := claudeSubagentFiles(sess.SourcePath)
 		if err != nil {
 			yield(HistoricalGeneration{}, err)
@@ -274,7 +327,7 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 		processed := make([]claudeProcessedTranscript, 0, 1+len(subagentFiles))
 		ids := subagent.NewIDs()
 		st := &state.Session{}
-		processed = append(processed, claudeProcess(sess, sess.SourcePath, lines, refs, subagentFiles, ids, st, titles))
+		processed = append(processed, c.process(sess, sess.SourcePath, lines, refs, subagentFiles, ids, st, titles))
 		for _, subPath := range subagentFiles {
 			if err := ctx.Err(); err != nil {
 				yield(HistoricalGeneration{}, err)
@@ -285,6 +338,7 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 				yield(HistoricalGeneration{}, fmt.Errorf("read claude subagent transcript %s: %w", subPath, err))
 				return
 			}
+			c.applyNormalize(subLines)
 			// A subagent's generations belong to the session's conversation, so
 			// they carry its title. The mapper never takes one from a subagent's
 			// own (sidechain) prompts.
@@ -294,20 +348,20 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 			sub.Compaction = state.CompactionProgress{}
 			// Only the subagent's compactions: its title lines are not the
 			// session's title.
-			processed = append(processed, claudeProcess(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{Compactions: subTitles.Compactions}))
+			processed = append(processed, c.process(sess, subPath, subLines, refs, subagentFiles, ids, &sub, transcript.Titles{Compactions: subTitles.Compactions}))
 		}
 
 		parents := subagent.ParentMap(claudeTranscripts(processed), refs)
 		for _, p := range processed {
 			if p.sourcePath != sess.SourcePath {
-				subagent.Finalize(p.sourcePath, p.gens, parents, sess.SessionID, string(AgentClaudeCode))
+				subagent.Finalize(p.sourcePath, p.gens, parents, sess.SessionID, string(c.agent()))
 			}
 		}
 		// Match live capture: the hook attaches the user id from the selected account file
 		// to every generation it emits, so a backfilled turn resolves it the
 		// same way.
-		user := userid.Resolve()
-		historical := claudeHistoricalGenerations(sess, processed, user)
+		user := c.resolveUserID()
+		historical := claudeHistoricalGenerations(sess, processed, user, c.agent())
 
 		for _, gen := range historical {
 			if err := ctx.Err(); err != nil {
@@ -335,7 +389,7 @@ func (c *claudeImporter) Turns(ctx context.Context, sess SessionPreview) iter.Se
 // files beside it numbered as they were, and their generation IDs unchanged.
 // Merged same-message fragments keep the first part's index so a rerun after
 // the merge does not remint later turns.
-func claudeHistoricalGenerations(sess SessionPreview, processed []claudeProcessedTranscript, user string) []HistoricalGeneration {
+func claudeHistoricalGenerations(sess SessionPreview, processed []claudeProcessedTranscript, user string, agent AgentID) []HistoricalGeneration {
 	total := 0
 	for _, p := range processed {
 		total += len(p.gens)
@@ -348,7 +402,7 @@ func claudeHistoricalGenerations(sess SessionPreview, processed []claudeProcesse
 			if i < len(p.indexes) {
 				index = p.indexes[i]
 			}
-			hist := claudeHistorical(sess, gen, p.sourcePath, index, user)
+			hist := claudeHistorical(sess, gen, p.sourcePath, index, user, agent)
 			if i < len(p.skills) {
 				hist.SkillLoads = p.skills[i]
 			}
@@ -369,7 +423,7 @@ func claudeHistoricalGenerations(sess SessionPreview, processed []claudeProcesse
 	return out
 }
 
-func claudeHistorical(sess SessionPreview, gen agento11y.Generation, sourcePath string, index int, user string) HistoricalGeneration {
+func claudeHistorical(sess SessionPreview, gen agento11y.Generation, sourcePath string, index int, user string, agent AgentID) HistoricalGeneration {
 	if gen.UserID == "" {
 		gen.UserID = user
 	}
@@ -378,7 +432,7 @@ func claudeHistorical(sess SessionPreview, gen agento11y.Generation, sourcePath 
 		turnID = gen.ID
 	}
 	src := SourceRef{
-		Agent:      AgentClaudeCode,
+		Agent:      agent,
 		SessionID:  sess.SessionID,
 		SourcePath: sourcePath,
 		TurnIndex:  index,
@@ -417,7 +471,7 @@ type claudeProcessedTranscript struct {
 // claudeProcess maps one transcript of the session. st carries the session's
 // title state: the parent transcript fills it from its title lines and first
 // prompt, and each subagent transcript gets a copy.
-func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Line, refs subagent.Refs, files []string, ids *subagent.IDs, st *state.Session, titles transcript.Titles) claudeProcessedTranscript {
+func (c *claudeImporter) process(sess SessionPreview, sourcePath string, lines []transcript.Line, refs subagent.Refs, files []string, ids *subagent.IDs, st *state.Session, titles transcript.Titles) claudeProcessedTranscript {
 	// CoalesceSession, not Coalesce: an imported transcript is complete, so the
 	// trailing assistant turn is kept instead of being held back for a next
 	// read that never comes.
@@ -431,6 +485,8 @@ func claudeProcess(sess SessionPreview, sourcePath string, lines []transcript.Li
 	gens, _ := mapper.Process(coalesced, st, mapper.Options{
 		SessionID: sess.SessionID,
 		Titles:    titles,
+		AgentName: c.mapperAgentName(),
+		Provider:  c.provider,
 		// The transcript is complete, so a compaction after the last turn
 		// belongs in the import too.
 		TrailingCompactions: true,

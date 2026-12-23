@@ -1,0 +1,134 @@
+[
+  {
+    "path": "/api/v1/generations:export",
+    "generations": [
+      {
+        "agent_name": "qoder",
+        "agent_version": "\u003cNORMALIZED\u003e",
+        "completed_at": "\u003cNORMALIZED\u003e",
+        "conversation_id": "qo-sess-1",
+        "effective_version": "\u003cNORMALIZED\u003e",
+        "id": "2a33abb9-a2f1-5949-ae93-ef907159af39",
+        "input": [
+          {
+            "parts": [
+              {
+                "text": "list go files"
+              }
+            ],
+            "role": "MESSAGE_ROLE_USER"
+          }
+        ],
+        "metadata": {
+          "agento11y.conversation.title": "list go files",
+          "agento11y.sdk.content_capture_mode": "full",
+          "agento11y.sdk.name": "sdk-go",
+          "agento11y.user.id": "test-user"
+        },
+        "mode": "GENERATION_MODE_SYNC",
+        "model": {
+          "name": "mode-a4b81bd882fe493cbbdc1326291bd6ef",
+          "provider": "qoder"
+        },
+        "operation_name": "generateText",
+        "output": [
+          {
+            "parts": [
+              {
+                "thinking": "checking the directory listing"
+              },
+              {
+                "tool_call": {
+                  "id": "tu-qo-1",
+                  "input_json": "eyJjb21tYW5kIjoibHMgKi5nbyJ9",
+                  "name": "Bash"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          }
+        ],
+        "response_id": "chatcmpl-q1",
+        "response_model": "mode-a4b81bd882fe493cbbdc1326291bd6ef",
+        "started_at": "\u003cNORMALIZED\u003e",
+        "stop_reason": "tool_use",
+        "tags": {
+          "cwd": "/repo/qo-app",
+          "git.branch": "main"
+        },
+        "thinking_enabled": true,
+        "tools": [
+          {
+            "name": "Bash",
+            "type": "function"
+          }
+        ],
+        "usage": {
+          "cache_read_input_tokens": "10",
+          "cache_write_input_tokens": "5",
+          "input_semantics": "TOKEN_INPUT_SEMANTICS_INCLUSIVE",
+          "input_tokens": "55",
+          "output_tokens": "15",
+          "total_tokens": "70"
+        }
+      },
+      {
+        "agent_name": "qoder",
+        "agent_version": "\u003cNORMALIZED\u003e",
+        "completed_at": "\u003cNORMALIZED\u003e",
+        "conversation_id": "qo-sess-1",
+        "effective_version": "\u003cNORMALIZED\u003e",
+        "id": "fc9592c3-db1a-52e8-8211-d184858b9e89",
+        "input": [
+          {
+            "parts": [
+              {
+                "tool_result": {
+                  "content": "main.go\nutil.go",
+                  "tool_call_id": "tu-qo-1"
+                }
+              }
+            ],
+            "role": "MESSAGE_ROLE_TOOL"
+          }
+        ],
+        "metadata": {
+          "agento11y.conversation.title": "list go files",
+          "agento11y.sdk.content_capture_mode": "full",
+          "agento11y.sdk.name": "sdk-go",
+          "agento11y.user.id": "test-user"
+        },
+        "mode": "GENERATION_MODE_SYNC",
+        "model": {
+          "name": "mode-a4b81bd882fe493cbbdc1326291bd6ef",
+          "provider": "qoder"
+        },
+        "operation_name": "generateText",
+        "output": [
+          {
+            "parts": [
+              {
+                "text": "Two files: main.go and util.go."
+              }
+            ],
+            "role": "MESSAGE_ROLE_ASSISTANT"
+          }
+        ],
+        "response_id": "chatcmpl-q2",
+        "response_model": "mode-a4b81bd882fe493cbbdc1326291bd6ef",
+        "started_at": "\u003cNORMALIZED\u003e",
+        "stop_reason": "end_turn",
+        "tags": {
+          "cwd": "/repo/qo-app",
+          "git.branch": "main"
+        },
+        "usage": {
+          "input_semantics": "TOKEN_INPUT_SEMANTICS_INCLUSIVE",
+          "input_tokens": "60",
+          "output_tokens": "20",
+          "total_tokens": "80"
+        }
+      }
+    ]
+  }
+]

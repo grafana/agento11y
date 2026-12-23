@@ -103,13 +103,13 @@ func (c *recordClients) keys(deliveredAt time.Time) []string {
 // rememberRecordedMetrics saves which records already have their metrics
 // when a hook stops before its export succeeds. Like discardSessionTools, it
 // reloads the persisted state so the hook's uncommitted changes stay unsaved.
-func rememberRecordedMetrics(sessionID string, keys []string, logger *log.Logger) {
-	persisted := state.Load(sessionID)
+func rememberRecordedMetrics(store state.Store, sessionID string, keys []string, logger *log.Logger) {
+	persisted := store.Load(sessionID)
 	if slices.Equal(persisted.MetricsRecorded, keys) {
 		return
 	}
 	persisted.MetricsRecorded = keys
-	if err := state.Save(sessionID, persisted); err != nil {
+	if err := store.Save(sessionID, persisted); err != nil {
 		logger.Printf("save recorded metrics: %v", err)
 	}
 }

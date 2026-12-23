@@ -11,6 +11,7 @@
 //	agento11y pi       [--local|--no-local] [--tag k=v] [-- args...]  — exec pi after bootstrapping the @grafana/agento11y-pi extension
 //	agento11y vibe     [--local|--no-local] [--tag k=v] [-- args...]  — exec vibe after installing the sigil hook in vibe's hooks.toml
 //	agento11y grok-build install|uninstall                            — wire (or remove) the Grok Build hook in ~/.cursor/hooks.json (`cursor` is an alias)
+//	agento11y qoder    install [--json]|uninstall                     — wire (or remove) the Qoder hooks in ~/.qoder/settings.json
 //	agento11y chatgpt  install [--json]|uninstall                     — register (or remove) the agento11y-codex plugin for the ChatGPT desktop app
 //	agento11y claude   install [--json]                               — register the Claude Code plugin without launching or prompting
 //	agento11y harbor   [run] -- <harbor run arguments>                — run Harbor with live experiment publishing
@@ -68,6 +69,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/kiro"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/opencode"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/pi"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/qoder"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/vibe"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/browser"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/buildversion"
@@ -198,6 +200,7 @@ var agents = map[string]agentHook{
 	"vibe":        vibe.Hook,
 	agy.HookAgent: agy.Hook,
 	"kiro":        kiro.Hook,
+	"qoder":       qoder.Hook,
 }
 
 // agentAliases maps an older argv agent name to its canonical one. Cursor was
@@ -365,6 +368,8 @@ var (
 	copilotInstall   = copilot.Install
 	kiroInstall      = kiro.Install
 	kiroUninstall    = kiro.Uninstall
+	qoderInstall     = qoder.Install
+	qoderUninstall   = qoder.Uninstall
 	opencodeInstall  = opencode.Install
 	piInstall        = pi.Install
 	chatgptInstall   = codex.InstallDesktop
@@ -375,7 +380,7 @@ var (
 // runAgentInstall. a set rather than a chain of comparisons keeps run under the
 // gocyclo limit.
 var agentInstallers = map[string]bool{
-	"agy": true, "kiro": true, "claude": true, "copilot": true, "opencode": true, "pi": true, "chatgpt": true,
+	"agy": true, "kiro": true, "claude": true, "copilot": true, "opencode": true, "pi": true, "chatgpt": true, "qoder": true,
 }
 
 // Main is the entrypoint shared by cmd/agento11y and cmd/sigil.
@@ -1098,6 +1103,8 @@ func runAgentInstall(agent string, args []string, stdout, stderr io.Writer) {
 		changed, err = agy.Install()
 	case "kiro":
 		changed, err = kiroInstall()
+	case "qoder":
+		changed, err = qoderInstall()
 	case "copilot":
 		changed, err = copilotInstall()
 	case "opencode":
@@ -1112,7 +1119,7 @@ func runAgentInstall(agent string, args []string, stdout, stderr io.Writer) {
 		changed, err = chatgptInstall(context.Background(), writer)
 	}
 	switch {
-	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound), errors.Is(err, agy.ErrHostNotFound):
+	case errors.Is(err, claudecode.ErrCLINotFound), errors.Is(err, opencode.ErrCLINotFound), errors.Is(err, pi.ErrCLINotFound), errors.Is(err, codex.ErrDesktopNotFound), errors.Is(err, agy.ErrHostNotFound), errors.Is(err, qoder.ErrHostNotFound):
 		result.Status = "missing_host"
 	case err != nil:
 		result.Status, result.Error = "error", err.Error()
@@ -1776,7 +1783,7 @@ func runLocalCommand(args []string, stdout, stderr io.Writer) {
 
 // handleWorkspaceUninstall routes removal before the launcher can forward the verb.
 func handleWorkspaceUninstall(args []string, stderr io.Writer) bool {
-	if len(args) < 2 || (args[0] != "kiro" && args[0] != "agy") || args[1] != "uninstall" {
+	if len(args) < 2 || (args[0] != "kiro" && args[0] != "agy" && args[0] != "qoder") || args[1] != "uninstall" {
 		return false
 	}
 	if len(args) != 2 {
@@ -1785,8 +1792,11 @@ func handleWorkspaceUninstall(args []string, stderr io.Writer) bool {
 		return true
 	}
 	uninstall := kiroUninstall
-	if args[0] == "agy" {
+	switch args[0] {
+	case "agy":
 		uninstall = agy.Uninstall
+	case "qoder":
+		uninstall = qoderUninstall
 	}
 	if err := uninstall(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err)

@@ -44,6 +44,9 @@ type Options struct {
 	// plugins. The history importer leaves it blank for the same reason it
 	// leaves AgentName blank: a backfill cannot reconstruct a past override.
 	AgentVersion string
+	// Provider maps a transcript model name to the exported model provider.
+	// nil means "anthropic" for every model.
+	Provider func(model string) string
 	// SkipPromptRedaction exports the user prompt without redaction. The zero
 	// value redacts; envconfig.ResolveRedactInput owns the policy.
 	SkipPromptRedaction bool
@@ -118,6 +121,13 @@ func (o Options) logf(format string, args ...any) {
 	if o.Logger != nil {
 		o.Logger.Printf(format, args...)
 	}
+}
+
+func (o Options) provider(model string) string {
+	if o.Provider != nil {
+		return o.Provider(model)
+	}
+	return "anthropic"
 }
 
 type resultChain struct {
@@ -1038,7 +1048,7 @@ func processAssistantLine(line transcript.Line, uctx *userContext, _ *state.Sess
 		Mode:              agento11y.GenerationModeSync,
 		OperationName:     "generateText",
 		Model: agento11y.ModelRef{
-			Provider: "anthropic",
+			Provider: opts.provider(msg.Model),
 			Name:     msg.Model,
 		},
 		ResponseID:    strings.TrimSpace(line.RequestID),
