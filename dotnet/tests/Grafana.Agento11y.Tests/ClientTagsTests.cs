@@ -91,6 +91,41 @@ public sealed class ClientTagsTests
     }
 
     [Fact]
+    public async Task ToolDisposal_RecordsOneSpanAndDuration()
+    {
+        await using var harness = new TagsHarness();
+        var tool = harness.Client.StartToolExecution(new ToolExecutionStart { ToolName = "weather" });
+        using (tool)
+        {
+            tool.SetResult(new ToolExecutionEnd { Result = "sunny" });
+        }
+
+        Assert.Single(harness.Spans);
+        tool.End();
+        await harness.Client.FlushAsync(TestContext.Current.CancellationToken);
+        Assert.Null(tool.Error);
+        Assert.Empty(harness.Exporter.Requests);
+        Assert.Equal("execute_tool", Assert.Single(harness.Spans).GetTagItem("gen_ai.operation.name"));
+        var duration = Assert.Single(harness.Measurements, m => m.Name == "gen_ai.client.operation.duration");
+        Assert.Equal("execute_tool", duration.Tags["gen_ai.operation.name"]);
+    }
+
+    [Fact]
+    public async Task ToolDisposal_WhitespaceNameEmitsNothing()
+    {
+        await using var harness = new TagsHarness();
+        using (var tool = harness.Client.StartToolExecution(new ToolExecutionStart { ToolName = "   " }))
+        {
+            tool.SetResult(new ToolExecutionEnd { Result = "sunny" });
+        }
+
+        await harness.Client.FlushAsync(TestContext.Current.CancellationToken);
+        Assert.Empty(harness.Spans);
+        Assert.Empty(harness.Measurements);
+        Assert.Empty(harness.Exporter.Requests);
+    }
+
+    [Fact]
     public async Task ClientTags_OnGenerationSpanAndMetrics()
     {
         await using var harness = new TagsHarness(new Dictionary<string, string>(StringComparer.Ordinal)
@@ -109,6 +144,10 @@ public sealed class ClientTagsTests
         result.OperationName = "streamText";
         recorder.SetResult(result);
         recorder.End();
+        var measurements = harness.Measurements.ToArray();
+        recorder.Dispose();
+        recorder.Dispose();
+        Assert.Equal(measurements, harness.Measurements.ToArray());
 
         var span = SingleSpan(harness);
         Assert.Equal("checkout-svc", span.GetTagItem(ClientTagProjectKey)?.ToString());

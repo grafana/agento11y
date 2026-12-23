@@ -881,6 +881,64 @@ public sealed class ContentCaptureModeTests
     }
 
     [Fact]
+    public async Task GenerationDisposal_RestoresActivityAndCaptureModeAfterException()
+    {
+        await using var env = new ContentCaptureEnv(ContentCaptureMode.MetadataOnly);
+        using var parent = new Activity("parent").Start();
+        var failure = new InvalidOperationException("call failed");
+        Exception? caught = null;
+
+        void RecordTool(string name)
+        {
+            using var tool = env.Client.StartToolExecution(new ToolExecutionStart { ToolName = name });
+            tool.SetResult(new ToolExecutionEnd { Arguments = "args", Result = "result" });
+        }
+
+        try
+        {
+            using (var recorder = env.Client.StartGeneration(new GenerationStart
+            {
+                Model = new ModelRef { Provider = "openai", Name = "gpt-5" },
+                ContentCapture = ContentCaptureMode.Full,
+            }))
+            {
+                try
+                {
+                    RecordTool("inner");
+                    await Task.Yield();
+                    Assert.NotSame(parent, Activity.Current);
+                    throw failure;
+                }
+                catch (Exception ex)
+                {
+                    recorder.SetCallError(ex);
+                    throw;
+                }
+            }
+        }
+        catch (InvalidOperationException ex)
+        {
+            caught = ex;
+        }
+
+        Assert.Same(failure, caught);
+        Assert.Same(parent, Activity.Current);
+        RecordTool("later");
+        var tools = env.Spans.Where(span => span.GetTagItem("gen_ai.operation.name")?.ToString() == "execute_tool");
+        Assert.Collection(tools,
+            inner =>
+            {
+                Assert.NotNull(inner.GetTagItem(Agento11yClient.SpanAttrToolCallArguments));
+                Assert.NotNull(inner.GetTagItem(Agento11yClient.SpanAttrToolCallResult));
+            },
+            later =>
+            {
+                Assert.Null(later.GetTagItem(Agento11yClient.SpanAttrToolCallArguments));
+                Assert.Null(later.GetTagItem(Agento11yClient.SpanAttrToolCallResult));
+            });
+    }
+
+    [Fact]
     public async Task ContextPropagation_FullOverridesParentMetadataOnly()
     {
         await using var env = new ContentCaptureEnv(ContentCaptureMode.MetadataOnly);

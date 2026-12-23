@@ -259,7 +259,10 @@ public sealed class EmbeddingTelemetryTests
         });
         meterListener.Start();
 
-        var config = TestHelpers.TestConfig(new CapturingGenerationExporter());
+        var spans = new List<Activity>();
+        using var listener = NewEmbeddingListener(spans);
+        var exporter = new CapturingGenerationExporter();
+        var config = TestHelpers.TestConfig(exporter);
         await using var client = new Agento11yClient(config);
 
         var recorder = client.StartEmbedding(new EmbeddingStart
@@ -277,10 +280,14 @@ public sealed class EmbeddingTelemetryTests
             InputCount = 1,
             InputTokens = 21,
         });
-        recorder.End();
+        recorder.Dispose();
+        Assert.Single(spans);
         recorder.End();
 
-        await client.ShutdownAsync(TestContext.Current.CancellationToken);
+        await client.FlushAsync(TestContext.Current.CancellationToken);
+        Assert.Null(recorder.Error);
+        Assert.Empty(exporter.Requests);
+        Assert.Single(spans);
 
         var durationRecords = observations
             .Where(item => string.Equals(item.InstrumentName, "gen_ai.client.operation.duration", StringComparison.Ordinal))
