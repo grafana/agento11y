@@ -60,7 +60,7 @@ func subagentSessionPath(path string) string {
 
 // All reads finish before mapping or export. On Stop, an unreadable child must not
 // cost its parent checkpoint and the only recoverable generation span context.
-func readLiveSubagentFiles(files []string, parent string, st *state.Session, logger *log.Logger) ([]liveSubagentRead, error) {
+func readLiveSubagentFiles(files []string, parent string, st *state.Session, normalize func([]transcript.Line), logger *log.Logger) ([]liveSubagentRead, error) {
 	queue := slices.Clone(files)
 	slices.SortFunc(queue, func(a, b string) int {
 		return strings.Count(a, string(filepath.Separator)) - strings.Count(b, string(filepath.Separator))
@@ -76,6 +76,9 @@ func readLiveSubagentFiles(files []string, parent string, st *state.Session, log
 		seen[canonical] = true
 		offset := toolReadOffset(st, path, st.SubagentOffsets[subagent.FileKey(path)])
 		raw, pos, titles, err := readLiveComplete(path, offset)
+		if err == nil && normalize != nil {
+			normalize(raw)
+		}
 		var size int64
 		if err == nil {
 			var info os.FileInfo

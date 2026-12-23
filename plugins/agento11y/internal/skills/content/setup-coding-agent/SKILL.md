@@ -2,7 +2,7 @@
 name: setup-coding-agent
 description: >-
   Set up Grafana Agent observability for a coding agent (Claude Code, Codex,
-  Copilot CLI, Grok Build (formerly Cursor), OpenCode, pi, Vibe, Google Antigravity, or experimental Kiro CLI) with the agento11y binary:
+  Copilot CLI, Grok Build (formerly Cursor), OpenCode, pi, Vibe, Google Antigravity, Qoder, or experimental Kiro CLI) with the agento11y binary:
   install it, save credentials, wire the agent, verify a session reaches
   Grafana Cloud, and diagnose a broken pipeline. Use when the user says "set
   up agento11y", "monitor my coding agent", "agento11y doctor says something
@@ -231,6 +231,11 @@ agento11y grok-build uninstall   # removes it
 `agento11y cursor` still works as an alias. On macOS and Linux, re-run
 `agento11y grok-build install` after moving the binary; the hook stores its absolute path.
 
+Qoder also has no launcher: `agento11y qoder install` merges hooks into
+`~/.qoder/settings.json` and `agento11y qoder uninstall` removes them; then start
+Qoder normally. Verified end-to-end. Opaque model names (`mode-…`) leave cost
+empty, and no end-user id is exported.
+
 For managed macOS deployment, after the administrator has placed the connection file for the target user, use `agento11y claude install --json` and `agento11y grok-build install`; neither launches a host. `missing_host` for Claude means rerun after Claude Code is installed for that user.
 
 Arguments after `--` go to the underlying CLI unchanged:
@@ -348,7 +353,7 @@ Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HT
 - `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
 - Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
-OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
+OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, Qoder, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 
@@ -462,7 +467,7 @@ For an offline dry run, use `agento11y guards test 'rm -rf ~/.ssh'`. It does not
 ### History import
 
 Until an import runs, the viewer and Grafana Cloud hold only sessions captured after installation.
-`agento11y history import` backfills sessions `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, or `pi` already wrote to disk. Without an agent it imports from every one of them at once; name an agent to import only its history. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
+`agento11y history import` backfills sessions `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, `pi`, or `qoder` already wrote to disk. Without an agent it imports from every one of them at once; name an agent to import only its history. OpenCode supports v1 and released v2 databases. See [History import](https://github.com/grafana/agento11y/tree/main/plugins/agento11y#history-import) for limitations.
 An import sends generations and backdated trace spans but no metrics, so dashboards built on the `gen_ai.client.*` metrics leave imported history out.
 
 ```sh

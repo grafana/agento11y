@@ -12,6 +12,7 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/kiro"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/opencode"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/pi"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/qoder"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/vibe"
 )
 
@@ -66,6 +67,7 @@ var agentProbes = []agentProbe{
 	{name: "opencode", bin: "opencode", status: opencode.Status, configBased: true},
 	{name: "pi", bin: "pi", status: pi.Status, configBased: true},
 	{name: "vibe", bin: "vibe", status: vibe.Status, configBased: true, notInstalledLabel: "not configured", note: "hook-based"},
+	{name: "qoder", bin: "qoder", status: qoder.Status, configBased: true, fallbackVersion: true, notInstalledLabel: "not configured", note: "hook-based; CLI verified, IDE/JB share config but untested"},
 	{name: "grok-build", bin: "grok-build", altBins: []string{"grokbuild", "cursor"}, status: func(context.Context) (bool, string, error) {
 		installed, err := cursorinstall.Status()
 		return installed, "", err

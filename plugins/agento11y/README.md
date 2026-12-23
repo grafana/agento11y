@@ -4,7 +4,7 @@
   <img src="../../.github/img/agento11y.gif" alt="agento11y capturing a coding agent session" width="80%" />
 </p>
 
-Monitor the coding agents you already use — Claude Code, Codex, Grok Build (formerly Cursor), Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity, experimental Kiro CLI, and others. Observe usage, cost, tokens, and tools across all of them in one place. Keep sessions on your machine with the local Agent Observability app, or send them to [Grafana Agent Observability](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/).
+Monitor the coding agents you already use — Claude Code, Codex, Grok Build (formerly Cursor), Copilot CLI, OpenCode, Pi, Vibe, Google Antigravity, Qoder, experimental Kiro CLI, and others. Observe usage, cost, tokens, and tools across all of them in one place. Keep sessions on your machine with the local Agent Observability app, or send them to [Grafana Agent Observability](https://grafana.com/docs/grafana-cloud/machine-learning/agent-observability/).
 
 ## Quick start
 
@@ -80,11 +80,14 @@ agento11y claude
 | [Grok Build](https://grok.com/product/build) (formerly Cursor) | `agento11y grok-build install`, then start Grok Build |
 | [OpenCode](https://opencode.ai) | `agento11y opencode` |
 | [Pi](https://github.com/earendil-works/pi) | `agento11y pi` |
+| [Qoder](https://docs.qoder.com) | `agento11y qoder install`, then start Qoder normally |
 | [Vibe](https://github.com/mistralai/vibe) | `agento11y vibe` |
 | [Google Antigravity](../agy/README.md) | `agento11y agy`, or `agento11y agy install` for the desktop app alone |
 | [Kiro CLI 3 (experimental)](../kiro/README.md) | `agento11y kiro -- chat` |
 
 Grok Build has no launcher. Run `agento11y grok-build install` once, then start Grok Build normally. Remove its hooks with `agento11y grok-build uninstall`. `agento11y cursor` still works as an alias. Generations export with `agent_name` `grok-build` (`cursor` before the rename); set `AGENTO11Y_AGENT_NAME=cursor` to keep the old name. See also [`cursor/README.md`](../cursor/README.md).
+
+Qoder has no launcher either. Run `agento11y qoder install` once to merge hooks into `~/.qoder/settings.json`, then start Qoder normally; `agento11y qoder uninstall` removes them. Verified end-to-end against Qoder. Qoder reports opaque model names (`mode-…`), so cost panels stay empty, and no end-user id is exported. See [`qoder/README.md`](../qoder/README.md).
 
 The ChatGPT desktop app has no launcher either. It is the Codex app renamed and shares `~/.codex` with the Codex CLI, so `agento11y chatgpt install` registers the same `agento11y-codex` plugin through the Codex CLI bundled inside the app; the standalone `codex` does not need to be on `PATH`. Then open **Settings > Hooks** in ChatGPT and trust the hooks. Only Codex threads are captured. See [ChatGPT desktop app](../codex/README.md#chatgpt-desktop-app).
 
@@ -361,7 +364,7 @@ Errors take precedence over allow or deny. When some rules compile, their partia
 
 The local Agent Observability app starts empty: it only has sessions captured after you installed agento11y. To backfill earlier sessions, prefer the app — a banner on the Sessions page, or Settings → History. The banner offers every agent whose history you have not imported or dismissed yet, in one import. Settings → History starts on all agents and can also pick one. Imports run in the background with live progress; you can cancel them, and a cancelled run keeps what it already imported.
 
-You can also use the CLI. Supported agents are `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, and `pi`. Without an agent, `history import` discovers and selects sessions across all of them in one import; `auto` is the same. Name an agent to import only its history:
+You can also use the CLI. Supported agents are `agy`, `claude-code`, `codex`, `grok-build` (also `cursor`), `opencode`, `pi`, and `qoder`. Without an agent, `history import` discovers and selects sessions across all of them in one import; `auto` is the same. Name an agent to import only its history:
 
 ```sh
 # Discover history from every supported agent, choose sessions once, then import.
@@ -432,7 +435,7 @@ Configurations without `AGENTO11Y_PROTOCOL` switch to OTel too. Compared with HT
 - `full_with_metadata_spans` becomes `full`, so generation spans include prompts and responses.
 - Without `AGENTO11Y_OTEL_EXPORTER_OTLP_ENDPOINT`, generations go to `OTEL_EXPORTER_OTLP_ENDPOINT`, even if it was set for another collector. Launchers and `agento11y grok-build install` still offer first-run setup when that variable is set only in the shell, because a shell-only value is not a saved connection.
 
-OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
+OTel export supports Claude Code, Codex, Copilot, Grok Build, Vibe, Antigravity, Kiro, Qoder, local mode, history imports, and Claude plugin eval imports. Pi and OpenCode live plugins still use HTTP and reject explicit `otel`.
 
 Guards, scores, and experiment APIs still need HTTP credentials.
 

@@ -42,6 +42,7 @@ const (
 	AgentGrokBuild  AgentID = "grok-build"
 	AgentOpenCode   AgentID = "opencode"
 	AgentPi         AgentID = "pi"
+	AgentQoder      AgentID = "qoder"
 )
 
 // renamedAgentKeys holds the ID an agent had before a rename, for the keys

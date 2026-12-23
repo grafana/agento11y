@@ -24,7 +24,6 @@ import (
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/state"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/subagent"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/transcript"
-	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/claudecode/userid"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/guard"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/autotag"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/emit"
@@ -46,11 +45,11 @@ var Version = "dev"
 // run; see envconfig.ResolveAgentName.
 const AgentName = "claude-code"
 
-func exportConfig(endpoint, tenantID, authToken string) agento11y.GenerationExportConfig {
+func exportConfig(endpoint, tenantID, authToken, agentName string) agento11y.GenerationExportConfig {
 	return agento11y.GenerationExportConfig{
 		Protocol: agento11y.GenerationExportProtocolHTTP,
 		Endpoint: emit.ExportEndpointFor(endpoint),
-		Headers:  map[string]string{"User-Agent": useragent.For("claude-code")},
+		Headers:  map[string]string{"User-Agent": useragent.For(agentName)},
 		Auth: agento11y.AuthConfig{
 			Mode:          agento11y.ExportAuthModeBasic,
 			BasicUser:     tenantID,
@@ -59,12 +58,6 @@ func exportConfig(endpoint, tenantID, authToken string) agento11y.GenerationExpo
 		},
 	}
 }
-
-// otelInstrumentationName is the OTel instrumentation scope name attached
-// to every span and metric this agent emits. Renamed from "sigil-cc" when
-// the three agent plugins consolidated into one binary; dashboards that
-// previously filtered on "sigil-cc" need to update to "agento11y.claude-code".
-const otelInstrumentationName = "agento11y.claude-code"
 
 // transcriptSettleInterval is the poll spacing used while waiting for Claude
 // Code to finish flushing a turn to the transcript (see readTranscriptSettled).
@@ -96,9 +89,15 @@ type hookInput struct {
 // payload-shaped failures the dispatcher should log — runtime telemetry
 // errors are logged internally because hooks must never crash the agent.
 func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
+	return Identity{}.Hook(ctx, stdin, stdout, logger)
+}
+
+func (id Identity) Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Logger) error {
+	id = id.normalized()
+	store := id.store()
 	input, err := parseHookInput(stdin)
 	if input != nil && input.SessionID != "" && strings.TrimSpace(input.HookEventName) == "SessionEnd" {
-		defer discardSessionTools(input.SessionID, logger)
+		defer discardSessionTools(store, input.SessionID, logger)
 	}
 	if err != nil {
 		logger.Printf("stdin: %v", err)
@@ -106,14 +105,15 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	}
 	logger.Printf("event=%s session=%s transcript=%s", input.HookEventName, input.SessionID, input.TranscriptPath)
 
-	st := state.Load(input.SessionID)
+	st := store.Load(input.SessionID)
 
 	// One name for both branches below: the guard request and the exported
 	// generations have to agree, otherwise a rule scoped to a per-run name
 	// never matches the generations that run produces. The binary runs once per
 	// hook event, so the name is resolved per invocation and a session that
 	// changes the variable mid-run splits across two names.
-	resolvedAgentName := envconfig.ResolveAgentName(AgentName)
+	resolvedAgentName := envconfig.ResolveAgentName(id.Name)
+	modelProvider := id.Provider(strings.TrimSpace(st.Model))
 
 	// Route lightweight events that do not need real agento11y credentials first.
 	// SessionStart only updates local state; PreToolUse calls into the shared
@@ -127,19 +127,19 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		if input.Source == "clear" && st.StartSource == "" {
 			st.StartSource = input.Source
 		}
-		if err := state.Save(input.SessionID, st); err != nil {
+		if err := store.Save(input.SessionID, st); err != nil {
 			logger.Printf("save state: %v", err)
 		}
 		return nil
 	case "PreToolUse":
 		guardCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		handlePreToolUse(guardCtx, stdout, input, st, resolvedAgentName, logger)
+		handlePreToolUse(guardCtx, stdout, input, st, resolvedAgentName, modelProvider, logger)
 		return nil
 	case "UserPromptSubmit":
 		guardCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		handleUserPromptSubmit(guardCtx, stdout, input, st, resolvedAgentName, logger)
+		handleUserPromptSubmit(guardCtx, stdout, input, st, resolvedAgentName, modelProvider, logger)
 		return nil
 	case "", "Stop", "SessionEnd":
 		// Fall through to transcript export below.
@@ -172,13 +172,13 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		},
 	)
 	if protocol == agento11y.GenerationExportProtocolHTTP && len(missing) > 0 {
-		fmt.Fprintf(os.Stderr, "agento11y claude-code: not exporting: missing %s\n", strings.Join(missing, ", "))
+		fmt.Fprintf(os.Stderr, "agento11y %s: not exporting: missing %s\n", id.Name, strings.Join(missing, ", "))
 		logger.Printf("not exporting: missing %s", strings.Join(missing, ", "))
 		return nil
 	}
 
 	extraTags := envconfig.ParseExtraTags(envconfig.Getenv("TAGS"))
-	userID := userid.Resolve()
+	userID := id.UserID()
 	contentMode := envconfig.ResolveContentMode(logger)
 	skipPromptRedaction := !envconfig.ResolveRedactInput(logger)
 
@@ -188,7 +188,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 
 	otelProviders, err := otel.SetupWithOptions(hookCtx, input.SessionID, otel.Options{GenerationProtocol: protocol})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "agento11y claude-code: otel setup failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "agento11y %s: otel setup failed: %v\n", id.Name, err)
 		logger.Printf("otel setup: %v", err)
 		if protocol == agento11y.GenerationExportProtocolOTel {
 			return nil
@@ -211,13 +211,13 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	stop := strings.TrimSpace(input.HookEventName) == "Stop"
 	sessionEnd := strings.TrimSpace(input.HookEventName) == "SessionEnd"
 	readFrom := toolReadOffset(&st, input.TranscriptPath, st.Offset)
-	raw, readPos, titles, err := readLiveSettled(hookCtx, input.TranscriptPath, readFrom, st.Offset, stop, logger)
+	raw, readPos, titles, err := readLiveSettled(hookCtx, input.TranscriptPath, readFrom, st.Offset, stop, id.NormalizeLines, logger)
 	if err != nil {
 		return nil
 	}
 	// Read every required file before changing checkpoints or exporting parents.
 	// SessionEnd has no later retry, so export readable files despite child failures.
-	reads, err := readLiveSubagentFiles(subFiles, input.TranscriptPath, &st, logger)
+	reads, err := readLiveSubagentFiles(subFiles, input.TranscriptPath, &st, id.NormalizeLines, logger)
 	if err != nil && strings.TrimSpace(input.HookEventName) != "SessionEnd" {
 		return nil
 	}
@@ -238,6 +238,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		ExtraTags:           extraTags,
 		AgentName:           resolvedAgentName,
 		AgentVersion:        envconfig.ResolveAgentVersion(""),
+		Provider:            id.Provider,
 		SkipPromptRedaction: skipPromptRedaction,
 		TitleDropped:        contentMode == agento11y.ContentCaptureModeMetadataOnly,
 		ContentCapture:      contentMode,
@@ -249,7 +250,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	}
 
 	cfg := agento11y.Config{
-		GenerationExport: exportConfig(endpoint, tenantID, authToken),
+		GenerationExport: exportConfig(endpoint, tenantID, authToken, id.Name),
 		// Client tags, so AGENTO11Y_AUTO_CODING_AGENT_TAGS values reach OTel
 		// metrics as well as the export. Resolved here rather than at launch so a
 		// session the user starts with plain `claude` gets them too.
@@ -257,8 +258,8 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 	}
 
 	if otelProviders != nil {
-		cfg.Tracer = otelProviders.Tracer(otelInstrumentationName)
-		cfg.Meter = otelProviders.Meter(otelInstrumentationName)
+		cfg.Tracer = otelProviders.Tracer(id.instrumentationName())
+		cfg.Meter = otelProviders.Meter(id.instrumentationName())
 	}
 
 	cfg.ContentCapture = contentMode
@@ -288,7 +289,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		// Send what is still pending. If that fails, an earlier periodic
 		// export may still have delivered some records.
 		_ = otelProviders.FlushMetrics()
-		rememberRecordedMetrics(input.SessionID, clients.keys(otelProviders.MetricsDeliveredAt()), logger)
+		rememberRecordedMetrics(store, input.SessionID, clients.keys(otelProviders.MetricsDeliveredAt()), logger)
 	}
 	t0 := time.Now()
 	var exported int
@@ -399,7 +400,7 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 		// killed, or a later chunk failing must not cost the checkpoint: the
 		// next hook would send this chunk again and its fresh meter would
 		// count the chunk's tokens a second time.
-		if err := state.Save(input.SessionID, st); err != nil {
+		if err := store.Save(input.SessionID, st); err != nil {
 			logger.Printf("save state: %v", err)
 		}
 		if !more {
@@ -420,15 +421,15 @@ func Hook(ctx context.Context, stdin io.Reader, stdout io.Writer, logger *log.Lo
 
 // Reload persisted state: failed reads and mapping may mutate working checkpoints.
 // A shallow snapshot would share maps and save those uncommitted changes.
-func discardSessionTools(sessionID string, logger *log.Logger) {
-	persisted := state.Load(sessionID)
+func discardSessionTools(store state.Store, sessionID string, logger *log.Logger) {
+	persisted := store.Load(sessionID)
 	if len(persisted.Tools.Pending) == 0 && len(persisted.Tools.Spawns) == 0 && len(persisted.Tools.CompletedChildren) == 0 {
 		return
 	}
 	persisted.Tools.Pending = nil
 	persisted.Tools.Spawns = nil
 	persisted.Tools.CompletedChildren = nil
-	if err := state.Save(sessionID, persisted); err != nil {
+	if err := store.Save(sessionID, persisted); err != nil {
 		logger.Printf("discard session tools: %v", err)
 	}
 }
@@ -440,12 +441,12 @@ func discardSessionTools(sessionID string, logger *log.Logger) {
 // credential, fail-open/closed, and local-endpoint placeholder behaviour
 // lives in the shared guard helper so this stays in lockstep with the codex
 // and copilot agents.
-func handlePreToolUse(ctx context.Context, stdout io.Writer, input *hookInput, st state.Session, agentName string, logger *log.Logger) {
+func handlePreToolUse(ctx context.Context, stdout io.Writer, input *hookInput, st state.Session, agentName, modelProvider string, logger *log.Logger) {
 	res := guard.EvaluateToolCall(ctx, envconfig.ResolveGuards(logger), guard.ToolCallInput{
 		AgentName:      agentName,
 		AgentVersion:   Version,
 		ConversationID: input.SessionID,
-		ModelProvider:  "anthropic",
+		ModelProvider:  modelProvider,
 		ModelName:      strings.TrimSpace(st.Model),
 		ToolName:       strings.TrimSpace(input.ToolName),
 		ToolCallID:     strings.TrimSpace(input.ToolUseID),
@@ -464,12 +465,12 @@ func handlePreToolUse(ctx context.Context, stdout io.Writer, input *hookInput, s
 // the prompt or fails closed. Claude Code shows the reason and stops the turn.
 //
 // Prompt capture still happens from the transcript at Stop.
-func handleUserPromptSubmit(ctx context.Context, stdout io.Writer, input *hookInput, st state.Session, agentName string, logger *log.Logger) {
+func handleUserPromptSubmit(ctx context.Context, stdout io.Writer, input *hookInput, st state.Session, agentName, modelProvider string, logger *log.Logger) {
 	res := guard.EvaluatePrompt(ctx, envconfig.ResolveGuards(logger), guard.PromptInput{
 		AgentName:      agentName,
 		AgentVersion:   Version,
 		ConversationID: input.SessionID,
-		ModelProvider:  "anthropic",
+		ModelProvider:  modelProvider,
 		ModelName:      strings.TrimSpace(st.Model),
 		Prompt:         input.Prompt,
 	}, logger)
@@ -505,7 +506,7 @@ func handleUserPromptSubmit(ctx context.Context, stdout io.Writer, input *hookIn
 // caller can distinguish "nothing to read" from "read but nothing complete",
 // and the title lines Claude Code wrote in the range.
 func readTranscriptSettled(ctx context.Context, path string, offset int64, stop bool, logger *log.Logger) ([]transcript.Line, int64, int, transcript.Titles) {
-	raw, _, titles, err := readLiveSettled(ctx, path, offset, offset, stop, logger)
+	raw, _, titles, err := readLiveSettled(ctx, path, offset, offset, stop, nil, logger)
 	if err != nil {
 		return nil, 0, 0, transcript.Titles{}
 	}
@@ -607,13 +608,16 @@ func turnChunkEnd(raw []transcript.Line, maxTurns int) int {
 // A test seam for transient I/O faults. Each accepted batch feeds both consumers.
 var readLiveComplete = transcript.ReadCompleteWithTitles
 
-func readLiveSettled(ctx context.Context, path string, offset, generationOffset int64, stop bool, logger *log.Logger) ([]transcript.Line, int64, transcript.Titles, error) {
+func readLiveSettled(ctx context.Context, path string, offset, generationOffset int64, stop bool, normalize func([]transcript.Line), logger *log.Logger) ([]transcript.Line, int64, transcript.Titles, error) {
 	deadline := time.Now().Add(transcriptSettleWindow)
 	for {
 		raw, pos, titles, err := readLiveComplete(path, offset)
 		if err != nil && (!stop || !errors.Is(err, fs.ErrNotExist)) {
 			logger.Printf("read transcript: %v", err)
 			return nil, offset, transcript.Titles{}, err
+		}
+		if normalize != nil {
+			normalize(raw)
 		}
 
 		mappingRaw := afterOffset(raw, generationOffset)

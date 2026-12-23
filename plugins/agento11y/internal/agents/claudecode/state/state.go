@@ -70,8 +70,17 @@ type CompactionProgress struct {
 	Pending bool  `json:"pending,omitempty"`
 }
 
-func dir() string {
-	return filepath.Join(xdg.AppStateRoot(), "claude-code")
+// Store scopes session checkpoints to one agent's state directory. The zero
+// value keeps the claude-code layout; adapters sharing this pipeline (qoder)
+// pass their own name so checkpoints never cross between hosts.
+type Store struct{ DirName string }
+
+func (s Store) dir() string {
+	name := s.DirName
+	if name == "" {
+		name = "claude-code"
+	}
+	return filepath.Join(xdg.AppStateRoot(), name)
 }
 
 // SanitizeSessionID delegates to xdg.SafeComponent so session-ID-derived
@@ -80,45 +89,61 @@ func SanitizeSessionID(id string) string {
 	return xdg.SafeComponent(id)
 }
 
+func (s Store) path(sessionID string) string {
+	return filepath.Join(s.dir(), SanitizeSessionID(sessionID)+".state")
+}
+
+func dir() string {
+	return Store{}.dir()
+}
+
 func path(sessionID string) string {
-	return filepath.Join(dir(), SanitizeSessionID(sessionID)+".state")
+	return Store{}.path(sessionID)
 }
 
 // Load reads the persisted state for a session.
 // Returns zero-value Session if the file doesn't exist or is corrupt.
 func Load(sessionID string) Session {
-	data, err := os.ReadFile(path(sessionID))
-	if err != nil {
-		return Session{}
-	}
-
-	var s Session
-	if err := json.Unmarshal(data, &s); err != nil {
-		fmt.Fprintln(os.Stderr, "agento11y: corrupt state file, resetting:", err)
-		return Session{}
-	}
-
-	return s
+	return Store{}.Load(sessionID)
 }
 
 // Save atomically writes session state to disk.
 func Save(sessionID string, s Session) error {
-	d := dir()
+	return Store{}.Save(sessionID, s)
+}
+
+func (s Store) Load(sessionID string) Session {
+	data, err := os.ReadFile(s.path(sessionID))
+	if err != nil {
+		return Session{}
+	}
+
+	var sess Session
+	if err := json.Unmarshal(data, &sess); err != nil {
+		fmt.Fprintln(os.Stderr, "agento11y: corrupt state file, resetting:", err)
+		return Session{}
+	}
+
+	return sess
+}
+
+func (s Store) Save(sessionID string, sess Session) error {
+	d := s.dir()
 	if err := os.MkdirAll(d, 0o755); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
 
-	data, err := json.Marshal(s)
+	data, err := json.Marshal(sess)
 	if err != nil {
 		return fmt.Errorf("marshal state: %w", err)
 	}
 
-	tmp := path(sessionID) + ".tmp"
+	tmp := s.path(sessionID) + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write temp state: %w", err)
 	}
 
-	if err := os.Rename(tmp, path(sessionID)); err != nil {
+	if err := os.Rename(tmp, s.path(sessionID)); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("rename state: %w", err)
 	}

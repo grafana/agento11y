@@ -174,7 +174,7 @@ func compactionGeneration(c transcript.Compaction, opts Options, r *redact.Redac
 		EffectiveVersion:  opts.version(line),
 		Mode:              agento11y.GenerationModeSync,
 		OperationName:     "generateText",
-		Model:             agento11y.ModelRef{Provider: "anthropic", Name: model},
+		Model:             agento11y.ModelRef{Provider: opts.provider(model), Name: model},
 		ResponseModel:     model,
 		StopReason:        "end_turn",
 		StartedAt:         startedAt,

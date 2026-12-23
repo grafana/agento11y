@@ -34,7 +34,7 @@ The command was renamed from `sigil`; the old name still works but will be remov
 
 Launch with `agento11y <agent>`, where `<agent>` is `agy`, `claude`, `codex`, `copilot`, `opencode`, `pi`, or `vibe`. A first launch asks where sessions go, saves the answer to `~/.config/agento11y/config.env`, then installs the agent plugin or extension and launches the agent. **Grafana Cloud** continues to the credential questions. **Local only** sets `AGENTO11Y_LOCAL=true` and starts the local receiver for that launch. The launcher asks nothing when local mode is already on (`--local` or `AGENTO11Y_LOCAL=true`) or when stdin is not a terminal. The destination question also needs macOS or Linux, with no destination and no credentials saved yet; Windows cannot run the local receiver, so its flow starts at the Cloud questions.
 
-Grok Build (formerly Cursor) has no launcher; see [`cursor/README.md`](cursor/README.md) for setup.
+Grok Build (formerly Cursor) has no launcher; see [`cursor/README.md`](cursor/README.md) for setup. Qoder has no launcher either; see [`qoder/README.md`](qoder/README.md).
 
 ## All plugins
 
@@ -47,6 +47,7 @@ Grok Build (formerly Cursor) has no launcher; see [`cursor/README.md`](cursor/RE
 | [Grok Build](https://grok.com/product/build) (formerly Cursor) | [`cursor/`](cursor/) | Available |
 | [OpenCode](https://opencode.ai) | [`opencode/`](opencode/) | Available |
 | [Pi](https://github.com/earendil-works/pi) | [`pi/`](pi/) | Available |
+| [Qoder](https://docs.qoder.com) | [`qoder/`](qoder/) | Experimental |
 | [Vibe](https://github.com/mistralai/mistral-vibe) | [`vibe/`](vibe/) | Experimental |
 | [Hermes](https://github.com/NousResearch/hermes-agent) | [`hermes/`](hermes/) | Separate Python plugin; no launcher |
 
