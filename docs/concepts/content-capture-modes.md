@@ -175,6 +175,14 @@ Under `metadata_only` and `default`, the coding-agent plugins also leave out the
 
 Unknown values fall back to `metadata_only`. The launchers, Pi, and OpenCode log a warning; Hermes falls back silently. A plugin can still export less than the SDK allows. For example, an adapter may drop a field if the host agent does not pass it through.
 
+### Live tool exports in Pi and OpenCode
+
+Pi and OpenCode include tool bodies in generations only in `full` and `full_with_metadata_spans`. Only `full` includes tool bodies in spans. The plugins redact the complete export copy before clipping, even if you disable prompt redaction. These limits do not change guard inputs or the data the tool receives.
+
+For each call, the plugins keep up to 4,096 UTF-8 bytes of argument JSON and 1 MiB of result text measured after JSON escaping. They stop before a character that would exceed the limit. The ` [truncated]` marker and the quotes around a clipped JSON prefix are extra. A clipped argument is a JSON string, even if the original was an object.
+
+Several results together can still exceed the SDK's 16 MiB default generation limit or the receiver's request limit. Clipping alone does not trigger a warning. Each client warns once when it detects generation loss, regardless of capture mode or debug settings. Pi uses the interactive UI or headless stderr. OpenCode 1 writes to stderr and requests a toast. OpenCode 2 writes to server stderr, which the TUI may hide. Neither plugin detects every loss or saves unsent generations for recovery.
+
 ### Pi observation limits
 
 The Pi plugin uses Pi 1.4.0 as its supported test baseline. Restart the process once after upgrading from the older dotenv loader.
@@ -183,13 +191,13 @@ Capture modes do not restore fields that Pi cannot verify. In every mode, the pl
 
 Incremental user input and prompt-derived titles come from observed request content with validated correspondence to finalized entries. Missing or ambiguous correspondence omits bodies; the plugin never falls back to raw restored history.
 
-Tool proposals, guard-stage input, and post-execution `tool_result.input` are separate observations. Transformed or uncertain proposal bodies are omitted rather than replaced with prepared arguments. Tool spans label permitted input as `tool_result.input`; tools can mutate arguments, so it is not an execution-entry snapshot. Only `full` includes permitted tool input and result bodies on Pi tool spans. The other modes follow the matrix above.
+Tool proposals, guard-stage input, and post-execution `tool_result.input` are separate observations. Transformed or uncertain proposal bodies are omitted rather than replaced with prepared arguments. Tool spans label permitted input as `tool_result.input`; tools can mutate arguments, so it is not an execution-entry snapshot.
 
 Guards cover supported ordinary context and built-in summary preparation. Pi can substitute forced prompts after the ordinary hook, and later extensions can change requests. These hooks are not a final provider boundary. Postflight transforms do not guarantee protection of arbitrary historical replay after reload or resume.
 
 Numeric `pi.tool_usage.*` metadata remains separate from assistant token and cost totals. Pi already aggregates nested tool usage into finalized top-level results. One-hour cache-write fields are subsets of cache-write counts, not additional tokens. Reduced capture modes retain this numeric detail.
 
-Pi reports observed export failures through fixed warnings independently of debug logging. Diagnostics are filtered independently of capture mode. These signals do not detect every silent loss, establish recovery, or provide a durable spool. See [Pi capture and guard limits](../../plugins/pi/README.md#capture-and-attribution-limits) for attribution, lineage, and summary limits.
+See [Pi capture and guard limits](../../plugins/pi/README.md#capture-and-attribution-limits) for attribution, lineage, and summary limits.
 
 ## Secret redaction in the plugins
 

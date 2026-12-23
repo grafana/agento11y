@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Plugin } from "@opencode/plugin";
-import { createAgento11yClient } from "./client.js";
+import { createAgento11yClient, reportExportFailure } from "./client.js";
 import { loadConfig, resolveAutoTagValues } from "./config.js";
 import { LocalReceiverError } from "./local.js";
 import { createRedactor } from "./redaction.js";
@@ -51,10 +51,12 @@ export const setupV2: Plugin.Plugin["setup"] = async (context) => {
         );
         await capture?.shutdown();
       } finally {
-        const [, telemetryDrain] = await Promise.allSettled([
+        const [clientDrain, telemetryDrain] = await Promise.allSettled([
           Promise.resolve().then(() => client?.shutdown()),
           Promise.resolve().then(() => telemetry?.shutdown()),
         ]);
+        if (client && clientDrain.status === "rejected")
+          reportExportFailure(client);
         if (telemetryDrain.status === "rejected") {
           console.warn(
             "[agento11y-opencode] final OTLP drain failed; telemetry may be lost",

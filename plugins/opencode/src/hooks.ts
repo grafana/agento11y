@@ -8,7 +8,7 @@ import type {
   Permission,
   UserMessage,
 } from "@opencode-ai/sdk";
-import { createAgento11yClient } from "./client.js";
+import { createAgento11yClient, reportExportFailure } from "./client.js";
 import type { Agento11yOpencodeConfig } from "./config.js";
 import { resolveAutoTagValues } from "./config.js";
 import { resolveGitBranch } from "./git.js";
@@ -882,9 +882,7 @@ async function recordAssistantMessage(
     latestSystemPromptBySession.get(assistantMsg.sessionID) ??
     pending?.systemPrompt;
   if (capturedSystemPrompt === undefined) {
-    debugLog(
-      `no system prompt captured for session=${assistantMsg.sessionID} message=${assistantMsg.id}`,
-    );
+    debugLog("no system prompt captured");
   }
   // Tier 1 + tier 2, like the SDK sanitizer and the vibe mapper: a composed
   // system prompt is assembled content, not prose. It carries AGENTS.md files,
@@ -976,7 +974,7 @@ async function recordAssistantMessage(
   const stepTokens = stepTokensByMessage.get(msgKey);
   if (stepTokens === undefined) {
     debugLog(
-      `no step-finish tokens observed for session=${assistantMsg.sessionID} message=${assistantMsg.id}; using the message's own token counts`,
+      "no step-finish tokens observed; using the message's own token counts",
     );
   }
 
@@ -1031,9 +1029,8 @@ async function recordAssistantMessage(
         );
       });
     }
-  } catch (err) {
-    debugLog("agento11y generation export failed", err);
-    // agento11y recording failure should never break the plugin
+  } catch {
+    reportExportFailure(sigil);
   }
 
   // Clean up pending generation and per-turn tool records. The completed
@@ -1145,7 +1142,7 @@ function recordSessionParent(
   const spawningMessage = lastSeenAssistantMessageBySession.get(parentID);
   if (!spawningMessage) {
     debugLog(
-      `no assistant turn seen for parent session=${parentID}; subagent session=${id} exports unlinked in its own conversation`,
+      "no assistant turn seen for parent session; subagent exports unlinked in its own conversation",
     );
     return;
   }
@@ -1245,11 +1242,13 @@ async function handleLifecycle(
     //
     // Fire-and-forget: a stuck OTLP endpoint must not block session.idle for
     // up to ~30s (BatchSpanProcessor default) per turn.
-    void sigil.flush().catch((err) => debugLog("agento11y flush failed", err));
+    void Promise.resolve()
+      .then(() => sigil.flush())
+      .catch(() => reportExportFailure(sigil));
     if (telemetry) {
       void telemetry
         .forceFlush()
-        .catch((err) => debugLog("telemetry flush failed", err));
+        .catch(() => debugLog("telemetry flush failed"));
     }
   }
 
@@ -1564,7 +1563,7 @@ export function toolSpansFromParts(
         completedAt: state.time.end,
         input: state.input,
         isError: true,
-        error: state.error,
+        error: "tool returned error",
       });
     }
   }
@@ -1721,14 +1720,18 @@ export async function createAgento11yHooks(
     {
       tracer: telemetry?.tracer,
       meter: telemetry?.meter,
+      onExportFailure: (message) =>
+        client.tui.showToast({
+          body: { title: "Agent Observability", message, variant: "warning" },
+        }),
     },
   );
   if (!sigil) {
     if (telemetry) {
       try {
         await telemetry.shutdown();
-      } catch (err) {
-        debugLog("telemetry shutdown failed", err);
+      } catch {
+        debugLog("telemetry shutdown failed");
       }
     }
     return null;
@@ -1749,14 +1752,14 @@ export async function createAgento11yHooks(
       liveInstances -= 1;
       try {
         await sigil.shutdown();
-      } catch (err) {
-        debugLog("agento11y shutdown failed", err);
+      } catch {
+        reportExportFailure(sigil);
       }
       if (telemetry) {
         try {
           await telemetry.shutdown();
-        } catch (err) {
-          debugLog("telemetry shutdown failed", err);
+        } catch {
+          debugLog("telemetry shutdown failed");
         }
       }
       if (liveInstances <= 0) _resetHookState();

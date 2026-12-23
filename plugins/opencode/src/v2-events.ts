@@ -1,4 +1,5 @@
 import type { Agento11yClient, Message } from "@grafana/agento11y";
+import { reportExportFailure } from "./client.js";
 import type { Agento11yOpencodeConfig } from "./config.js";
 import { resolveGitBranch } from "./git.js";
 import {
@@ -174,6 +175,7 @@ export function createNativeCapture({
     const task = Promise.resolve()
       .then(work)
       .catch(() => {
+        reportExportFailure(client);
         debugLog("native telemetry task failed");
       })
       .finally(() => tasks.delete(task));

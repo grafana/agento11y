@@ -7,6 +7,8 @@ import type {
 import type { Hooks } from "@opencode-ai/plugin";
 import type { AssistantMessage, Part } from "@opencode-ai/sdk";
 
+import { boundJSON, boundText } from "./toolPayload.js";
+
 export type { GenerationResult };
 
 /**
@@ -114,7 +116,14 @@ export function mapOutputMessages(
       }
       case "tool": {
         const { state } = part;
-        if (state.status === "completed") {
+        if (state.status === "completed" || state.status === "error") {
+          const failed =
+            state.status === "error" ||
+            completedToolFailed(part.tool, state.metadata);
+          const content =
+            state.status === "error"
+              ? (state.error ?? "unknown error")
+              : (state.output ?? "");
           messages.push({
             role: "assistant",
             parts: [
@@ -124,7 +133,9 @@ export function mapOutputMessages(
                   id: part.callID,
                   name: part.tool,
                   inputJSON: includeToolBodies
-                    ? redactor.redact(JSON.stringify(state.input ?? {}))
+                    ? boundJSON(
+                        redactor.redact(JSON.stringify(state.input ?? {})),
+                      )
                     : "",
                 },
               },
@@ -139,43 +150,9 @@ export function mapOutputMessages(
                   toolCallId: part.callID,
                   name: part.tool,
                   content: includeToolBodies
-                    ? redactor.redact(state.output ?? "")
+                    ? boundText(redactor.redact(content))
                     : "",
-                  ...(completedToolFailed(part.tool, state.metadata)
-                    ? { isError: true }
-                    : {}),
-                },
-              },
-            ],
-          });
-        } else if (state.status === "error") {
-          messages.push({
-            role: "assistant",
-            parts: [
-              {
-                type: "tool_call",
-                toolCall: {
-                  id: part.callID,
-                  name: part.tool,
-                  inputJSON: includeToolBodies
-                    ? redactor.redact(JSON.stringify(state.input ?? {}))
-                    : "",
-                },
-              },
-            ],
-          });
-          messages.push({
-            role: "tool",
-            parts: [
-              {
-                type: "tool_result",
-                toolResult: {
-                  toolCallId: part.callID,
-                  name: part.tool,
-                  content: includeToolBodies
-                    ? redactor.redact(state.error ?? "unknown error")
-                    : "",
-                  isError: true,
+                  ...(failed ? { isError: true } : {}),
                 },
               },
             ],

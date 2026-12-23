@@ -34,6 +34,7 @@ vi.mock("./telemetry.js", () => ({
 }));
 
 import registerExtension from "./index.js";
+import { type SessionEntryLike, stablePiGenerationId } from "./lineage.js";
 import type { PiAssistantMessage, PiToolResult } from "./mappers.js";
 import { restoreEnv, snapshotAndClearTestEnv } from "./testEnv.js";
 import {
@@ -96,6 +97,8 @@ describe("pi skill executions: actual SDK telemetry", () => {
     generations = [];
     server = createServer((req, res) => {
       let raw = "";
+      // Large tool bodies can split a UTF-8 character across chunks.
+      req.setEncoding("utf8");
       req.on("data", (chunk) => {
         raw += chunk;
       });
@@ -391,6 +394,327 @@ describe("pi skill executions: actual SDK telemetry", () => {
     rmSync(cwd, { recursive: true, force: true });
     restoreEnv(savedEnv);
     vi.restoreAllMocks();
+  });
+
+  const resultBudget = 1 << 20;
+
+  async function toolTurn(
+    id: string,
+    proposed: Record<string, unknown>,
+    text: string,
+    {
+      observations = [proposed],
+      isError = false,
+      childText,
+    }: {
+      observations?: Record<string, unknown>[];
+      isError?: boolean;
+      childText?: string;
+    } = {},
+  ) {
+    const message: PiAssistantMessage = {
+      role: "assistant",
+      content: [{ type: "toolCall", id, name: "bash", arguments: proposed }],
+      provider: "anthropic",
+      model: "test-model",
+      stopReason: "toolUse",
+      timestamp: Date.now(),
+      usage: {
+        input: 11,
+        output: 7,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 18,
+      },
+    };
+    const call = { toolCallId: id, toolName: "bash" };
+    const result: PiToolResult = {
+      ...call,
+      role: "toolResult",
+      content: [{ type: "text", text }],
+      isError,
+      timestamp: Date.now(),
+      usage: { totalTokens: 23 },
+    };
+    await pi.emit("turn_start", {}, ctx);
+    await pi.emit("message_end", { message }, ctx);
+    for (const input of observations) {
+      await pi.emit("tool_execution_start", { ...call, args: proposed }, ctx);
+      await pi.emit("tool_call", { ...call, input: proposed }, ctx);
+      if (childText !== undefined) {
+        const child = {
+          toolCallId: "child",
+          toolName: "read",
+          parentToolCallId: id,
+        };
+        await pi.emit("tool_execution_start", { ...child, args: {} }, ctx);
+        await pi.emit(
+          "tool_execution_end",
+          {
+            ...child,
+            isError: false,
+            result: {
+              content: [{ type: "text", text: childText }],
+              usage: { totalTokens: 13 },
+            },
+          },
+          ctx,
+        );
+      }
+      const early = { content: [{ type: "text", text: "before replacement" }] };
+      await pi.emit("tool_result", { ...call, ...early, input, isError }, ctx);
+      await pi.emit(
+        "tool_execution_end",
+        { ...call, result: early, isError },
+        ctx,
+      );
+    }
+    await pi.emit("turn_end", { message, toolResults: [result] }, ctx);
+    expect(result.content[0]?.text).toBe(text);
+    expect(message.content[0]).toMatchObject({ arguments: proposed });
+  }
+
+  function exportedTool(generation: any) {
+    const parts = generation.output.flatMap((message: any) => message.parts);
+    const call = parts.find((part: any) => part.tool_call).tool_call;
+    const result = parts.find((part: any) => part.tool_result).tool_result;
+    return {
+      call,
+      result,
+      input: Buffer.from(call.input_json ?? "", "base64").toString(),
+    };
+  }
+
+  function toolSpans(id: string) {
+    return spans
+      .getFinishedSpans()
+      .filter((span) => span.attributes["gen_ai.tool.call.id"] === id);
+  }
+
+  it("exports a replaced 3 MiB NUL result, nested completion and next turn without loss or double counting", async () => {
+    process.env.AGENTO11Y_CONTENT_CAPTURE_MODE = "full";
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const branch: SessionEntryLike[] = [
+      {
+        type: "message",
+        id: "first",
+        parentId: null,
+        message: { role: "assistant" },
+      },
+    ];
+    ctx.sessionManager.getHeader = () => ({
+      type: "session",
+      id: "skill-conversation",
+      timestamp: "2026-01-01T00:00:00Z",
+    });
+    ctx.sessionManager.getBranch = () => branch;
+    await pi.emit("session_start", {}, ctx);
+    // Each NUL costs six bytes in JSON, exceeding the SDK's 16 MiB limit.
+    const childPrefix = `child:${"x".repeat(resultBudget - 7)}`;
+    await toolTurn("large", { command: "run" }, "\0".repeat(3 << 20), {
+      childText: `${childPrefix}🚀tail`,
+    });
+    const message: PiAssistantMessage = {
+      role: "assistant",
+      provider: "anthropic",
+      model: "test-model",
+      content: [{ type: "text", text: "next turn" }],
+      stopReason: "stop",
+      timestamp: Date.now(),
+      usage: {
+        input: 31,
+        output: 4,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 35,
+      },
+    };
+    await pi.emit("turn_start", {}, ctx);
+    await pi.emit("message_end", { message }, ctx);
+    branch.push({ type: "message", id: "next", parentId: "first", message });
+    await pi.emit("turn_end", { message, toolResults: [] }, ctx);
+    await pi.emit("session_shutdown", {}, ctx);
+    expect(stderr).not.toHaveBeenCalled();
+    const first = stablePiGenerationId("skill-conversation", "first");
+    expect(generations).toHaveLength(2);
+    expect(generations[0].id).toBe(first);
+    expect(generations[0].usage).toMatchObject({
+      input_tokens: "11",
+      output_tokens: "7",
+      total_tokens: "18",
+    });
+    expect(generations[0].metadata["pi.tool_usage.total_tokens"]).toBe(23);
+    expect(generations[1]).toMatchObject({
+      id: stablePiGenerationId("skill-conversation", "next"),
+      parent_generation_ids: [first],
+      usage: { input_tokens: "31", output_tokens: "4", total_tokens: "35" },
+    });
+    const { call, result } = exportedTool(generations[0]);
+    expect(call.id).toBe("large");
+    expect(result.tool_call_id).toBe("large");
+    const expected = `${"\0".repeat(Math.floor(resultBudget / 6))} [truncated]`;
+    expect(result.content).toBe(expected);
+    const parent = toolSpans("large")[0]!;
+    const child = toolSpans("child")[0]!;
+    expect(parent.parentSpanContext?.spanId).toBe(generations[0].span_id);
+    expect(child.parentSpanContext?.spanId).toBe(parent.spanContext().spanId);
+    expect(parent.attributes["gen_ai.tool.call.result"]).toBe(
+      JSON.stringify(expected),
+    );
+    expect(child.attributes["gen_ai.tool.call.result"]).toBe(
+      JSON.stringify(`${childPrefix} [truncated]`),
+    );
+  });
+
+  it.each(
+    MODES,
+  )("redacts secrets across both cuts before exporting failed tools in %s", async (mode) => {
+    process.env.AGENTO11Y_CONTENT_CAPTURE_MODE = mode;
+    process.env.AGENTO11Y_REDACT_INPUT_MESSAGES = "false";
+    await pi.emit("session_start", {}, ctx);
+    const secret = "glc_abcdefghijklmnopqrstuvwxyz";
+    // A ten-byte fragment alone would not be recognized by the redactor.
+    const command = `${"x".repeat(4096 - '{"command":"'.length - 11)} `;
+    const prefix = `${"🚀".repeat((resultBudget - 12) / 4)}: `;
+    const input = { command: command + secret };
+    await toolTurn("failed", input, prefix + secret, { isError: true });
+    await pi.emit("session_shutdown", {}, ctx);
+    expect(input.command).toBe(command + secret);
+    expect(generations).toHaveLength(1);
+    const exported = exportedTool(generations[0]);
+    expect(exported.call).toMatchObject({ id: "failed", name: "bash" });
+    expect(exported.result.tool_call_id).toBe("failed");
+    expect(exported.result.is_error).toBe(true);
+    const body = mode === "full" || mode === "full_with_metadata_spans";
+    const args = `{"command":"${command}[REDACTED: [truncated]`;
+    const result = `${prefix}[REDACTED: [truncated]`;
+    expect(exported.input).toBe(body ? JSON.stringify(args) : "");
+    expect(exported.result.content ?? "").toBe(body ? result : "");
+    const span = toolSpans("failed")[0]!;
+    expect(span.attributes["gen_ai.tool.name"]).toBe("bash");
+    const observed = span.attributes["gen_ai.tool.call.arguments"];
+    if (mode === "full") {
+      expect(JSON.parse(observed as string)).toEqual({
+        observation: "tool_result.input",
+        input: args,
+      });
+    } else expect(observed).toBeUndefined();
+    expect(span.attributes["gen_ai.tool.call.result"]).toBe(
+      mode === "full" ? JSON.stringify(result) : undefined,
+    );
+    const stripped =
+      mode === "metadata_only" || mode === "full_with_metadata_spans";
+    expect(span.status).toEqual({
+      code: 2,
+      message: stripped ? "sdk_error" : "tool returned error",
+    });
+    expect(
+      span.events
+        .filter((event) => event.name === "exception")
+        .map((event) => event.attributes?.["exception.message"]),
+    ).toEqual(stripped ? [] : ["tool returned error"]);
+  });
+
+  it("does not verify transformed or ambiguous proposals by their clipped prefixes", async () => {
+    process.env.AGENTO11Y_CONTENT_CAPTURE_MODE = "full";
+    await pi.emit("session_start", {}, ctx);
+    const prefix = "x".repeat(4096 - '{"command":"'.length - 1);
+    const proposed = { command: `${prefix}🚀model` };
+    const changed = { command: `${prefix}🚀prepared` };
+    await toolTurn("changed", proposed, "ok", { observations: [changed] });
+    await toolTurn("duplicate", proposed, "ok", {
+      observations: [proposed, proposed],
+    });
+    await pi.emit("session_shutdown", {}, ctx);
+    expect(generations).toHaveLength(2);
+    for (const generation of generations)
+      expect(exportedTool(generation).input).toBe("");
+    expect(toolSpans("changed")).toHaveLength(1);
+    const duplicates = toolSpans("duplicate");
+    expect(duplicates).toHaveLength(2);
+    for (const span of duplicates)
+      expect(span.attributes["gen_ai.tool.call.result"]).toBeUndefined();
+    for (const span of [...toolSpans("changed"), ...duplicates]) {
+      expect(
+        JSON.parse(span.attributes["gen_ai.tool.call.arguments"] as string),
+      ).toEqual({
+        observation: "tool_result.input",
+        input: `{"command":"${prefix} [truncated]`,
+      });
+    }
+  });
+
+  it("keeps fitting JSON unchanged and quotes an oversized structured prefix once", async () => {
+    process.env.AGENTO11Y_CONTENT_CAPTURE_MODE = "full";
+    await pi.emit("session_start", {}, ctx);
+    const fitting = '{ "n": 9007199254740993, "n": 2 }';
+    const start = '{"data":"';
+    const prefix =
+      start + "x".repeat(resultBudget - (JSON.stringify(start).length - 2));
+    await toolTurn("fits", {}, fitting);
+    await toolTurn("structured", {}, `${prefix}tail"}`);
+    await pi.emit("session_shutdown", {}, ctx);
+    expect(toolSpans("fits")[0]!.attributes["gen_ai.tool.call.result"]).toBe(
+      fitting,
+    );
+    const expected = `${prefix} [truncated]`;
+    expect(exportedTool(generations[1]).result.content).toBe(expected);
+    expect(
+      toolSpans("structured")[0]!.attributes["gen_ai.tool.call.result"],
+    ).toBe(JSON.stringify(expected));
+  });
+
+  it("keeps the observation when the SDK quotes a broken JSON escape", async () => {
+    process.env.AGENTO11Y_CONTENT_CAPTURE_MODE = "full";
+    await pi.emit("session_start", {}, ctx);
+    const command = 'echo TOKEN="example" ';
+    const sanitized =
+      '{"command":"echo TOKEN=[REDACTED:env-secret-value]"example\\" ';
+    const sizes = [4056, 4096, 4097];
+    for (const size of sizes) {
+      const padding = "x".repeat(size - sanitized.length - 2);
+      await toolTurn(`quoted-${size}`, { command: command + padding }, "ok");
+    }
+    await pi.emit("session_shutdown", {}, ctx);
+    for (const size of sizes) {
+      const span = toolSpans(`quoted-${size}`)[0]!;
+      const input = `${sanitized.padEnd(size - 2, "x")}"}`;
+      expect(
+        JSON.parse(span.attributes["gen_ai.tool.call.arguments"] as string),
+      ).toEqual({
+        observation: "tool_result.input",
+        input: size > 4096 ? `${input.slice(0, 4096)} [truncated]` : input,
+      });
+    }
+  });
+
+  it("preserves exact limits and clips only after SDK serialization exposes a growing redaction", async () => {
+    process.env.AGENTO11Y_CONTENT_CAPTURE_MODE = "full";
+    await pi.emit("session_start", {}, ctx);
+    const input = {
+      command: `${"x".repeat(4096 - '{"command":""}'.length - 4)}🚀`,
+    };
+    // The raw newline is whitespace before '[', but the serialized \\n is an env value.
+    const prefix = `TOKEN=\n[abc]`;
+    const text =
+      prefix + "x".repeat(resultBudget - (JSON.stringify(prefix).length - 2));
+    await toolTurn("growth", input, text);
+    await pi.emit("session_shutdown", {}, ctx);
+    const exported = exportedTool(generations[0]);
+    expect(exported.input).toBe(JSON.stringify(input));
+    expect(exported.result.content).toBe(text);
+    const span = toolSpans("growth")[0]!;
+    expect(
+      JSON.parse(span.attributes["gen_ai.tool.call.arguments"] as string),
+    ).toEqual({ observation: "tool_result.input", input });
+    const redacted = "TOKEN=[REDACTED:env-secret-value][abc]";
+    expect(span.attributes["gen_ai.tool.call.result"]).toBe(
+      JSON.stringify(
+        `${redacted}${"x".repeat(resultBudget - redacted.length)} [truncated]`,
+      ),
+    );
   });
 
   it.each(

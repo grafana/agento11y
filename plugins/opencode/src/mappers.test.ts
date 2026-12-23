@@ -192,6 +192,51 @@ describe("mapInputMessages", () => {
 });
 
 describe("mapOutputMessages", () => {
+  it.each([
+    "completed",
+    "error",
+  ])("keeps fitting bodies and clips %s tools at character boundaries", (status) => {
+    const prefix = `x${"é".repeat(2042)}`;
+    const result = "\n".repeat(1 << 19);
+    for (const suffix of ["", "🙂"]) {
+      const input = { path: prefix + suffix };
+      const body = result + suffix;
+      const state = {
+        status,
+        input,
+        output: body,
+        error: body,
+        metadata: {},
+        time: { start: 1, end: 2 },
+      };
+      const parts = [
+        {
+          id: "p",
+          sessionID: "s",
+          messageID: "m",
+          type: "tool",
+          tool: "read",
+          callID: "c",
+          state,
+        },
+      ] as Part[];
+      const [call, response] = mapOutputMessages(parts, redactor, "full");
+      expect(call.parts?.[0]).toMatchObject({
+        toolCall: {
+          inputJSON: suffix
+            ? JSON.stringify(`{"path":"${prefix} [truncated]`)
+            : JSON.stringify(input),
+        },
+      });
+      expect(response.parts?.[0]).toMatchObject({
+        toolResult: {
+          content: suffix ? `${result} [truncated]` : result,
+          ...(status === "error" ? { isError: true } : {}),
+        },
+      });
+      expect(state.input.path).toBe(prefix + suffix);
+    }
+  });
   it("maps TextParts with lightweight redaction", () => {
     const parts = [
       {

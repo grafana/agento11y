@@ -1,3 +1,4 @@
+import { Console } from "node:console";
 import { Agento11yClient } from "@grafana/agento11y";
 import type { Meter, Tracer } from "@opentelemetry/api";
 import { type Agento11yOpencodeConfig, EXPORT_PATH } from "./config.js";
@@ -6,6 +7,29 @@ import { pluginUserAgent } from "./version.js";
 export interface Agento11yClientOptions {
   tracer?: Tracer;
   meter?: Meter;
+  onExportFailure?: (message: string) => unknown;
+}
+
+const warning =
+  "Agent Observability could not export some generations. Check your connection and export settings.";
+const reporters = new WeakMap<Agento11yClient, () => void>();
+const failures = [
+  "agento11y generation enqueue failed",
+  "agento11y generation validation failed",
+  "agento11y generation rejected",
+  "agento11y generation export failed",
+  "agento11y generation export flush on shutdown failed",
+  "agento11y generation exporter shutdown failed",
+];
+
+export function reportExportFailure(client: Agento11yClient): void {
+  reporters.get(client)?.();
+}
+
+const diagnostics = new Console({ stdout: process.stderr, ignoreErrors: true });
+
+function writeDiagnostic(message: string) {
+  diagnostics.error(message);
 }
 
 export function createAgento11yClient(
@@ -18,7 +42,28 @@ export function createAgento11yClient(
       timeoutMs: 1500,
       failOpen: true,
     };
-    return new Agento11yClient({
+    let reported = false;
+    function report() {
+      if (reported) return;
+      reported = true;
+      writeDiagnostic(warning);
+      // OpenCode can wait for the plugin before serving TUI requests.
+      void Promise.resolve()
+        .then(() => options?.onExportFailure?.(warning))
+        .catch(() => {});
+    }
+    function diagnostic(message: string) {
+      const category = failures.find(
+        (prefix) =>
+          message === prefix ||
+          message.startsWith(`${prefix}:`) ||
+          message.startsWith(`${prefix} `),
+      );
+      if (category) report();
+      if (config.debug) writeDiagnostic(category ?? "agento11y SDK diagnostic");
+    }
+    const client = new Agento11yClient({
+      logger: { debug: diagnostic, warn: diagnostic, error: diagnostic },
       generationExport: {
         protocol: "http",
         endpoint: appendExportPath(config.endpoint),
@@ -40,8 +85,10 @@ export function createAgento11yClient(
       ...(options?.tracer ? { tracer: options.tracer } : {}),
       ...(options?.meter ? { meter: options.meter } : {}),
     });
-  } catch (err) {
-    console.warn("[sigil-opencode] failed to create Agento11yClient:", err);
+    reporters.set(client, report);
+    return client;
+  } catch {
+    writeDiagnostic("[sigil-opencode] failed to create Agento11yClient");
     return null;
   }
 }

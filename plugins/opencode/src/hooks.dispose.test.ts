@@ -11,7 +11,9 @@ const { createAgento11yClientMock, createTelemetryProvidersMock } = vi.hoisted(
   }),
 );
 
+const reportFailure = vi.hoisted(() => vi.fn());
 vi.mock("./client.js", () => ({
+  reportExportFailure: reportFailure,
   createAgento11yClient: createAgento11yClientMock,
 }));
 vi.mock("./telemetry.js", () => ({
@@ -25,6 +27,7 @@ import {
   createAgento11yHooks,
 } from "./hooks.js";
 import {
+  assistantMessage,
   baseConfig,
   emitEvent,
   emitServerInstanceDisposed,
@@ -67,7 +70,10 @@ function otlpConfig(): Agento11yOpencodeConfig {
  */
 async function makeInstance(): Promise<{
   hooks: TestHooks;
-  sigil: { shutdown: ReturnType<typeof vi.fn> };
+  sigil: Record<
+    "shutdown" | "startStreamingGeneration" | "flush",
+    ReturnType<typeof vi.fn>
+  >;
   telemetry: TelemetryMock["telemetry"];
   calls: string[];
 }> {
@@ -112,6 +118,18 @@ describe("opencode plugin teardown", () => {
     expect(_peekToolExecutionState().active).toHaveLength(0);
   });
 
+  it("reports recorder and idle flush errors without rejecting the event", async () => {
+    const { hooks, sigil } = await makeInstance();
+    sigil.startStreamingGeneration.mockRejectedValueOnce(Error("private"));
+    sigil.flush.mockRejectedValueOnce(Error("private"));
+    await emitEvent(hooks, "message.updated", {
+      info: assistantMessage("s", "m"),
+    });
+    await emitEvent(hooks, "session.idle", { sessionID: "s" });
+    await hooks.dispose();
+    expect(reportFailure.mock.calls).toEqual([[sigil], [sigil]]);
+  });
+
   it("still shuts down OTel and clears state when agento11y shutdown rejects", async () => {
     const { hooks, sigil, telemetry } = await makeInstance();
     // Swapped in after construction: shutdownOnce reads the property at call
@@ -122,6 +140,7 @@ describe("opencode plugin teardown", () => {
     await seedHookState(hooks);
 
     await expect(hooks.dispose()).resolves.toBeUndefined();
+    expect(reportFailure).toHaveBeenCalledWith(sigil);
 
     expect(sigil.shutdown).toHaveBeenCalledTimes(1);
     expect(telemetry.shutdown).toHaveBeenCalledTimes(1);

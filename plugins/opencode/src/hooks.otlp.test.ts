@@ -5,8 +5,12 @@ import { _resetHookState, createAgento11yHooks } from "./hooks.js";
 import {
   assistantMessage,
   baseConfig,
+  emitEvent,
   emitMessageUpdated,
+  makeOpencodeClient,
+  type TestHooks,
 } from "./hooks.testutil.js";
+import { stableOpencodeGenerationId } from "./lineage.js";
 
 const SIGIL_OPENCODE_SCOPE = "sigil-opencode";
 const SIGIL_OPERATION_DURATION_METRIC = "gen_ai.client.operation.duration";
@@ -53,13 +57,59 @@ async function startOtlpServer(): Promise<OtlpServer> {
   };
 }
 
-async function startAgento11yServer(): Promise<{
+const privateDiagnostic =
+  "private response https://private.invalid token=secret";
+
+function exportedSpans(otlp: OtlpServer) {
+  return otlp.requests
+    .filter((req) => req.url === "/otlp/v1/traces")
+    .flatMap((req) => JSON.parse(req.body).resourceSpans ?? [])
+    .flatMap((resource) => resource.scopeSpans ?? [])
+    .flatMap((scope) => scope.spans ?? []);
+}
+
+function attrs(item: any): Record<string, any> {
+  return Object.fromEntries(
+    (item.attributes ?? []).map((attr: any) => [
+      attr.key,
+      attr.value?.stringValue ??
+        attr.value?.intValue ??
+        attr.value?.doubleValue ??
+        attr.value?.boolValue,
+    ]),
+  );
+}
+
+interface WireGeneration {
+  id: string;
+  output?: Array<{
+    parts: Array<{
+      tool_call?: { id: string; input_json?: string };
+      tool_result?: {
+        tool_call_id: string;
+        content?: string;
+        is_error?: boolean;
+      };
+    }>;
+  }>;
+}
+
+interface GenerationServer {
   server: Server;
   baseUrl: string;
-}> {
+  batches: string[][];
+  generations: WireGeneration[];
+  responses: ("reject" | "unavailable" | "stall")[];
+}
+
+async function startAgento11yServer(): Promise<GenerationServer> {
+  const batches: string[][] = [];
+  const generations: WireGeneration[] = [];
+  const responses: GenerationServer["responses"] = [];
   return new Promise((resolve) => {
     const server = createServer((req, res) => {
       let body = "";
+      req.setEncoding("utf8");
       req.on("data", (chunk) => {
         body += chunk;
       });
@@ -72,11 +122,27 @@ async function startAgento11yServer(): Promise<{
           res.end("{}");
           return;
         }
-        const results = (parsed.generations ?? []).map((g: any) => ({
-          generation_id: g?.id ?? "",
-          accepted: true,
-        }));
+        const ids: string[] = (parsed.generations ?? []).map(
+          (g: { id: string }) => g.id,
+        );
+        generations.push(...(parsed.generations ?? []));
+        batches.push(ids);
+        const response = responses.shift();
+        if (response === "stall") return;
         res.setHeader("Content-Type", "application/json");
+        if (response === "unavailable") {
+          res.statusCode = 503;
+          res.end(JSON.stringify({ error: privateDiagnostic }));
+          return;
+        }
+        const results = ids.map((generation_id, index) => {
+          const accepted = response !== "reject" || index !== 0;
+          return {
+            generation_id,
+            accepted,
+            error: accepted ? undefined : privateDiagnostic,
+          };
+        });
         res.end(JSON.stringify({ results }));
       });
     });
@@ -87,7 +153,13 @@ async function startAgento11yServer(): Promise<{
           "Agent Observability server did not bind to a TCP port",
         );
       }
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+      resolve({
+        server,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        batches,
+        generations,
+        responses,
+      });
     });
   });
 }
@@ -189,7 +261,7 @@ const ENV_KEYS = [
 
 describe("createAgento11yHooks OTLP wiring", () => {
   let otlp: OtlpServer;
-  let sigil: { server: Server; baseUrl: string };
+  let sigil: GenerationServer;
   let savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(async () => {
@@ -206,6 +278,7 @@ describe("createAgento11yHooks OTLP wiring", () => {
   });
 
   afterEach(async () => {
+    sigil.server.closeAllConnections();
     await closeServer(sigil.server);
     await otlp.close();
     for (const [k, v] of Object.entries(savedEnv)) {
@@ -214,6 +287,333 @@ describe("createAgento11yHooks OTLP wiring", () => {
     }
     savedEnv = {};
     _resetHookState();
+  });
+
+  it.each([
+    { scenario: "queue overflow", responses: [], attempts: [1] },
+    { scenario: "rejection", responses: ["reject"], attempts: [1, 2] },
+    {
+      scenario: "repeated rejection with debug",
+      responses: ["reject", "reject"],
+      attempts: [1, 2],
+    },
+    {
+      scenario: "exhausted retries",
+      responses: ["unavailable", "unavailable"],
+      attempts: [1, 1, 2],
+    },
+    { scenario: "shutdown timeout", responses: ["stall"], attempts: [1] },
+    {
+      scenario: "successful retry",
+      responses: ["unavailable"],
+      attempts: [1, 1],
+    },
+  ] as const)("handles SDK generation export: $scenario", async ({
+    scenario,
+    responses,
+    attempts,
+  }) => {
+    const warning =
+      "Agent Observability could not export some generations. Check your connection and export settings.";
+    const sessionID = "export-session";
+    const id = (turn: number) =>
+      stableOpencodeGenerationId(sessionID, `message-${turn}`);
+    const queue = scenario === "queue overflow";
+    const debug = scenario !== "rejection";
+    const shutdown = scenario === "shutdown timeout";
+    const success = scenario === "successful retry";
+    sigil.responses.push(...responses);
+    Object.assign(process.env, {
+      AGENTO11Y_QUEUE_SIZE: queue ? "1" : "100",
+      AGENTO11Y_EXPORT_TIMEOUT_MS: shutdown ? "100" : "2000",
+      AGENTO11Y_MAX_RETRIES: "1",
+      AGENTO11Y_MAX_BACKOFF_MS: "1",
+    });
+    const host = makeOpencodeClient();
+    const showToast = vi.fn(() => new Promise<never>(() => {}));
+    host.tui.showToast = showToast;
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    const stdout = vi
+      .spyOn(process.stdout, "write")
+      .mockImplementation(() => true);
+    try {
+      const hooks = await createAgento11yHooks(
+        baseConfig({
+          endpoint: sigil.baseUrl,
+          debug,
+          contentCapture: queue ? "metadata_only" : "full",
+        }),
+        host,
+      );
+      if (!hooks) throw new Error("expected hooks");
+      const turn = (n: number) =>
+        emitMessageUpdated(hooks, assistantMessage(sessionID, `message-${n}`));
+      try {
+        await turn(1);
+        if (queue) {
+          await turn(2);
+          await turn(3);
+          expect(showToast).toHaveBeenCalledTimes(1);
+        }
+        if (responses[0] === "reject" || scenario === "exhausted retries") {
+          await emitEvent(hooks, "session.idle", { sessionID });
+          await vi.waitFor(() => expect(showToast).toHaveBeenCalledTimes(1));
+          // The toast is still pending when the next turn starts and during disposal.
+          await turn(2);
+        }
+        if (shutdown) expect(showToast).not.toHaveBeenCalled();
+      } finally {
+        await hooks.dispose();
+      }
+      expect(sigil.batches).toEqual(attempts.map((n) => [id(n)]));
+      const toast = {
+        body: {
+          title: "Agent Observability",
+          message: warning,
+          variant: "warning",
+        },
+      };
+      expect(showToast.mock.calls).toEqual(success ? [] : [[toast]]);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(lines.filter((line) => line === `${warning}\n`)).toHaveLength(
+        success ? 0 : 1,
+      );
+      if (!debug) expect(lines).toEqual([`${warning}\n`]);
+      for (const value of [
+        "private",
+        "token=secret",
+        sigil.baseUrl,
+        id(1),
+        id(2),
+        id(3),
+      ]) {
+        expect(lines.join("")).not.toContain(value);
+      }
+      expect(stdout).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+      stdout.mockRestore();
+    }
+  });
+
+  async function exportWithoutWarning(
+    host: ReturnType<typeof makeOpencodeClient>,
+    contentCapture: Agento11yOpencodeConfig["contentCapture"],
+    run: (hooks: TestHooks) => Promise<void>,
+  ) {
+    const stderr = vi
+      .spyOn(process.stderr, "write")
+      .mockImplementation(() => true);
+    try {
+      const hooks = await createAgento11yHooks(
+        baseConfig({
+          endpoint: sigil.baseUrl,
+          contentCapture,
+          redactInputMessages: false,
+          otlp: { endpoint: otlp.endpoint, headers: {} },
+        }),
+        host,
+      );
+      if (!hooks) throw new Error("expected hooks");
+      try {
+        await run(hooks);
+      } finally {
+        await hooks.dispose();
+      }
+      expect(host.tui.showToast).not.toHaveBeenCalled();
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+
+  it.each([
+    "full",
+    "full_with_metadata_spans",
+    "no_tool_content",
+    "metadata_only",
+  ] as const)("redacts before clipping tool bodies and protects terminal errors in %s", async (contentCapture) => {
+    const sessionID = "tool-session";
+    const messageID = "tool-message";
+    const secret = "glc_abcdefghijklmnopqrstuvwxyz1234";
+    // Leave ten bytes for the token at both cuts. Clipping first would
+    // leave an unrecognizable (and therefore unredacted) token fragment.
+    const command = `${"x".repeat(4096 - '{"command":"'.length - 10 - 1)} `;
+    const input = { command: command + secret };
+    const expectedArgs = JSON.stringify(
+      `{"command":"${command}[REDACTED: [truncated]`,
+    );
+    const prefix = (callID: string) =>
+      `${callID} ${"🚀".repeat(((1 << 20) - 8 - 12) / 4)}: `;
+    const parts = ["success", "failure"].map((callID) => ({
+      id: `part-${callID}`,
+      sessionID,
+      messageID,
+      type: "tool",
+      callID,
+      tool: "bash",
+      state: {
+        input,
+        metadata: {},
+        time: { start: 1_700_000_001_200, end: 1_700_000_001_500 },
+        ...(callID === "success"
+          ? { status: "completed", output: prefix(callID) + secret }
+          : {
+              status: "error",
+              error: `${prefix(callID)}${secret} private terminal error`,
+            }),
+      },
+    }));
+    await exportWithoutWarning(
+      makeOpencodeClient(parts),
+      contentCapture,
+      async (hooks) => {
+        for (const { callID, tool, state } of parts) {
+          const call = { sessionID, callID, tool };
+          await hooks.toolExecuteBefore(call, { args: input });
+          if ("output" in state)
+            hooks.toolExecuteAfter(
+              { ...call, args: input },
+              { title: tool, output: state.output, metadata: {} },
+            );
+        }
+        await emitMessageUpdated(hooks, assistantMessage(sessionID, messageID));
+      },
+    );
+
+    expect(sigil.generations).toHaveLength(1);
+    const output =
+      sigil.generations[0]!.output?.flatMap((message) => message.parts) ?? [];
+    const bodies =
+      contentCapture === "full" ||
+      contentCapture === "full_with_metadata_spans";
+    const spans = exportedSpans(otlp);
+    const tools = spans.filter(
+      (span) => attrs(span)["gen_ai.operation.name"] === "execute_tool",
+    );
+    expect(tools).toHaveLength(2);
+    for (const { callID } of parts) {
+      const failed = callID === "failure";
+      const expectedResult = `${prefix(callID)}[REDACTED: [truncated]`;
+      const call = output.find(
+        (part) => part.tool_call?.id === callID,
+      )?.tool_call;
+      const result = output.find(
+        (part) => part.tool_result?.tool_call_id === callID,
+      )?.tool_result;
+      if (contentCapture === "metadata_only") {
+        expect(output).toEqual([]);
+      } else {
+        expect(call).toMatchObject({ name: "bash" });
+        expect(result).toMatchObject({ name: "bash" });
+        expect(result?.is_error ?? false).toBe(failed);
+        expect(Buffer.from(call?.input_json ?? "", "base64").toString()).toBe(
+          bodies ? expectedArgs : "",
+        );
+        expect(result?.content ?? "").toBe(bodies ? expectedResult : "");
+      }
+      const span = tools.find(
+        (span) => attrs(span)["gen_ai.tool.call.id"] === callID,
+      );
+      const attributes = attrs(span);
+      expect(attributes["gen_ai.tool.name"]).toBe("bash");
+      expect(attributes["gen_ai.tool.call.arguments"]).toBe(
+        contentCapture === "full" ? expectedArgs : undefined,
+      );
+      expect(attributes["gen_ai.tool.call.result"]).toBe(
+        contentCapture === "full" && !failed
+          ? JSON.stringify(expectedResult)
+          : undefined,
+      );
+      const exceptions = (span.events ?? []).filter(
+        (event: any) => event.name === "exception",
+      );
+      if (!failed) {
+        expect(span.status.code).toBe(1);
+        expect(exceptions).toHaveLength(0);
+      } else {
+        const stripped =
+          contentCapture === "metadata_only" ||
+          contentCapture === "full_with_metadata_spans";
+        expect(span.status).toMatchObject({
+          code: 2,
+          message: stripped ? "sdk_error" : "tool returned error",
+        });
+        expect(
+          exceptions.map((event: any) => attrs(event)["exception.message"]),
+        ).toEqual(stripped ? [] : ["tool returned error"]);
+      }
+    }
+    const wire = JSON.stringify([spans, sigil.generations]);
+    expect(wire).not.toContain("glc_abc");
+    expect(wire).not.toContain("private terminal error");
+  });
+
+  it("exports a 3 MiB NUL result and the following turn with original IDs and usage without warning", async () => {
+    const sessionID = "large-session";
+    // Six JSON bytes per NUL would exceed the SDK's 16 MiB generation limit.
+    const output = "\0".repeat(3 << 20);
+    const host = makeOpencodeClient();
+    host.session.message.mockResolvedValueOnce({
+      data: {
+        parts: [
+          {
+            id: "large-part",
+            sessionID,
+            messageID: "large",
+            type: "tool",
+            callID: "read-large",
+            tool: "read",
+            state: {
+              status: "completed",
+              input: { path: "large" },
+              output,
+              metadata: {},
+              time: { start: 1_700_000_001_200, end: 1_700_000_001_500 },
+            },
+          },
+        ],
+      },
+    });
+    await exportWithoutWarning(host, "full", async (hooks) => {
+      await emitMessageUpdated(hooks, assistantMessage(sessionID, "large"));
+      await emitMessageUpdated(
+        hooks,
+        assistantMessage(sessionID, "next", {
+          tokens: {
+            input: 23,
+            output: 7,
+            reasoning: 0,
+            cache: { read: 0, write: 0 },
+          },
+        }),
+      );
+    });
+    expect(sigil.generations).toMatchObject([
+      {
+        id: stableOpencodeGenerationId(sessionID, "large"),
+        usage: { input_tokens: "10", output_tokens: "5" },
+      },
+      {
+        id: stableOpencodeGenerationId(sessionID, "next"),
+        usage: { input_tokens: "23", output_tokens: "7" },
+      },
+    ]);
+    const expected = `${"\0".repeat(Math.floor((1 << 20) / 6))} [truncated]`;
+    const parts = sigil.generations[0]!.output!.flatMap(
+      (message) => message.parts,
+    );
+    expect(parts.find((part) => part.tool_result)?.tool_result?.content).toBe(
+      expected,
+    );
+    const tool = exportedSpans(otlp).find(
+      (span) => attrs(span)["gen_ai.tool.call.id"] === "read-large",
+    );
+    expect(attrs(tool)["gen_ai.tool.call.result"]).toBe(
+      JSON.stringify(expected),
+    );
   });
 
   async function runOneTurn(otlpEnabled: boolean) {
@@ -541,21 +941,7 @@ describe("createAgento11yHooks OTLP wiring", () => {
       contentCapture === "metadata_only" ? 0 : 1,
     );
 
-    const spans = otlp.requests
-      .filter((req) => req.url === "/otlp/v1/traces")
-      .flatMap((req) => JSON.parse(req.body).resourceSpans ?? [])
-      .flatMap((resource) => resource.scopeSpans ?? [])
-      .flatMap((scope) => scope.spans ?? []);
-    const attrs = (item: any): Record<string, any> =>
-      Object.fromEntries(
-        (item.attributes ?? []).map((attr: any) => [
-          attr.key,
-          attr.value?.stringValue ??
-            attr.value?.intValue ??
-            attr.value?.doubleValue ??
-            attr.value?.boolValue,
-        ]),
-      );
+    const spans = exportedSpans(otlp);
     const generationSpans = spans.filter(
       (span) => attrs(span)["gen_ai.operation.name"] !== "execute_tool",
     );

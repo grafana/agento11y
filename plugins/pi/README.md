@@ -129,6 +129,10 @@ Built-in tags win collisions with user tags, matching the claude-code and cursor
 
 Pi 1.4.0 does not expose a verified final provider request. The plugin omits system prompts, offered-tool descriptions and schemas, and request controls such as temperature or token limits. Uncorrelated provider callbacks cannot distinguish foreground requests from warming or background work.
 
+Only `full` and `full_with_metadata_spans` include tool bodies in generations. Only `full` includes them in tool spans. For each live call, the plugin redacts the export copy before keeping up to 4,096 UTF-8 bytes of argument JSON and 1 MiB of JSON-escaped result text. It appends ` [truncated]` to clipped values and quotes clipped JSON as a string. The span keeps the `tool_result.input` label outside the argument limit.
+
+Clipping does not trigger an export warning. Several results together can still exceed the SDK's 16 MiB default generation limit or the receiver's request limit.
+
 `Generation.tools` contains unique, name-only definitions from finalized assistant tool-call proposals. These names describe proposed calls, not the offered catalog or proof of execution. Structural tool-call and tool-result parts remain available in reduced capture modes.
 
 The plugin keeps three tool observations separate:
