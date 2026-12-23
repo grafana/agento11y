@@ -782,6 +782,74 @@ func TestSessionEndWithoutPendingCompactionSendsNothing(t *testing.T) {
 	assert.Empty(t, s.sink.take())
 }
 
+func TestSessionEndRetryMetrics(t *testing.T) {
+	for _, failure := range []string{"none", "turn", "compaction"} {
+		t.Run(failure, func(t *testing.T) {
+			c := newRetryCollector(t, "")
+			lines := withSummary(manualCompactionLines("compact", "exit", "2026-11-02T10:00:00Z"), "saved summary")
+			s := &testSession{t: t, logger: log.New(io.Discard, "", 0), cfg: config.Config{ContentCapture: agento11y.ContentCaptureModeFull}, path: writeHookTranscript(t, lines...)}
+			s.start("startup", "2026-11-02T09:00:00Z")
+			s.postCompact("compact", "manual")
+			s.end()
+			state := s.state()
+			require.Len(t, state.ReadyCompactions, 1)
+			key := state.ReadyCompactions[0].Key()
+			require.True(t, state.DeliveredCompactions[key])
+			id := mapper.CompactionKeyID("acme", key)
+			// HTTP lets the quiet compaction and normal turn flush independently.
+			t.Setenv("AGENTO11Y_PROTOCOL", "http")
+			c.Lock()
+			c.rejectGen = false
+			switch failure {
+			case "turn":
+				c.rejectID = mapper.GenerationID("acme", "next")
+			case "compaction":
+				c.rejectID = id
+			}
+			c.Unlock()
+			s.start("resume", "2026-11-03T09:00:00Z")
+			s.appendLines(turnLines("next")...)
+			s.turn("next")
+			state = s.state()
+			pending := fragment.LoadTolerant("acme", "next", s.logger)
+			if failure == "compaction" {
+				require.Len(t, state.ReadyCompactions, 1)
+				require.True(t, state.DeliveredCompactions[key])
+			} else {
+				require.Empty(t, state.ReadyCompactions)
+				require.Empty(t, state.DeliveredCompactions)
+			}
+			if failure == "turn" {
+				require.NotNil(t, pending)
+				require.Equal(t, id, pending.RetryParentID)
+			} else {
+				require.Nil(t, pending)
+			}
+			c.Lock()
+			c.rejectID = ""
+			c.Unlock()
+			switch failure {
+			case "turn":
+				s.stop("next")
+			case "compaction":
+				s.end()
+			}
+			require.Nil(t, fragment.LoadTolerant("acme", "next", s.logger))
+			require.Empty(t, s.state().ReadyCompactions)
+			require.Empty(t, s.state().DeliveredCompactions)
+			c.Lock()
+			defer c.Unlock()
+			turns, compactions := byKind(t, c.generations)
+			require.Len(t, turns, 1)
+			require.Len(t, compactions, 1)
+			require.Equal(t, id, compactions[0].ID)
+			require.Contains(t, string(compactions[0].Raw), "saved summary")
+			require.Equal(t, []string{id}, turns[0].Parents)
+			require.Equal(t, 50800.0, total(c.tokens))
+		})
+	}
+}
+
 // A compaction sent at session end has no next turn yet. When the session is
 // resumed, the first turn continues from it, and a /compact before that turn
 // chains from it, without it being sent again.

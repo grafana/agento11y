@@ -16,6 +16,7 @@ import (
 	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/envconfig"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/otel"
+	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -24,12 +25,13 @@ func TestGenerationTransport(t *testing.T) {
 	for _, tc := range []struct {
 		name, protocol, optIn string
 		provider, wantError   bool
-		oldDaemon             bool
+		oldDaemon, quiet      bool
 		collectorStatus       int
 		insecure              bool
 		capture               string
 	}{
 		{name: "implicit OTel without opt-in", provider: true},
+		{name: "implicit OTel without metrics", provider: true, quiet: true},
 		{name: "implicit OTel with opt-out", optIn: "false", provider: true},
 		{name: "explicit OTel without opt-in", protocol: "otel", provider: true},
 		{name: "explicit OTel with opt-out", protocol: "otel", optIn: "false", provider: true},
@@ -78,6 +80,23 @@ func TestGenerationTransport(t *testing.T) {
 					}
 					_, _ = w.Write([]byte(`{"capabilities":["otel_generation_ingest_v1"]}`))
 					return
+				}
+				if tc.quiet && strings.HasSuffix(r.URL.Path, "/metrics") {
+					body, err := io.ReadAll(r.Body)
+					var req colmetricpb.ExportMetricsServiceRequest
+					if err != nil || proto.Unmarshal(body, &req) != nil {
+						t.Error("invalid metrics")
+						return
+					}
+					for _, rs := range req.ResourceMetrics {
+						for _, ss := range rs.ScopeMetrics {
+							for _, m := range ss.Metrics {
+								if strings.HasPrefix(m.Name, "gen_ai.") {
+									t.Errorf("quiet client recorded %s", m.Name)
+								}
+							}
+						}
+					}
 				}
 				if !strings.HasSuffix(r.URL.Path, "/traces") {
 					if strings.Contains(r.URL.Path, "generations") {
@@ -139,7 +158,7 @@ func TestGenerationTransport(t *testing.T) {
 				}
 				defer func() { _ = providers.Shutdown(context.Background()) }()
 			}
-			client, err := NewClient(ClientOptions{Providers: providers, ContentCapture: envconfig.ResolveContentMode(nil)})
+			client, err := NewClient(ClientOptions{WithoutMetrics: tc.quiet, Providers: providers, ContentCapture: envconfig.ResolveContentMode(nil)})
 			if tc.wantError {
 				if err == nil {
 					_ = client.Shutdown(t.Context())

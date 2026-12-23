@@ -127,6 +127,9 @@ func Map(in Inputs) Mapped {
 	tools := buildToolDefinitions(frag.Tools)
 	input, output := buildMessages(frag, payloadMode, in.RawContent, in.SkipPromptRedaction)
 	usage, metadata := usageFields(in.TokenSnapshot, metadata)
+	if in.TokenSnapshot == nil && frag.PendingRetry {
+		usage = frag.RetryUsage
+	}
 
 	uid := strings.TrimSpace(in.UserID)
 	start := agento11y.GenerationStart{

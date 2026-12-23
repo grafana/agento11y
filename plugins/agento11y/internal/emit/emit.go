@@ -145,9 +145,17 @@ func ConfigureGenerationTransport(cfg *agento11y.Config, providers *otel.Provide
 }
 
 func NewClient(opts ClientOptions) (*agento11y.Client, error) {
-	protocol, err := envconfig.ResolveGenerationTransport()
+	c, err := ClientConfig(opts)
 	if err != nil {
 		return nil, err
+	}
+	return agento11y.NewClient(c), nil
+}
+
+func ClientConfig(opts ClientOptions) (agento11y.Config, error) {
+	protocol, err := envconfig.ResolveGenerationTransport()
+	if err != nil {
+		return agento11y.Config{}, err
 	}
 	c := agento11y.Config{
 		ContentCapture:   opts.ContentCapture,
@@ -161,12 +169,12 @@ func NewClient(opts ClientOptions) (*agento11y.Client, error) {
 		c.Meter = opts.Providers.Meter(opts.InstrumentationName)
 	}
 	if err := ConfigureGenerationTransport(&c, opts.Providers, protocol); err != nil {
-		return nil, err
+		return agento11y.Config{}, err
 	}
 	if opts.WithoutMetrics {
 		c = WithoutMetrics(c)
 	}
-	return agento11y.NewClient(c), nil
+	return c, nil
 }
 
 // SetupOTel builds OTel providers when an OTLP endpoint is configured

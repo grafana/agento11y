@@ -9,7 +9,30 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
+	"github.com/stretchr/testify/require"
 )
+
+func TestDeliveryMarks(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	logger := log.Default()
+	require.NoError(t, Save(&Fragment{SessionID: "s", TurnID: "t", PendingRetry: true, Tools: []ToolRecord{{ToolName: "shell"}}}))
+	snapshot := LoadTolerant("s", "t", logger)
+	require.False(t, snapshot.Tools[0].MetricsDelivered)
+	require.NoError(t, Update("s", "t", logger, func(f *Fragment) bool { f.Tools = append(f.Tools, ToolRecord{ToolName: "shell"}); return true }))
+	require.NoError(t, MarkToolsDelivered(snapshot, []int{0}, logger))
+	got := LoadTolerant("s", "t", logger)
+	require.True(t, got.Tools[0].MetricsDelivered)
+	require.False(t, got.Tools[1].MetricsDelivered)
+	require.NoError(t, Delete("s", "t"))
+	require.NoError(t, MarkToolsDelivered(snapshot, []int{0}, logger))
+	require.Nil(t, LoadTolerant("s", "t", logger))
+	c := codexlog.Compaction{Line: 3}
+	require.NoError(t, SaveSession(&Session{SessionID: "s", ReadyCompactions: []codexlog.Compaction{c}}))
+	require.NoError(t, MarkCompactionsDelivered("s", map[string]bool{c.Key(): true, "gone": true}, logger))
+	require.Equal(t, map[string]bool{c.Key(): true}, LoadSessionTolerant("s", logger).DeliveredCompactions)
+}
 
 func TestUpdateSaveLoadDelete(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())

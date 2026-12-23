@@ -296,7 +296,7 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	protocol, err := envconfig.ResolveGenerationTransport()
 	if err != nil {
 		logger.Printf("stop: generation transport: %v", err)
-		markPendingRetry(p.SessionID, p.TurnID, logger)
+		markPendingRetry(p.SessionID, p.TurnID, "", nil, logger)
 		return
 	}
 	if protocol == agento11y.GenerationExportProtocolHTTP {
@@ -323,36 +323,25 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 	tokenSnapshot := tokenSnapshotForStop(p, frag, logger)
 	compactions := compactionsForStop(ctx, p, frag, cfg, logger)
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
-	if providers != nil {
-		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cleanupCancel()
-			if err := providers.Shutdown(cleanupCtx); err != nil {
-				logger.Printf("otel: shutdown: %v", err)
-			}
-		}()
-	}
 	userID := userid.Resolve()
-	client, err := buildClient(cfg, frag.Cwd, userID, providers, logger)
+	clients := &recordClients{cfg: cfg, providers: providers, userID: userID, logger: logger}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		clients.shutdown(cleanupCtx, p.SessionID)
+	}()
+	pair, err := clients.directory(frag.Cwd)
 	if err != nil {
 		logger.Printf("stop: build client: %v", err)
-		markPendingRetry(p.SessionID, p.TurnID, logger)
+		markPendingRetry(p.SessionID, p.TurnID, "", nil, logger)
 		return
 	}
-	clients := map[string]*agento11y.Client{frag.Cwd: client}
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cleanupCancel()
-		for _, client := range clients {
-			_ = client.Shutdown(cleanupCtx)
-		}
-	}()
 
 	originator := originatorForStop(p, frag, logger)
 	// The compactions go first, so the turn links only to one that was sent
 	// now or before, never to one that is skipped or failed.
-	handledCompactions, linkable := emitCompactions(ctx, client, frag, subagentLink, compactions, cfg, userID, originator, logger)
-	parentID := mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable)
+	handledCompactions, linkable := clients.emitCompactions(ctx, pair, frag, subagentLink, compactions, originator)
+	parentID := firstNonEmpty(frag.RetryParentID, mapper.FollowingCompaction(p.SessionID, p.TurnID, linkable))
 	if sess := fragment.LoadSessionTolerant(p.SessionID, logger); sess != nil {
 		if sess.LastExportedTurn == "" || sess.LastExportedTurn == p.TurnID {
 			// The first turn, also when a Stop hook continues it.
@@ -377,61 +366,43 @@ func Stop(p Payload, cfg config.Config, logger *log.Logger) {
 		CompactionParentID:  parentID,
 	})
 	logger.Printf("stop: export id=%s conversation=%s agent=%s model=%s", mapped.Generation.ID, mapped.Generation.ConversationID, mapped.Generation.AgentName, mapped.Generation.Model.Name)
-	if err := emitGeneration(ctx, client, frag, mapped, cfg.ContentCapture, logger); err != nil {
-		logger.Printf("stop: emit: %v", err)
-		markPendingRetry(p.SessionID, p.TurnID, logger)
-		return
-	}
-
-	// Retry any prior turns flagged for retry on a previous Stop failure.
-	// We enqueue them before flushing the clients. Their on-disk fragments
-	// are deleted only after their client's Flush succeeds; failed retries
-	// stay on disk with PendingRetry set, ready for the next Stop to try again.
-	sweptPaths := sweepPendingRetries(ctx, clients, providers, cfg, p.SessionID, p.TurnID, userID, linkable, logger)
-
-	currentFlushed := false
-	for cwd, client := range clients {
-		if err := client.Flush(ctx); err != nil {
-			logger.Printf("stop: agento11y flush: %v", err)
-			if cwd == frag.Cwd {
-				markPendingRetry(p.SessionID, p.TurnID, logger)
-			}
-			continue
-		}
-		for _, path := range sweptPaths[cwd] {
-			if err := fragment.DeleteFile(path); err != nil {
-				logger.Printf("stop: retry delete %s: %v", path, err)
-			}
-		}
-		if cwd == frag.Cwd {
-			currentFlushed = true
-		}
-	}
+	current := clients.emitGeneration(ctx, pair, frag, mapped, parentID)
+	clients.sweepPendingRetries(ctx, p.SessionID, p.TurnID, linkable)
+	handledCompactions = clients.flush(ctx, handledCompactions)
 	if providers != nil {
 		if err := providers.ForceFlush(); err != nil {
 			logger.Printf("stop: otel flush: %v", err)
 		}
 	}
-	if !currentFlushed {
-		return
+	turnID := ""
+	if current.confirmed {
+		turnID = p.TurnID
 	}
-	markExported(p.SessionID, p.TurnID, parentID, handledCompactions, cfg, logger)
-	if err := fragment.Delete(p.SessionID, p.TurnID); err != nil {
-		logger.Printf("stop: delete fragment: %v", err)
-		return
+	markExported(p.SessionID, turnID, parentID, handledCompactions, cfg, logger)
+	for _, turn := range clients.turns {
+		if turn.confirmed {
+			if err := fragment.Delete(p.SessionID, turn.frag.TurnID); err != nil {
+				logger.Printf("stop: delete fragment: %v", err)
+				continue
+			}
+			logger.Printf("stop: emitted session=%s turn=%s", p.SessionID, turn.frag.TurnID)
+		}
 	}
-	logger.Printf("stop: emitted session=%s turn=%s", p.SessionID, p.TurnID)
 }
 
 // markPendingRetry stamps PendingRetry on the on-disk fragment so the next
 // successful Stop in the same session will re-emit it. Best-effort: a save
 // failure here is logged but doesn't propagate (CleanupStale still bounds
 // the file's lifetime).
-func markPendingRetry(sessionID, turnID string, logger *log.Logger) {
-	err := fragment.Update(sessionID, turnID, logger, func(f *fragment.Fragment) bool {
-		if f.PendingRetry {
+func markPendingRetry(sessionID, turnID, parentID string, usage *agento11y.TokenUsage, logger *log.Logger) {
+	err := fragment.UpdateExisting(sessionID, turnID, logger, func(f *fragment.Fragment) bool {
+		if f.PendingRetry && (parentID == "" || f.RetryParentID == parentID) && (usage == nil || f.RetryUsage == *usage) {
 			return false
 		}
+		if usage != nil {
+			f.RetryUsage = *usage
+		}
+		f.RetryParentID = firstNonEmpty(parentID, f.RetryParentID)
 		f.PendingRetry = true
 		return true
 	})
@@ -441,8 +412,8 @@ func markPendingRetry(sessionID, turnID string, logger *log.Logger) {
 }
 
 // sweepPendingRetries enqueues every turn fragment for the session that is
-// flagged for retry and returns the paths it enqueued by working directory.
-// The caller deletes paths only after their client.Flush succeeds; failed retries keep their
+// flagged for retry. The caller deletes fragments only after their
+// client.Flush succeeds; failed retries keep their
 // PendingRetry flag on disk so a later Stop sweeps them again until the 24h
 // cleanup expires the file. The current turn (currentTurnID) is skipped
 // because the caller emits it inline.
@@ -452,11 +423,11 @@ func markPendingRetry(sessionID, turnID string, logger *log.Logger) {
 // transcript path and turn id, which is enough for both helpers. Without
 // this, retried subagent turns would silently re-export as plain `codex`
 // turns with empty token usage.
-func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Client, providers *otel.Providers, cfg config.Config, sessionID, currentTurnID, userID string, compactions []codexlog.Compaction, logger *log.Logger) map[string][]string {
+func (clients *recordClients) sweepPendingRetries(ctx context.Context, sessionID, currentTurnID string, compactions []codexlog.Compaction) {
+	cfg, logger, userID := clients.cfg, clients.logger, clients.userID
 	currentPath := fragment.FragmentFilePath(sessionID, currentTurnID)
 	paths := fragment.ListTurnFiles(sessionID, logger)
 	sess := fragment.LoadSessionTolerant(sessionID, logger)
-	enqueued := make(map[string][]string)
 	for _, path := range paths {
 		if path == currentPath {
 			continue
@@ -465,15 +436,10 @@ func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Clie
 		if f == nil || !f.PendingRetry {
 			continue
 		}
-		client := clients[f.Cwd]
-		if client == nil {
-			var err error
-			client, err = buildClient(cfg, f.Cwd, userID, providers, logger)
-			if err != nil {
-				logger.Printf("stop: retry build client: %v", err)
-				continue
-			}
-			clients[f.Cwd] = client
+		pair, err := clients.directory(f.Cwd)
+		if err != nil {
+			logger.Printf("stop: retry build client: %v", err)
+			continue
 		}
 		retryPayload := Payload{
 			SessionID:      f.SessionID,
@@ -482,7 +448,7 @@ func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Clie
 		}
 		subagentLink := resolveSubagentLinkForStop(retryPayload, f, logger)
 		tokenSnapshot := tokenSnapshotForStop(retryPayload, f, logger)
-		parentID := mapper.FollowingCompaction(f.SessionID, f.TurnID, compactions)
+		parentID := firstNonEmpty(f.RetryParentID, mapper.FollowingCompaction(f.SessionID, f.TurnID, compactions))
 		if sess != nil && sess.LastExportedTurn == f.TurnID {
 			// A failed Stop hook continuation of a turn already exported:
 			// keep the parent it went out with, as Stop does.
@@ -504,13 +470,8 @@ func sweepPendingRetries(ctx context.Context, clients map[string]*agento11y.Clie
 			CompactionParentID: parentID,
 		})
 		logger.Printf("stop: retry id=%s session=%s turn=%s", mapped.Generation.ID, f.SessionID, f.TurnID)
-		if err := emitGeneration(ctx, client, f, mapped, cfg.ContentCapture, logger); err != nil {
-			logger.Printf("stop: retry emit session=%s turn=%s: %v", f.SessionID, f.TurnID, err)
-			continue
-		}
-		enqueued[f.Cwd] = append(enqueued[f.Cwd], path)
+		clients.emitGeneration(ctx, pair, f, mapped, parentID)
 	}
-	return enqueued
 }
 
 func tokenSnapshotForStop(p Payload, frag *fragment.Fragment, logger *log.Logger) *codexlog.TokenSnapshot {
@@ -578,12 +539,23 @@ func scanSessionCompactions(ctx context.Context, sessionID, path string, cfg con
 		settled, next = codexlog.SettleCompactions(next)
 		found = append(found, settled...)
 	}
-	for _, c := range found {
-		// A path change can replay more history than the key cache holds.
-		// Only filter rescanned lines, never the pending retry queue.
-		if sess != nil && c.Line <= sess.LastCompactionLine && !slices.Contains(sess.ExportedCompactions, c.Key()) {
+	positions := map[string]int{}
+	pending := ready
+	ready = nil
+	for i, c := range append(pending, found...) {
+		if pos, ok := positions[c.Key()]; ok {
+			// A resumed trailing record resolves the next turn but has no summary.
+			if c.NextTurnID != "" {
+				ready[pos].NextTurnID = c.NextTurnID
+			}
 			continue
 		}
+		// A path change can replay more history than the key cache holds.
+		// Only filter rescanned lines, never the pending retry queue.
+		if i >= len(pending) && sess != nil && c.Line <= sess.LastCompactionLine && !slices.Contains(sess.ExportedCompactions, c.Key()) {
+			continue
+		}
+		positions[c.Key()] = len(ready)
 		ready = append(ready, c)
 	}
 	if err := updateSession(sessionID, cfg, logger, func(s *fragment.Session) {
@@ -640,26 +612,16 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 		return
 	}
 	providers := emit.SetupOTel(ctx, p.SessionID, logger)
-	if providers != nil {
-		defer func() {
-			if err := providers.Shutdown(ctx); err != nil {
-				logger.Printf("otel: shutdown: %v", err)
-			}
-		}()
-	}
-	userID := userid.Resolve()
-	client, err := buildClient(cfg, frag.Cwd, userID, providers, logger)
+	clients := &recordClients{cfg: cfg, providers: providers, userID: userid.Resolve(), logger: logger}
+	defer clients.shutdown(ctx, p.SessionID)
+	pair, err := clients.directory(frag.Cwd)
 	if err != nil {
 		logger.Printf("sessionEnd: build client: %v", err)
 		return
 	}
-	defer func() { _ = client.Shutdown(ctx) }()
 	link := resolveSubagentLinkForStop(p, frag, logger)
-	handled, _ := emitCompactions(ctx, client, frag, link, compactions, cfg, userID, originatorForStop(p, frag, logger), logger)
-	if err := client.Flush(ctx); err != nil {
-		logger.Printf("sessionEnd: agento11y flush: %v", err)
-		return
-	}
+	handled, _ := clients.emitCompactions(ctx, pair, frag, link, compactions, originatorForStop(p, frag, logger))
+	handled = clients.flush(ctx, handled)
 	// Marked before the OTel flush, which carries only spans and metrics, so
 	// a slow collector cannot cost the mark.
 	markExported(p.SessionID, "", "", handled, cfg, logger)
@@ -670,8 +632,9 @@ func SessionEnd(p Payload, cfg config.Config, logger *log.Logger) {
 
 // handledCompaction is a ready compaction this Stop dealt with: enqueued on the
 // client (sent), or dropped as already exported or older than the session
-// state. Both leave ReadyCompactions once the client flushed.
+// state. Only sent records need flush confirmation.
 type handledCompaction struct {
+	owner  *agento11y.Client
 	line   int
 	key    string
 	turnID string
@@ -689,7 +652,8 @@ type handledCompaction struct {
 // may point to: sent now or exported before. A compaction whose predecessor in
 // a chain is not one of them continues from the turn before instead, and one
 // whose turn before is never exported has no parent.
-func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, cfg config.Config, userID, originator string, logger *log.Logger) (handled []handledCompaction, linkable []codexlog.Compaction) {
+func (clients *recordClients) emitCompactions(ctx context.Context, pair *clientPair, frag *fragment.Fragment, link *fragment.SubagentLink, compactions []codexlog.Compaction, originator string) (handled []handledCompaction, linkable []codexlog.Compaction) {
+	cfg, logger, userID := clients.cfg, clients.logger, clients.userID
 	if len(compactions) == 0 {
 		return nil, nil
 	}
@@ -704,6 +668,7 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 		hooks = sess.Compactions
 		since = stateSince(sess)
 	}
+	clients.compactions = map[string]time.Time{}
 	for _, c := range compactions {
 		key := c.Key()
 		if exported[key] {
@@ -744,12 +709,17 @@ func emitCompactions(ctx context.Context, client *agento11y.Client, frag *fragme
 			HookModel:      h.Model,
 		})
 		logger.Printf("stop: export compaction id=%s turn=%s", mapped.Generation.ID, c.TurnID)
-		if err := emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, nil); err != nil {
+		var ended time.Time
+		client, done := pair.forRecord(sess != nil && sess.DeliveredCompactions[key], &ended)
+		err := emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, nil)
+		done()
+		clients.compactions[key] = ended
+		if err != nil {
 			logger.Printf("stop: emit compaction: %v", err)
 			continue
 		}
 		exported[key] = true
-		handled = append(handled, handledCompaction{line: c.Line, key: key, turnID: c.TurnID, sent: true})
+		handled = append(handled, handledCompaction{owner: client, line: c.Line, key: key, turnID: c.TurnID, sent: true})
 		linkable = append(linkable, c)
 	}
 	return handled, linkable
@@ -804,6 +774,7 @@ func markExported(sessionID, turnID, parentID string, handled []handledCompactio
 		done := map[string]bool{}
 		for _, c := range handled {
 			done[c.key] = true
+			delete(s.DeliveredCompactions, c.key)
 			if c.sent {
 				s.LastCompactionLine = max(s.LastCompactionLine, c.line)
 				s.ExportedCompactions = append(s.ExportedCompactions, c.key)
@@ -1029,9 +1000,8 @@ func applySessionDefaults(f *fragment.Fragment, s *fragment.Session) {
 	}
 }
 
-// buildClient configures export auth and tags for a Codex turn.
-func buildClient(cfg config.Config, cwd, userID string, providers *otel.Providers, logger *log.Logger) (*agento11y.Client, error) {
-	return emit.NewClient(emit.ClientOptions{
+func clientOptions(cfg config.Config, cwd, userID string, providers *otel.Providers, logger *log.Logger) emit.ClientOptions {
+	return emit.ClientOptions{
 		InstrumentationName: otelInstrumentationName,
 		ContentCapture:      cfg.ContentCapture,
 		Logger:              logger,
@@ -1039,7 +1009,7 @@ func buildClient(cfg config.Config, cwd, userID string, providers *otel.Provider
 		UserAgent:           useragent.For("codex"),
 		Tags:                autotag.FromEnv(autotag.Inputs{Cwd: cwd, UserID: userID}, logger),
 		Auth:                exportAuth(),
-	})
+	}
 }
 
 // exportAuth selects tenant auth when no token is configured.
@@ -1071,14 +1041,24 @@ func exportAuth() agento11y.AuthConfig {
 	return agento11y.AuthConfig{Mode: agento11y.ExportAuthModeNone}
 }
 
-func emitGeneration(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, mapped mapper.Mapped, mode agento11y.ContentCaptureMode, logger *log.Logger) error {
-	// codex never promotes a call error, so callErr is always nil here.
-	return emit.Record(ctx, client, mapped.Start, mapped.Generation, nil, func(genCtx context.Context) {
-		emitToolSpans(genCtx, client, frag, mapped.Generation, mode, logger)
-	})
+func (clients *recordClients) emitGeneration(ctx context.Context, pair *clientPair, frag *fragment.Fragment, mapped mapper.Mapped, parentID string) *turnRecord {
+	turn := &turnRecord{frag: frag, parentID: parentID, usage: mapped.Generation.Usage, tools: make([]time.Time, len(frag.Tools))}
+	clients.turns = append(clients.turns, turn)
+	client := pair.normalClient()
+	genCtx, rec := client.StartGeneration(ctx, mapped.Start)
+	rec.SetResult(mapped.Generation, nil)
+	emitToolSpans(genCtx, pair, turn, mapped.Generation, clients.cfg.ContentCapture, clients.logger)
+	turn.metrics = pair.metrics.capture(rec.End)
+	if err := rec.Err(); err != nil {
+		clients.logger.Printf("stop: emit turn=%s: %v", frag.TurnID, err)
+	} else {
+		turn.owner = client
+	}
+	return turn
 }
 
-func emitToolSpans(ctx context.Context, client *agento11y.Client, frag *fragment.Fragment, gen agento11y.Generation, mode agento11y.ContentCaptureMode, logger *log.Logger) {
+func emitToolSpans(ctx context.Context, pair *clientPair, turn *turnRecord, gen agento11y.Generation, mode agento11y.ContentCaptureMode, logger *log.Logger) {
+	frag := turn.frag
 	var red *redact.Redactor
 	if mode == agento11y.ContentCaptureModeFull {
 		red = redact.New()
@@ -1089,6 +1069,7 @@ func emitToolSpans(ctx context.Context, client *agento11y.Client, frag *fragment
 			continue
 		}
 		startedAt, completedAt := emit.ToolSpanWindow(t.CompletedAt, t.DurationMs, gen.CompletedAt)
+		client, done := pair.forRecord(t.MetricsDelivered, &turn.tools[i])
 		_, rec := client.StartToolExecution(ctx, agento11y.ToolExecutionStart{
 			ToolName:        t.ToolName,
 			ToolCallID:      t.ToolUseID,
@@ -1112,6 +1093,7 @@ func emitToolSpans(ctx context.Context, client *agento11y.Client, frag *fragment
 		}
 		rec.SetResult(end)
 		rec.End()
+		done()
 		if err := rec.Err(); err != nil {
 			logger.Printf("tool span: %v", err)
 		}

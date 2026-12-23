@@ -290,7 +290,8 @@ func TestOTelStopConfirmation(t *testing.T) {
 				}
 				cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFullWithMetadataSpans}
 				if failure == "invalid" {
-					client, err := buildClient(cfg, "", "", nil, logger)
+					clients := recordClients{cfg: cfg, logger: logger}
+					client, err := clients.directory("")
 					require.Error(t, err)
 					require.Nil(t, client)
 				}
