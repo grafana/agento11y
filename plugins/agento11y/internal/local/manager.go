@@ -496,15 +496,15 @@ type runningServer struct {
 // startServer starts a receiver on dir and returns once it serves and its
 // status file exists. It fails when another receiver holds dir's serve lock.
 func startServer(ctx context.Context, dir string, port int, logger *log.Logger, opts serveOptions) (*runningServer, error) {
-	storage, err := NewStorage(dir)
-	if err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	lock, err := acquireServeLock(dir)
 	if err != nil {
 		return nil, err
 	}
-	if err := storage.openSQL(logger); err != nil {
+	storage, err := OpenStorage(dir, logger)
+	if err != nil {
 		lock.Release()
 		return nil, err
 	}
@@ -574,6 +574,7 @@ func startServer(ctx context.Context, dir string, port int, logger *log.Logger, 
 	if opts.migrate == nil {
 		opts.migrate = migrateStoreOnStartup
 	}
+	srv.background.Go(srv.scheduleMemoryCleanup)
 	srv.background.Go(func() {
 		storage.PruneGuardLog(time.Now().UTC(), guardLogRetention)
 		opts.migrate(srv.ctx, storage, srv.hub)

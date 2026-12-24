@@ -67,6 +67,7 @@ try {
   const scenarios = [
     "file-loader",
     "reload",
+    "memory",
     "lifecycle",
     "lifecycle-request-compaction",
     "lifecycle-summary-failed",

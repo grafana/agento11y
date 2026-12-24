@@ -131,6 +131,8 @@ type BranchAggregate struct {
 // metadata_only mode, in which case the viewer should fall back to the
 // token counts and tool preview.
 type GenerationView struct {
+	CWD             string    `json:"cwd,omitempty"`
+	Imported        bool      `json:"imported,omitempty"`
 	GenerationID    string    `json:"generation_id"`
 	RecordVersion   string    `json:"record_version,omitempty"`
 	AgentName       string    `json:"agent_name,omitempty"`
@@ -1899,6 +1901,8 @@ func generationView(gen storedGeneration) GenerationView {
 	input := gen.inputMessages()
 	output := gen.outputMessages()
 	view := GenerationView{
+		CWD:                 gen.Tags["cwd"],
+		Imported:            gen.imported(),
 		GenerationID:        gen.ID,
 		AgentName:           gen.AgentName,
 		Model:               gen.modelName(),

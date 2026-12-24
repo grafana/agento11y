@@ -96,6 +96,18 @@ func NewStorage(dir string) (*Storage, error) {
 	return &Storage{dir: dir, locks: map[string]*sync.Mutex{}}, nil
 }
 
+// OpenStorage opens a writable store for a receiver with exclusive access to dir.
+func OpenStorage(dir string, logger *log.Logger) (*Storage, error) {
+	s, err := NewStorage(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.openSQL(logger); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
 // OpenStorageReadOnly returns a read-only handle rooted at dir without
 // creating dir or any subdirectories. Callers that only inspect existing
 // local conversations use this so reading on a fresh machine never leaves

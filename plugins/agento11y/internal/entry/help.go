@@ -254,7 +254,7 @@ func routeHelp(args []string, stdout, stderr io.Writer) bool {
 	if args[0] == "guards" {
 		return false
 	}
-	if len(args) > 1 && args[0] == "local" && args[1] == "serve" {
+	if len(args) > 1 && args[0] == "local" && (args[1] == "serve" || args[1] == "memory-mcp") {
 		return false
 	}
 	if args[0] == "help" || (len(args) > 1 && args[0] == "local" && args[1] == "help") {

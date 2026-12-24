@@ -310,6 +310,84 @@ describe('failure accounting', () => {
     expect(buildTranscript([gen])[0]?.failedCount).toBe(1);
   });
 
+  it.each(['input', 'output', 'next'])('keeps both results when a call ID is reused (first result: %s)', (location) => {
+    const agent = { agent_name: 'cursor/worker' };
+    const call = () => message('assistant', [callPart('same', 'Bash')]);
+    const failure = message('tool', [resultPart('same', 'Bash', 'failed', true)]);
+    const blocks = turnBlocks([
+      generation(
+        'g1',
+        location === 'input' ? [failure] : [],
+        location === 'output' ? [call(), failure] : [call()],
+        agent,
+      ),
+      generation('g2', location === 'next' ? [failure] : [], [call()], agent),
+      generation('g3', [message('tool', [resultPart('same', 'Bash', 'done')])], [], agent),
+    ]);
+    const calls = workBlocks(blocks).flatMap((block) => block.calls);
+    expect(calls.map((row) => [resultBody(row.result), row.failed])).toEqual([
+      ['failed', true],
+      ['done', false],
+    ]);
+  });
+
+  it.each(['detached', 'linked', 'multi-step'])('isolates overlapping IDs with a %s call', (kind) => {
+    const agent = { agent_name: 'cursor/worker' };
+    const call = () => message('assistant', [callPart('same', 'Bash')]);
+    const result = (text: string) => message('tool', [resultPart('same', 'Bash', text)]);
+    const steps = [generation('g1', [], [call()], agent)];
+    if (kind !== 'detached') {
+      steps.push(generation('parent', [], [], kind === 'linked' ? {} : agent));
+    }
+    steps.push(
+      generation('g2', [], [call()], { ...agent, parent_generation_ids: kind === 'detached' ? [] : ['parent'] }),
+      generation('g3', [result('ambiguous one')], [], agent),
+      generation('g4', [result('ambiguous two')], [], agent),
+      generation('g5', [], [call()], agent),
+      generation('g6', [result('later')], [], agent),
+    );
+    const work = workBlocks(turnBlocks(steps));
+    const calls = work.flatMap((block) => [...block.calls, ...block.subruns.flatMap((run) => run.calls)]);
+    expect(Object.fromEntries(calls.map((row) => [row.genId, row.result?.content_json]))).toStrictEqual({
+      g1: undefined,
+      g2: undefined,
+      g5: 'later',
+    });
+  });
+
+  it('reserves an earlier detached result before a linked call reuses its ID', () => {
+    const agent = { agent_name: 'cursor/worker' };
+    const call = () => message('assistant', [callPart('same', 'Bash')]);
+    const result = (text: string) => message('tool', [resultPart('same', 'Bash', text)]);
+    const work = workBlocks(
+      turnBlocks([
+        generation('g1', [], [call()], agent),
+        generation('parent', [], []),
+        generation('g2', [result('first')], [call()], { ...agent, parent_generation_ids: ['parent'] }),
+        generation('g3', [result('linked')], [], { ...agent, parent_generation_ids: ['g2'] }),
+        generation('g4', [result('other')], [], agent),
+      ]),
+    );
+    const calls = work.flatMap((block) => [...block.calls, ...block.subruns.flatMap((run) => run.calls)]);
+    expect(Object.fromEntries(calls.map((row) => [row.genId, row.result?.content_json]))).toEqual({
+      g1: 'first',
+      g2: 'linked',
+    });
+  });
+
+  it('keeps interleaved orphan subagent results in their own runs', () => {
+    const agent = { agent_name: 'cursor/worker' };
+    const start = (id: string) => generation(id, [], [message('assistant', [callPart('same', 'Bash')])], agent);
+    const finish = (id: string) =>
+      generation(`${id}-end`, [message('tool', [resultPart('same', 'Bash', id)])], [], {
+        ...agent,
+        parent_generation_ids: [id],
+      });
+    const blocks = turnBlocks([start('a'), start('b'), finish('a'), finish('b')]);
+    const calls = workBlocks(blocks).flatMap((block) => block.calls);
+    expect(calls.map((call) => call.result?.content_json)).toEqual(['a', 'b']);
+  });
+
   it('rolls a nested subagent failure up to the turn', () => {
     const parent = generation('g1', userTurn(), []);
     const child = generation('child', [], [], {

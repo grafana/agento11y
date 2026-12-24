@@ -57,6 +57,7 @@ type Server struct {
 	now        func() time.Time
 	configPath string
 	configMu   sync.Mutex
+	memory     memoryStore
 	guards     guardeval.Config
 	// guardsMu protects the compiled-engine cache. The cache is keyed by the
 	// SHA-256 of the file bytes so a rewrite is picked up on the next request
@@ -65,9 +66,13 @@ type Server struct {
 	guardsDigest [sha256.Size]byte
 	guardsEngine *guardeval.Engine
 	allowedHosts []string
+	// labsEnv is the experimental opt-in from the starting environment when it
+	// did not come from config.env. See startupLabs.
+	labsEnv string
 	// lookupEnv and getenv read the settings that come from the environment:
-	// the allowed hosts, LOCAL_WEB_DIR and the history import's transport.
-	// They read the process environment unless useEnv replaces them.
+	// the allowed hosts, LOCAL_WEB_DIR, the Labs opt-in and the history
+	// import's transport. They read the process environment unless useEnv
+	// replaces them.
 	lookupEnv envconfig.Lookup
 	getenv    func(string) string
 	mux       *http.ServeMux
@@ -159,10 +164,14 @@ func newServer(storage *Storage, logger *log.Logger, configPath, guardsPath stri
 		hub:        newEventHub(),
 	}
 	s.allowedHosts = allowedHostsFromEnv(s.lookupEnv)
+	s.labsEnv = s.startupLabs()
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.forward.ctx = s.ctx
 	s.runImportFn = s.runImport
 	s.mux = s.routes()
+	if storage != nil {
+		s.pruneMemory()
+	}
 	return s
 }
 
@@ -173,6 +182,7 @@ func (s *Server) useEnv(env map[string]string) {
 	s.lookupEnv = func(suffix string) (string, string, bool) { return envconfig.LookupMap(env, suffix) }
 	s.getenv = func(key string) string { return env[key] }
 	s.allowedHosts = allowedHostsFromEnv(s.lookupEnv)
+	s.labsEnv = s.startupLabs()
 }
 
 // Close releases server resources. It cancels the server's background work
@@ -261,9 +271,12 @@ func (s *Server) warmSummariesInBackground() {
 
 func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
+	s.memoryRoutes(mux)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /conversations/{id}", s.handleIndex)
 	mux.HandleFunc("GET /conversations/{id}/{$}", s.handleIndex)
+	mux.HandleFunc("GET /memory", s.handleIndex)
+	mux.HandleFunc("GET /memory/{$}", s.handleIndex)
 	mux.HandleFunc("GET /settings", s.handleIndex)
 	mux.HandleFunc("GET /settings/{$}", s.handleIndex)
 	mux.HandleFunc("GET /security", s.handleIndex)
@@ -524,8 +537,9 @@ type generationRecord struct {
 // carrying its position in the request so the per-record result keeps its
 // request position.
 type pendingGeneration struct {
-	index  int
-	record generationRecord
+	childSession string
+	index        int
+	record       generationRecord
 }
 
 func (s *Server) handleGenerations(w http.ResponseWriter, r *http.Request) {
@@ -592,8 +606,10 @@ func (s *Server) persistGenerations(generations []json.RawMessage) (generationsR
 		if _, ok := groups[gen.ConversationID]; !ok {
 			order = append(order, gen.ConversationID)
 		}
+		child, _ := gen.Metadata["codex.child_session_id"].(string)
 		groups[gen.ConversationID] = append(groups[gen.ConversationID], pendingGeneration{
-			index: i,
+			childSession: child,
+			index:        i,
 			record: generationRecord{
 				ReceivedAt:     receivedAt,
 				GenerationID:   gen.ID,
@@ -643,6 +659,7 @@ func (s *Server) persistGenerations(generations []json.RawMessage) (generationsR
 			resp.Results[p.index] = result
 		}
 		if written > 0 {
+			s.reconcileMemory(pending[:written])
 			events = append(events, changeEvent{
 				ConversationID: convID,
 				GenerationID:   recs[written-1].GenerationID,
@@ -1060,6 +1077,9 @@ type configResponse struct {
 	Settings Settings `json:"settings"`
 	Preview  string   `json:"preview"`
 	Path     string   `json:"path"`
+	// Labs shows Settings > Labs. Memory stays off without it, whatever
+	// Settings.Memory stores.
+	Labs bool `json:"labs"`
 	// StackURL is the stack `agento11y login` was pointed at, read back so the
 	// connect flow can prefill its setup-page link. It is read-only: it is not
 	// part of Settings, so a save never writes or deletes it.
@@ -1088,8 +1108,46 @@ type configRequest struct {
 	Settings Settings `json:"settings"`
 }
 
-type configPatchRequest struct {
-	Theme *Theme `json:"theme"`
+// startupLabs returns the experimental opt-in from the receiver's starting
+// environment. The launcher merges config.env into that environment, so a
+// value equal to the file's came from the file. Ignore it, so that later
+// edits to the file apply without a restart.
+func (s *Server) startupLabs() string {
+	v := strings.TrimSpace(s.getenv(labsKey))
+	if v == "" {
+		return ""
+	}
+	if file, err := dotenv.ReadDotenv(s.configPath, s.logger); err == nil && strings.TrimSpace(file[labsKey]) == v {
+		return ""
+	}
+	return v
+}
+
+// labsEnabled lets a shell value win over config.env, as dotenv.Resolve does.
+func (s *Server) labsEnabled(file map[string]string) bool {
+	if s.labsEnv != "" {
+		return envconfig.ParseBool(s.labsEnv)
+	}
+	return envconfig.ParseBool(file[labsKey])
+}
+
+// storedMemorySettings checks the receiver's file on every request. Never
+// fall back to the process environment or trust a partial read. The caller
+// holds configMu.
+func (s *Server) storedMemorySettings() (enabled, autoApprove, labs bool) {
+	env, err := dotenv.ReadDotenv(s.configPath, s.logger)
+	if err != nil {
+		return false, false, false
+	}
+	enabled, autoApprove = parseMemorySettings(env)
+	return enabled, autoApprove, s.labsEnabled(env)
+}
+
+// memorySettings is what agents and the Memory API get. With Labs off,
+// Memory is off whatever config.env stores.
+func (s *Server) memorySettings() (enabled, autoApprove bool) {
+	enabled, autoApprove, labs := s.storedMemorySettings()
+	return enabled && labs, autoApprove && labs
 }
 
 // handleGetConfig hydrates Settings from the current config.env and returns
@@ -1112,6 +1170,10 @@ func (s *Server) handlePreviewConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// A pending form (or older viewer) may not know about the latest PATCH.
+	s.configMu.Lock()
+	settings.Memory, settings.MemoryAutoApprove, _ = s.storedMemorySettings()
+	s.configMu.Unlock()
 	preview, err := dotenv.RenderManaged(settings.previewUpdates())
 	if err != nil {
 		http.Error(w, "render config: "+err.Error(), http.StatusBadRequest)
@@ -1132,18 +1194,46 @@ func (s *Server) handleSaveConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-	if err := dotenv.UpdateDotenv(s.configPath, func(stored map[string]string) map[string]string {
-		return envconfig.UpdateExistingLegacyAliases(stored, settings.Updates())
-	}, s.logger); err != nil {
-		s.logger.Printf("local: write config: %v", err)
-		http.Error(w, "write config: "+err.Error(), http.StatusInternalServerError)
-		return
+	s.applyConfigUpdates(w, settings.Updates())
+}
+
+// decodeConfigPatch accepts exactly one setting. Reading the field name
+// separately rejects duplicate keys, including conflicting Memory choices.
+func decodeConfigPatch(body []byte) (key, value string) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return "", ""
 	}
-	// Re-read so the response reflects the normalised on-disk state (dropped
-	// defaults, deleted keys), which the client adopts as its saved snapshot.
-	s.writeConfigResponse(w)
+	field, err := dec.Token()
+	if err != nil {
+		return "", ""
+	}
+	switch field {
+	case "memory", "memoryAutoApprove":
+		var enabled *bool
+		if err := dec.Decode(&enabled); err != nil || enabled == nil {
+			return "", ""
+		}
+		key, value = memoryConfigKey, strconv.FormatBool(*enabled)
+		if field == "memoryAutoApprove" {
+			key = memoryAutoApproveKey
+		}
+	case "theme":
+		var theme Theme
+		if err := dec.Decode(&theme); err != nil || (theme != themeDark && theme != themeLight && theme != themeSystem) {
+			return "", ""
+		}
+		key, value = "AGENTO11Y_THEME", string(theme)
+	default:
+		return "", ""
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return "", ""
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", ""
+	}
+	return key, value
 }
 
 func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
@@ -1151,33 +1241,52 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "config persistence disabled", http.StatusServiceUnavailable)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxHookBodyBytes+1))
-	if err != nil {
-		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
+	body, ok := s.readHookSizedBody(w, r)
+	if !ok {
 		return
 	}
-	if len(body) > maxHookBodyBytes {
-		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+	key, value := decodeConfigPatch(body)
+	if key == "" {
+		http.Error(w, "expected a memory or memoryAutoApprove boolean or a theme (dark, light, or system)", http.StatusBadRequest)
 		return
 	}
-	var req configPatchRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	if req.Theme == nil || (*req.Theme != themeDark && *req.Theme != themeLight && *req.Theme != themeSystem) {
-		http.Error(w, "invalid theme: want dark, light, or system", http.StatusBadRequest)
-		return
-	}
+	s.applyConfigUpdates(w, map[string]string{key: value})
+}
+
+func (s *Server) applyConfigUpdates(w http.ResponseWriter, updates map[string]string) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
+	if updates[memoryConfigKey] == "true" || updates[memoryAutoApproveKey] == "true" {
+		if env, err := dotenv.ReadDotenv(s.configPath, s.logger); err == nil && !s.labsEnabled(env) {
+			http.Error(w, "Set "+labsKey+"=true to use Labs.", http.StatusConflict)
+			return
+		}
+	}
+	if updates[memoryAutoApproveKey] == "true" {
+		if enabled, _ := s.memorySettings(); !enabled {
+			http.Error(w, "Turn on Memory before enabling auto-approval.", http.StatusConflict)
+			return
+		}
+	}
 	if err := dotenv.UpdateDotenv(s.configPath, func(stored map[string]string) map[string]string {
-		updates := map[string]string{"AGENTO11Y_THEME": string(*req.Theme)}
+		if memory, ok := updates[memoryConfigKey]; ok {
+			// Enabling Memory must never opt the user into unattended approval.
+			if memory == "false" || stored[memoryConfigKey] != "true" {
+				updates[memoryAutoApproveKey] = ""
+			}
+			return updates
+		}
+		if _, ok := updates[memoryAutoApproveKey]; ok {
+			return updates
+		}
 		return envconfig.UpdateExistingLegacyAliases(stored, updates)
 	}, s.logger); err != nil {
-		s.logger.Printf("local: patch config: %v", err)
-		http.Error(w, "patch config: "+err.Error(), http.StatusInternalServerError)
+		s.logger.Printf("local: write config: %v", err)
+		http.Error(w, "write config: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if updates[memoryConfigKey] == "false" {
+		s.memory.clearBindings()
 	}
 	s.writeConfigResponse(w)
 }
@@ -1187,8 +1296,11 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 // not turn an already-persisted settings save into an HTTP failure.
 func (s *Server) writeConfigResponse(w http.ResponseWriter) {
 	env, readErr := dotenv.ReadDotenv(s.configPath, s.logger)
+	settings := ParseSettings(env)
 	var protocol, protocolError string
+	labs := readErr == nil && s.labsEnabled(env)
 	if readErr != nil {
+		settings.Memory, settings.MemoryAutoApprove = false, false
 		protocolError = "read config: " + readErr.Error()
 	} else {
 		reader := envReader{file: env}
@@ -1202,7 +1314,6 @@ func (s *Server) writeConfigResponse(w http.ResponseWriter) {
 			protocol = string(selected)
 		}
 	}
-	settings := ParseSettings(env)
 	preview, err := dotenv.RenderManaged(settings.previewUpdates())
 	if err != nil {
 		http.Error(w, "render config: "+err.Error(), http.StatusInternalServerError)
@@ -1212,6 +1323,7 @@ func (s *Server) writeConfigResponse(w http.ResponseWriter) {
 		Settings:                settings,
 		Preview:                 string(preview),
 		Path:                    displayConfigPath(s.configPath),
+		Labs:                    labs,
 		StackURL:                stackURLFrom(env),
 		GenerationProtocol:      protocol,
 		GenerationProtocolError: protocolError,
@@ -1223,19 +1335,22 @@ func (s *Server) writeConfigResponse(w http.ResponseWriter) {
 // decodeConfigRequest reads and decodes a configRequest body, writing the
 // appropriate HTTP error and returning ok=false on failure.
 func (s *Server) decodeConfigRequest(w http.ResponseWriter, r *http.Request) (Settings, bool) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxHookBodyBytes+1))
-	if err != nil {
-		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
-		return Settings{}, false
-	}
-	if len(body) > maxHookBodyBytes {
-		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+	body, ok := s.readHookSizedBody(w, r)
+	if !ok {
 		return Settings{}, false
 	}
 	var req configRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return Settings{}, false
+	}
+	// A pasted value must not introduce another assignment (such as the
+	// Memory opt-in) into the line-oriented config file.
+	for _, v := range req.Settings.Updates() {
+		if strings.ContainsAny(v, "\r\n") {
+			http.Error(w, "config values must be single lines", http.StatusBadRequest)
+			return Settings{}, false
+		}
 	}
 	return req.Settings, true
 }

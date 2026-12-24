@@ -1118,6 +1118,8 @@ func TestServer_Routing(t *testing.T) {
 	}{
 		{name: "root serves viewer HTML", method: http.MethodGet, path: "/", want: http.StatusOK, wantContentType: "text/html", wantBodyHas: `src="/assets/app.js"`},
 		{name: "conversation path serves viewer HTML", method: http.MethodGet, path: "/conversations/conv-123", want: http.StatusOK, wantContentType: "text/html", wantBodyHas: `src="/assets/app.js"`},
+		{name: "memory path serves viewer HTML", method: http.MethodGet, path: "/memory", want: http.StatusOK, wantContentType: "text/html", wantBodyHas: `src="/assets/app.js"`},
+		{name: "memory trailing slash serves viewer HTML", method: http.MethodGet, path: "/memory/", want: http.StatusOK, wantContentType: "text/html", wantBodyHas: `src="/assets/app.js"`},
 		{name: "settings path serves viewer HTML", method: http.MethodGet, path: "/settings", want: http.StatusOK, wantContentType: "text/html", wantBodyHas: `src="/assets/app.js"`},
 		{name: "settings trailing slash serves viewer HTML", method: http.MethodGet, path: "/settings/", want: http.StatusOK, wantContentType: "text/html", wantBodyHas: `src="/assets/app.js"`},
 		{name: "security path serves viewer HTML", method: http.MethodGet, path: "/security", want: http.StatusOK, wantContentType: "text/html", wantBodyHas: `src="/assets/app.js"`},
@@ -1273,7 +1275,7 @@ func TestServer_DocumentThemeStamping(t *testing.T) {
 			if tt.env != nil {
 				require.NoError(t, dotenv.WriteDotenv(srv.configPath, tt.env, nil))
 			}
-			for _, path := range []string{"/", "/conversations/conv-1", "/conversations/conv-1/", "/settings", "/settings/", "/security", "/security/", "/security/replay", "/security/replay/", "/analytics", "/analytics/"} {
+			for _, path := range []string{"/", "/conversations/conv-1", "/conversations/conv-1/", "/settings", "/settings/", "/security", "/security/", "/security/replay", "/security/replay/", "/memory", "/memory/", "/analytics", "/analytics/"} {
 				rr := httptest.NewRecorder()
 				srv.ServeHTTP(rr, newLocalRequest(http.MethodGet, path, nil))
 				require.Equal(t, http.StatusOK, rr.Code, path)
@@ -1617,6 +1619,7 @@ func newTestServerStorage(t *testing.T) (*Server, *Storage, string) {
 	// asset tests compile their working tree instead of the embedded viewer.
 	t.Setenv(envconfig.PreferredKey("LOCAL_WEB_DIR"), "")
 	t.Setenv(envconfig.LegacyKey("LOCAL_WEB_DIR"), "")
+	t.Setenv(labsKey, "")
 	dir := filepath.Join(t.TempDir(), "local")
 	storage, err := NewStorage(dir)
 	if err != nil {
@@ -2225,6 +2228,226 @@ func TestServer_Config_PersistedSaveReadError(t *testing.T) {
 			decodeJSON(t, resp.Body, &got)
 			assert.Equal(t, saved.GenerationProtocol, got.GenerationProtocol)
 			assert.Equal(t, saved.GenerationProtocolError, got.GenerationProtocolError)
+		})
+	}
+}
+
+func TestServer_Config_MemoryIsolation(t *testing.T) {
+	srv, dir := newTestServer(t)
+	path := configPathFor(dir)
+	stored := map[string]string{
+		"AGENTO11Y_TAGS":                 "team=billing",
+		"AGENTO11Y_THEME":                "system",
+		"AGENTO11Y_AUTH_TOKEN":           "stored-token",
+		labsKey:                          "true",
+		"SIGIL_LABS_MEMORY":              "false",
+		"SIGIL_LABS_MEMORY_AUTO_APPROVE": "false",
+	}
+	require.NoError(t, dotenv.WriteDotenv(path, stored, nil))
+	checkConfig := func(method string, payload any, enabled bool) Settings {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		require.NoError(t, err)
+		resp := doReq(t, srv, method, "/api/v1/config", string(body))
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var got configResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+		assert.Equal(t, enabled, got.Settings.Memory)
+		assert.Contains(t, got.Preview, "AGENTO11Y_LABS_MEMORY="+strconv.FormatBool(enabled)+"\n")
+		assert.Contains(t, got.Preview, "AGENTO11Y_LABS_MEMORY_AUTO_APPROVE="+strconv.FormatBool(got.Settings.MemoryAutoApprove)+"\n")
+		assert.NotContains(t, got.Preview, "stored-token")
+		return got.Settings
+	}
+
+	// A pending form still has the old switch value when Labs saves independently.
+	form := checkConfig(http.MethodGet, nil, false)
+	refused := doReq(t, srv, http.MethodPatch, "/api/v1/config", `{"memoryAutoApprove":true}`)
+	defer refused.Body.Close()
+	require.Equal(t, http.StatusConflict, refused.StatusCode)
+	assert.Equal(t, stored, dotenv.LoadDotenv(path, nil))
+	form.Tags = []Tag{{Key: "team", Value: "payments"}}
+	on := checkConfig(http.MethodPatch, map[string]bool{"memory": true}, true)
+	assert.Equal(t, []Tag{{Key: "team", Value: "billing"}}, on.Tags)
+	stored["AGENTO11Y_LABS_MEMORY"] = "true"
+	assert.False(t, on.MemoryAutoApprove)
+	assert.Equal(t, stored, dotenv.LoadDotenv(path, nil))
+	auto := checkConfig(http.MethodPatch, map[string]bool{"memoryAutoApprove": true}, true)
+	assert.True(t, auto.MemoryAutoApprove)
+	stored["AGENTO11Y_LABS_MEMORY_AUTO_APPROVE"] = "true"
+	assert.Equal(t, stored, dotenv.LoadDotenv(path, nil))
+
+	body, err := json.Marshal(configRequest{Settings: form})
+	require.NoError(t, err)
+	resp := postBytes(t, srv, "/api/v1/config:preview", "application/json", body)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var preview configResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&preview))
+	assert.Contains(t, preview.Preview, "AGENTO11Y_TAGS=team=payments")
+	assert.Contains(t, preview.Preview, "AGENTO11Y_LABS_MEMORY=true")
+	assert.Contains(t, preview.Preview, "AGENTO11Y_LABS_MEMORY_AUTO_APPROVE=true")
+	assert.Equal(t, stored, dotenv.LoadDotenv(path, nil), "preview must not commit the edit")
+
+	saved := checkConfig(http.MethodPut, configRequest{Settings: form}, true)
+	assert.True(t, saved.MemoryAutoApprove)
+	assert.Equal(t, form.Tags, saved.Tags)
+	checkConfig(http.MethodPatch, map[string]string{"theme": "light"}, true)
+	off := checkConfig(http.MethodPatch, map[string]bool{"memory": false}, false)
+	assert.Equal(t, themeLight, off.Theme)
+	assert.False(t, off.MemoryAutoApprove)
+	assert.Equal(t, form.Tags, off.Tags)
+	stored = dotenv.LoadDotenv(path, nil)
+	assert.Equal(t, "false", stored["AGENTO11Y_LABS_MEMORY"])
+	assert.NotContains(t, stored, "AGENTO11Y_LABS_MEMORY_AUTO_APPROVE")
+
+	// A stale save from another tab cannot opt the developer back in.
+	checkConfig(http.MethodPut, configRequest{Settings: saved}, false)
+	checkConfig(http.MethodGet, nil, false)
+	assert.Equal(t, "false", dotenv.LoadDotenv(path, nil)["AGENTO11Y_LABS_MEMORY"])
+	require.NoError(t, dotenv.WriteDotenv(path, map[string]string{"AGENTO11Y_LABS_MEMORY_AUTO_APPROVE": "true"}, nil))
+	reenabled := checkConfig(http.MethodPatch, map[string]bool{"memory": true}, true)
+	assert.False(t, reenabled.MemoryAutoApprove)
+	assert.False(t, checkConfig(http.MethodPut, configRequest{Settings: saved}, true).MemoryAutoApprove)
+}
+
+func TestServer_Config_MemoryRequiresFileOptIn(t *testing.T) {
+	srv, dir := newMemoryServer(t)
+	t.Setenv("AGENTO11Y_LABS_MEMORY", "true")
+	t.Setenv("AGENTO11Y_LABS_MEMORY_AUTO_APPROVE", "true")
+	const enabled = "AGENTO11Y_LABS_MEMORY=true\n"
+	const auto = "AGENTO11Y_LABS_MEMORY_AUTO_APPROVE=true\n"
+	for _, tc := range []struct {
+		name, file           string
+		enabled, autoApprove bool
+	}{
+		{"missing", "", false, false},
+		{"legacy key", "SIGIL_LABS_MEMORY=true\n", false, false},
+		{"explicit opt-in", enabled, true, false},
+		{"auto-approval", enabled + auto, true, true},
+		{"auto-approval alone", auto, false, false},
+		{"legacy auto-approval", enabled + "SIGIL_LABS_MEMORY_AUTO_APPROVE=true\n", true, false},
+		{"invalid auto-approval", enabled + "AGENTO11Y_LABS_MEMORY_AUTO_APPROVE=yes\n", true, false},
+		{"partial read", enabled + auto + strings.Repeat("x", 70*1024) + "\nAGENTO11Y_LABS_MEMORY=false\n", false, false},
+		{"invalid value", "AGENTO11Y_LABS_MEMORY=maybe\n", false, false},
+		{"disabled", "AGENTO11Y_LABS_MEMORY=false\n", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.file != "" {
+				require.NoError(t, os.WriteFile(configPathFor(dir), []byte(labsKey+"=true\n"+tc.file), 0o600))
+			}
+			resp := doReq(t, srv, http.MethodGet, "/api/v1/config", "")
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var got configResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+			assert.Equal(t, tc.enabled, got.Settings.Memory)
+			assert.Equal(t, tc.autoApprove, got.Settings.MemoryAutoApprove)
+			assert.Contains(t, got.Preview, "AGENTO11Y_LABS_MEMORY="+strconv.FormatBool(tc.enabled))
+			assert.Contains(t, got.Preview, "AGENTO11Y_LABS_MEMORY_AUTO_APPROVE="+strconv.FormatBool(tc.autoApprove))
+
+			resp = post(t, srv, "/api/v1/memories:status", "application/json", `{}`)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var status map[string]bool
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&status))
+			assert.Equal(t, map[string]bool{"enabled": tc.enabled, "pi": true, "notes": true}, status)
+			if tc.name == "partial read" {
+				patch := doReq(t, srv, http.MethodPatch, "/api/v1/config", `{"memory":true}`)
+				defer patch.Body.Close()
+				require.Equal(t, http.StatusInternalServerError, patch.StatusCode)
+				put := doReq(t, srv, http.MethodPut, "/api/v1/config", `{"settings":{"theme":"light"}}`)
+				defer put.Body.Close()
+				require.Equal(t, http.StatusInternalServerError, put.StatusCode)
+				guards := doReq(t, srv, http.MethodPut, "/api/v1/guards", `{"enabled":true}`)
+				defer guards.Body.Close()
+				require.Equal(t, http.StatusInternalServerError, guards.StatusCode)
+				raw, err := readShared(configPathFor(dir))
+				require.NoError(t, err)
+				require.Equal(t, labsKey+"=true\n"+tc.file, string(raw))
+			}
+		})
+	}
+}
+
+func TestServer_Config_LabsOptIn(t *testing.T) {
+	const labs = labsKey + "=true\n"
+	const memory = "AGENTO11Y_LABS_MEMORY=true\n"
+	for _, tc := range []struct {
+		name, startFile, env, file string
+		labs                       bool
+	}{
+		{name: "missing", file: memory},
+		{name: "config.env", file: labs + memory, labs: true},
+		{name: "invalid value", file: labsKey + "=maybe\n" + memory},
+		{name: "shell", env: "true", file: memory, labs: true},
+		{name: "shell wins over config.env", startFile: labs, env: "false", file: labs + memory},
+		// The launcher copied the file's value into the receiver's environment.
+		{name: "later config.env edit", startFile: labs, env: "true", file: memory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, dir := newMemoryServer(t)
+			path := configPathFor(dir)
+			require.NoError(t, os.WriteFile(path, []byte(tc.startFile), 0o600))
+			srv.useEnv(map[string]string{labsKey: tc.env})
+			require.NoError(t, os.WriteFile(path, []byte(tc.file), 0o600))
+
+			resp := doReq(t, srv, http.MethodGet, "/api/v1/config", "")
+			defer resp.Body.Close()
+			var got configResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
+			assert.Equal(t, tc.labs, got.Labs)
+			assert.True(t, got.Settings.Memory, "the stored opt-in survives while Labs is off")
+
+			status := post(t, srv, "/api/v1/memories:status", "application/json", `{}`)
+			defer status.Body.Close()
+			var enabled map[string]bool
+			require.NoError(t, json.NewDecoder(status.Body).Decode(&enabled))
+			assert.Equal(t, map[string]bool{"enabled": tc.labs, "pi": true, "notes": true}, enabled)
+
+			patch := doReq(t, srv, http.MethodPatch, "/api/v1/config", `{"memory":true}`)
+			defer patch.Body.Close()
+			body, err := io.ReadAll(patch.Body)
+			require.NoError(t, err)
+			if tc.labs {
+				require.Equal(t, http.StatusOK, patch.StatusCode)
+			} else {
+				require.Equal(t, http.StatusConflict, patch.StatusCode)
+				assert.Equal(t, "Set AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true to use Labs.\n", string(body))
+				raw, err := readShared(path)
+				require.NoError(t, err)
+				assert.Equal(t, tc.file, string(raw))
+			}
+			off := doReq(t, srv, http.MethodPatch, "/api/v1/config", `{"memory":false}`)
+			defer off.Body.Close()
+			require.Equal(t, http.StatusOK, off.StatusCode)
+		})
+	}
+}
+
+func TestServer_Config_MemoryRejectsAmbiguousWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, body string
+	}{
+		{"string", http.MethodPatch, `{"memory":"true"}`},
+		{"number", http.MethodPatch, `{"memory":1}`},
+		{"null", http.MethodPatch, `{"memory":null}`},
+		{"duplicate", http.MethodPatch, `{"memory":false,"memory":true}`},
+		{"mixed settings", http.MethodPatch, `{"theme":"light","memory":true}`},
+		{"auto string", http.MethodPatch, `{"memoryAutoApprove":"true"}`},
+		{"auto null", http.MethodPatch, `{"memoryAutoApprove":null}`},
+		{"auto duplicate", http.MethodPatch, `{"memoryAutoApprove":true,"memoryAutoApprove":false}`},
+		{"combined opt-in", http.MethodPatch, `{"memory":true,"memoryAutoApprove":true}`},
+		{"extra field", http.MethodPatch, `{"memory":true,"tags":[]}`},
+		{"trailing object", http.MethodPatch, `{"memory":true} {}`},
+		{"pasted assignment", http.MethodPut, `{"settings":{"token":"example\nAGENTO11Y_LABS_MEMORY=true"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, dir := newTestServer(t)
+			resp := doReq(t, srv, tc.method, "/api/v1/config", tc.body)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			assert.NoFileExists(t, configPathFor(dir))
 		})
 	}
 }

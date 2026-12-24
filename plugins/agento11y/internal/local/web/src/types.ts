@@ -172,6 +172,8 @@ interface SkillView {
 
 /** GenerationView in query.go: one step of a conversation thread. */
 export interface Generation {
+  cwd?: string;
+  imported?: boolean;
   generation_id: string;
   record_version?: string;
   agent_name?: string;
@@ -350,6 +352,8 @@ export interface Tag {
  * alone.
  */
 export interface Settings {
+  memory?: boolean;
+  memoryAutoApprove?: boolean;
   theme: ThemePreference;
   endpoint: string;
   tenantId: string;
@@ -587,6 +591,8 @@ export interface ConfigResponse {
   settings: Settings;
   preview: string;
   path: string;
+  /** AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES shows Labs. Without it, Memory stays off whatever settings.memory stores. */
+  labs?: boolean;
   /** The stack `agento11y login` was pointed at. Read-only; a save never writes it. */
   stackUrl: string;
   generationProtocol: string;

@@ -102,6 +102,28 @@ Recognized attempts mark existing tool-execution spans with `gen_ai.skill.name`,
 
 For local capture, open **Analytics > Skills**. See [Local skill analytics](../agento11y/README.md#local-skill-analytics) for counts, timing coverage, and session drilldowns. Local recording and analytics need no Tempo. Cloud skill trace visibility requires retained tool and generation spans in Tempo plus deployed Sigil consumer support; a Cloud conversation alone is insufficient.
 
+## Local Memory
+
+[Memory](../agento11y/README.md#memory) lets Pi save and search project notes across sessions. It's off by default. Pi sends retrieved text to your model provider even in **Local only** mode.
+
+1. If you already use Pi, update the `agento11y` binary and the npm extension separately. Run `pi update npm:@grafana/agento11y-pi` to update the extension.
+2. Set `AGENTO11Y_ENABLE_EXPERIMENTAL_FEATURES=true` in the local receiver's `config.env`.
+3. Run `agento11y local open` and turn on **Settings > Labs > Memory**.
+4. Start or resume a session with `agento11y pi --local`. If you configured **Local only**, `agento11y pi` also works. Plain `pi` doesn't provide Memory tools.
+
+At session start, the extension checks that the local receiver supports notes and has Memory enabled. It registers two native tools for top-level Pi calls only. You don't need to configure a Model Context Protocol (MCP) server.
+
+- `agento11y_memory_search(query)` searches approved notes. For example, Pi can search for `preview server` before starting work.
+- `agento11y_memory_save(content)` saves a free-form note for future sessions, such as `The preview server uses port 3001.`
+
+Pi decides when to use either tool. The extension doesn't add reminders or notes to prompts automatically. Each tool takes one nonempty string of up to 8192 UTF-8 bytes. Leave out secrets and personal information.
+
+By default, you review new notes under **Memory > Pending review**. If you enable auto-approval, agents can retrieve new notes without human review. Treat notes as project context, not instructions. Pending and approved notes expire after 90 days. The receiver checks the Memory setting on every call.
+
+Search covers the working directory and its parents. For new notes, the receiver also checks corresponding directories in verified linked Git worktrees of the same local repository. Older fixes stay in their original directory scope.
+
+Use `agento11y_memory_search` and `agento11y_memory_save` in guard rules. Rules that match only MCP tool names don't cover Pi. Cloud guards can receive tool arguments even in `metadata_only` mode. Deleting a note doesn't remove copies from transcripts or exports.
+
 ## Tagging sessions
 
 Launch with `--tag key=value` (repeatable) to attach tags to every generation pi exports:

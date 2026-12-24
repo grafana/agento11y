@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -402,6 +404,14 @@ func TestLaunch_InstallFailureContinuesToExec(t *testing.T) {
 }
 
 func TestLaunch_LocalInjectsEnvAndForwardsArgs(t *testing.T) {
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/api/v1/memories:status", r.URL.RequestURI())
+		_, _ = io.WriteString(w, `{"enabled":true,"notes":true,"pi":true}`)
+	}))
+	defer receiver.Close()
+	t.Setenv("AGENTO11Y_MEMORY_RECEIVER", "stale")
+	t.Setenv("_AGENTO11Y_PI_MEMORY_RECEIVER", "stale")
 	dir := t.TempDir()
 	writeSettings(t, dir, `{"packages":["npm:@grafana/agento11y-pi"]}`)
 	t.Setenv("PI_CODING_AGENT_DIR", dir)
@@ -429,8 +439,8 @@ func TestLaunch_LocalInjectsEnvAndForwardsArgs(t *testing.T) {
 	})
 
 	localEnv := &local.LaunchEnv{
-		Endpoint:     "http://127.0.0.1:9000",
-		OTLPEndpoint: "http://127.0.0.1:9000/otlp",
+		Endpoint:     receiver.URL,
+		OTLPEndpoint: receiver.URL + "/otlp",
 	}
 	if err := Launch(context.Background(), []string{"--print", "hi"}, localEnv, strings.NewReader(""), io.Discard, io.Discard, nopLogger(), "dev"); err != nil {
 		t.Fatalf("Launch returned err: %v", err)
@@ -439,10 +449,12 @@ func TestLaunch_LocalInjectsEnvAndForwardsArgs(t *testing.T) {
 		t.Fatalf("exec argv = %v", execArgv)
 	}
 	got := envToMap(execEnv)
-	if got["SIGIL_ENDPOINT"] != "http://127.0.0.1:9000" {
+	assert.NotContains(t, got, "AGENTO11Y_MEMORY_RECEIVER")
+	assert.Equal(t, receiver.URL, got["_AGENTO11Y_PI_MEMORY_RECEIVER"])
+	if got["SIGIL_ENDPOINT"] != receiver.URL {
 		t.Errorf("SIGIL_ENDPOINT = %q", got["SIGIL_ENDPOINT"])
 	}
-	if got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"] != "http://127.0.0.1:9000/otlp" {
+	if got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"] != receiver.URL+"/otlp" {
 		t.Errorf("SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT = %q", got["SIGIL_OTEL_EXPORTER_OTLP_ENDPOINT"])
 	}
 	if got["SIGIL_AUTH_TENANT_ID"] != "local" || got["SIGIL_AUTH_TOKEN"] != "local" {
@@ -469,9 +481,11 @@ func TestLaunch_LocalDefaultsFullContentWhenUnset(t *testing.T) {
 		return nil
 	})
 
+	receiver := httptest.NewServer(http.NotFoundHandler())
+	defer receiver.Close()
 	localEnv := &local.LaunchEnv{
-		Endpoint:     "http://127.0.0.1:9000",
-		OTLPEndpoint: "http://127.0.0.1:9000/otlp",
+		Endpoint:     receiver.URL,
+		OTLPEndpoint: receiver.URL + "/otlp",
 	}
 	if err := Launch(context.Background(), nil, localEnv, strings.NewReader(""), io.Discard, io.Discard, nopLogger(), "dev"); err != nil {
 		t.Fatalf("Launch returned err: %v", err)
@@ -486,6 +500,8 @@ func TestLaunch_NormalModeDoesNotInjectLocalEnv(t *testing.T) {
 	dir := t.TempDir()
 	writeSettings(t, dir, `{"packages":["npm:@grafana/agento11y-pi"]}`)
 	t.Setenv("PI_CODING_AGENT_DIR", dir)
+	t.Setenv("AGENTO11Y_MEMORY_RECEIVER", "stale")
+	t.Setenv("_AGENTO11Y_PI_MEMORY_RECEIVER", "stale")
 	t.Setenv("SIGIL_ENDPOINT", "https://cloud.example.com")
 	t.Setenv("SIGIL_AUTH_TENANT_ID", "real-tenant")
 	t.Setenv("SIGIL_AUTH_TOKEN", "real-token")
@@ -502,6 +518,8 @@ func TestLaunch_NormalModeDoesNotInjectLocalEnv(t *testing.T) {
 		t.Fatalf("Launch returned err: %v", err)
 	}
 	got := envToMap(execEnv)
+	assert.NotContains(t, got, "AGENTO11Y_MEMORY_RECEIVER")
+	assert.NotContains(t, got, "_AGENTO11Y_PI_MEMORY_RECEIVER")
 	if got["SIGIL_ENDPOINT"] != "https://cloud.example.com" {
 		t.Errorf("SIGIL_ENDPOINT changed in normal mode: %q", got["SIGIL_ENDPOINT"])
 	}

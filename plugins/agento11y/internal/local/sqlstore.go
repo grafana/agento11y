@@ -188,7 +188,7 @@ func openSQLStore(dir string, logger *log.Logger) (*sqlStore, error) {
 			}
 		}
 	}
-	connector, err := sqlite.NewConnector(chatstore.URI(path) + sqlOptions + "&mode=rw&_journal_mode=WAL&_synchronous=FULL&_txlock=immediate")
+	connector, err := sqlite.NewConnector(chatstore.URI(path) + sqlOptions + "&mode=rw&_journal_mode=WAL&_synchronous=FULL&_txlock=immediate&_pragma=foreign_keys(1)")
 	if err != nil {
 		return nil, err
 	}

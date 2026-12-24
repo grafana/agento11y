@@ -2,6 +2,7 @@ package entry
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -66,6 +67,9 @@ func TestAgentIntegration(t *testing.T) {
 			if !selected[name] {
 				t.Skipf("%s not in AGENT_CLI_TESTS", name)
 			}
+			t.Run("memory", func(t *testing.T) {
+				runMemoryCase(t, name, repo, filepath.Join(binDir, "agento11y"))
+			})
 			for _, transport := range []string{"http", "implicit_otel"} {
 				t.Run(transport, func(t *testing.T) {
 					for _, mode := range []string{"full", "metadata_only", "default"} {
@@ -133,13 +137,14 @@ func newAgentCLI(name, scenarioName, repo, modelURL string) agentCLI {
 	// Codex's own sandbox is not under test, and it cannot nest inside a
 	// sandboxed CI container; the fake model only issues echo commands. The
 	// sandbox flag is not global, so it precedes the resume subcommand.
-	common := []string{"codex", "exec", "--json", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "-s", "danger-full-access",
+	codex := cmp.Or(os.Getenv("TEST_CODEX_LAUNCHER"), "codex")
+	common := []string{codex, "exec", "--json", "--dangerously-bypass-hook-trust", "--skip-git-repo-check", "-s", "danger-full-access",
 		"-c", "model_provider=fake", "-c", "model_providers.fake={" + provider + "}", "-m", fakeModelName}
 	return agentCLI{
 		agent: cliAgent(name), env: map[string]string{"FAKE_MODEL_KEY": "test"},
 		setup: [][]string{
-			{"codex", "plugin", "marketplace", "add", repo},
-			{"codex", "plugin", "add", "agento11y-codex@agento11y"},
+			{codex, "plugin", "marketplace", "add", repo},
+			{codex, "plugin", "add", "agento11y-codex@agento11y"},
 		},
 		start: func(prompt string) []string { return slices.Concat(common, []string{prompt}) },
 		resume: func(conversation, prompt string) []string {
@@ -278,11 +283,14 @@ type agentOutcome struct {
 	err            error
 }
 
-func runAgentProcess(ctx context.Context, dir string, argv []string) agentOutcome {
+func runAgentProcess(ctx context.Context, dir string, argv []string, extraEnv ...string) agentOutcome {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var stdout, stderr bytes.Buffer
 	cmd := newAgentCommand(ctx, dir, argv)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Environ(), extraEnv...)
+	}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	if cleanupErr := cleanupAgentProcess(cmd); cleanupErr != nil {

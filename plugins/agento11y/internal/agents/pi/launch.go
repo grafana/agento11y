@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agentinstall"
+	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/memorytools"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/launcher"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/local"
 )
@@ -80,15 +81,22 @@ func Launch(ctx context.Context, args []string, localEnv *local.LaunchEnv, _ io.
 	// forever. Best-effort — a failure never blocks the launch; a legacy
 	// entry that survives keeps working but never updates.
 	migrateLegacyInstall(ctx, stderr, logger)
+	var endpoint string
+	if localEnv != nil {
+		endpoint = localEnv.Endpoint
+	}
 	return launcher.Bootstrap(ctx, launcher.BootstrapSpec{
 		BinName:     "pi",
 		PluginLabel: PluginSource,
 		LookPath:    lookPath,
 		ExecFn:      execFn,
-		Args:        args,
-		Env:         local.Environ(localEnv),
-		Logger:      logger,
-		Stderr:      stderr,
+		PrepareLaunch: func(args, env []string) ([]string, []string) {
+			return memorytools.PrepareLaunch(ctx, "pi", endpoint, args, env)
+		},
+		Args:   args,
+		Env:    local.Environ(localEnv),
+		Logger: logger,
+		Stderr: stderr,
 		// Surface a settings-file probe failure on stderr too so the user
 		// can see why we're falling through to install on a file we couldn't
 		// read. Treat the case like a missing extension — pi's installer
