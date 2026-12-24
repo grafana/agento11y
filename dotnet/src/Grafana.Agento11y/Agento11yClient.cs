@@ -2400,7 +2400,7 @@ public sealed partial class Agento11yClient : IAsyncDisposable
     }
 }
 
-public sealed class GenerationRecorder
+public sealed class GenerationRecorder : IDisposable
 {
     internal static readonly GenerationRecorder Noop = new(null, new GenerationStart(), DateTimeOffset.UtcNow, ContentCaptureMode.Default, null, true);
 
@@ -2534,6 +2534,8 @@ public sealed class GenerationRecorder
             }
         }
     }
+
+    public void Dispose() => End();
 
     public void End()
     {
@@ -2900,7 +2902,7 @@ public sealed class GenerationRecorder
     }
 }
 
-public sealed class EmbeddingRecorder
+public sealed class EmbeddingRecorder : IDisposable
 {
     private readonly Agento11yClient? _client;
     private readonly EmbeddingStart _seed;
@@ -2963,6 +2965,8 @@ public sealed class EmbeddingRecorder
             _result = InternalUtils.DeepClone(result ?? new EmbeddingResult());
         }
     }
+
+    public void Dispose() => End();
 
     public void End()
     {
@@ -3055,7 +3059,7 @@ public sealed class EmbeddingRecorder
     }
 }
 
-public sealed class ToolExecutionRecorder
+public sealed class ToolExecutionRecorder : IDisposable
 {
     internal static readonly ToolExecutionRecorder Noop = new(null, new ToolExecutionStart(), DateTimeOffset.UtcNow, false, false, null, true);
 
@@ -3123,6 +3127,8 @@ public sealed class ToolExecutionRecorder
             _result = InternalUtils.DeepClone(result);
         }
     }
+
+    public void Dispose() => End();
 
     public void End()
     {

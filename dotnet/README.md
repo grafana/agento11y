@@ -123,12 +123,17 @@ await agento11y.ShutdownAsync(CancellationToken.None);
 - `FlushAsync(...)` for explicit export flush points
 - `ShutdownAsync(...)` for graceful shutdown
 
-Recorder behavior is explicit and idempotent:
+Wrap each generation, stream, embedding call or tool execution in its own `using` block.
+Leave the block before starting unrelated work or shutting down the client.
+Disposing the recorder calls `End()`. You can still call `End()` explicitly.
+Only the first completion takes effect. Neither method flushes the client.
 
-- `GenerationRecorder.SetResult(...)` and `SetCallError(...)`
-- `ToolExecutionRecorder.SetResult(...)` and `SetExecutionError(...)`
-- `End()` is safe to call once in `finally`
-- recorder `Error` only reports local instrumentation/export-queue errors
+Call `SetResult(...)` on success. Disposal cannot detect exceptions, so report failures in `catch` before rethrowing:
+
+- For generations and embeddings, call `SetCallError(ex)`.
+- For tools, call `SetExecutionError(ex)`.
+
+Check `GenerationRecorder.Error` after completion for local instrumentation or export queue errors.
 
 Generation export transport protocols:
 
@@ -172,21 +177,24 @@ The exit code does not set or clear an execution error.
 For example, record a known completion code as follows:
 
 ```csharp
-var tool = client.StartToolExecution(new ToolExecutionStart
+using (var tool = client.StartToolExecution(new ToolExecutionStart
 {
     ToolName = "exec",
     ExecutionKind = ToolExecutionKind.Command,
     SkillName = "review",
     SkillResourceName = "scripts/check.py",
     ProcessExecutableName = "python3",
-});
-try
+}))
 {
-    tool.SetResult(new ToolExecutionEnd { ProcessExitCode = 0L });
-}
-finally
-{
-    tool.End();
+    try
+    {
+        tool.SetResult(new ToolExecutionEnd { ProcessExitCode = 0L });
+    }
+    catch (Exception ex)
+    {
+        tool.SetExecutionError(ex);
+        throw;
+    }
 }
 ```
 
@@ -274,7 +282,7 @@ You can also set `AGENTO11Y_REDACT_INPUT_MESSAGES=true`. An explicit
 Use `StartEmbedding(...)` for manual embedding instrumentation. Embedding recording emits OTel spans and SDK metrics only, and does not enqueue generation export payloads.
 
 ```csharp
-var recorder = client.StartEmbedding(new EmbeddingStart
+using (var recorder = client.StartEmbedding(new EmbeddingStart
 {
     AgentName = "retrieval-worker",
     AgentVersion = "1.0.0",
@@ -283,27 +291,24 @@ var recorder = client.StartEmbedding(new EmbeddingStart
         Provider = "openai",
         Name = "text-embedding-3-small",
     },
-});
-
-try
+}))
 {
-    var response = await embeddingClient.GenerateEmbeddingsAsync(new[] { "hello", "world" });
-    recorder.SetResult(new EmbeddingResult
+    try
     {
-        InputCount = 2,
-        InputTokens = response.Value.Usage.InputTokenCount,
-        InputTexts = new List<string> { "hello", "world" }, // captured only when EmbeddingCapture.CaptureInput=true
-        ResponseModel = response.Value.Model,
-    });
-}
-catch (Exception ex)
-{
-    recorder.SetCallError(ex);
-    throw;
-}
-finally
-{
-    recorder.End();
+        var response = await embeddingClient.GenerateEmbeddingsAsync(new[] { "hello", "world" });
+        recorder.SetResult(new EmbeddingResult
+        {
+            InputCount = 2,
+            InputTokens = response.Value.Usage.InputTokenCount,
+            InputTexts = new List<string> { "hello", "world" }, // captured only when EmbeddingCapture.CaptureInput=true
+            ResponseModel = response.Value.Model,
+        });
+    }
+    catch (Exception ex)
+    {
+        recorder.SetCallError(ex);
+        throw;
+    }
 }
 ```
 
@@ -353,21 +358,21 @@ The core SDK client treats `ContentCaptureMode.Default` as `ContentCaptureMode.N
 Per-generation override:
 
 ```csharp
-var recorder = client.StartGeneration(new GenerationStart
+var start = new GenerationStart
 {
     Model = new ModelRef { Provider = "openai", Name = "gpt-5" },
     ContentCapture = ContentCaptureMode.Full,
-});
+};
 ```
 
 Per-tool-execution override (here `Full` opts into capturing tool arguments and results in the span):
 
 ```csharp
-var tool = client.StartToolExecution(new ToolExecutionStart
+var toolStart = new ToolExecutionStart
 {
     ToolName = "search",
     ContentCapture = ContentCaptureMode.Full,
-});
+};
 ```
 
 Dynamic resolution via `ContentCaptureResolver`:

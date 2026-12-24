@@ -132,7 +132,50 @@ public sealed class RuntimeLifecycleTests
     }
 
     [Fact]
-    public async Task Recorder_EndIsIdempotent()
+    public async Task Recorder_UsingCompletesEachOperation()
+    {
+        var exporter = new CapturingGenerationExporter();
+        await using var client = new Agento11yClient(TestHelpers.TestConfig(exporter));
+
+        using (var recorder = client.StartGeneration(TestHelpers.CreateSeedStart("sync")))
+        {
+            recorder.SetResult(TestHelpers.CreateSeedResult("sync"));
+        }
+
+        var start = TestHelpers.CreateSeedStart("stream");
+        start.Mode = null;
+        using (var recorder = client.StartStreamingGeneration(start))
+        {
+            var result = TestHelpers.CreateSeedResult("stream");
+            result.Mode = null;
+            recorder.SetResult(result);
+        }
+
+        using (var embedding = client.StartEmbedding(new EmbeddingStart
+        {
+            Model = new ModelRef { Provider = "openai", Name = "text-embedding-3-small" },
+        }))
+        {
+            embedding.SetResult(new EmbeddingResult { InputCount = 1 });
+        }
+
+        using (var tool = client.StartToolExecution(new ToolExecutionStart { ToolName = "search" }))
+        {
+            tool.SetResult(new ToolExecutionEnd { Result = "found" });
+        }
+
+        await client.FlushAsync(TestContext.Current.CancellationToken);
+        Assert.Collection(exporter.Requests.SelectMany(request => request.Generations),
+            generation => Assert.Equal(GenerationMode.Sync, generation.Mode),
+            generation => Assert.Equal(GenerationMode.Stream, generation.Mode));
+    }
+
+    [Theory]
+    [InlineData(GenerationMode.Sync, false)]
+    [InlineData(GenerationMode.Stream, false)]
+    [InlineData(GenerationMode.Sync, true)]
+    [InlineData(GenerationMode.Stream, true)]
+    public async Task Recorder_EndIsIdempotent(GenerationMode mode, bool endFirst)
     {
         var exporter = new CapturingGenerationExporter();
         var config = TestHelpers.TestConfig(exporter);
@@ -140,14 +183,35 @@ public sealed class RuntimeLifecycleTests
 
         await using var client = new Agento11yClient(config);
 
-        var recorder = client.StartGeneration(TestHelpers.CreateSeedStart("gen-idempotent"));
-        recorder.SetResult(TestHelpers.CreateSeedResult("gen-idempotent"));
+        var start = TestHelpers.CreateSeedStart("gen-idempotent");
+        start.Mode = null;
+        var recorder = mode == GenerationMode.Stream
+            ? client.StartStreamingGeneration(start)
+            : client.StartGeneration(start);
+        Generation? first = null;
+        using (recorder)
+        {
+            recorder.SetResult(new Generation { Output = { Message.AssistantTextMessage("done") } });
+            if (endFirst)
+            {
+                recorder.End();
+                first = Assert.IsType<Generation>(recorder.LastGeneration);
+                Assert.Null(recorder.Error);
+            }
+        }
+
+        first ??= Assert.IsType<Generation>(recorder.LastGeneration);
+        Assert.Equal(mode, first.Mode);
+        Assert.Null(recorder.Error);
+        recorder.Dispose();
         recorder.End();
-        recorder.End();
+        Assert.Same(first, recorder.LastGeneration);
+        Assert.Null(recorder.Error);
 
         await client.FlushAsync(TestContext.Current.CancellationToken);
-        Assert.Single(exporter.Requests);
-        Assert.Single(exporter.Requests[0].Generations);
+        var exported = Assert.Single(Assert.Single(exporter.Requests).Generations);
+        Assert.Equal(first.Id, exported.Id);
+        Assert.Equal(mode, exported.Mode);
     }
 
     [Fact]
