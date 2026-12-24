@@ -4,6 +4,7 @@ import type {
   ToolExecutionStart,
 } from "@grafana/agento11y";
 import type { Redactor } from "./mappers.js";
+import { boundJSON, boundText } from "./toolPayload.js";
 
 export type ToolExecutionRecord = {
   sessionID: string;
@@ -77,16 +78,18 @@ export function emitToolSpans(
       };
 
       if (includeContent && record.input !== undefined) {
-        end.arguments = opts.redactor.redact(JSON.stringify(record.input));
+        end.arguments = boundJSON(
+          opts.redactor.redact(JSON.stringify(record.input)),
+        );
       }
       if (includeContent && record.output !== undefined) {
-        end.result = opts.redactor.redact(String(record.output));
+        end.result = boundText(opts.redactor.redact(String(record.output)));
       }
 
       rec.setResult(end);
       rec.end();
-    } catch (err) {
-      opts.debugLog(`tool span export failed for ${record.toolName}`, err);
+    } catch {
+      opts.debugLog("tool span export failed");
     }
   }
 }

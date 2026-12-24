@@ -7,21 +7,13 @@ const { loggerMock } = vi.hoisted(() => ({
 
 vi.mock("./logger.js", () => ({ logger: loggerMock }));
 
-const { Agento11yClientMock, createSecretRedactionSanitizerMock, SANITIZER } =
-  vi.hoisted(() => {
-    const sanitizer = Object.assign(() => ({}) as never, {
-      __sentinel: "sanitizer",
-    });
-    return {
-      Agento11yClientMock: vi.fn(),
-      createSecretRedactionSanitizerMock: vi.fn(() => sanitizer),
-      SANITIZER: sanitizer,
-    };
-  });
+const { Agento11yClientMock } = vi.hoisted(() => ({
+  Agento11yClientMock: vi.fn(),
+}));
 
-vi.mock("@grafana/agento11y", () => ({
+vi.mock(import("@grafana/agento11y"), async (importOriginal) => ({
+  ...(await importOriginal()),
   Agento11yClient: Agento11yClientMock,
-  createSecretRedactionSanitizer: createSecretRedactionSanitizerMock,
   userAgent: () => "agento11y-sdk-js/0.0.0-test",
 }));
 
@@ -59,7 +51,6 @@ function makeConfig(overrides?: Partial<Agento11yPiConfig>): Agento11yPiConfig {
 describe("createAgento11yClient", () => {
   beforeEach(() => {
     Agento11yClientMock.mockReset();
-    createSecretRedactionSanitizerMock.mockClear();
     loggerMock.debug.mockReset();
     loggerMock.warn.mockReset();
     loggerMock.error.mockReset();
@@ -98,7 +89,7 @@ describe("createAgento11yClient", () => {
       },
       contentCapture: "metadata_only",
       logger: expect.any(Object),
-      generationSanitizer: SANITIZER,
+      generationSanitizer: expect.any(Function),
     });
   });
 
@@ -181,7 +172,7 @@ describe("createAgento11yClient", () => {
       },
       contentCapture: "metadata_only",
       logger: expect.any(Object),
-      generationSanitizer: SANITIZER,
+      generationSanitizer: expect.any(Function),
     });
   });
 
@@ -342,15 +333,90 @@ describe("createAgento11yClient", () => {
     ]);
   });
 
-  it("wires input redaction into the sanitizer", () => {
+  function sanitize(inputJSON: string, content: string, span = false) {
     createAgento11yClient(makeConfig({ redactInputMessages: false }));
+    const secret = "glc_abcdefghijklmnopqrstuv";
+    const original = {
+      operationName: span ? "execute_tool" : "chat",
+      model: { provider: "p", name: "m" },
+      input: [{ role: "user", parts: [{ type: "text", text: secret }] }],
+      output: [
+        {
+          role: "assistant",
+          parts: [{ type: "tool_call", toolCall: { inputJSON } }],
+        },
+        {
+          role: "tool",
+          parts: [{ type: "tool_result", toolResult: { content } }],
+        },
+      ],
+    } as const;
+    const result = Agento11yClientMock.mock.calls
+      .at(-1)?.[0]
+      .generationSanitizer(original);
+    expect(result.input[0].parts[0].text).toBe(secret);
+    expect(original.output[0]?.parts[0]?.toolCall?.inputJSON).toBe(inputJSON);
+    expect(original.output[1]?.parts[0]?.toolResult?.content).toBe(content);
+    return {
+      args: result.output[0].parts[0].toolCall.inputJSON,
+      result: result.output[1].parts[0].toolResult.content,
+    };
+  }
 
-    expect(createSecretRedactionSanitizerMock).toHaveBeenCalledTimes(1);
-    expect(createSecretRedactionSanitizerMock).toHaveBeenCalledWith({
-      redactInputMessages: false,
+  it.each([
+    "x",
+    "é",
+    "🙂",
+    "\n",
+    '"',
+    "\\",
+    "\0",
+    "\ud800",
+  ])("counts JSON escapes and UTF-8 bytes for %j", (char) => {
+    const width = Buffer.byteLength(JSON.stringify(char)) - 2;
+    const count = Math.floor((1 << 20) / width);
+    const prefix = char.repeat(count);
+    const exact = prefix + "x".repeat((1 << 20) - count * width);
+    const args = JSON.stringify("é".repeat(2047));
+    expect(sanitize(args, exact)).toEqual({ args, result: exact });
+    const clipped = sanitize(
+      JSON.stringify(`${"é".repeat(2047)}🙂`),
+      prefix + char,
+    );
+    expect(JSON.parse(clipped.args)).toBe(`"${"é".repeat(2047)} [truncated]`);
+    expect(clipped.result).toBe(`${prefix} [truncated]`);
+    const serialized = JSON.stringify(exact + char);
+    expect(sanitize("{}", serialized, true).result).toBe(
+      JSON.stringify(`${exact} [truncated]`),
+    );
+  });
+
+  it("redacts complete tools even with prompt redaction off", () => {
+    const secret = "glc_abcdefghijklmnopqrstuv";
+    const { args, result } = sanitize(
+      JSON.stringify(`${"x".repeat(4080)} ${secret}`),
+      `${"x".repeat((1 << 20) - 15)} ${secret}`,
+    );
+    for (const body of [JSON.parse(args), result])
+      expect(body).toMatch(/\[REDACTED:gra.* \[truncated\]$/);
+  });
+
+  it("preserves the input label and structured span results without normalizing numbers or keys", () => {
+    const input = JSON.stringify({
+      observation: "tool_result.input",
+      input: { path: "a".repeat(5000) },
     });
-    expect(Agento11yClientMock).toHaveBeenCalledWith(
-      expect.objectContaining({ generationSanitizer: SANITIZER }),
+    const raw = '{ "n":9007199254740993, "n": 1 }';
+    const { args, result } = sanitize(input, raw, true);
+    expect(JSON.parse(args)).toEqual({
+      observation: "tool_result.input",
+      input: `{"path":"${"a".repeat(4087)} [truncated]`,
+    });
+    expect(result).toBe(raw);
+    const large = JSON.stringify({ text: "🙂".repeat(1 << 18) });
+    const clipped = sanitize(input, large, true).result;
+    expect(JSON.parse(clipped)).toBe(
+      `{"text":"${"🙂".repeat(((1 << 20) - 12) / 4)} [truncated]`,
     );
   });
 });

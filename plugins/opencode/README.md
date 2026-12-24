@@ -93,6 +93,8 @@ OpenCode redacts known secret formats out of assistant text, the system prompt, 
 
 Run one OpenCode turn, then open **Agent Observability → Conversations** in Grafana Cloud. A new generation should appear within a few seconds.
 
+If the plugin detects a generation export failure, it writes one warning per client to stderr, even with debug logging off. OpenCode 1 also requests a warning toast. OpenCode 2 writes to server stderr, which you might not see in the TUI. A tool failure or a clipped result alone does not trigger this warning.
+
 If nothing shows up, set `AGENTO11Y_DEBUG=true` in `~/.config/agento11y/config.env`, run another turn, and check OpenCode stderr.
 
 Live capture recognizes the standard `skill` tool with version-specific input:
@@ -105,6 +107,12 @@ Custom tools named `skill` can match the same signature. Detection does not veri
 Recognized attempts mark existing tool-execution spans with `gen_ai.skill.name`, including failures. The requested identifier keeps its case and namespace; only surrounding whitespace is trimmed. It is not rewritten to a resolved directory basename. Recognition does not prove successful loading or explain later actions. It excludes imported history, direct `/skill` prompt insertion, resource reads, scripts, and attribution of later activity. Validated names remain in reduced capture modes; secret-like names are omitted. Recognition adds no descriptions, paths, or URIs and changes no payload policy. Recognized attempts, including failures, also add `gen_ai.skill.name` and `agento11y.tool.execution.kind="load_skill"` to the existing `gen_ai.client.operation.duration` histogram. Names remain under metric retention even in reduced modes; use stable, nonsensitive names.
 
 For local capture, open **Analytics > Skills**. See [Local skill analytics](../agento11y/README.md#local-skill-analytics) for counts, timing coverage, and session drilldowns. Local recording and analytics need no Tempo. Cloud skill trace visibility requires retained tool and generation spans in Tempo plus deployed Sigil consumer support; a Cloud conversation alone is insufficient.
+
+## Live tool exports
+
+Only `full` and `full_with_metadata_spans` include tool bodies in generations. Only `full` includes them in tool spans. After redaction, the plugin keeps up to 4,096 UTF-8 bytes of argument JSON and 1 MiB of JSON-escaped result text per call. This includes replay and compaction history on OpenCode 2. Clipped values end in ` [truncated]`. Clipped arguments become a JSON string.
+
+Several results together can still exceed the SDK's 16 MiB default generation limit or the receiver's request limit. The plugin cannot detect every loss or recover unsent generations after shutdown.
 
 ## OpenCode 2
 

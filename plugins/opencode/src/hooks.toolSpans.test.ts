@@ -173,6 +173,23 @@ describe("emitToolSpans", () => {
     );
   });
 
+  it("clips span bodies after redacting secrets across the cut", () => {
+    const { client, recorders } = mockAgento11yClient();
+    const secret = "glc_abcdefghijklmnopqrstuv";
+    const command = `${"x".repeat(4073)} ${secret}`;
+    const output = `${"x".repeat((1 << 20) - 12)} ${secret}`;
+    emitToolSpans(client, [makeRecord({ input: { command }, output })], {
+      ...defaultOpts(),
+      contentCapture: "full",
+    });
+    expect(JSON.parse(String(recorders[0]?.result?.arguments))).toMatch(
+      /\[REDACTED:.* \[truncated\]$/,
+    );
+    expect(recorders[0]?.result?.result).toMatch(
+      /\[REDACTED:.* \[truncated\]$/,
+    );
+  });
+
   it("marks error records with setCallError", () => {
     const { client, recorders } = mockAgento11yClient();
     emitToolSpans(client, [makeRecord({ isError: true, error: "boom" })], {
@@ -308,7 +325,7 @@ describe("toolSpansFromParts", () => {
         completedAt: 400,
         input: { path: "/missing" },
         isError: true,
-        error: "ENOENT",
+        error: "tool returned error",
       },
     ]);
   });

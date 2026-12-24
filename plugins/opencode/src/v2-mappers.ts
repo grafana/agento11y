@@ -11,41 +11,8 @@ import type { Plugin } from "@opencode/plugin";
 import type { Agento11yOpencodeConfig } from "./config.js";
 import { stableOpencodeCompactionGenerationId } from "./lineage.js";
 import type { Redactor } from "./mappers.js";
+import { boundJSON, boundText } from "./toolPayload.js";
 import type { ToolExecutionRecord } from "./toolSpans.js";
-
-const maxToolInputBytes = 4096;
-const maxToolResultBytes = 1 << 20;
-
-// The SDK measures JSON-encoded bytes, including control-character escapes.
-function boundText(text: string, limit: number): string {
-  let bytes = 0;
-  let end = 0;
-  for (const character of text) {
-    const code = character.charCodeAt(0);
-    const escaped =
-      code < 0x20 ||
-      character === '"' ||
-      character === "\\" ||
-      (character.length === 1 && code >= 0xd800 && code <= 0xdfff);
-    const size = escaped
-      ? JSON.stringify(character).length - 2
-      : Buffer.byteLength(character);
-    if (bytes + size > limit) return `${text.slice(0, end)} [truncated]`;
-    bytes += size;
-    end += character.length;
-  }
-  return text;
-}
-
-function boundJSON(raw: string, limit: number): string {
-  const bytes = Buffer.from(raw);
-  if (bytes.length <= limit) return raw;
-  let end = limit;
-  while ((bytes[end] & 0xc0) === 0x80) end--;
-  return JSON.stringify(
-    `${bytes.subarray(0, end).toString("utf8")} [truncated]`,
-  );
-}
 
 // Promise subscriptions yield encoded payloads, not decoded schema values.
 export type NativeEvent =
@@ -207,10 +174,7 @@ export function mapNativeMessages(
               toolCall: {
                 ...part.toolCall,
                 inputJSON: tools
-                  ? boundJSON(
-                      redactor.redact(part.toolCall.inputJSON ?? ""),
-                      maxToolInputBytes,
-                    )
+                  ? boundJSON(redactor.redact(part.toolCall.inputJSON ?? ""))
                   : "",
               },
             },
@@ -222,10 +186,7 @@ export function mapNativeMessages(
               toolResult: {
                 ...part.toolResult,
                 content: tools
-                  ? boundText(
-                      redactor.redact(part.toolResult.content ?? ""),
-                      maxToolResultBytes,
-                    )
+                  ? boundText(redactor.redact(part.toolResult.content ?? ""))
                   : "",
                 contentJSON: undefined,
               },

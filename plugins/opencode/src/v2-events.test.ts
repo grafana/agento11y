@@ -40,6 +40,8 @@ import {
 } from "./v2-redactions.js";
 import { nativeFixture } from "./v2-testdata.js";
 
+const reportFailure = vi.hoisted(() => vi.fn());
+vi.mock("./client.js", () => ({ reportExportFailure: reportFailure }));
 vi.mock("./git.js", () => ({
   resolveGitBranch: vi.fn((cwd: string) =>
     cwd === "/repo" ? "feature/native" : undefined,
@@ -1169,8 +1171,18 @@ describe("native lifecycle fold", () => {
     expect(JSON.stringify(b.generations)).not.toContain("only a");
   });
 
+  it("reports failed compaction recording", async () => {
+    const { capture, client, exportCompaction } = harness();
+    exportCompaction.mockRejectedValueOnce(Error("private"));
+    capture.handleEvent(compactionStart());
+    capture.handleEvent(compactionEnd());
+    await capture.shutdown();
+    expect(reportFailure).toHaveBeenCalledWith(client);
+  });
+
   it("telemetry tasks are independent; rejection is content-free and does not delay later exports", async () => {
-    const { capture, generations, exportGeneration, debugLog } = harness();
+    const { capture, client, generations, exportGeneration, debugLog } =
+      harness();
     let release!: () => void;
     const stuck = new Promise<void>((resolve) => {
       release = resolve;
@@ -1188,6 +1200,7 @@ describe("native lifecycle fold", () => {
     expect(generations).toHaveLength(1);
     release();
     await capture.shutdown();
+    expect(reportFailure).toHaveBeenCalledWith(client);
     expect(debugLog).toHaveBeenCalledWith("native telemetry task failed");
     expect(JSON.stringify(debugLog.mock.calls)).not.toContain("secret");
   });
@@ -2461,11 +2474,13 @@ describe("native history through the real SDK exporter", () => {
       capture: ReturnType<typeof createNativeCapture>,
       event: NativeEvent,
     ) => void,
+    provider?: BasicTracerProvider,
   ) {
     const exported: Generation[] = [];
     const diagnostics: string[] = [];
     const client = new Agento11yClient({
       contentCapture,
+      tracer: provider?.getTracer("native-history"),
       hooks: { enabled: false },
       generationExport: { protocol: "none" },
       generationExporter: {
@@ -2913,6 +2928,136 @@ describe("native history through the real SDK exporter", () => {
             : "",
         );
       }
+    }
+  });
+
+  it.each(
+    modes,
+  )("redacts before clipping failed tool spans, replay and compaction under %s", async (contentCapture) => {
+    const exporter = new InMemorySpanExporter();
+    const provider = new BasicTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
+    // Leave eight encoded bytes for the secret at each cut. The emoji takes
+    // four UTF-8 bytes and each NUL takes six bytes in the result JSON.
+    const head = '{"path":"';
+    const path = `${"x".repeat(4096 - head.length - 4 - 1 - 8)}😀 `;
+    const result = `${"\0".repeat(((1 << 20) - 8 - 8) / 6)}RAW_ERR `;
+    const suffix = `${redactor.redact(secret).slice(0, 8)} [truncated]`;
+    expect(suffix).not.toContain(secret.slice(0, 8));
+    const expectedJSON = JSON.stringify(`${head}${path}${suffix}`);
+    const expectedResult = `${result}${suffix}`;
+    const data = {
+      sessionID: "s",
+      assistantMessageID: "a",
+      id: "history-tool",
+    };
+    const begun = compactionStart();
+    const terminal = compactionEnd();
+    try {
+      const { exported, diagnostics } = await exportEvents(
+        [
+          start(),
+          event("session.tool.input.started", { ...data, name: "read" }),
+          event(
+            "session.tool.called",
+            { ...data, input: { path: path + secret }, executed: false },
+            home,
+            120,
+          ),
+          event(
+            "session.tool.failed",
+            {
+              ...data,
+              error: { type: "tool.execution", message: result + secret },
+              executed: false,
+            },
+            home,
+            180,
+          ),
+          end(),
+          start("s", "b"),
+          end("s", "b"),
+          begun,
+          terminal,
+        ],
+        contentCapture,
+        false,
+        undefined,
+        provider,
+      );
+      expect(diagnostics).toEqual([]);
+      expect(exported).toHaveLength(3);
+      const first = exported.find(
+        (g) => g.id === stableOpencodeGenerationId("s", "a"),
+      );
+      const next = exported.find(
+        (g) => g.id === stableOpencodeGenerationId("s", "b"),
+      );
+      const compacted = exported.find(
+        (g) => g.id === stableOpencodeCompactionGenerationId("s", terminal.id),
+      );
+      expect(first?.usage).toMatchObject({ inputTokens: 19, outputTokens: 23 });
+      expect(next?.input).toEqual(first?.output);
+      expect(compacted?.input).toEqual(
+        contentCapture === "metadata_only" ? [] : first?.output,
+      );
+      const bodies =
+        contentCapture === "full" ||
+        contentCapture === "full_with_metadata_spans";
+      expect(first?.output).toMatchObject([
+        {
+          role: "assistant",
+          parts: [
+            {
+              type: "tool_call",
+              toolCall: {
+                id: data.id,
+                name: "read",
+                inputJSON: bodies ? expectedJSON : "",
+              },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          parts: [
+            {
+              type: "tool_result",
+              toolResult: {
+                toolCallId: data.id,
+                name: "read",
+                isError: true,
+                content: bodies ? expectedResult : "",
+              },
+            },
+          ],
+        },
+      ]);
+      const spans = exporter
+        .getFinishedSpans()
+        .filter(
+          (span) => span.attributes["gen_ai.operation.name"] === "execute_tool",
+        );
+      expect(spans).toHaveLength(1);
+      const span = spans[0]!;
+      expect(span.attributes).toMatchObject({
+        "gen_ai.tool.name": "read",
+        "gen_ai.tool.call.id": data.id,
+      });
+      expect(span.duration).toEqual([0, 60_000_000]);
+      expect(span.attributes["gen_ai.tool.call.arguments"]).toBe(
+        contentCapture === "full" ? expectedJSON : undefined,
+      );
+      expect(span.attributes["gen_ai.tool.call.result"]).toBe(
+        contentCapture === "full" ? JSON.stringify(expectedResult) : undefined,
+      );
+      expect(span.status.code).toBe(SpanStatusCode.ERROR);
+      expect(JSON.stringify([span.status, span.events])).not.toMatch(
+        /RAW_ERR|glc_abcd/,
+      );
+    } finally {
+      await provider.shutdown();
     }
   });
 

@@ -7,6 +7,7 @@ import type { Meter, Tracer } from "@opentelemetry/api";
 import type { Agento11yPiConfig } from "./config.js";
 import { EXPORT_PATH } from "./config.js";
 import { logger } from "./logger.js";
+import { limitToolPayloads } from "./toolPayload.js";
 import { pluginUserAgent } from "./version.js";
 
 export interface Agento11yClientOptions {
@@ -82,6 +83,9 @@ export function createAgento11yClient(
 ): Agento11yClient | null {
   const reportFailure = createExportFailureReporter(options?.onExportFailure);
   try {
+    const sanitize = createSecretRedactionSanitizer({
+      redactInputMessages: config.redactInputMessages,
+    });
     const client = new Agento11yClient({
       generationExport: {
         protocol: "http",
@@ -110,9 +114,8 @@ export function createAgento11yClient(
       ...(options?.tracer ? { tracer: options.tracer } : {}),
       ...(options?.meter ? { meter: options.meter } : {}),
       logger: createSdkLogger(reportFailure),
-      generationSanitizer: createSecretRedactionSanitizer({
-        redactInputMessages: config.redactInputMessages,
-      }),
+      generationSanitizer: (generation) =>
+        limitToolPayloads(sanitize(generation)),
     });
     exportFailureReporters.set(client, reportFailure);
     return client;

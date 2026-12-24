@@ -7,6 +7,7 @@ import { LocalReceiverError } from "./local.js";
 
 const mocks = vi.hoisted(() => ({
   loadConfig: vi.fn(),
+  report: vi.fn(),
   createClient: vi.fn(),
   createTelemetry: vi.fn(),
   createCapture: vi.fn(),
@@ -31,7 +32,10 @@ vi.mock("./config.js", () => ({
   loadConfig: mocks.loadConfig,
   resolveAutoTagValues: () => ({ project: "fixture" }),
 }));
-vi.mock("./client.js", () => ({ createAgento11yClient: mocks.createClient }));
+vi.mock("./client.js", () => ({
+  createAgento11yClient: mocks.createClient,
+  reportExportFailure: mocks.report,
+}));
 vi.mock("./telemetry.js", () => ({
   createOwnedTelemetryProviders: mocks.createTelemetry,
 }));
@@ -305,6 +309,9 @@ describe("native setup ownership", () => {
       await Promise.all([cleanup(), cleanup()]);
       expect(mocks.clientShutdown).toHaveBeenCalledOnce();
       expect(mocks.telemetryShutdown).toHaveBeenCalledOnce();
+      expect(mocks.report).toHaveBeenCalledTimes(
+        failure === "client only" || failure === "both" ? 1 : 0,
+      );
       const otlpFailed = failure.startsWith("OTLP") || failure === "both";
       expect(warning.mock.calls).toEqual(
         otlpFailed

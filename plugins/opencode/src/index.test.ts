@@ -75,6 +75,22 @@ describe("Agento11yPlugin", () => {
     expect(createAgento11yClientMock).not.toHaveBeenCalled();
   });
 
+  it("requests a warning toast for generation loss", async () => {
+    createAgento11yClientMock.mockReturnValue(makeAgento11yMock().sigil);
+    loadConfigMock.mockResolvedValue(baseConfig({}));
+    const input = pluginInput();
+    const hooks = (await Agento11yPlugin(input)) as PluginHooks;
+    createAgento11yClientMock.mock.calls.at(-1)?.[1].onExportFailure("warning");
+    expect(input.client.tui.showToast).toHaveBeenCalledWith({
+      body: {
+        title: "Agent Observability",
+        variant: "warning",
+        message: "warning",
+      },
+    });
+    await hooks.dispose?.();
+  });
+
   it("lets a guard deny reject out of the chat.message hook", async () => {
     // The throw is the whole enforcement mechanism: opencode's plugin
     // dispatcher has no error handling, so a rejection here stops the turn.

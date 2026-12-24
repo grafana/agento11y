@@ -473,6 +473,15 @@ describe("native Promise payload mapping", () => {
       wantOutput: "result",
     },
     {
+      name: "redaction grows both values across the cut",
+      input: JSON.stringify(`${"x".repeat(4068)} glc_abcdefghijklmnopqrstuv`),
+      output: `${"x".repeat((1 << 20) - 27)} glc_abcdefghijklmnopqrstuv`,
+      wantInput: JSON.stringify(
+        `"${"x".repeat(4068)} ${"[REDACTED:grafana-cloud-token]".slice(0, 26)} [truncated]`,
+      ),
+      wantOutput: `${"x".repeat((1 << 20) - 27)} ${"[REDACTED:grafana-cloud-token]".slice(0, 26)} [truncated]`,
+    },
+    {
       name: "exact byte limits",
       input: JSON.stringify("x".repeat(4094)),
       output: "x".repeat(1 << 20),
