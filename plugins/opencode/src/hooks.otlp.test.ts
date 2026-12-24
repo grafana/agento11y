@@ -474,7 +474,9 @@ describe("createAgento11yHooks OTLP wiring", () => {
         status: spec.failed ? "error" : "completed",
         input: { name: spec.terminal },
         output: "tool-result-marker",
-        error: spec.failed ? "native tool failure" : undefined,
+        error: spec.failed
+          ? String.raw`{"coo\u006bie":"opaque-failure","detail":"g\u006cc_abcdefghijklmnopqrstuv"}`
+          : undefined,
         title: privatePath,
         metadata: {
           path: privatePath,
@@ -592,6 +594,19 @@ describe("createAgento11yHooks OTLP wiring", () => {
       expect(attributes["gen_ai.tool.type"]).toBe("function");
       expect(attributes["gen_ai.skill.name"]).toBe(expectedSkill);
       expect(span.status?.code).toBe(spec.failed ? 2 : 1);
+      if (
+        spec.failed &&
+        (contentCapture === "full" || contentCapture === "no_tool_content")
+      ) {
+        const exception = span.events.find(
+          (event: { name: string }) => event.name === "exception",
+        );
+        expect(attrs(exception)["exception.message"]).toBe(span.status.message);
+        expect(JSON.parse(span.status.message)).toEqual({
+          cookie: "[REDACTED:json-secret-field]",
+          detail: "[REDACTED:grafana-cloud-token]",
+        });
+      }
       expect(attributes["error.type"]).toBe(
         spec.failed ? "tool_execution_error" : undefined,
       );
@@ -610,6 +625,7 @@ describe("createAgento11yHooks OTLP wiring", () => {
     const wire = JSON.stringify(spans);
     expect(wire).not.toContain(privatePath);
     expect(wire).not.toContain(privateURI);
+    expect(wire).not.toContain("opaque-failure");
     expect(wire).not.toContain(secret);
     if (contentCapture !== "full")
       expect(wire).not.toContain("tool-result-marker");

@@ -167,6 +167,44 @@ func TestRedactJSONCoversRepoStandardTokenCorpus(t *testing.T) {
 	}
 }
 
+func TestSensitiveJSONKeys(t *testing.T) {
+	for _, key := range []string{
+		"Authorization", " proxy-Authorization ", "COOKIE", "setCookie",
+		"db.PWD.value", "équipePwd", "v2Pwd", "HTTPPwd", "credentials",
+		"myAPIKeySuffix", "private-key", "sessiontoken", "inputToken", "service_tokens",
+		// Compact credential matches still win over token metric exceptions.
+		"accessTokenCount", "api_tokens_used",
+	} {
+		if !isSensitiveJSONKey(key) {
+			t.Errorf("expected sensitive key %q", key)
+		}
+	}
+	for _, key := range []string{
+		"", "cookieJar", "authorizationType", "mypwd", "tokenizer",
+		"tokenBudget", "tokens_remaining", "inputTokens", "cachedContentTokens", "thoughts_tokens",
+	} {
+		if isSensitiveJSONKey(key) {
+			t.Errorf("unexpected sensitive key %q", key)
+		}
+	}
+}
+
+func TestRedactJSONMasksWholeNonemptyValues(t *testing.T) {
+	r := New()
+	for _, value := range []string{`"opaque"`, `false`, `0`, `{"safe":1}`, `[null]`} {
+		raw := json.RawMessage(`{"c\u006fokie":` + value + `}`)
+		if got := string(r.RedactJSON(raw)); got != `{"cookie":"[REDACTED:json-secret-field]"}` {
+			t.Errorf("cookie value %s was not masked: %s", value, got)
+		}
+	}
+	for _, value := range []string{`null`, `""`, `" \t"`, `{}`, `[]`} {
+		raw := json.RawMessage(`{"authorization":` + value + `}`)
+		if got := string(r.RedactJSON(raw)); got != string(raw) {
+			t.Errorf("empty value changed: %s => %s", raw, got)
+		}
+	}
+}
+
 func TestRedactJSONKeepsTokenCountFieldsVisible(t *testing.T) {
 	raw := json.RawMessage(`{
 		"max_tokens": 100,

@@ -11,6 +11,7 @@ import type { Plugin } from "@opencode/plugin";
 import type { Agento11yOpencodeConfig } from "./config.js";
 import { stableOpencodeCompactionGenerationId } from "./lineage.js";
 import type { Redactor } from "./mappers.js";
+import { redactToolPayload } from "./redaction.js";
 import type { ToolExecutionRecord } from "./toolSpans.js";
 
 const maxToolInputBytes = 4096;
@@ -74,7 +75,7 @@ export interface NativeTool {
   input?: Record<string, unknown>;
   calledAt?: number;
   completedAt?: number;
-  output?: string;
+  output?: string | readonly string[];
   isError?: boolean;
   errorType?: string;
 }
@@ -112,9 +113,15 @@ export function mapNativeUsage(tokens?: NativeTokens): TokenUsage | undefined {
   };
 }
 
+// Native history holds one result per message. Multiple text blocks travel
+// alongside it until mapNativeMessages builds the SDK message, never on the wire.
+export interface NativeMessage extends Message {
+  toolResultBlocks?: readonly string[];
+}
+
 /** Observed plaintext only: media and opaque/signed provider state aren't exported. */
-export function nativeOutput(blocks: readonly NativeBlock[]): Message[] {
-  return blocks.flatMap((block): Message[] => {
+export function nativeOutput(blocks: readonly NativeBlock[]): NativeMessage[] {
+  return blocks.flatMap((block): NativeMessage[] => {
     if (block.type === "text") {
       return block.text.trim()
         ? [{ role: "assistant", parts: [{ type: "text", text: block.text }] }]
@@ -153,13 +160,16 @@ export function nativeOutput(blocks: readonly NativeBlock[]): Message[] {
           call,
           {
             role: "tool",
+            ...(Array.isArray(block.output) && {
+              toolResultBlocks: block.output,
+            }),
             parts: [
               {
                 type: "tool_result",
                 toolResult: {
                   toolCallId: block.id,
                   name: block.name,
-                  content: block.output ?? "",
+                  content: typeof block.output === "string" ? block.output : "",
                   ...(block.isError && { isError: true }),
                 },
               },
@@ -170,7 +180,7 @@ export function nativeOutput(blocks: readonly NativeBlock[]): Message[] {
 }
 
 export function mapNativeMessages(
-  messages: readonly Message[],
+  messages: readonly NativeMessage[],
   redactor: Redactor,
   capture: ContentCaptureMode,
   redactInputMessages = true,
@@ -208,7 +218,7 @@ export function mapNativeMessages(
                 ...part.toolCall,
                 inputJSON: tools
                   ? boundJSON(
-                      redactor.redact(part.toolCall.inputJSON ?? ""),
+                      redactToolPayload(part.toolCall.inputJSON ?? ""),
                       maxToolInputBytes,
                     )
                   : "",
@@ -223,7 +233,11 @@ export function mapNativeMessages(
                 ...part.toolResult,
                 content: tools
                   ? boundText(
-                      redactor.redact(part.toolResult.content ?? ""),
+                      redactToolPayload(
+                        message.toolResultBlocks ??
+                          part.toolResult.content ??
+                          "",
+                      ),
                       maxToolResultBytes,
                     )
                   : "",
@@ -240,7 +254,7 @@ export function mapNativeMessages(
 
 export interface NativeGeneration {
   model: NativeModel;
-  input: readonly Message[];
+  input: readonly NativeMessage[];
   blocks: readonly NativeBlock[];
   tokens?: NativeTokens;
   cost?: number;
@@ -284,7 +298,7 @@ export function mapNativeGeneration(
 
 export type NativeCompactionStart = {
   startedAt: number;
-  input: readonly Message[];
+  input: readonly NativeMessage[];
   parent?: string;
 };
 

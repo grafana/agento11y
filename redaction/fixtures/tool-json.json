@@ -1,0 +1,42 @@
+{
+  "sdk": [
+    {
+      "id": "escaped-name-and-nested-value",
+      "input": "{\"\\u0067lc_aaaaaaaaaaaaaaaaaaaaaaaa\":[\"\\u0067lc_aaaaaaaaaaaaaaaaaaaaaaaa\"],\"n\":9007199254740993,\"n\":1.0e2}",
+      "expected": "{\"[REDACTED:grafana-cloud-token]\":[\"[REDACTED:grafana-cloud-token]\"],\"n\":9007199254740993,\"n\":1.0e2}"
+    },
+    {
+      "id": "decoded-key-and-quoted-value",
+      "input": "{\"p\\u0061ssword\":\"a\\\"b\",\"authorization\":\"opaque\",\"cookie\":42}",
+      "expected": "{\"p\\u0061ssword\":\"[REDACTED:json-secret-field]\",\"authorization\":\"opaque\",\"cookie\":42}"
+    }
+  ],
+  "plugin": [
+    {
+      "id": "headers-and-containers",
+      "input": "{\"authoriz\\u0061tion\":\"opaque\",\"proxyAuthorization\":false,\"cookie\":42,\"Set-Cookie\":[1],\"nested\":[{\"clientSecret\":{\"a\":1}}]}",
+      "expected": {
+        "authorization": "[REDACTED:json-secret-field]",
+        "proxyAuthorization": "[REDACTED:json-secret-field]",
+        "cookie": "[REDACTED:json-secret-field]",
+        "Set-Cookie": "[REDACTED:json-secret-field]",
+        "nested": [{"clientSecret": "[REDACTED:json-secret-field]"}]
+      }
+    },
+    {
+      "id": "empty-values-and-metrics",
+      "input": "{\"password\":\"  \\t\",\"cookie\":\"\",\"pwd\":null,\"credential\":[],\"authorization\":{},\"inputTokens\":44,\"token_count\":2,\"remainingTokens\":0,\"APIKey\":0}",
+      "expected": {
+        "password": "  \t",
+        "cookie": "",
+        "pwd": null,
+        "credential": [],
+        "authorization": {},
+        "inputTokens": 44,
+        "token_count": 2,
+        "remainingTokens": 0,
+        "APIKey": "[REDACTED:json-secret-field]"
+      }
+    }
+  ]
+}

@@ -1,10 +1,8 @@
-import { redactSecretText } from "@grafana/agento11y";
-import type {
-  PiAssistantMessage,
-  PiToolResult,
-  ToolTiming,
+import {
+  type PiAssistantMessage,
+  type ToolTiming,
+  toolResultBlocks,
 } from "./mappers.js";
-import { toolResultText } from "./mappers.js";
 import { matchSkillRead, type SkillIdentity } from "./skills.js";
 
 export interface ToolObservation extends ToolTiming {
@@ -16,7 +14,7 @@ export interface ToolObservation extends ToolTiming {
   guardInputJSON?: string;
   postExecutionInputJSON?: string;
   postExecutionInputSafe: boolean;
-  resultText?: string;
+  resultBlocks?: string[];
   durationMs?: number;
   proposalSafe: boolean;
   guardTransformed?: boolean;
@@ -38,15 +36,11 @@ function encode(value: unknown): string | undefined {
   }
 }
 
-function resultText(result: unknown): string | undefined {
+function resultBlocks(result: unknown): string[] | undefined {
   if (!result || typeof result !== "object") return undefined;
   const content = (result as { content?: unknown }).content;
   if (!Array.isArray(content)) return undefined;
-  return toolResultText(
-    content.filter(
-      (part) => part?.type === "text" && typeof part.text === "string",
-    ),
-  );
+  return toolResultBlocks(content);
 }
 
 /** One instance owns one turn. Call IDs are not identities outside that turn. */
@@ -177,7 +171,7 @@ export class ToolExecutions {
     }
     item.completedAt = now;
     item.isError = event.isError;
-    item.resultText = resultText(event.result);
+    item.resultBlocks = resultBlocks(event.result);
     if (
       typeof event.durationMs === "number" &&
       Number.isFinite(event.durationMs) &&
@@ -222,19 +216,6 @@ export class ToolExecutions {
         };
       }),
     };
-  }
-
-  safeResults(results: PiToolResult[]): PiToolResult[] {
-    // message_end replacements settle after tool_execution_end.
-    return results.map((result) => ({
-      ...result,
-      content: [
-        {
-          type: "text",
-          text: redactSecretText(toolResultText(result.content)),
-        },
-      ],
-    }));
   }
 }
 

@@ -63,6 +63,25 @@ public sealed class RedactionConformanceTests
         Assert.Equal(testCase.Expected, actual);
     }
 
+    [Fact]
+    public void ConformanceRedactionToolJson()
+    {
+        var cases = LoadFixture<JsonElement>("tool-json.json").GetProperty("sdk").EnumerateArray();
+        Assert.NotEmpty(cases);
+        var sanitize = SecretRedactionSanitizer.Create();
+        foreach (var item in cases)
+        {
+            var actual = SlotValues(sanitize(BuildProbeGeneration(item.GetProperty("input").GetString()!)));
+            foreach (var (slot, value) in actual)
+            {
+                if (slot.Contains(".toolCall") || slot.Contains(".toolResult"))
+                {
+                    Assert.Equal(item.GetProperty("expected").GetString(), value);
+                }
+            }
+        }
+    }
+
     public static TheoryData<GenerationCase> GenerationCases()
     {
         var data = new TheoryData<GenerationCase>();

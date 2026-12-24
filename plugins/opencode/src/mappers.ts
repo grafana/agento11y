@@ -6,6 +6,7 @@ import type {
 } from "@grafana/agento11y";
 import type { Hooks } from "@opencode-ai/plugin";
 import type { AssistantMessage, Part } from "@opencode-ai/sdk";
+import { redactToolPayload } from "./redaction.js";
 
 export type { GenerationResult };
 
@@ -114,73 +115,46 @@ export function mapOutputMessages(
       }
       case "tool": {
         const { state } = part;
-        if (state.status === "completed") {
-          messages.push({
-            role: "assistant",
-            parts: [
-              {
-                type: "tool_call",
-                toolCall: {
-                  id: part.callID,
-                  name: part.tool,
-                  inputJSON: includeToolBodies
-                    ? redactor.redact(JSON.stringify(state.input ?? {}))
-                    : "",
-                },
+        if (state.status !== "completed" && state.status !== "error") break;
+        const failed = state.status === "error";
+        messages.push({
+          role: "assistant",
+          parts: [
+            {
+              type: "tool_call",
+              toolCall: {
+                id: part.callID,
+                name: part.tool,
+                inputJSON: includeToolBodies
+                  ? redactToolPayload(JSON.stringify(state.input ?? {}))
+                  : "",
               },
-            ],
-          });
-          messages.push({
-            role: "tool",
-            parts: [
-              {
-                type: "tool_result",
-                toolResult: {
-                  toolCallId: part.callID,
-                  name: part.tool,
-                  content: includeToolBodies
-                    ? redactor.redact(state.output ?? "")
-                    : "",
-                  ...(completedToolFailed(part.tool, state.metadata)
-                    ? { isError: true }
-                    : {}),
-                },
-              },
-            ],
-          });
-        } else if (state.status === "error") {
-          messages.push({
-            role: "assistant",
-            parts: [
-              {
-                type: "tool_call",
-                toolCall: {
-                  id: part.callID,
-                  name: part.tool,
-                  inputJSON: includeToolBodies
-                    ? redactor.redact(JSON.stringify(state.input ?? {}))
-                    : "",
-                },
-              },
-            ],
-          });
-          messages.push({
-            role: "tool",
-            parts: [
-              {
-                type: "tool_result",
-                toolResult: {
-                  toolCallId: part.callID,
-                  name: part.tool,
-                  content: includeToolBodies
-                    ? redactor.redact(state.error ?? "unknown error")
-                    : "",
+            },
+          ],
+        });
+        messages.push({
+          role: "tool",
+          parts: [
+            {
+              type: "tool_result",
+              toolResult: {
+                toolCallId: part.callID,
+                name: part.tool,
+                content: includeToolBodies
+                  ? redactToolPayload(
+                      failed
+                        ? (state.error ?? "unknown error")
+                        : (state.output ?? ""),
+                    )
+                  : "",
+                ...((failed ||
+                  completedToolFailed(part.tool, state.metadata)) && {
                   isError: true,
-                },
+                }),
               },
-            ],
-          });
-        }
+            },
+          ],
+        });
         break;
       }
     }

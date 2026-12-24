@@ -11,7 +11,6 @@ import {
   _resetHookState,
   _resetToolExecutionState,
   createAgento11yHooks,
-  createRedactor,
   drainActiveToolExecutions,
   emitToolSpans,
   mergeToolSpanRecords,
@@ -75,7 +74,6 @@ const defaultOpts = () => ({
   agentVersion: "test-version",
   requestProvider: "anthropic",
   requestModel: "claude-sonnet-4-opencode",
-  redactor: createRedactor(),
   debugLog: () => {},
 });
 
@@ -171,6 +169,44 @@ describe("emitToolSpans", () => {
     expect(recorders[0]!.result?.result).toBe(
       "leaked [REDACTED:grafana-cloud-token] done",
     );
+  });
+
+  it.each([
+    "full",
+    "full_with_metadata_spans",
+    "no_tool_content",
+    "metadata_only",
+  ] as const)("protects tool bodies and exceptions under %s", (contentCapture) => {
+    const { client, recorders } = mockAgento11yClient();
+    const input = { authorization: ["opaque"], inputTokens: 7 };
+    const error = String.raw`{"coo\u006bie":{"id":"opaque"},"note":"g\u006cc_abcdefghijklmnopqrstuv","email":"a@example.com"}`;
+    emitToolSpans(
+      client,
+      [makeRecord({ input, output: error, isError: true, error })],
+      {
+        ...defaultOpts(),
+        contentCapture,
+      },
+    );
+    const { callError, result } = recorders[0]!;
+    const sanitized = {
+      cookie: "[REDACTED:json-secret-field]",
+      note: "[REDACTED:grafana-cloud-token]",
+      email: "a@example.com",
+    };
+    expect(JSON.parse((callError as Error).message)).toEqual(sanitized);
+    expect((callError as Error).stack).not.toContain("opaque");
+    if (contentCapture === "full") {
+      expect(JSON.parse(result?.arguments as string)).toEqual({
+        authorization: "[REDACTED:json-secret-field]",
+        inputTokens: 7,
+      });
+      expect(JSON.parse(result?.result as string)).toEqual(sanitized);
+    } else {
+      expect(result).not.toHaveProperty("arguments");
+      expect(result).not.toHaveProperty("result");
+    }
+    expect(input.authorization).toEqual(["opaque"]);
   });
 
   it("marks error records with setCallError", () => {

@@ -20,7 +20,12 @@ export {
 } from './context.js';
 export { HookDeniedError, HookTransformError } from './hooks.js';
 export type { SecretRedactionOptions, SecretTextRedactionOptions } from './redaction.js';
-export { createSecretRedactionSanitizer, redactSecretText, redactSecretTextLightweight } from './redaction.js';
+export {
+  createSecretRedactionSanitizer,
+  redactSecretText,
+  redactSecretTextLightweight,
+  redactToolPayload,
+} from './redaction.js';
 export type {
   Agento11yDebugSnapshot,
   Agento11yLogger,

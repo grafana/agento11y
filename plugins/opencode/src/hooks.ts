@@ -998,7 +998,6 @@ async function recordAssistantMessage(
     requestProvider: assistantMsg.providerID,
     requestModel: assistantMsg.modelID,
     contentCapture: config.contentCapture,
-    redactor,
     debugLog,
   };
 

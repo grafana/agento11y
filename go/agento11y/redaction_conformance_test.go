@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -192,6 +193,29 @@ func generationSlotValues(g Generation) map[string]string {
 		"output.tool.text":                   g.Output[1].Parts[0].Text,
 		"output.tool.toolResultContent":      g.Output[1].Parts[1].ToolResult.Content,
 		"output.tool.toolResultContentJson":  string(g.Output[1].Parts[1].ToolResult.ContentJSON),
+	}
+}
+
+func TestConformanceRedactionToolJSON(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "redaction", "fixtures", "tool-json.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixtures struct {
+		SDK []struct{ ID, Input, Expected string }
+	}
+	if err := json.Unmarshal(raw, &fixtures); err != nil || len(fixtures.SDK) == 0 {
+		t.Fatalf("invalid tool fixtures: %v", err)
+	}
+	sanitize := NewSecretRedactionSanitizer(SecretRedactionOptions{})
+	for _, tc := range fixtures.SDK {
+		t.Run(tc.ID, func(t *testing.T) {
+			for slot, got := range generationSlotValues(sanitize(buildProbeGeneration(tc.Input))) {
+				if (strings.Contains(slot, ".toolCall") || strings.Contains(slot, ".toolResult")) && got != tc.Expected {
+					t.Errorf("%s: got %q, want %q", slot, got, tc.Expected)
+				}
+			}
+		})
 	}
 }
 

@@ -1,8 +1,16 @@
 import {
+  redactToolPayload as redactPayload,
   redactSecretText,
   redactSecretTextLightweight,
 } from "@grafana/agento11y-core";
 import type { Redactor } from "./mappers.js";
+
+const options = { redactEmailAddresses: false };
+
+/** Only for captured tool data, never for executable inputs or schemas. */
+export function redactToolPayload(payload: string | readonly string[]): string {
+  return redactPayload(payload, options);
+}
 
 /**
  * Builds the redactor the mappers and hooks share.
@@ -18,9 +26,7 @@ import type { Redactor } from "./mappers.js";
  */
 export function createRedactor(): Redactor {
   return {
-    redact: (text: string) =>
-      redactSecretText(text, { redactEmailAddresses: false }),
-    redactLightweight: (text: string) =>
-      redactSecretTextLightweight(text, { redactEmailAddresses: false }),
+    redact: (text) => redactSecretText(text, options),
+    redactLightweight: (text) => redactSecretTextLightweight(text, options),
   };
 }

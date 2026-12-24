@@ -8,6 +8,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { createRedactor } from "./hooks.js";
 import type { Redactor } from "./mappers.js";
+import { redactToolPayload } from "./redaction.js";
 
 /**
  * The opencode plugin redacts in its own mappers, so it needs its own proof
@@ -47,6 +48,16 @@ function redactorFor(emails: boolean): Redactor {
       redactSecretTextLightweight(text, { redactEmailAddresses: true }),
   };
 }
+
+const toolCases: { id: string; input: string; expected: unknown }[] =
+  JSON.parse(readFileSync(join(fixturesDir, "tool-json.json"), "utf8")).plugin;
+
+it.each(toolCases)("conformance: plugin tool JSON $id", ({
+  input,
+  expected,
+}) => {
+  expect(JSON.parse(redactToolPayload(input))).toEqual(expected);
+});
 
 describe("conformance: redaction strings", () => {
   it("loads the shared fixtures", () => {

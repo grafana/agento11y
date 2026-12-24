@@ -287,7 +287,12 @@ describe("opencode guards", () => {
     }
   });
 
-  it("rewrites the args opencode runs the tool with, and exports those", async () => {
+  it.each([
+    "full",
+    "full_with_metadata_spans",
+    "no_tool_content",
+    "metadata_only",
+  ] as const)("keeps guard inputs and executable args intact under %s", async (contentCapture) => {
     const hookServer = await startHookServer({
       action: "allow",
       evaluations: [],
@@ -304,7 +309,10 @@ describe("opencode guards", () => {
                   // The server base64-encodes response payloads, so a stub
                   // sending raw JSON here would exercise a shape it never
                   // emits. conformance/hooks/README.md.
-                  input_json: base64Json({ command: "echo [REDACTED]" }),
+                  input_json: base64Json({
+                    command: "echo [REDACTED]",
+                    cookie: "for-tool",
+                  }),
                 },
               },
             ],
@@ -314,9 +322,12 @@ describe("opencode guards", () => {
     });
     servers.push(hookServer.server);
 
-    const hooks = await createAgento11yHooks(config(hookServer.baseUrl), {
-      session: { message: async () => ({ data: { parts: [] } }) },
-    } as any);
+    const hooks = await createAgento11yHooks(
+      { ...config(hookServer.baseUrl), contentCapture },
+      {
+        session: { message: async () => ({ data: { parts: [] } }) },
+      } as any,
+    );
     if (!hooks) throw new Error("expected hooks");
 
     // A secret key sits alongside the command; the server drops it and
@@ -335,7 +346,13 @@ describe("opencode guards", () => {
 
     // Wholesale replacement, on the object the tool read: dropped key gone,
     // command redacted.
-    expect(args).toEqual({ command: "echo [REDACTED]" });
+    expect(
+      hookServer.captures[0]?.input.output[0].parts[0].tool_call.input_json,
+    ).toEqual({
+      command: "echo sonia@grafana.com",
+      apiKey: "sk-secret",
+    });
+    expect(args).toEqual({ command: "echo [REDACTED]", cookie: "for-tool" });
 
     // The span reads the same object the tool ran with, not a copy that can
     // disagree with it.

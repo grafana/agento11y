@@ -590,6 +590,34 @@ describe("native Promise payload mapping", () => {
     expect(tool.output).toBe(output);
   });
 
+  it("redacts decoded payloads before cutting through secrets in calls and results", () => {
+    const payload = (limit: number) =>
+      `{"pad":"${"x".repeat(limit - 29)}","v":"g\\u006cc_abcdefghijklmnopqrstuv"}`;
+    const tool: NativeBlock = {
+      type: "tool",
+      id: "c",
+      name: "read",
+      completedAt: 20,
+      rawInput: payload(4096),
+      output: payload(1 << 20),
+    };
+    const result = mapNativeMessages(nativeOutput([tool]), redactor, "full");
+    const call = result[0]?.parts?.[0];
+    const response = result[1]?.parts?.[0];
+    expect(call?.type).toBe("tool_call");
+    expect(response?.type).toBe("tool_result");
+    if (call?.type !== "tool_call" || response?.type !== "tool_result") return;
+    for (const text of [
+      JSON.parse(call.toolCall.inputJSON ?? ""),
+      response.toolResult.content,
+    ]) {
+      expect(text).toContain("[REDA");
+      expect(text).toMatch(/\[truncated\]$/);
+      expect(text).not.toContain("g\\u006c");
+      expect(text).not.toContain("glc_");
+    }
+  });
+
   it.each([
     true,
     false,

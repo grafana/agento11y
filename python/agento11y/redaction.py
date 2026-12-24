@@ -15,8 +15,10 @@ To add a pattern, edit ``redaction/patterns.json`` and run
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -77,6 +79,12 @@ _TIER2_PATTERNS: tuple[_Tier2Pattern, ...] = tuple(
     _Tier2Pattern(pattern_id, re.compile(source, flags), replacement)
     for pattern_id, source, flags, replacement in TIER2_PATTERNS
 )
+
+
+_JSON_SECRET_FIELD = next(pattern for pattern in _TIER2_PATTERNS if pattern.id == "json-secret-field")
+_JSON_MEMBER = re.compile(r"[ \t\r\n]*:[ \t\r\n]*")
+_PRIVATE_KEY = re.compile(dict(TIER1_PATTERNS)["private-key"], BASE_FLAGS)
+_REDACTION_FAILURE = '"[REDACTED:redaction-error]"'
 
 
 class _SecretRedactor:
@@ -229,15 +237,150 @@ def _sanitize_part(part: Part, redactor: _SecretRedactor, default_text_mode: str
         part.thinking = redactor.redact_lightweight(part.thinking)
         return
     if part.kind == PartKind.TOOL_CALL and part.tool_call is not None:
-        if len(part.tool_call.input_json) > 0:
-            part.tool_call.input_json = redactor.redact(part.tool_call.input_json.decode("utf-8")).encode("utf-8")
+        part.tool_call.input_json = _redact_tool_bytes(part.tool_call.input_json, redactor)
         return
     if part.kind == PartKind.TOOL_RESULT and part.tool_result is not None:
-        part.tool_result.content = redactor.redact(part.tool_result.content)
-        if len(part.tool_result.content_json) > 0:
-            part.tool_result.content_json = redactor.redact(part.tool_result.content_json.decode("utf-8")).encode(
-                "utf-8"
-            )
+        result = part.tool_result
+        result.content = _redact_tool_payload(result.content, redactor, blocks=result.content_json)
+        result.content_json = _redact_tool_bytes(result.content_json, redactor)
+
+
+def _redact_tool_bytes(raw: bytes, redactor: _SecretRedactor) -> bytes:
+    try:
+        return _redact_tool_payload(raw.decode("utf-8"), redactor).encode("utf-8")
+    except UnicodeError:
+        return _REDACTION_FAILURE.encode("utf-8")
+
+
+def _redact_tool_payload(text: str, redactor: _SecretRedactor, *, blocks: bytes = b"") -> str:
+    if not text:
+        return text
+    try:
+        return _redact_document(text, redactor, allow_wrapper=True, blocks=blocks)
+    except Exception:  # noqa: BLE001
+        # Never retry a processing failure as raw text: escapes can hide a secret.
+        return _REDACTION_FAILURE
+
+
+def _reject_non_json_number(value: str) -> None:
+    # Python's decoder accepts NaN and infinities by default.
+    raise json.JSONDecodeError("Invalid JSON number", value, 0)
+
+
+# Validate without converting arbitrarily large integers or rounding decimals.
+_JSON_DECODER = json.JSONDecoder(parse_int=str, parse_float=str, parse_constant=_reject_non_json_number)
+
+
+def _redact_rendered_text(text: str, blocks: bytes, redactor: _SecretRedactor) -> str:
+    # OpenAI joins text blocks with newlines. Only use those boundaries when
+    # they reproduce the actual rendering, never for independent result prose.
+    if "\n" in text and blocks.lstrip().startswith(b"["):
+        try:
+            items = _JSON_DECODER.decode(blocks.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            return redactor.redact(text)
+        chunks = [item.get("text") if isinstance(item, dict) else item for item in items]
+        strings = [chunk for chunk in chunks if isinstance(chunk, str)]
+        if "\n".join(strings) != text:
+            strings = [chunk.strip() for chunk in strings if chunk.strip()]
+        if len(strings) > 1 and "\n".join(strings) == text:
+            output = []
+            prose = 0
+            for i, chunk in enumerate(strings):
+                if not chunk.lstrip().startswith(("{", "[", '"')):
+                    continue
+                try:
+                    _JSON_DECODER.decode(chunk)
+                except json.JSONDecodeError:
+                    continue
+                if i > prose:
+                    output.append(redactor.redact("\n".join(strings[prose:i])))
+                output.append(_redact_document(chunk, redactor, allow_wrapper=True))
+                prose = i + 1
+            if prose < len(strings):
+                output.append(redactor.redact("\n".join(strings[prose:])))
+            return "\n".join(output)
+    return redactor.redact(text)
+
+
+def _json_strings(text: str) -> Iterator[tuple[int, int, str]]:
+    cursor = 0
+    while (start := text.find('"', cursor)) != -1:
+        value, cursor = _JSON_DECODER.raw_decode(text, start)
+        yield start, cursor, value
+
+
+def _pem_fragments(text: str) -> dict[int, str]:
+    # PEM is multiline: the header, body and footer may occupy separate
+    # strings. Map matches back onto values without consuming JSON syntax.
+    if "-" not in text and r"\u" not in text:
+        return {}
+    values = [
+        (start, value) for start, end, value in _json_strings(text) if value and not _JSON_MEMBER.match(text, end)
+    ]
+    matches = _PRIVATE_KEY.finditer("".join(value for _, value in values))
+    match = next(matches, None)
+    changes: dict[int, str] = {}
+    offset = 0
+    for start, value in values:
+        if match is None:
+            break
+        end = offset + len(value)
+        pieces = []
+        copied = 0
+        while match and match.start() < end:
+            # Leave self-contained keys to normal redaction, especially when
+            # this string is itself a JSON document with its own boundaries.
+            if match.start() >= offset and match.end() <= end:
+                match = next(matches, None)
+                continue
+            pieces.extend((value[copied : max(0, match.start() - offset)], "[REDACTED:private-key]"))
+            copied = match.end() - offset
+            if match.end() > end:
+                break
+            match = next(matches, None)
+        if pieces:
+            changes[start] = "".join(pieces) + value[copied:]
+        offset = end
+    return changes
+
+
+def _redact_document(text: str, redactor: _SecretRedactor, *, allow_wrapper: bool, blocks: bytes = b"") -> str:
+    try:
+        _JSON_DECODER.decode(text)
+    except json.JSONDecodeError:
+        return _redact_rendered_text(text, blocks, redactor)
+
+    # Walk only string tokens in the validated source. Splice changed tokens
+    # into the original so duplicate names, whitespace and numbers survive.
+    chunks: list[str] = []
+    copied = 0
+    secret_value_at = -1
+    wrapped = allow_wrapper and text.lstrip().startswith('"')
+    fragments = {} if wrapped else _pem_fragments(text)
+    for start, cursor, value in _json_strings(text):
+        following = _JSON_MEMBER.match(text, cursor)
+        candidate = fragments.get(start, value)
+        if start == secret_value_at and value:
+            sanitized = f"[REDACTED:{_JSON_SECRET_FIELD.id}]"
+        elif wrapped or (allow_wrapper and not following and candidate.lstrip().startswith(("{", "[", '"'))):
+            # Providers wrap both whole arguments and individual text blocks.
+            sanitized = _redact_document(candidate, redactor, allow_wrapper=False)
+        else:
+            sanitized = redactor.redact(candidate)
+
+        # Reuse the generated key rule with a nonempty stand-in value. Only
+        # direct string values qualify, never descendants of an object/array.
+        if following and _JSON_SECRET_FIELD.regex.fullmatch(f'"{value}":"x"'):
+            secret_value_at = following.end()
+
+        if sanitized != value:
+            chunks.extend((text[copied:start], json.dumps(sanitized)))
+            copied = cursor
+    if not chunks:
+        return text
+    chunks.append(text[copied:])
+    return "".join(chunks)
 
 
 def _redact_string(value: str, redactor: _SecretRedactor, mode: str) -> str:

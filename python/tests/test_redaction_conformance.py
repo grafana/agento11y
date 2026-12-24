@@ -115,6 +115,14 @@ def _slot_values(generation: Generation) -> dict[str, str]:
     }
 
 
+@pytest.mark.parametrize("case", _load("tool-json.json")["sdk"], ids=lambda case: case["id"])
+def test_conformance_redaction_tool_json(case: dict) -> None:
+    sanitize = create_secret_redaction_sanitizer()
+    for slot, value in _slot_values(sanitize(_build_probe_generation(case["input"]))).items():
+        if ".toolCall" in slot or ".toolResult" in slot:
+            assert value == case["expected"], slot
+
+
 @pytest.mark.parametrize("case", _GENERATION_CASES, ids=[case["id"] for case in _GENERATION_CASES])
 def test_conformance_redaction_generation_slots(case: dict) -> None:
     sanitize = create_secret_redaction_sanitizer(

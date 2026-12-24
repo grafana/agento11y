@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createSecretRedactionSanitizer, redactSecretText, redactSecretTextLightweight } from '../.test-dist/index.js';
+import {
+  createSecretRedactionSanitizer,
+  redactSecretText,
+  redactSecretTextLightweight,
+  redactToolPayload,
+} from '../.test-dist/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const fixturesDir = join(__dirname, '../../redaction/fixtures/');
@@ -108,6 +113,24 @@ function slotValues(generation) {
     'output.tool.toolResultContent': generation.output[1].parts[1].toolResult.content,
     'output.tool.toolResultContentJson': generation.output[1].parts[1].toolResult.contentJSON,
   };
+}
+
+const toolCases = loadFixture('tool-json.json');
+for (const { id, input, expected } of toolCases.sdk) {
+  test(`conformance: SDK tool JSON ${id}`, () => {
+    const sanitize = createSecretRedactionSanitizer();
+    for (const [slot, value] of Object.entries(slotValues(sanitize(buildProbeGeneration(input))))) {
+      if (/\.tool(Call|Result)/.test(slot)) assert.equal(value, expected, slot);
+    }
+  });
+}
+for (const { id, input, expected } of toolCases.plugin) {
+  test(`conformance: plugin tool JSON ${id}`, () => {
+    const clean = redactToolPayload(input);
+    assert.deepEqual(JSON.parse(clean), expected);
+    const sanitize = createSecretRedactionSanitizer();
+    assert.equal(sanitize(buildProbeGeneration(clean)).output[1].parts[1].toolResult.content, clean);
+  });
 }
 
 test('conformance: redaction generation slots', async (t) => {

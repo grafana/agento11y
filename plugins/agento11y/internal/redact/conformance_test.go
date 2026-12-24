@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -21,6 +22,33 @@ type stringCase struct {
 	Emails   bool   `json:"emails"`
 	Input    string `json:"input"`
 	Expected string `json:"expected"`
+}
+
+func TestConformanceRedactionToolJSON(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "redaction", "fixtures", "tool-json.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixtures struct {
+		Plugin []struct {
+			ID, Input string
+			Expected  any
+		}
+	}
+	if err := json.Unmarshal(raw, &fixtures); err != nil || len(fixtures.Plugin) == 0 {
+		t.Fatalf("invalid tool fixtures: %v", err)
+	}
+	for _, tc := range fixtures.Plugin {
+		t.Run(tc.ID, func(t *testing.T) {
+			var got any
+			if err := json.Unmarshal(New().RedactJSON([]byte(tc.Input)), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tc.Expected) {
+				t.Errorf("got %v, want %v", got, tc.Expected)
+			}
+		})
+	}
 }
 
 func TestConformanceRedactionStrings(t *testing.T) {

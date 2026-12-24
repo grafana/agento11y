@@ -58,3 +58,65 @@ var tier2Patterns = []tier2Pattern{
 		replacement: `${1}${2}[REDACTED:env-secret-value]`,
 	},
 }
+
+var structuredKeyExact = []string{
+	"authorization",
+	"proxy_authorization",
+	"cookie",
+	"set_cookie",
+}
+
+var structuredKeyParts = []string{
+	"password",
+	"passwd",
+	"pwd",
+	"secret",
+	"credential",
+}
+
+var structuredKeyCompact = []string{
+	"password",
+	"passwd",
+	"secret",
+	"credential",
+	"apikey",
+	"privatekey",
+	"accesskey",
+	"accesstoken",
+	"apitoken",
+	"clientsecret",
+	"authtoken",
+	"bearertoken",
+	"idtoken",
+	"jwttoken",
+	"refreshtoken",
+	"sessiontoken",
+	"secretkey",
+}
+
+var structuredKeyMetrics = []string{
+	"count",
+	"counts",
+	"usage",
+	"used",
+	"limit",
+	"budget",
+	"remaining",
+}
+
+var structuredKeyPluralMetrics = []string{
+	"cache",
+	"cached",
+	"candidate",
+	"candidates",
+	"completion",
+	"content",
+	"input",
+	"max",
+	"output",
+	"prompt",
+	"reasoning",
+	"thought",
+	"thoughts",
+	"total",
+}

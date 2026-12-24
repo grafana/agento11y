@@ -1,9 +1,14 @@
 package agento11y
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // RedactSecretText replaces recognized secrets in arbitrary text. It is used
@@ -116,8 +121,203 @@ func redactLight(s string, includeEmail bool) string {
 	return s
 }
 
-// redactFullBytes is the []byte form of redactFull; it operates on the source
-// slice directly so JSON payloads avoid a string round-trip.
+// Match the decoded name against the generated rule, not a second key list.
+// A synthetic nonempty string lets us mask the entire real value even when it
+// contains escaped quotes that would end the text pattern early.
+func isJSONSecretField(name string) bool {
+	for _, p := range tier2Patterns {
+		if p.id == "json-secret-field" {
+			return !strings.Contains(name, `"`) && p.re.MatchString(`"`+name+`":"x"`)
+		}
+	}
+	return false
+}
+
+func redactToolPayload(src []byte, includeEmail bool) []byte {
+	if !json.Valid(src) {
+		return redactJoinedToolText(src, includeEmail, true)
+	}
+	out, ok := redactToolJSON(src, includeEmail, true)
+	if !ok {
+		return []byte(`"[REDACTED]"`)
+	}
+	return out
+}
+
+func redactJoinedToolText(src []byte, includeEmail, allowWrapper bool) []byte {
+	if !bytes.Contains(src, []byte("\n")) {
+		return redactFullBytes(src, includeEmail)
+	}
+	var out []byte
+	prose := 0
+	for start := 0; start < len(src); {
+		line, _, _ := bytes.Cut(src[start:], []byte("\n"))
+		offset := start
+		start += len(line) + 1
+		trimmed := bytes.TrimLeft(line, " \t\r")
+		if len(trimmed) == 0 || !strings.ContainsRune(`[{"`, rune(trimmed[0])) {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(src[offset:]))
+		var doc json.RawMessage
+		if dec.Decode(&doc) != nil {
+			continue
+		}
+		end := offset + int(dec.InputOffset())
+		tail, _, _ := bytes.Cut(src[end:], []byte("\n"))
+		if len(bytes.TrimSpace(tail)) != 0 {
+			continue
+		}
+		clean, ok := redactToolJSON(src[offset:end], includeEmail, allowWrapper)
+		if !ok {
+			return []byte(`"[REDACTED]"`)
+		}
+		out = append(out, redactFullBytes(src[prose:offset], includeEmail)...)
+		out = append(out, clean...)
+		prose = end
+		start = end + len(tail) + 1
+	}
+	return append(out, redactFullBytes(src[prose:], includeEmail)...)
+}
+
+func jsonMemberName(src []byte, end int) bool {
+	// Only a member name can be followed by a colon in valid JSON.
+	rest := bytes.TrimLeft(src[end:], " \t\r\n")
+	return len(rest) > 0 && rest[0] == ':'
+}
+
+// PEM lines may be separate JSON values. Match the generated rule over
+// decoded values in document order, without including object member names.
+func toolPEMRanges(src []byte) ([][]int, error) {
+	// A top-level string is handled by the wrapper or plain text path.
+	if bytes.HasPrefix(bytes.TrimLeft(src, " \t\r\n"), []byte(`"`)) {
+		return nil, nil
+	}
+	// Each PEM delimiter contains ten literal or Unicode-escaped hyphens.
+	hyphens := bytes.Count(src, []byte("-"))
+	if hyphens < 20 {
+		hyphens += bytes.Count(src, []byte(`\u002d`)) + bytes.Count(src, []byte(`\u002D`))
+	}
+	if hyphens < 20 {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber()
+	var values strings.Builder
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if value, ok := tok.(string); ok && !jsonMemberName(src, int(dec.InputOffset())) {
+			values.WriteString(value)
+		}
+	}
+	for _, p := range tier1Patterns {
+		if p.id == "private-key" {
+			return p.re.FindAllStringIndex(values.String(), -1), nil
+		}
+	}
+	return nil, nil
+}
+
+// Clip matches to this value so the JSON syntax and surrounding text survive.
+func maskPEMFragments(value string, offset int, ranges [][]int) (string, [][]int) {
+	var out strings.Builder
+	last := 0
+	for len(ranges) > 0 && ranges[0][0] < offset+len(value) {
+		match := ranges[0]
+		out.WriteString(value[last:max(0, match[0]-offset)])
+		out.WriteString("[REDACTED:private-key]")
+		last = min(len(value), match[1]-offset)
+		if match[1] > offset+len(value) {
+			break
+		}
+		ranges = ranges[1:]
+	}
+	if last == 0 {
+		return value, ranges
+	}
+	out.WriteString(value[last:])
+	return out.String(), ranges
+}
+
+// Walk a validated document, splicing only changed string tokens. Decoding
+// through a map would discard duplicate keys, number spellings and whitespace.
+func redactToolJSON(src []byte, includeEmail, allowWrapper bool) ([]byte, bool) {
+	// encoding/json silently replaces invalid UTF-8 while decoding strings.
+	if !utf8.Valid(src) {
+		return nil, false
+	}
+	pemRanges, err := toolPEMRanges(src)
+	if err != nil {
+		return nil, false
+	}
+	valueOffset := 0
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber()
+	var out []byte
+	last := 0
+	secretValue := false
+	for {
+		before := int(dec.InputOffset())
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false
+		}
+		value, isString := tok.(string)
+		if !isString {
+			secretValue = false
+			continue
+		}
+		end := int(dec.InputOffset())
+		isName := jsonMemberName(src, end)
+		clean := value
+		if !isName && len(pemRanges) > 0 {
+			clean, pemRanges = maskPEMFragments(value, valueOffset, pemRanges)
+			valueOffset += len(value)
+		}
+		switch {
+		case secretValue && value != "":
+			clean = "[REDACTED:json-secret-field]"
+		case allowWrapper && before == 0 && json.Valid([]byte(value)):
+			inner, ok := redactToolJSON([]byte(value), includeEmail, false)
+			if !ok {
+				return nil, false
+			}
+			clean = string(inner)
+		case allowWrapper && before == 0 && strings.Contains(value, "\n"):
+			clean = string(redactJoinedToolText([]byte(value), includeEmail, false))
+		default:
+			clean = redactFull(clean, includeEmail)
+		}
+		secretValue = isName && isJSONSecretField(value)
+		if clean == value {
+			continue
+		}
+		// InputOffset before Token may precede a comma, colon or whitespace.
+		quote := bytes.IndexByte(src[before:end], '"')
+		encoded, err := json.Marshal(clean)
+		if quote < 0 || err != nil {
+			return nil, false
+		}
+		out = append(out, src[last:before+quote]...)
+		out = append(out, encoded...)
+		last = end
+	}
+	if last == 0 {
+		return src, true
+	}
+	return append(out, src[last:]...), true
+}
+
+// redactFullBytes is the []byte form of redactFull for non-JSON tool payloads.
 func redactFullBytes(src []byte, includeEmail bool) []byte {
 	src = redactTier1Bytes(src)
 	if includeEmail {
@@ -297,15 +497,15 @@ func sanitizeMessage(m *Message, mode textMode, includeEmail bool) {
 			p.Thinking = redactLight(p.Thinking, includeEmail)
 		case PartKindToolCall:
 			if p.ToolCall != nil && len(p.ToolCall.InputJSON) > 0 {
-				p.ToolCall.InputJSON = redactFullBytes(p.ToolCall.InputJSON, includeEmail)
+				p.ToolCall.InputJSON = redactToolPayload(p.ToolCall.InputJSON, includeEmail)
 			}
 		case PartKindToolResult:
 			if p.ToolResult != nil {
 				if p.ToolResult.Content != "" {
-					p.ToolResult.Content = redactFull(p.ToolResult.Content, includeEmail)
+					p.ToolResult.Content = string(redactToolPayload([]byte(p.ToolResult.Content), includeEmail))
 				}
 				if len(p.ToolResult.ContentJSON) > 0 {
-					p.ToolResult.ContentJSON = redactFullBytes(p.ToolResult.ContentJSON, includeEmail)
+					p.ToolResult.ContentJSON = redactToolPayload(p.ToolResult.ContentJSON, includeEmail)
 				}
 			}
 		case PartKindMedia:

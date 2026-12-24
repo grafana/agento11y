@@ -6,8 +6,66 @@ import {
   Agento11yClient,
   createSecretRedactionSanitizer,
   defaultConfig,
+  redactToolPayload,
   withConversationTitle,
 } from '../.test-dist/index.js';
+
+test('only plugin exports use the launcher key policy, and a second SDK pass preserves markers', () => {
+  const raw = String.raw`{"authoriz\u0061tion":"opaque","sessionToken":{"nested":[1]},"Set-Cookie":[false],"proxyAuthorization":false,"pwd":0,"cookie":null,"clientSecret":[],"accessKey":{},"credential":"","inputTokens":21,"tokenBudget":10}`;
+  const marker = '[REDACTED:json-secret-field]';
+  const sanitize = (inputJSON) =>
+    createSecretRedactionSanitizer()({
+      output: [{ role: 'assistant', parts: [{ type: 'tool_call', toolCall: { name: 'lookup', inputJSON } }] }],
+    }).output[0].parts[0].toolCall.inputJSON;
+  assert.equal(sanitize(raw), raw);
+  const clean = redactToolPayload(raw);
+  assert.deepEqual(JSON.parse(clean), {
+    authorization: marker,
+    sessionToken: marker,
+    'Set-Cookie': marker,
+    proxyAuthorization: marker,
+    pwd: marker,
+    cookie: null,
+    clientSecret: [],
+    accessKey: {},
+    credential: '',
+    inputTokens: 21,
+    tokenBudget: 10,
+  });
+  assert.equal(sanitize(clean), clean);
+  assert.equal(redactToolPayload(clean), clean);
+  assert.equal(redactToolPayload(['{"coo', 'kie":"opaque"}']), `{"cookie":"${marker}"}`);
+  assert.equal(
+    redactToolPayload(['{"cookie":"opaque"}', 'ok', '{"pwd":42}']),
+    `{"cookie":"${marker}"}\nok\n{"pwd":"${marker}"}`,
+  );
+});
+
+test('tool blocks preserve complete documents and scan adjacent prose together', () => {
+  assert.equal(redactToolPayload(['1', '2']), '1\n2');
+  for (const block of ['{\n  "note": "a\\u0040example.org"\n}', '[\n  "a\\u0040example.org"\n]']) {
+    assert.equal(redactToolPayload(`before\n${block},  \nafter`), `before\n${redactToolPayload(block)},  \nafter`);
+  }
+  const document = JSON.stringify({ note: 'password="a quoted value"', safe: 'stay' }, null, 2);
+  const clean = redactToolPayload(['Bearer', 'abcdefghijklmnopqrstuv', document, 'done']);
+  assert.equal(clean, `[REDACTED:bearer-token]\n${redactToolPayload(document)}\ndone`);
+  const message = { role: 'tool', content: clean, parts: [{ type: 'tool_result', toolResult: { content: clean } }] };
+  const result = createSecretRedactionSanitizer()({ input: [message] }).input[0];
+  assert.equal(result.content, clean);
+  assert.equal(result.parts[0].toolResult.content, clean);
+});
+
+test('split PEM fragments are removed without changing surrounding JSON', () => {
+  const raw = String.raw`["before -----B\u0045GIN PRIVATE KEY-----","material","-----END PRIVATE KEY----- after",{"safe":42}]`;
+  const clean = createSecretRedactionSanitizer()({ input: [{ role: 'tool', content: raw }] }).input[0].content;
+  assert.deepEqual(JSON.parse(clean), [
+    'before [REDACTED:private-key]',
+    '[REDACTED:private-key]',
+    '[REDACTED:private-key] after',
+    { safe: 42 },
+  ]);
+  assert.equal(redactToolPayload(raw), clean);
+});
 
 class CapturingExporter {
   requests = [];
@@ -332,6 +390,7 @@ function secretToolDefinitionFixture(redactEmailAddresses = true) {
           properties: {
             [toolDefinitionSecret]: { type: 'string', default: toolDefinitionSecret },
             query: { type: 'string', description: toolDefinitionSecret },
+            password: { type: 'string', description: 'Leave the definition intact' },
           },
           required: [toolDefinitionSecret],
           additionalProperties: false,
@@ -359,7 +418,7 @@ function secretToolDefinitionFixture(redactEmailAddresses = true) {
       inputSchemaJSON: '{"description":"-----BEGIN PRIVATE KEY-----"bad-original-secret"-----END PRIVATE KEY-----"}',
     },
     {
-      name: 'malformed_after_redaction',
+      name: 'quoted_password',
       type: 'function',
       inputSchemaJSON: JSON.stringify({ password: 'broken-schema-prefix"broken-schema-suffix' }),
     },
@@ -380,8 +439,10 @@ function secretToolDefinitionFixture(redactEmailAddresses = true) {
         expected.description = expected.description.replace(toolDefinitionEmail, '[REDACTED:email]');
         expected.inputSchemaJSON = expected.inputSchemaJSON.replace(toolDefinitionEmail, '[REDACTED:email]');
       }
-    } else if (index < 4) {
+    } else if (index < 3) {
       delete expected.inputSchemaJSON;
+    } else if (index === 3) {
+      expected.inputSchemaJSON = '{"password":"[REDACTED:json-secret-field]"}';
     }
     return expected;
   });
@@ -403,7 +464,7 @@ test('secret redaction sanitizer sanitizes copied tool definitions without chang
   assert.equal(sanitized.input[0].parts[0].text, generation.input[0].parts[0].text);
   assert.equal('inputSchemaJSON' in sanitized.tools[1], false);
   assert.equal('inputSchemaJSON' in sanitized.tools[2], false);
-  assert.equal('inputSchemaJSON' in sanitized.tools[3], false);
+  assert.equal(JSON.parse(sanitized.tools[3].inputSchemaJSON).password, '[REDACTED:json-secret-field]');
 });
 
 for (const contentCapture of ['no_tool_content', 'full', 'full_with_metadata_spans', 'metadata_only']) {
