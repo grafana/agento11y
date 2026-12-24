@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/grafana/agento11y/go/agento11y"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/agents/codex/codexlog"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/fragmentstore"
 	"github.com/grafana/agento11y/plugins/agento11y/internal/redact"
@@ -17,16 +18,17 @@ import (
 const DefaultStaleAge = 24 * time.Hour
 
 type ToolRecord struct {
-	ToolName     string          `json:"toolName"`
-	ToolUseID    string          `json:"toolUseId,omitempty"`
-	ToolInput    json.RawMessage `json:"toolInput,omitempty"`
-	ToolResponse json.RawMessage `json:"toolResponse,omitempty"`
-	Status       string          `json:"status,omitempty"`
-	ErrorMessage string          `json:"errorMessage,omitempty"`
-	Cwd          string          `json:"cwd,omitempty"`
-	StartedAt    string          `json:"startedAt,omitempty"`
-	CompletedAt  string          `json:"completedAt,omitempty"`
-	DurationMs   *float64        `json:"durationMs,omitempty"`
+	MetricsDelivered bool            `json:"metricsDelivered,omitempty"`
+	ToolName         string          `json:"toolName"`
+	ToolUseID        string          `json:"toolUseId,omitempty"`
+	ToolInput        json.RawMessage `json:"toolInput,omitempty"`
+	ToolResponse     json.RawMessage `json:"toolResponse,omitempty"`
+	Status           string          `json:"status,omitempty"`
+	ErrorMessage     string          `json:"errorMessage,omitempty"`
+	Cwd              string          `json:"cwd,omitempty"`
+	StartedAt        string          `json:"startedAt,omitempty"`
+	CompletedAt      string          `json:"completedAt,omitempty"`
+	DurationMs       *float64        `json:"durationMs,omitempty"`
 }
 
 type Session struct {
@@ -67,7 +69,8 @@ type Session struct {
 	// so the next Stop reads only what was written since.
 	CompactionScan *codexlog.CompactionScan `json:"compactionScan,omitempty"`
 	// ReadyCompactions were found by a Stop and wait for a flushed export.
-	ReadyCompactions []codexlog.Compaction `json:"readyCompactions,omitempty"`
+	ReadyCompactions     []codexlog.Compaction `json:"readyCompactions,omitempty"`
+	DeliveredCompactions map[string]bool       `json:"deliveredCompactions,omitempty"`
 }
 
 // MaxExportedCompactions caps Session.ExportedCompactions, as Copilot does.
@@ -141,7 +144,10 @@ type Fragment struct {
 	// (mapping, etc.) but failed to export via agento11y. The next Stop event for
 	// the same session sweeps these and tries again so a transient ingest
 	// hiccup doesn't silently lose a turn after the 24h cleanup.
-	PendingRetry bool `json:"pendingRetry,omitempty"`
+	PendingRetry  bool   `json:"pendingRetry,omitempty"`
+	RetryParentID string `json:"retryParentId,omitempty"`
+	// The rollout may be unavailable when the hook retries the export.
+	RetryUsage agento11y.TokenUsage `json:"retryUsage,omitzero"`
 }
 
 func Touch(f *Fragment, ts string) {
@@ -279,6 +285,48 @@ func Update(sessionID, turnID string, logger *log.Logger, mutate func(f *Fragmen
 		f.SessionID = sessionID
 		f.TurnID = turnID
 		return Save(f)
+	})
+}
+
+func UpdateExisting(sessionID, turnID string, logger *log.Logger, mutate func(*Fragment) bool) error {
+	return fragmentstore.WithFileLock(FragmentFilePath(sessionID, turnID), func() error {
+		f := LoadTolerant(sessionID, turnID, logger)
+		if f == nil || !mutate(f) {
+			return nil
+		}
+		return Save(f)
+	})
+}
+
+func MarkToolsDelivered(snapshot *Fragment, tools []int, logger *log.Logger) error {
+	return UpdateExisting(snapshot.SessionID, snapshot.TurnID, logger, func(f *Fragment) bool {
+		if !f.PendingRetry {
+			return false
+		}
+		// PostToolUse only appends. Tool IDs alone need not be unique or present.
+		for _, i := range tools {
+			if i < len(f.Tools) && f.Tools[i].ToolUseID == snapshot.Tools[i].ToolUseID && f.Tools[i].ToolName == snapshot.Tools[i].ToolName {
+				f.Tools[i].MetricsDelivered = true
+			}
+		}
+		return true
+	})
+}
+
+func MarkCompactionsDelivered(sessionID string, keys map[string]bool, logger *log.Logger) error {
+	return UpdateSession(sessionID, logger, func(s *Session) bool {
+		changed := false
+		for _, c := range s.ReadyCompactions {
+			key := c.Key()
+			if keys[key] && !s.DeliveredCompactions[key] {
+				if s.DeliveredCompactions == nil {
+					s.DeliveredCompactions = map[string]bool{}
+				}
+				s.DeliveredCompactions[key] = true
+				changed = true
+			}
+		}
+		return changed
 	})
 }
 

@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -740,16 +741,23 @@ func TestTenantOnlyAuthExports(t *testing.T) {
 	assert.True(t, config.HasCredentials())
 	frag := &fragment.Fragment{SessionID: "sess", TurnID: "turn", Model: "gpt-5.5", Prompt: "hello"}
 	cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
-	client, err := buildClient(cfg, "", "", nil, logger)
-	require.NoError(t, err)
-	defer func() { _ = client.Shutdown(context.Background()) }()
-	mapped := mapper.Map(mapper.Inputs{Fragment: frag, ContentCapture: cfg.ContentCapture})
-	require.NoError(t, emitGeneration(context.Background(), client, frag, mapped, cfg.ContentCapture, logger))
-	require.NoError(t, client.Flush(context.Background()))
+	exportAuthTurn(t, cfg, frag, logger)
 
 	assert.Equal(t, int64(1), requestCount.Load())
 	assert.Empty(t, gotAuth)
 	assert.Equal(t, "tenant-1", gotTenant)
+}
+
+func exportAuthTurn(t *testing.T, cfg config.Config, frag *fragment.Fragment, logger *log.Logger) {
+	t.Helper()
+	clients := recordClients{cfg: cfg, logger: logger}
+	defer clients.shutdown(t.Context(), frag.SessionID)
+	pair, err := clients.directory("")
+	require.NoError(t, err)
+	mapped := mapper.Map(mapper.Inputs{Fragment: frag, ContentCapture: cfg.ContentCapture})
+	turn := clients.emitGeneration(t.Context(), pair, frag, mapped, "")
+	require.NotNil(t, turn.owner)
+	require.NoError(t, turn.owner.Flush(t.Context()))
 }
 
 func TestExplicitAuthModeExports(t *testing.T) {
@@ -777,12 +785,7 @@ func TestExplicitAuthModeExports(t *testing.T) {
 			logger := log.New(io.Discard, "", 0)
 			cfg := config.Config{ContentCapture: agento11y.ContentCaptureModeFull}
 			frag := &fragment.Fragment{SessionID: "sess", TurnID: "turn", Model: "gpt-5.5", Prompt: "hello"}
-			client, err := buildClient(cfg, "", "", nil, logger)
-			require.NoError(t, err)
-			defer func() { _ = client.Shutdown(context.Background()) }()
-			mapped := mapper.Map(mapper.Inputs{Fragment: frag, ContentCapture: cfg.ContentCapture})
-			require.NoError(t, emitGeneration(context.Background(), client, frag, mapped, cfg.ContentCapture, logger))
-			require.NoError(t, client.Flush(context.Background()))
+			exportAuthTurn(t, cfg, frag, logger)
 			assert.Equal(t, tc.wantAuth, gotAuth)
 			assert.Equal(t, tc.wantTenant, gotTenant)
 		})
@@ -991,49 +994,10 @@ func TestStopFlushFailurePreservesSweptRetries(t *testing.T) {
 		{name: "retry client fails", separate: true, failedTurn: "old-turn"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			envconfig.PinAliasEnvBlank(t)
-			t.Setenv("XDG_STATE_HOME", t.TempDir())
-			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 			logger := log.New(io.Discard, "", 0)
-			t.Setenv("AGENTO11Y_PROTOCOL", "http")
-			var failing atomic.Bool
-			failing.Store(true)
-			var mu sync.Mutex
-			accepted := map[string]int{}
-			server := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Error(err)
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				var request struct {
-					Generations []struct {
-						ID string `json:"id"`
-					} `json:"generations"`
-				}
-				if err := json.Unmarshal(body, &request); err != nil {
-					t.Error(err)
-					w.WriteHeader(http.StatusBadRequest)
-					return
-				}
-				for _, g := range request.Generations {
-					if failing.Load() && g.ID == mapper.GenerationID("sess", tc.failedTurn) {
-						http.Error(w, "nope", http.StatusBadRequest)
-						return
-					}
-				}
-				mu.Lock()
-				for _, g := range request.Generations {
-					accepted[g.ID]++
-				}
-				mu.Unlock()
-				writeAcceptedGenerationResponse(t, w, body)
-			}))
-			defer server.Close()
-			t.Setenv("SIGIL_ENDPOINT", server.URL)
-			t.Setenv("SIGIL_AUTH_TENANT_ID", "tenant")
-			t.Setenv("SIGIL_AUTH_TOKEN", "token")
+			c := newRetryCollector(t, "http")
+			c.rejectGen = false
+			c.rejectID = mapper.GenerationID("sess", tc.failedTurn)
 
 			cwd := t.TempDir()
 			for _, turn := range []string{"old-turn", "new-turn", "next-turn"} {
@@ -1045,6 +1009,9 @@ func TestStopFlushFailurePreservesSweptRetries(t *testing.T) {
 					f.Model = "gpt-5.5"
 					f.Cwd = turnCWD
 					f.PendingRetry = turn == "old-turn"
+					if f.PendingRetry {
+						f.RetryUsage = agento11y.TokenUsage{InputTokens: 17}
+					}
 					f.CompletedAt = "2026-05-15T09:00:00Z"
 					return true
 				}))
@@ -1063,14 +1030,26 @@ func TestStopFlushFailurePreservesSweptRetries(t *testing.T) {
 				}
 			}
 
-			failing.Store(false)
+			c.Lock()
+			assert.Equal(t, float64(len(c.accepted)), total(c.durations))
+			if tc.separate && tc.failedTurn == "new-turn" {
+				assert.Equal(t, 17.0, total(c.tokens))
+			} else {
+				assert.Empty(t, c.tokens)
+			}
+			c.rejectID = ""
+			c.Unlock()
 			Stop(Payload{HookEventName: "Stop", SessionID: "sess", TurnID: "next-turn"}, cfg, logger)
-			mu.Lock()
-			defer mu.Unlock()
+			c.Lock()
+			defer c.Unlock()
+			var want []string
 			for _, turn := range []string{"old-turn", "new-turn", "next-turn"} {
 				assert.Nil(t, fragment.LoadTolerant("sess", turn, logger), "%s must be deleted after recovery", turn)
-				assert.Equal(t, 1, accepted[mapper.GenerationID("sess", turn)], "%s must be accepted once", turn)
+				want = append(want, mapper.GenerationID("sess", turn))
 			}
+			assert.ElementsMatch(t, want, c.accepted)
+			assert.Equal(t, 3.0, total(c.durations))
+			assert.Equal(t, 17.0, total(c.tokens))
 		})
 	}
 }
@@ -1082,6 +1061,12 @@ func TestStopFlushFailurePreservesSweptRetries(t *testing.T) {
 // edge and empty token usage, even though both signals were recoverable
 // from disk (subagent link file) and the fragment's TranscriptPath.
 func TestStopRetrySweepPreservesSubagentLinkAndTokenUsage(t *testing.T) {
+	for name, delivered := range map[string]bool{"missing tool metrics": false, "delivered tool metrics": true} {
+		t.Run(name, func(t *testing.T) { checkSubagentRetry(t, delivered) })
+	}
+}
+
+func checkSubagentRetry(t *testing.T, delivered bool) {
 	envconfig.PinAliasEnvBlank(t)
 	t.Setenv("AGENTO11Y_PROTOCOL", "http")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -1099,7 +1084,32 @@ func TestStopRetrySweepPreservesSubagentLinkAndTokenUsage(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var metricRequests []*colmetricpb.ExportMetricsServiceRequest
+	var oldSpan, toolParent []byte
 	telemetry := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/traces" {
+			body, err := io.ReadAll(r.Body)
+			var req coltracepb.ExportTraceServiceRequest
+			if err != nil || proto.Unmarshal(body, &req) != nil {
+				t.Error("invalid traces")
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, rs := range req.ResourceSpans {
+				for _, ss := range rs.ScopeSpans {
+					for _, s := range ss.Spans {
+						for _, a := range s.Attributes {
+							if a.Key == "agento11y.generation.id" && a.Value.GetStringValue() == mapper.GenerationID("child", "old-turn") {
+								oldSpan = s.SpanId
+							}
+							if a.Key == "gen_ai.operation.name" && a.Value.GetStringValue() == "execute_tool" {
+								toolParent = s.ParentSpanId
+							}
+						}
+					}
+				}
+			}
+		}
 		if r.URL.Path == "/v1/metrics" {
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -1175,6 +1185,8 @@ func TestStopRetrySweepPreservesSubagentLinkAndTokenUsage(t *testing.T) {
 		f.Model = "gpt-5.5"
 		f.TranscriptPath = transcript
 		f.Cwd = repositories["old-turn"]
+		f.Tools = []fragment.ToolRecord{{ToolName: "shell", MetricsDelivered: delivered}}
+		f.RetryUsage = agento11y.TokenUsage{InputTokens: 1}
 		f.PendingRetry = true
 		f.StartedAt = "2026-05-15T08:59:59Z"
 		f.CompletedAt = "2026-05-15T09:00:00Z"
@@ -1293,6 +1305,8 @@ func TestStopRetrySweepPreservesSubagentLinkAndTokenUsage(t *testing.T) {
 			}
 		}
 	}
+	assert.NotEmpty(t, oldSpan)
+	assert.Equal(t, oldSpan, toolParent)
 	assert.True(t, seenInputs["example/old-turn"], "missing retried turn metric attribution")
 	assert.True(t, seenInputs["example/new-turn"], "missing current turn metric attribution")
 }
