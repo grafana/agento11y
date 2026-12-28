@@ -6,7 +6,7 @@
 
 ```bash
 pip install agento11y agento11y-pydantic-ai
-pip install pydantic-ai
+pip install pydantic-ai  # or pydantic-ai-slim with only the provider extras you use
 ```
 
 ## Quickstart
