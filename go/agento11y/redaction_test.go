@@ -8,6 +8,10 @@ import (
 	"log"
 	"strings"
 	"testing"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestSecretRedactionSanitizerRedactsAssistantAndToolOutputByDefault(t *testing.T) {
@@ -583,4 +587,169 @@ func TestResolveRedactInputMessages(t *testing.T) {
 			}
 		})
 	}
+}
+
+// artifactSecretFixture builds a provider payload, artifact name, and artifact
+// URI that each contain an obvious placeholder. The placeholders are not
+// credentials. They are shaped so the built-in secret redactor recognizes a
+// bearer token, a connection string, and a JSON api_key value.
+type secretMarker struct {
+	name  string
+	value string
+}
+
+func artifactSecretFixture() (payload []byte, name, uri string, markers []secretMarker) {
+	bearerBody := strings.Repeat("PLACEHOLDER", 3)
+	connection := "postgres://placeholderuser:placeholderpass@placeholderhost.example/db"
+	jsonValue := "placeholder-json-secret-value"
+	payload = []byte(`{"authorization":"Bearer ` + bearerBody + `","database":"` + connection + `","api_key":"` + jsonValue + `"}`)
+	name = "provider-request Bearer " + bearerBody
+	uri = connection
+	markers = []secretMarker{
+		{name: "bearer placeholder", value: bearerBody},
+		{name: "connection-string placeholder", value: "placeholderuser:placeholderpass@placeholderhost.example"},
+		{name: "json api_key placeholder", value: jsonValue},
+	}
+	return payload, name, uri, markers
+}
+
+func generationWithSecretArtifacts() Generation {
+	payload, name, uri, _ := artifactSecretFixture()
+	kinds := []ArtifactKind{
+		ArtifactKindRequest,
+		ArtifactKindResponse,
+		ArtifactKindTools,
+		ArtifactKindProviderEvent,
+	}
+	artifacts := make([]Artifact, 0, len(kinds))
+	for _, kind := range kinds {
+		artifacts = append(artifacts, Artifact{
+			Kind:        kind,
+			Name:        name,
+			ContentType: "application/json",
+			Payload:     append([]byte(nil), payload...),
+			URI:         uri,
+		})
+	}
+	return Generation{
+		SystemPrompt: string(payload),
+		Input: []Message{{
+			Role:  RoleUser,
+			Parts: []Part{TextPart("summarize the request")},
+		}},
+		Output: []Message{{
+			Role:  RoleAssistant,
+			Parts: []Part{TextPart("done")},
+		}},
+		Artifacts: artifacts,
+	}
+}
+
+func requireNoRecognizedSecrets(t *testing.T, label string, blobs ...string) {
+	t.Helper()
+	_, _, _, markers := artifactSecretFixture()
+	reported := map[string]bool{}
+	for _, blob := range blobs {
+		for _, marker := range markers {
+			if reported[marker.name] || !strings.Contains(blob, marker.value) {
+				continue
+			}
+			reported[marker.name] = true
+			t.Errorf("%s still exposes the %s", label, marker.name)
+		}
+	}
+}
+
+func TestSecretRedactionSanitizerRedactsExportedArtifacts(t *testing.T) {
+	generation := generationWithSecretArtifacts()
+	start := GenerationStart{Model: ModelRef{Provider: "openai", Name: "gpt-5"}}
+	cfg := Config{
+		GenerationSanitizer: NewSecretRedactionSanitizer(SecretRedactionOptions{}),
+		GenerationExport: GenerationExportConfig{
+			BatchSize:     10,
+			FlushInterval: time.Hour,
+		},
+	}
+
+	t.Run("queued export", func(t *testing.T) {
+		exporter := &capturingGenerationExporter{}
+		cfg := cfg
+		cfg.testGenerationExporter = exporter
+		client, _, _ := newTestClient(t, cfg)
+
+		_, rec := client.StartGeneration(context.Background(), start)
+		rec.SetResult(generation, nil)
+		rec.End()
+		if err := rec.Err(); err != nil {
+			t.Fatalf("end generation: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := client.Flush(ctx); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+
+		exporter.mu.Lock()
+		defer exporter.mu.Unlock()
+		if len(exporter.requests) != 1 || len(exporter.requests[0].GetGenerations()) != 1 {
+			t.Fatalf("exported generations = %d requests, want one generation", len(exporter.requests))
+		}
+		wire, err := proto.Marshal(exporter.requests[0])
+		if err != nil {
+			t.Fatalf("marshal export: %v", err)
+		}
+		requireNoRecognizedSecrets(t, "queued generation export", string(wire))
+	})
+
+	t.Run("synchronous export", func(t *testing.T) {
+		exporter := &capturingGenerationExporter{}
+		cfg := cfg
+		cfg.testGenerationExporter = exporter
+		client, _, _ := newTestClient(t, cfg)
+
+		if err := client.ExportGeneration(context.Background(), start, generation); err != nil {
+			t.Fatalf("export generation: %v", err)
+		}
+
+		exporter.mu.Lock()
+		defer exporter.mu.Unlock()
+		if len(exporter.requests) != 1 || len(exporter.requests[0].GetGenerations()) != 1 {
+			t.Fatalf("exported generations = %d requests, want one generation", len(exporter.requests))
+		}
+		wire, err := proto.Marshal(exporter.requests[0])
+		if err != nil {
+			t.Fatalf("marshal export: %v", err)
+		}
+		requireNoRecognizedSecrets(t, "synchronous generation export", string(wire))
+	})
+}
+
+func TestSecretRedactionSanitizerRedactsOTelArtifacts(t *testing.T) {
+	client, recorder, _ := newOTelTestClient(t, func(cfg *Config) {
+		cfg.ContentCapture = ContentCaptureModeDefault
+		cfg.GenerationSanitizer = NewSecretRedactionSanitizer(SecretRedactionOptions{})
+	})
+	recordOTelGeneration(t, client, generationWithSecretArtifacts())
+	span := onlySpan(t, recorder)
+
+	blobs := make([]string, 0, len(span.Attributes()))
+	for _, kv := range span.Attributes() {
+		if kv.Value.Type() != attribute.STRING {
+			continue
+		}
+		raw := kv.Value.AsString()
+		blobs = append(blobs, raw)
+		var artifacts []struct {
+			Name    string `json:"name"`
+			URI     string `json:"uri"`
+			Payload []byte `json:"payload"`
+		}
+		if err := json.Unmarshal([]byte(raw), &artifacts); err != nil {
+			continue
+		}
+		for _, artifact := range artifacts {
+			blobs = append(blobs, artifact.Name, artifact.URI, string(artifact.Payload))
+		}
+	}
+	requireNoRecognizedSecrets(t, "otel generation span", blobs...)
 }
