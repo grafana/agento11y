@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { resumeCommand, resumeUnavailableMessage, shellQuote } from '../internal/local/web/src/resume';
-import type { ResumeInfo } from '../internal/local/web/src/types';
+import type { ResumeAgent, ResumeInfo } from '../internal/local/web/src/types';
 
 // The viewer's tsconfig has no Node types (see raw.d.ts). The shell check loads
 // Node modules through specifiers TypeScript does not resolve and types only
@@ -42,7 +42,20 @@ const { tmpdir, join } = node;
 
 const ID = '01a1b6bf-e6c8-7627-a64e-26fbc210f69f';
 
-function ready(agent: 'claude-code' | 'pi', cwd: string, sessionID = ID): ResumeInfo {
+// The program and fixed arguments each agent's command starts.
+const ARGV: Record<ResumeAgent, [string, ...string[]]> = {
+  'claude-code': ['claude', '--resume'],
+  pi: ['pi', '--session'],
+  codex: ['codex', 'resume'],
+  opencode: ['opencode', '--session'],
+  copilot: ['copilot', '--resume'],
+  'mistral-vibe': ['vibe', '--resume'],
+  agy: ['agy', '--conversation'],
+  kiro: ['kiro-cli', 'chat', '--resume-id'],
+};
+const AGENTS = Object.keys(ARGV) as ResumeAgent[];
+
+function ready(agent: ResumeAgent, cwd: string, sessionID = ID): ResumeInfo {
   return { status: 'ready', agent, session_id: sessionID, cwd };
 }
 
@@ -78,9 +91,21 @@ describe('shellQuote', () => {
 });
 
 describe('resumeCommand', () => {
-  it('builds one line per supported agent', () => {
-    expect(resumeCommand(ready('claude-code', '/work/repo'))).toBe(`cd '/work/repo' && claude --resume '${ID}'`);
-    expect(resumeCommand(ready('pi', '/work/repo'))).toBe(`cd '/work/repo' && pi --session '${ID}'`);
+  it.each([
+    ['claude-code', ID, `cd '/work/repo' && claude --resume '${ID}'`],
+    ['pi', ID, `cd '/work/repo' && pi --session '${ID}'`],
+    ['codex', ID, `cd '/work/repo' && codex resume '${ID}'`],
+    [
+      'opencode',
+      'ses_1f2e3d4c5b6aAbCdEfGhIjKl09',
+      `cd '/work/repo' && opencode --session 'ses_1f2e3d4c5b6aAbCdEfGhIjKl09'`,
+    ],
+    ['copilot', ID, `cd '/work/repo' && copilot --resume '${ID}'`],
+    ['mistral-vibe', ID, `cd '/work/repo' && vibe --resume '${ID}'`],
+    ['agy', ID, `cd '/work/repo' && agy --conversation '${ID}'`],
+    ['kiro', ID, `cd '/work/repo' && kiro-cli chat --resume-id '${ID}'`],
+  ] as const)('builds one line for %s', (agent, id, want) => {
+    expect(resumeCommand(ready(agent, '/work/repo', id))).toBe(want);
   });
 
   it('returns null without a usable target', () => {
@@ -89,7 +114,7 @@ describe('resumeCommand', () => {
     expect(resumeCommand(ready('pi', 'relative/dir'))).toBeNull();
     expect(resumeCommand(ready('pi', '/work\nrm -rf ~'))).toBeNull();
     expect(resumeCommand(ready('pi', '/work', `${ID}\n`))).toBeNull();
-    for (const agent of ['codex', 'constructor', 'toString']) {
+    for (const agent of ['grok-build', 'cursor', 'opencode:build', 'constructor', 'toString']) {
       expect(resumeCommand({ ...ready('pi', '/work'), agent } as unknown as ResumeInfo)).toBeNull();
     }
   });
@@ -126,7 +151,7 @@ describe('generated commands in real shells', () => {
   const out = join(root, 'out');
   mkdirSync(bin);
   // Each stub writes NUL-separated PWD, program name, and arguments.
-  for (const program of ['claude', 'pi']) {
+  for (const [program] of Object.values(ARGV)) {
     const stub = join(bin, program);
     writeFileSync(stub, `#!/bin/sh\nprintf '%s\\0' "$PWD" "${program}" "$@" > "$RESUME_OUT"\n`);
     chmodSync(stub, 0o755);
@@ -155,22 +180,20 @@ describe('generated commands in real shells', () => {
       const dir = join(root, 'dirs', name);
       mkdirSync(dir, { recursive: true });
       const scratch = mkdtempSync(join(root, 'scratch-'));
-      for (const agent of ['claude-code', 'pi'] as const) {
+      for (const agent of AGENTS) {
         const command = resumeCommand(ready(agent, dir, sessionID));
         expect(command).not.toBeNull();
         const result = run(shell, command as string, scratch);
         expect(result.status, result.stderr).toBe(0);
         const fields = readFileSync(out, 'utf8').split('\0').slice(0, -1);
-        expect(fields).toEqual(
-          agent === 'pi' ? [dir, 'pi', '--session', sessionID] : [dir, 'claude', '--resume', sessionID],
-        );
+        expect(fields, agent).toEqual([dir, ...ARGV[agent], sessionID]);
       }
       expect(existsSync(join(scratch, 'pwned'))).toBe(false);
       expect(existsSync(join(dir, 'pwned'))).toBe(false);
     });
 
-    it.skipIf(!shell.path)(`${shell.name} does not start the agent when cd fails`, () => {
-      const command = resumeCommand(ready('pi', join(root, 'missing dir')));
+    it.skipIf(!shell.path).each(AGENTS)(`${shell.name} does not start %s when cd fails`, (agent) => {
+      const command = resumeCommand(ready(agent, join(root, 'missing dir')));
       const result = run(shell, command as string, root);
       expect(result.error).toBeUndefined();
       expect(result.status).not.toBe(0);

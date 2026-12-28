@@ -1,8 +1,7 @@
 import type { CSSProperties, KeyboardEvent } from 'react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Icon } from './shell';
-
-export type ResumeAgent = 'claude-code' | 'pi';
+import type { ResumeAgent } from './types';
 
 interface Feedback {
   kind: 'copied' | 'manual';
@@ -178,6 +177,12 @@ export function ResumeAction({ conversationId, agent, command, describedBy, butt
           />
           <div>Run on the original machine with your usual agent profile and sandbox.</div>
           {agent === 'pi' && <div>If Pi offers to fork, cancel to avoid creating a new session.</div>}
+          {agent === 'mistral-vibe' && (
+            <div>If Vibe stopped during a reply, it continues that turn. Press Ctrl+C to stop it.</div>
+          )}
+          {agent === 'kiro' && (
+            <div>If cloud sessions are enabled, Kiro checks cloud storage when it cannot find the session locally.</div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
             <button type="button" onClick={dismiss} style={{ ...buttonStyle, height: 26 }}>
               Dismiss

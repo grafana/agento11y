@@ -2,6 +2,7 @@ package local
 
 import (
 	"path"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -23,7 +24,24 @@ const (
 
 // resumeHosts are the agent names whose native session IDs the viewer can
 // hand to a resume command.
-var resumeHosts = map[string]bool{"claude-code": true, "pi": true}
+var resumeHosts = map[string]bool{
+	"claude-code":  true,
+	"pi":           true,
+	"codex":        true,
+	"opencode":     true,
+	"copilot":      true,
+	"mistral-vibe": true,
+	"agy":          true,
+	"kiro":         true,
+}
+
+// resumeCLISurfaces names the tag and value that mark a record as written
+// by the host's CLI. These hosts also run inside IDEs or desktop apps whose
+// sessions the CLI command cannot open.
+var resumeCLISurfaces = map[string]struct{ tag, value string }{
+	"copilot": {"hook.surface", "copilot-cli"},
+	"agy":     {"agy.surface", "cli"},
+}
 
 // ResumeInfo tells the viewer which native session to resume and from which
 // directory. It is a best-effort target: nothing checks that the native
@@ -42,6 +60,10 @@ type resumeScan struct {
 	rootHosts  map[string]struct{}
 	childHosts map[string]struct{}
 	cwds       map[string]struct{}
+	// nonCLIRoot is set when a root record of a host in resumeCLISurfaces
+	// does not name the CLI surface. Picking a client by record order
+	// would guess.
+	nonCLIRoot bool
 }
 
 func newResumeScan() *resumeScan {
@@ -57,11 +79,22 @@ func (r *resumeScan) add(gen storedGeneration) {
 		return
 	}
 	host, _, _ := strings.Cut(gen.AgentName, "/")
-	if gen.isChild() {
+	// OpenCode appends the mode, and one session can switch from plan to
+	// build.
+	if strings.HasPrefix(host, "opencode:") {
+		host = "opencode"
+	}
+	// Vibe names its children like the root and marks them with session-link
+	// tags instead.
+	if gen.isChild() ||
+		gen.Tags["vibe.parent_session_id"] != "" || gen.Tags["vibe.child_session_id"] != "" {
 		r.childHosts[host] = struct{}{}
 		return
 	}
 	r.rootHosts[host] = struct{}{}
+	if surface, ok := resumeCLISurfaces[host]; ok && gen.Tags[surface.tag] != surface.value {
+		r.nonCLIRoot = true
+	}
 	if cwd := gen.Tags["cwd"]; cwd != "" {
 		r.cwds[cwd] = struct{}{}
 	}
@@ -74,11 +107,12 @@ func (g storedGeneration) isChild() bool {
 	return strings.Contains(g.AgentName, "/") || g.Tags["subagent"] == "true"
 }
 
-// result returns nil when no supported host recorded the conversation.
-// conversationID is the native session ID for both hosts: generation IDs,
-// Claude child IDs, and Pi fork parents are never substitutes.
+// result returns nil when no supported host recorded the conversation, or
+// when a Copilot or Antigravity root record did not come from the CLI.
+// conversationID is the native session ID for every host: generation IDs,
+// child session IDs, and fork parents are never substitutes.
 func (r *resumeScan) result(conversationID string) *ResumeInfo {
-	if !anyResumeHost(r.rootHosts) && !anyResumeHost(r.childHosts) {
+	if r.nonCLIRoot || (!anyResumeHost(r.rootHosts) && !anyResumeHost(r.childHosts)) {
 		return nil
 	}
 	unavailable := func(reason string) *ResumeInfo {
@@ -96,7 +130,7 @@ func (r *resumeScan) result(conversationID string) *ResumeInfo {
 			return unavailable(resumeAmbiguousAgent)
 		}
 	}
-	if !nativeSessionID(conversationID) {
+	if !resumeSessionID(host, conversationID) {
 		return unavailable(resumeUnsupportedID)
 	}
 	if len(r.cwds) == 0 {
@@ -155,10 +189,24 @@ func enclosingWorkspace(cwds map[string]struct{}) (string, bool) {
 	return shortest, true
 }
 
-// nativeSessionID accepts only the hyphenated 36-character UUID form both
+// openCodeSessionID is the form OpenCode generates: "ses_", 12 hex digits of
+// time and counter, then 14 random base62 characters
+// (packages/schema/src/identifier.ts in OpenCode 3fd77ae).
+var openCodeSessionID = regexp.MustCompile(`^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$`)
+
+// resumeSessionID accepts only the full ID form host generates, so a
+// shortened ID, a name, or an import collision ID never reaches a command.
+func resumeSessionID(host, id string) bool {
+	if host == "opencode" {
+		return openCodeSessionID.MatchString(id)
+	}
+	return uuidSessionID(id)
+}
+
+// uuidSessionID accepts only the hyphenated 36-character UUID form the other
 // hosts generate. uuid.Parse alone also accepts braces, URNs, and the
 // unhyphenated form, none of which the hosts look up.
-func nativeSessionID(id string) bool {
+func uuidSessionID(id string) bool {
 	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
 		return false
 	}
