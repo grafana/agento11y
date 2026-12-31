@@ -591,8 +591,12 @@ def _responses_from_stream(
 
 
 def _chat_start_payload(
-    request: ChatCreateRequest | ChatStreamRequest, options: OpenAIOptions, mode: GenerationMode
+    request: ChatCreateRequest | ChatStreamRequest,
+    options: OpenAIOptions | None = None,
+    mode: GenerationMode = GenerationMode.SYNC,
 ) -> GenerationStart:
+    """Build the generation seed used by the provider wrappers."""
+    options = options or OpenAIOptions()
     input_messages, system_prompt = _map_chat_request_messages(request)
     tools = _map_chat_tools(request)
     reasoning = _read(request, "reasoning")
@@ -617,9 +621,11 @@ def _chat_start_payload(
 
 def _responses_start_payload(
     request: ResponsesCreateRequest | ResponsesStreamRequest,
-    options: OpenAIOptions,
-    mode: GenerationMode,
+    options: OpenAIOptions | None = None,
+    mode: GenerationMode = GenerationMode.SYNC,
 ) -> GenerationStart:
+    """Build the generation seed used by the provider wrappers."""
+    options = options or OpenAIOptions()
     payload = _map_responses_request(request)
     controls = _map_responses_controls(request)
 
@@ -1395,6 +1401,7 @@ class _ChatCompletionsNamespace:
     create_async = staticmethod(_chat_completions_create_async)
     stream = staticmethod(_chat_completions_stream)
     stream_async = staticmethod(_chat_completions_stream_async)
+    start_payload = staticmethod(_chat_start_payload)
     from_request_response = staticmethod(_chat_from_request_response)
     from_stream = staticmethod(_chat_from_stream)
 
@@ -1412,6 +1419,7 @@ class _ResponsesNamespace:
     create_async = staticmethod(_responses_create_async)
     stream = staticmethod(_responses_stream)
     stream_async = staticmethod(_responses_stream_async)
+    start_payload = staticmethod(_responses_start_payload)
     from_request_response = staticmethod(_responses_from_request_response)
     from_stream = staticmethod(_responses_from_stream)
 

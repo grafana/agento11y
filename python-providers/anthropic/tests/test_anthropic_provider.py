@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import agento11y_anthropic
 import pytest
-from agento11y import Client, ClientConfig, GenerationExportConfig
+from agento11y import Client, ClientConfig, GenerationExportConfig, GenerationMode
 from agento11y.models import ExportGenerationResult, ExportGenerationsResponse
 from agento11y_anthropic import AnthropicOptions, AnthropicStreamSummary, messages
 
@@ -285,3 +285,11 @@ def test_anthropic_provider_explicitly_has_no_embeddings_surface() -> None:
     assert "messages" in agento11y_anthropic.__all__
     assert "embeddings" not in agento11y_anthropic.__all__
     assert not hasattr(agento11y_anthropic, "embeddings")
+
+
+def test_manual_start_payload_uses_request_fields() -> None:
+    seed = messages.start_payload(_request())
+    assert seed.mode == GenerationMode.SYNC
+    assert seed.model.provider == "anthropic"
+    assert seed.system_prompt == _request()["system"]
+    assert seed.tools[0].name == "weather"

@@ -407,9 +407,11 @@ def _start_payload(
     model: str,
     contents: list[GeminiContent],
     config: GenerateContentConfig | None,
-    options: GeminiOptions,
-    mode: GenerationMode,
+    options: GeminiOptions | None = None,
+    mode: GenerationMode = GenerationMode.SYNC,
 ) -> GenerationStart:
+    """Build the generation seed used by the provider wrappers."""
+    options = options or GeminiOptions()
     del contents
     controls = _request_controls(config)
     return GenerationStart(
@@ -951,6 +953,7 @@ class _ModelsNamespace:
     generate_content_stream_async = staticmethod(_models_generate_content_stream_async)
     embed_content = staticmethod(_models_embed_content)
     embed_content_async = staticmethod(_models_embed_content_async)
+    start_payload = staticmethod(_start_payload)
     from_request_response = staticmethod(_models_from_request_response)
     from_stream = staticmethod(_models_from_stream)
     embedding_from_response = staticmethod(_embedding_from_response)

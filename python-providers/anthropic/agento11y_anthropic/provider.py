@@ -260,7 +260,11 @@ def _messages_from_stream(
     return generation
 
 
-def _start_payload(request: MessageCreateParams, options: AnthropicOptions, mode: GenerationMode) -> GenerationStart:
+def _start_payload(
+    request: MessageCreateParams, options: AnthropicOptions | None = None, mode: GenerationMode = GenerationMode.SYNC
+) -> GenerationStart:
+    """Build the generation seed used by the provider wrappers."""
+    options = options or AnthropicOptions()
     input_messages, system_prompt = _map_input_messages(request)
     del input_messages
     return GenerationStart(
@@ -617,6 +621,7 @@ class _MessagesNamespace:
     create_async = staticmethod(_messages_create_async)
     stream = staticmethod(_messages_stream)
     stream_async = staticmethod(_messages_stream_async)
+    start_payload = staticmethod(_start_payload)
     from_request_response = staticmethod(_messages_from_request_response)
     from_stream = staticmethod(_messages_from_stream)
 

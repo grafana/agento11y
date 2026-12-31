@@ -17,6 +17,7 @@ This package supports OpenAI Python SDK 1.66 through 3.x. The wrappers never sen
   - `chat.completions.create_async(...)`
   - `chat.completions.stream(...)`
   - `chat.completions.stream_async(...)`
+  - `chat.completions.start_payload(...)`
   - `chat.completions.from_request_response(...)`
   - `chat.completions.from_stream(...)`
 
@@ -25,6 +26,7 @@ This package supports OpenAI Python SDK 1.66 through 3.x. The wrappers never sen
   - `responses.create_async(...)`
   - `responses.stream(...)`
   - `responses.stream_async(...)`
+  - `responses.start_payload(...)`
   - `responses.from_request_response(...)`
   - `responses.from_stream(...)`
 
@@ -95,7 +97,6 @@ embedding_response = embeddings.create(
 ## Manual instrumentation example (strict mapper)
 
 ```python
-from agento11y import GenerationStart, ModelRef
 from agento11y_openai import OpenAIOptions, responses
 
 request = {
@@ -109,14 +110,10 @@ opts = OpenAIOptions(
     agent_version="1.0.0",
 )
 
-with agento11y.start_generation(
-    GenerationStart(
-        conversation_id=opts.conversation_id,
-        agent_name=opts.agent_name,
-        agent_version=opts.agent_version,
-        model=ModelRef(provider=opts.provider_name, name=request["model"]),
-    )
-) as rec:
+seed = responses.start_payload(request, opts)
+seed.parent_generation_ids = ["previous-generation-id"]
+
+with agento11y.start_generation(seed) as rec:
     try:
         response = provider.responses.create(**request)
         rec.set_result(responses.from_request_response(request, response, opts))
